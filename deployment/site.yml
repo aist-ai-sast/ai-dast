@@ -131,6 +131,7 @@
       tags: ["backup"]
       vars:
         dast_backup_project_root: "{{ dast_gateway_app_root }}"
+        dast_backup_org_config: "{{ dast_gateway_org_config }}"
         dast_backup_owner: "{{ dast_runner_user }}"
         dast_backup_owner_home: "{{ dast_runner_home }}"
 
@@ -138,6 +139,7 @@
       tags: ["logs"]
       vars:
         dast_log_shipper_project_root: "{{ dast_gateway_app_root }}"
+        dast_log_shipper_org_config: "{{ dast_gateway_org_config }}"
         dast_log_shipper_owner: "{{ dast_runner_user }}"
         dast_log_shipper_owner_home: "{{ dast_runner_home }}"
       # No `when:` here, unlike the triage stack: a host whose endpoint is withdrawn has to reach the
