@@ -1,0 +1,57 @@
+[Unit]
+Description=interactsh-server — out-of-band callback channel for authorized security testing
+Documentation=https://github.com/projectdiscovery/interactsh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The token is a secret, so it comes from a 0600 file rather than the world-readable unit.
+EnvironmentFile={{ oob_relay_install_dir }}/env
+#
+# -disk + -eviction
+#     interactions default to MEMORY with 30-day eviction, which loses the leads this relay exists to
+#     catch: a stored blind XSS fires when a staff user opens the record, and a dependency-confusion
+#     package is pulled on the build system's own schedule — both routinely after the run ended. Disk
+#     keeps them across a restart; the retention bounds them, because what is stored here was pulled
+#     out of somebody else's systems. `oob_relay_retention_days` carries the reasoning.
+#
+# -http-directory / -http-index
+#     this server also serves the payload files a target must FETCH and parse — an external DTD, a
+#     jwks.json for a forged `jku`, a JAR for an RMI codebase. A callback host answers a fixed
+#     response and cannot serve those, which is why no second web server is installed here. The index
+#     is the page a defender reaches when they investigate a callback.
+#
+# -smb / -ftp
+#     the two listeners a payload needs when its only observable is a MOUNT rather than a request.
+#     `oob_relay_smb` and `oob_relay_ftp` carry which checks depend on each. `-smb` runs through
+#     impacket, so the role installs it; `-ftp` shares the HTTP document root, so one staged file is
+#     reachable over both.
+#
+# NOT -wildcard
+#     that flag hands an authenticated client every interaction in the ZONE, so each check
+#     job would receive the other jobs' callbacks plus the internet background noise a public domain
+#     attracts. The exfiltration pattern it appears to be for — `${env:AWS_ACCESS_KEY_ID}.<id>.<zone>`
+#     — works without it, because the correlation id is in the name.
+ExecStart={{ oob_relay_binary }} \
+  -domain {{ oob_relay_zone }} \
+  -ip {{ oob_relay_public_ip }} \
+  -token ${OOB_TOKEN} \
+  -ldap \
+{% if oob_relay_smb %}
+  -smb \
+{% endif %}
+{% if oob_relay_ftp %}
+  -ftp -ftp-dir {{ oob_relay_install_dir }}/www \
+{% endif %}
+  -disk -disk-path {{ oob_relay_state_dir }} \
+  -eviction {{ oob_relay_retention_days }} \
+  -http-directory {{ oob_relay_install_dir }}/www \
+  -http-index {{ oob_relay_install_dir }}/index.html \
+  -disable-update-check
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

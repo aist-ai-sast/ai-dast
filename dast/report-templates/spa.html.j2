@@ -1,0 +1,10 @@
+{# The self-contained single-page app: vendored libs, css, embedded data and the app, all inlined, #}
+{# so the page works on file:// and on the shared drive with no server and no network. #}
+{# `vendor`, `css`, `app` and `payload` arrive already safe — the two apps contain `{{`, so they #}
+{# are inlined as assets rather than lexed as template source. #}
+<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>{{ title }}</title><style>{{ css }}</style><div id=root></div>
+<script>{{ vendor }}</script>
+<script>window.{{ data_var }}={{ payload }};</script>
+<script>{{ app }}</script>
+
+{% include 'browser-notices.html.j2' %}

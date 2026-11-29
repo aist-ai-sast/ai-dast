@@ -1,0 +1,4252 @@
+{
+  "components": {
+    "schemas": {
+      "ApproveOnboardingCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "proposal_digest": {
+            "minLength": 1,
+            "title": "Proposal Digest",
+            "type": "string"
+          },
+          "request_id": {
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "proposal_digest"
+        ],
+        "title": "ApproveOnboardingCommand",
+        "type": "object"
+      },
+      "ConfigureOnboardingCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_input_revision": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Input Revision"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Revision"
+          },
+          "request_id": {
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          },
+          "values": {
+            "$ref": "#/components/schemas/ConfigureOnboardingCommand.OnboardingInput"
+          }
+        },
+        "required": [
+          "request_id",
+          "values"
+        ],
+        "title": "ConfigureOnboardingCommand",
+        "type": "object"
+      },
+      "ConfigureOnboardingCommand.OnboardingInput": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_register": {
+            "default": true,
+            "description": "DAST verifies login and roles with real accounts. Fixture preparation is planned here and performed by the later scan.",
+            "title": "Register accounts using temporary email and save credentials",
+            "type": "boolean"
+          },
+          "create_binding": {
+            "default": true,
+            "description": "Include the repository selection and launch parameters in the proposal for this project.",
+            "title": "Create a project binding after approval",
+            "type": "boolean"
+          },
+          "credential_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Saved credential references",
+            "type": "array"
+          },
+          "prompt": {
+            "description": "Scope, expected roles, build instructions and any known constraints.",
+            "minLength": 1,
+            "title": "What should DAST investigate?",
+            "type": "string"
+          },
+          "resource_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Attached resources",
+            "type": "array"
+          },
+          "target_kind": {
+            "$ref": "#/components/schemas/ConfigureOnboardingCommand.TargetKind",
+            "default": "blackbox",
+            "title": "Target type"
+          },
+          "target_url": {
+            "default": "",
+            "description": "Leave empty for a desktop client, mobile package or another artifact. Describe the application and available materials below; DAST can ask for missing inputs.",
+            "title": "Target address (if hosted)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "title": "OnboardingInput",
+        "type": "object"
+      },
+      "ConfigureOnboardingCommand.TargetKind": {
+        "enum": [
+          "source-driven",
+          "blackbox"
+        ],
+        "title": "TargetKind",
+        "type": "string"
+      },
+      "CreateOnboardingCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          },
+          "values": {
+            "$ref": "#/components/schemas/CreateOnboardingCommand.OnboardingInput"
+          }
+        },
+        "required": [
+          "request_id",
+          "values"
+        ],
+        "title": "CreateOnboardingCommand",
+        "type": "object"
+      },
+      "CreateOnboardingCommand.OnboardingInput": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_register": {
+            "default": true,
+            "description": "DAST verifies login and roles with real accounts. Fixture preparation is planned here and performed by the later scan.",
+            "title": "Register accounts using temporary email and save credentials",
+            "type": "boolean"
+          },
+          "create_binding": {
+            "default": true,
+            "description": "Include the repository selection and launch parameters in the proposal for this project.",
+            "title": "Create a project binding after approval",
+            "type": "boolean"
+          },
+          "credential_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Saved credential references",
+            "type": "array"
+          },
+          "prompt": {
+            "description": "Scope, expected roles, build instructions and any known constraints.",
+            "minLength": 1,
+            "title": "What should DAST investigate?",
+            "type": "string"
+          },
+          "resource_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Attached resources",
+            "type": "array"
+          },
+          "target_kind": {
+            "$ref": "#/components/schemas/CreateOnboardingCommand.TargetKind",
+            "default": "blackbox",
+            "title": "Target type"
+          },
+          "target_url": {
+            "default": "",
+            "description": "Leave empty for a desktop client, mobile package or another artifact. Describe the application and available materials below; DAST can ask for missing inputs.",
+            "title": "Target address (if hosted)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "title": "OnboardingInput",
+        "type": "object"
+      },
+      "CreateOnboardingCommand.TargetKind": {
+        "enum": [
+          "source-driven",
+          "blackbox"
+        ],
+        "title": "TargetKind",
+        "type": "string"
+      },
+      "MessageOnboardingCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "request_id": {
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          },
+          "values": {
+            "$ref": "#/components/schemas/MessageOnboardingCommand.MessageInput"
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "values"
+        ],
+        "title": "MessageOnboardingCommand",
+        "type": "object"
+      },
+      "MessageOnboardingCommand.MessageInput": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "minLength": 1,
+            "title": "Continue this conversation",
+            "type": "string"
+          },
+          "resource_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Attached resource references",
+            "type": "array"
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "title": "MessageInput",
+        "type": "object"
+      },
+      "OnboardingDocument": {
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OnboardingDocument.DocumentAction"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "blocks": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OnboardingDocument.DocumentBlock"
+            },
+            "title": "Blocks",
+            "type": "array"
+          },
+          "contract_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Contract Version",
+            "type": "integer"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "descriptor_digest": {
+            "default": "",
+            "title": "Descriptor Digest",
+            "type": "string"
+          },
+          "poll_after_seconds": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Poll After Seconds"
+          },
+          "required_renderers": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Renderers",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "OnboardingDocument",
+        "type": "object"
+      },
+      "OnboardingDocument.DocumentAction": {
+        "additionalProperties": false,
+        "properties": {
+          "after_block": {
+            "default": "",
+            "title": "After Block",
+            "type": "string"
+          },
+          "collapsed": {
+            "default": false,
+            "title": "Collapsed",
+            "type": "boolean"
+          },
+          "confirmation": {
+            "default": "",
+            "title": "Confirmation",
+            "type": "string"
+          },
+          "context": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Context",
+            "type": "object"
+          },
+          "file_name_field": {
+            "default": "",
+            "title": "File Name Field",
+            "type": "string"
+          },
+          "form_schema": {
+            "additionalProperties": true,
+            "title": "Form Schema",
+            "type": "object"
+          },
+          "href": {
+            "title": "Href",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "input_key": {
+            "default": "values",
+            "enum": [
+              "values",
+              ""
+            ],
+            "title": "Input Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "method": {
+            "default": "POST",
+            "enum": [
+              "POST",
+              "PATCH",
+              "DELETE"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "transport": {
+            "default": "json",
+            "enum": [
+              "json",
+              "file"
+            ],
+            "title": "Transport",
+            "type": "string"
+          },
+          "ui_schema": {
+            "additionalProperties": true,
+            "title": "Ui Schema",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "href"
+        ],
+        "title": "DocumentAction",
+        "type": "object"
+      },
+      "OnboardingDocument.DocumentBlock": {
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "object"
+          },
+          "data_key": {
+            "title": "Data Key",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "required": {
+            "default": false,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "data_key"
+        ],
+        "title": "DocumentBlock",
+        "type": "object"
+      },
+      "OnboardingMutation": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "request_id": {
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision"
+        ],
+        "title": "OnboardingMutation",
+        "type": "object"
+      },
+      "OnboardingTaskView": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/OnboardingTaskView.OnboardingDocument"
+          },
+          "published_bindings": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OnboardingTaskView.PublishedBinding"
+            },
+            "title": "Published Bindings",
+            "type": "array"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/OnboardingTaskView.OnboardingState"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "revision",
+          "state",
+          "document"
+        ],
+        "title": "OnboardingTaskView",
+        "type": "object"
+      },
+      "OnboardingTaskView.DocumentAction": {
+        "additionalProperties": false,
+        "properties": {
+          "after_block": {
+            "default": "",
+            "title": "After Block",
+            "type": "string"
+          },
+          "collapsed": {
+            "default": false,
+            "title": "Collapsed",
+            "type": "boolean"
+          },
+          "confirmation": {
+            "default": "",
+            "title": "Confirmation",
+            "type": "string"
+          },
+          "context": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Context",
+            "type": "object"
+          },
+          "file_name_field": {
+            "default": "",
+            "title": "File Name Field",
+            "type": "string"
+          },
+          "form_schema": {
+            "additionalProperties": true,
+            "title": "Form Schema",
+            "type": "object"
+          },
+          "href": {
+            "title": "Href",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "input_key": {
+            "default": "values",
+            "enum": [
+              "values",
+              ""
+            ],
+            "title": "Input Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "method": {
+            "default": "POST",
+            "enum": [
+              "POST",
+              "PATCH",
+              "DELETE"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "transport": {
+            "default": "json",
+            "enum": [
+              "json",
+              "file"
+            ],
+            "title": "Transport",
+            "type": "string"
+          },
+          "ui_schema": {
+            "additionalProperties": true,
+            "title": "Ui Schema",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "href"
+        ],
+        "title": "DocumentAction",
+        "type": "object"
+      },
+      "OnboardingTaskView.DocumentBlock": {
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "object"
+          },
+          "data_key": {
+            "title": "Data Key",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "required": {
+            "default": false,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "data_key"
+        ],
+        "title": "DocumentBlock",
+        "type": "object"
+      },
+      "OnboardingTaskView.OnboardingDocument": {
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OnboardingTaskView.DocumentAction"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "blocks": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OnboardingTaskView.DocumentBlock"
+            },
+            "title": "Blocks",
+            "type": "array"
+          },
+          "contract_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Contract Version",
+            "type": "integer"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "descriptor_digest": {
+            "default": "",
+            "title": "Descriptor Digest",
+            "type": "string"
+          },
+          "poll_after_seconds": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Poll After Seconds"
+          },
+          "required_renderers": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Renderers",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "OnboardingDocument",
+        "type": "object"
+      },
+      "OnboardingTaskView.OnboardingState": {
+        "enum": [
+          "queued",
+          "researching",
+          "waiting-input",
+          "proposed",
+          "publishing",
+          "published",
+          "cancelled",
+          "failed"
+        ],
+        "title": "OnboardingState",
+        "type": "string"
+      },
+      "OnboardingTaskView.ProposedBinding": {
+        "additionalProperties": false,
+        "properties": {
+          "capability_revision": {
+            "title": "Capability Revision",
+            "type": "string"
+          },
+          "parameter_snapshot": {
+            "additionalProperties": true,
+            "title": "Parameter Snapshot",
+            "type": "object"
+          },
+          "schema_digest": {
+            "title": "Schema Digest",
+            "type": "string"
+          },
+          "source_repo_key": {
+            "default": "",
+            "title": "Source Repo Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability_revision",
+          "schema_digest"
+        ],
+        "title": "ProposedBinding",
+        "type": "object"
+      },
+      "OnboardingTaskView.PublishedBinding": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/OnboardingTaskView.ProposedBinding"
+          },
+          "proposal_digest": {
+            "title": "Proposal Digest",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "revision",
+          "request_id",
+          "proposal_digest",
+          "binding"
+        ],
+        "title": "PublishedBinding",
+        "type": "object"
+      },
+      "QueueDescriptor": {
+        "additionalProperties": false,
+        "description": "One run's queue, described well enough to render and drive without knowing this engine.",
+        "properties": {
+          "action_catalog": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/QueueDescriptor.ActionCatalogEntry"
+            },
+            "title": "Action Catalog",
+            "type": "object"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Capabilities",
+            "type": "array"
+          },
+          "client_hints": {
+            "$ref": "#/components/schemas/QueueDescriptor.ClientHints"
+          },
+          "contract_version": {
+            "title": "Contract Version",
+            "type": "string"
+          },
+          "descriptor_digest": {
+            "title": "Descriptor Digest",
+            "type": "string"
+          },
+          "enums": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/QueueDescriptor.EnumOption"
+              },
+              "type": "array"
+            },
+            "title": "Enums",
+            "type": "object"
+          },
+          "execution": {
+            "$ref": "#/components/schemas/QueueDescriptor.ExecutionFacts"
+          },
+          "mutation_envelope": {
+            "$ref": "#/components/schemas/QueueDescriptor.MutationEnvelope"
+          },
+          "run_actions": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.Affordance"
+            },
+            "title": "Run Actions",
+            "type": "array"
+          },
+          "run_state": {
+            "$ref": "#/components/schemas/QueueDescriptor.DastRunState"
+          },
+          "vocabulary": {
+            "$ref": "#/components/schemas/QueueDescriptor.QueueVocabulary"
+          }
+        },
+        "required": [
+          "contract_version",
+          "descriptor_digest",
+          "run_state",
+          "capabilities",
+          "client_hints",
+          "mutation_envelope",
+          "execution",
+          "vocabulary",
+          "enums",
+          "run_actions",
+          "action_catalog"
+        ],
+        "title": "QueueDescriptor",
+        "type": "object"
+      },
+      "QueueDescriptor.ActionCatalogEntry": {
+        "additionalProperties": false,
+        "description": "How one action is named and what it does. This is where that wording is owned.",
+        "properties": {
+          "danger": {
+            "default": false,
+            "title": "Danger",
+            "type": "boolean"
+          },
+          "effect": {
+            "title": "Effect",
+            "type": "string"
+          },
+          "icon": {
+            "title": "Icon",
+            "type": "string"
+          },
+          "short_verb": {
+            "title": "Short Verb",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "verb": {
+            "title": "Verb",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "verb",
+          "short_verb",
+          "icon",
+          "effect"
+        ],
+        "title": "ActionCatalogEntry",
+        "type": "object"
+      },
+      "QueueDescriptor.ActionField": {
+        "additionalProperties": false,
+        "description": "One input an action takes, or one value it shows without taking.",
+        "properties": {
+          "help": {
+            "default": "",
+            "title": "Help",
+            "type": "string"
+          },
+          "max_length": {
+            "default": 0,
+            "title": "Max Length",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "read_only": {
+            "default": false,
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "required": {
+            "default": false,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "type": {
+            "default": "text",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "default": "",
+            "title": "Value"
+          },
+          "values_from": {
+            "default": "",
+            "title": "Values From",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ActionField",
+        "type": "object"
+      },
+      "QueueDescriptor.Affordance": {
+        "additionalProperties": false,
+        "description": "One thing a caller may do, and the exact address it is done at.\n\n`href` is relative to the gateway's v2 base with the run and the item already substituted, so a\nconsumer concatenates rather than builds.",
+        "properties": {
+          "fields": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.ActionField"
+            },
+            "title": "Fields",
+            "type": "array"
+          },
+          "href": {
+            "title": "Href",
+            "type": "string"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "method",
+          "href"
+        ],
+        "title": "Affordance",
+        "type": "object"
+      },
+      "QueueDescriptor.ClientHints": {
+        "additionalProperties": false,
+        "description": "How the gateway asks to be read, so the cadence is its decision and not the consumer's.",
+        "properties": {
+          "max_items_per_page": {
+            "title": "Max Items Per Page",
+            "type": "integer"
+          },
+          "poll_interval_seconds": {
+            "title": "Poll Interval Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "poll_interval_seconds",
+          "max_items_per_page"
+        ],
+        "title": "ClientHints",
+        "type": "object"
+      },
+      "QueueDescriptor.DastRunState": {
+        "enum": [
+          "accepted",
+          "selecting",
+          "running",
+          "stop_requested",
+          "succeeded",
+          "completed_with_degradation",
+          "failed_with_partial_results",
+          "failed",
+          "stopped"
+        ],
+        "title": "DastRunState",
+        "type": "string"
+      },
+      "QueueDescriptor.EnumOption": {
+        "additionalProperties": false,
+        "description": "One admissible value of an enum field, as a consumer renders it.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "EnumOption",
+        "type": "object"
+      },
+      "QueueDescriptor.ExecutionFacts": {
+        "additionalProperties": false,
+        "description": "What the run can have in flight at once, and what that means for a reader of the queue.",
+        "properties": {
+          "claim_statuses": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Claim Statuses",
+            "type": "array"
+          },
+          "parallel_contracts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Parallel Contracts",
+            "type": "array"
+          },
+          "parallel_note": {
+            "title": "Parallel Note",
+            "type": "string"
+          },
+          "serial_note": {
+            "title": "Serial Note",
+            "type": "string"
+          },
+          "session_capacity": {
+            "title": "Session Capacity",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "claim_statuses",
+          "parallel_contracts",
+          "serial_note",
+          "parallel_note",
+          "session_capacity"
+        ],
+        "title": "ExecutionFacts",
+        "type": "object"
+      },
+      "QueueDescriptor.MutationEnvelope": {
+        "additionalProperties": false,
+        "description": "The fields every mutation carries whatever it does, stated once rather than per action.",
+        "properties": {
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.ActionField"
+            },
+            "title": "Fields",
+            "type": "array"
+          }
+        },
+        "required": [
+          "fields"
+        ],
+        "title": "MutationEnvelope",
+        "type": "object"
+      },
+      "QueueDescriptor.QueueVocabulary": {
+        "additionalProperties": false,
+        "description": "Every closed vocabulary a queue row can show a value from.",
+        "properties": {
+          "contract": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Contract",
+            "type": "array"
+          },
+          "kind": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Kind",
+            "type": "array"
+          },
+          "phase": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Phase",
+            "type": "array"
+          },
+          "run_state": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Run State",
+            "type": "array"
+          },
+          "status": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Status",
+            "type": "array"
+          },
+          "subject_role": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Subject Role",
+            "type": "array"
+          },
+          "verdict_status": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Verdict Status",
+            "type": "array"
+          },
+          "wait": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Wait",
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "wait",
+          "kind",
+          "phase",
+          "run_state",
+          "subject_role",
+          "verdict_status",
+          "contract"
+        ],
+        "title": "QueueVocabulary",
+        "type": "object"
+      },
+      "QueueDescriptor.VocabularyEntry": {
+        "additionalProperties": false,
+        "description": "One member of a closed engine vocabulary, with everything needed to render it.",
+        "properties": {
+          "group": {
+            "default": "",
+            "title": "Group",
+            "type": "string"
+          },
+          "help": {
+            "title": "Help",
+            "type": "string"
+          },
+          "icon": {
+            "title": "Icon",
+            "type": "string"
+          },
+          "id": {
+            "default": "",
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "severity": {
+            "default": "",
+            "title": "Severity",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "help",
+          "icon"
+        ],
+        "title": "VocabularyEntry",
+        "type": "object"
+      },
+      "QueueMutation": {
+        "additionalProperties": false,
+        "description": "Mutation body shared by CLI commands and address-bound HTTP requests.",
+        "properties": {
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueueMutation.QueueEdit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "comment": {
+            "default": "",
+            "maxLength": 16000,
+            "title": "Comment",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "reason": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "request_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "reason"
+        ],
+        "title": "QueueMutation",
+        "type": "object"
+      },
+      "QueueMutation.QueueEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "inputs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Inputs"
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "maxLength": 16000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Objective"
+          },
+          "operator_note": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Operator Note"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Scope"
+          },
+          "skill": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Skill"
+          }
+        },
+        "title": "QueueEdit",
+        "type": "object"
+      },
+      "QueuePage": {
+        "additionalProperties": false,
+        "description": "Public projection; heterogeneous item details belong to their workflow owners.",
+        "properties": {
+          "context_revision": {
+            "title": "Context Revision",
+            "type": "integer"
+          },
+          "counts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.QueueCounts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "descriptor_digest": {
+            "default": "",
+            "title": "Descriptor Digest",
+            "type": "string"
+          },
+          "handoffs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueHandoff"
+            },
+            "title": "Handoffs",
+            "type": "array"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueReceiptView"
+            },
+            "title": "History",
+            "type": "array"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueRow"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "mutations_frozen": {
+            "description": "What the command path answers: a frozen run takes no queue mutation except releasing a pause, and its rows advertise nothing else. Reads stay open.",
+            "title": "Mutations Frozen",
+            "type": "boolean"
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Offset"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "run_state": {
+            "$ref": "#/components/schemas/QueuePage.DastRunState",
+            "description": "The run's own lifecycle, read from the state the mutation guard reads. The descriptor's `vocabulary.run_state` carries the wording for each value."
+          },
+          "state": {
+            "$ref": "#/components/schemas/QueuePage.QueueState",
+            "description": "Whether the queue is issuing work. This is the QUEUE's state, not the run's \u2014 a finished run with no operator hold reports `active`. `run_state` is the run's own answer."
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "uncovered": {
+            "title": "Uncovered",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "revision",
+          "state",
+          "run_state",
+          "mutations_frozen",
+          "items",
+          "total",
+          "next_offset",
+          "context_revision",
+          "history",
+          "uncovered"
+        ],
+        "title": "QueuePage",
+        "type": "object"
+      },
+      "QueuePage.ActionField": {
+        "additionalProperties": false,
+        "description": "One input an action takes, or one value it shows without taking.",
+        "properties": {
+          "help": {
+            "default": "",
+            "title": "Help",
+            "type": "string"
+          },
+          "max_length": {
+            "default": 0,
+            "title": "Max Length",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "read_only": {
+            "default": false,
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "required": {
+            "default": false,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "type": {
+            "default": "text",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "default": "",
+            "title": "Value"
+          },
+          "values_from": {
+            "default": "",
+            "title": "Values From",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ActionField",
+        "type": "object"
+      },
+      "QueuePage.Affordance": {
+        "additionalProperties": false,
+        "description": "One thing a caller may do, and the exact address it is done at.\n\n`href` is relative to the gateway's v2 base with the run and the item already substituted, so a\nconsumer concatenates rather than builds.",
+        "properties": {
+          "fields": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.ActionField"
+            },
+            "title": "Fields",
+            "type": "array"
+          },
+          "href": {
+            "title": "Href",
+            "type": "string"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "method",
+          "href"
+        ],
+        "title": "Affordance",
+        "type": "object"
+      },
+      "QueuePage.DastRunState": {
+        "enum": [
+          "accepted",
+          "selecting",
+          "running",
+          "stop_requested",
+          "succeeded",
+          "completed_with_degradation",
+          "failed_with_partial_results",
+          "failed",
+          "stopped"
+        ],
+        "title": "DastRunState",
+        "type": "string"
+      },
+      "QueuePage.HandoffState": {
+        "description": "How far one deferred check has got toward being taken up by a later run.",
+        "enum": [
+          "offered",
+          "reserved",
+          "accepted",
+          "blocked"
+        ],
+        "title": "HandoffState",
+        "type": "string"
+      },
+      "QueuePage.QueueCounts": {
+        "additionalProperties": false,
+        "description": "What the whole filtered queue holds, which a page bounded at 500 rows cannot be counted for.\n\n`planned` is not disjoint from `by_status`: a planned row carries a status and is counted in\nboth. `total` is every selected row.",
+        "properties": {
+          "by_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Status",
+            "type": "object"
+          },
+          "planned": {
+            "title": "Planned",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "by_status",
+          "planned",
+          "total"
+        ],
+        "title": "QueueCounts",
+        "type": "object"
+      },
+      "QueuePage.QueueHandoff": {
+        "additionalProperties": false,
+        "description": "One check this run deferred, and where the offer stands.\n\nPublished beside the queue because a row that left this run is no longer in it, and an operator\nasking what became of it has nowhere else on this page to look.",
+        "properties": {
+          "accepted_job": {
+            "default": "",
+            "title": "Accepted Job",
+            "type": "string"
+          },
+          "blocked_reason": {
+            "default": "",
+            "title": "Blocked Reason",
+            "type": "string"
+          },
+          "handoff_id": {
+            "title": "Handoff Id",
+            "type": "string"
+          },
+          "reserved_run": {
+            "default": "",
+            "title": "Reserved Run",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/QueuePage.HandoffState"
+          }
+        },
+        "required": [
+          "handoff_id",
+          "state"
+        ],
+        "title": "QueueHandoff",
+        "type": "object"
+      },
+      "QueuePage.QueueReceiptView": {
+        "additionalProperties": true,
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "title": "Actor",
+            "type": "string"
+          },
+          "before_revision": {
+            "title": "Before Revision",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "item_id": {
+            "default": "",
+            "title": "Item Id",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "actor",
+          "action",
+          "reason",
+          "created_at",
+          "before_revision",
+          "revision",
+          "status"
+        ],
+        "title": "QueueReceiptView",
+        "type": "object"
+      },
+      "QueuePage.QueueRow": {
+        "additionalProperties": true,
+        "description": "One row of the queue, whatever kind it is.\n\nThe fields every row carries are declared here because three builders write them and a filter\nin another module reads them; what one kind of row carries beyond them is its owner's, which is\nwhy extras are kept rather than forbidden.",
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.Affordance"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "agent_contract": {
+            "default": "",
+            "title": "Agent Contract",
+            "type": "string"
+          },
+          "allowed_actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Actions",
+            "type": "array"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/QueuePage.QueueRowKind"
+          },
+          "work_subjects": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.WorkSubject"
+            },
+            "title": "Work Subjects",
+            "type": "array"
+          }
+        },
+        "required": [
+          "item_id",
+          "type",
+          "status",
+          "revision",
+          "allowed_actions",
+          "actions"
+        ],
+        "title": "QueueRow",
+        "type": "object"
+      },
+      "QueuePage.QueueRowKind": {
+        "description": "What one queue row is. A row's `type`, and the descriptor's `kind` vocabulary.\n\n`PLANNED` is work the run owes but has not declared; acting on it declares it first.",
+        "enum": [
+          "job",
+          "planned",
+          "hold",
+          "proposal"
+        ],
+        "title": "QueueRowKind",
+        "type": "string"
+      },
+      "QueuePage.QueueState": {
+        "description": "Whether the queue is issuing work.",
+        "enum": [
+          "active",
+          "pausing",
+          "paused"
+        ],
+        "title": "QueueState",
+        "type": "string"
+      },
+      "QueuePage.SubjectRole": {
+        "description": "What one verdict is to the work that names it.",
+        "enum": [
+          "assigned",
+          "outcome",
+          "source"
+        ],
+        "title": "SubjectRole",
+        "type": "string"
+      },
+      "QueuePage.VerdictStatus": {
+        "description": "What one recorded result claims about its asset.\n\n`NOT_TESTED` makes no claim, so nothing may read it as an answer: the audit holds it to no\nevidence requirement, coverage does not count it as analysed, and the regression cooldown does\nnot let it rest a finding that was never actually re-tested.",
+        "enum": [
+          "safe",
+          "vuln",
+          "inconclusive",
+          "not-tested"
+        ],
+        "title": "VerdictStatus",
+        "type": "string"
+      },
+      "QueuePage.WorkSubject": {
+        "additionalProperties": false,
+        "description": "One verdict a queue row is about, and what the run has concluded on it.\n\nA row names its verdict as an id, which says nothing to a reader. This is the same fact in the\nterms an operator steers by: which check, on which asset, what it answered, and the one line\nthe recorder wrote about why. Nothing here is stored \u2014 it is the run's own verdict and decision\nread at projection time, so it cannot drift from them.\n\nA subject that holds a verdict carries every field; one with the `assigned` role carries the\nslot's id and its asset, and nothing else, because there is nothing yet to report.",
+        "properties": {
+          "conclusion": {
+            "default": "",
+            "title": "Conclusion",
+            "type": "string"
+          },
+          "item": {
+            "title": "Item",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/QueuePage.SubjectRole"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.VerdictStatus"
+              },
+              {
+                "const": "",
+                "type": "string"
+              }
+            ],
+            "default": "",
+            "title": "Status"
+          },
+          "target": {
+            "default": "",
+            "title": "Target",
+            "type": "string"
+          },
+          "verdict_id": {
+            "default": "",
+            "title": "Verdict Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "item"
+        ],
+        "title": "WorkSubject",
+        "type": "object"
+      },
+      "QueueReceiptView": {
+        "additionalProperties": true,
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "title": "Actor",
+            "type": "string"
+          },
+          "before_revision": {
+            "title": "Before Revision",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "item_id": {
+            "default": "",
+            "title": "Item Id",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "actor",
+          "action",
+          "reason",
+          "created_at",
+          "before_revision",
+          "revision",
+          "status"
+        ],
+        "title": "QueueReceiptView",
+        "type": "object"
+      },
+      "V2ErrorSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "code": {
+            "enum": [
+              "INVALID_REQUEST",
+              "UNSUPPORTED_CONTRACT",
+              "UNSUPPORTED_TRIGGER_TYPE",
+              "AUTHENTICATION_FAILED",
+              "PROVIDER_CREDENTIALS_EXPIRED",
+              "POLICY_DENIED",
+              "UNKNOWN_RUN",
+              "UNKNOWN_ONBOARDING_TASK",
+              "ONBOARDING_CONFLICT",
+              "IDEMPOTENCY_CONFLICT",
+              "QUEUE_CONFLICT",
+              "CAPACITY_BUSY",
+              "CAPABILITY_REVISION_MISMATCH",
+              "RUN_NOT_TERMINAL",
+              "NO_ELIGIBLE_STAND",
+              "SOURCE_DRIFT",
+              "REPORT_MISSING",
+              "REPORT_INVALID",
+              "AUDIT_INCOMPLETE",
+              "CHECK_BUDGET_EXHAUSTED",
+              "RESPONSE_TOO_LARGE",
+              "RATE_LIMITED",
+              "INTERNAL_ERROR"
+            ],
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "field": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "V2LogEventSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "event_id": {
+            "type": "integer"
+          },
+          "level": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "V2LogsResponseSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/V2LogEventSchema"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "V2PingResponseSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "gateway_version": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2RunAcceptedSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2RunMetadataSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "source_commits": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "source_commits"
+        ],
+        "type": "object"
+      },
+      "V2RunRequestSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "capability_revision": {
+            "type": "string"
+          },
+          "contract_version": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {},
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "trigger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/V2TriggerSchema"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "capability_revision",
+          "contract_version",
+          "correlation_id",
+          "idempotency_key",
+          "target_id"
+        ],
+        "type": "object"
+      },
+      "V2RunStatusSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_ready": {
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "selection": {
+            "additionalProperties": {},
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "accepted",
+              "selecting",
+              "running",
+              "stop_requested",
+              "succeeded",
+              "completed_with_degradation",
+              "failed_with_partial_results",
+              "failed",
+              "stopped"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2StopResponseSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_ready": {
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "selection": {
+            "additionalProperties": {},
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "accepted",
+              "selecting",
+              "running",
+              "stop_requested",
+              "succeeded",
+              "completed_with_degradation",
+              "failed_with_partial_results",
+              "failed",
+              "stopped"
+            ],
+            "type": "string"
+          },
+          "stop_requested": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "V2TargetSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "autonomous_ready": {
+            "type": "boolean"
+          },
+          "capability_revision": {
+            "type": "string"
+          },
+          "contract_revision": {
+            "type": "string"
+          },
+          "defaults": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "launch_requirements": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parameter_schema": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "repository_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schema_digest": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2TargetsResponseSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/V2TargetSchema"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "V2TerminalResultSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "audit": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "contract_version": {
+            "type": "string"
+          },
+          "dast_run_metadata": {
+            "$ref": "#/components/schemas/V2RunMetadataSchema"
+          },
+          "report": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "selection": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "status": {
+            "enum": [
+              "succeeded",
+              "completed_with_degradation",
+              "failed_with_partial_results",
+              "failed",
+              "stopped"
+            ],
+            "type": "string"
+          },
+          "trigger_resolution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/V2TriggerResolutionSchema"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "V2TriggerResolutionSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "resolved_at": {
+            "type": "string"
+          },
+          "resolved_commit": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2TriggerSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "repository_key": {
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "GIT_BRANCH",
+              "GIT_HASH",
+              "GIT_TAG",
+              "FILE_HASH"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "repository_key",
+          "type"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "BearerAuth": {
+        "bearerFormat": "integrator-token",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Adding a vocabulary value, an action, a field or an icon token is additive and requires no consumer change: a consumer renders what it is sent and falls back to a neutral mark for an icon token it lacks and to read-only for a field type it does not know. Removing or renaming any of them bumps contract_version. The queue descriptor at GET /integrations/v2/runs/{run_id}/queue/descriptor carries the whole vocabulary, so a client holds none of it: cache it against descriptor_digest and re-fetch when the queue page reports a different one. The check-skill enum an edit advertises is capped; a longer directory is truncated rather than streamed.",
+    "title": "DAST integration gateway",
+    "version": "2.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/integrations/v2/onboarding/descriptor": {
+      "get": {
+        "operationId": "getTargetOnboardingDescriptorV2",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingDocument"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Onboarding Descriptor V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks": {
+      "post": {
+        "operationId": "createTargetOnboardingV2",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOnboardingCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Create Onboarding V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks/{task_id}": {
+      "get": {
+        "operationId": "getTargetOnboardingV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read Onboarding V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks/{task_id}/approve": {
+      "post": {
+        "operationId": "approveTargetOnboardingV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveOnboardingCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Approve Onboarding V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks/{task_id}/cancel": {
+      "post": {
+        "operationId": "cancelTargetOnboardingV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OnboardingMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Cancel Onboarding V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks/{task_id}/messages": {
+      "post": {
+        "operationId": "continueTargetOnboardingV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessageOnboardingCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Message Onboarding V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks/{task_id}/resources": {
+      "post": {
+        "description": "Stream the raw file body; command query parameter carries the JSON upload metadata.",
+        "operationId": "attachTargetOnboardingResourceV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "command",
+            "required": true,
+            "schema": {
+              "description": "JSON-encoded ResourceUploadCommand; the body contains the raw file",
+              "title": "Command",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Attach Onboarding Resource V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks/{task_id}/settings": {
+      "post": {
+        "operationId": "configureTargetOnboardingV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigureOnboardingCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Configure Onboarding V2"
+      }
+    },
+    "/integrations/v2/ping": {
+      "get": {
+        "operationId": "pingIntegrationV2",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2PingResponseSchema"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Ping V2"
+      }
+    },
+    "/integrations/v2/runs": {
+      "post": {
+        "operationId": "startRunV2",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V2RunRequestSchema"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2RunAcceptedSchema"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Start Run V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}": {
+      "get": {
+        "operationId": "getRunStatusV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2RunStatusSchema"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Run Status V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/annotations": {
+      "post": {
+        "operationId": "annotateRunV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReceiptView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Annotate Run V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/logs": {
+      "get": {
+        "operationId": "getRunLogsV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2LogsResponseSchema"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Run Logs V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue": {
+      "get": {
+        "operationId": "getRunQueueV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 64,
+              "title": "Status",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_planned",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Planned",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The ETag of a previous read of this same URL. When it still matches, the answer is 304 with no body. The tag is opaque: nothing may be parsed out of it.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueuePage"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "ETag": {
+                "description": "An opaque entity tag over the page this caller is served, filtered and counted as it asked, compared verbatim. It covers the whole body, so a quiet ledger does not imply a stable tag.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: the entity tag still matches."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Run Queue V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue/descriptor": {
+      "get": {
+        "description": "A static rule, so it is matched ahead of `/queue/<item_id>`; a job whose id is `descriptor` is\nread through the queue page instead.",
+        "operationId": "getRunQueueDescriptorV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The ETag of a previous read of this same URL. When it still matches, the answer is 304 with no body. The tag is opaque: nothing may be parsed out of it.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDescriptor"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "ETag": {
+                "description": "An opaque entity tag over the description this caller is served, compared verbatim. It covers the whole body, so a quiet ledger does not imply a stable tag.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: the entity tag still matches."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "What this run's queue is, and how to drive it, for the caller asking."
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue/holds": {
+      "post": {
+        "operationId": "pauseRunQueueV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReceiptView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Pause Queue V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue/holds/{hold_id}": {
+      "delete": {
+        "operationId": "resumeRunQueueV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "hold_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReceiptView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Resume Queue V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue/{item_id}": {
+      "get": {
+        "operationId": "getRunQueueItemV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The ETag of a previous read of this same URL. When it still matches, the answer is 304 with no body. The tag is opaque: nothing may be parsed out of it.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueuePage"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "ETag": {
+                "description": "An opaque entity tag over the page this caller is served for that one item, compared verbatim. It covers the whole body, so a quiet ledger does not imply a stable tag.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: the entity tag still matches."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Run Queue Item V2"
+      },
+      "patch": {
+        "operationId": "editRunQueueV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReceiptView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Edit Queue V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue/{item_id}/cancel": {
+      "post": {
+        "operationId": "cancelRunQueueItemV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReceiptView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Cancel Queue V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue/{item_id}/delay": {
+      "post": {
+        "operationId": "delayRunQueueItemV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReceiptView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Delay Queue V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/results": {
+      "get": {
+        "operationId": "getRunResultsV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2TerminalResultSchema"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Run Results V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/stop": {
+      "post": {
+        "operationId": "stopRunV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2StopResponseSchema"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Stop Run V2"
+      }
+    },
+    "/integrations/v2/targets": {
+      "get": {
+        "operationId": "listTargetsV2",
+        "parameters": [
+          {
+            "description": "The ETag of a previous read of this same URL. When it still matches, the answer is 304 with no body. The tag is opaque: nothing may be parsed out of it.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2TargetsResponseSchema"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "ETag": {
+                "description": "An opaque entity tag over the catalog this caller is served, compared verbatim. It covers the whole body, so a quiet ledger does not imply a stable tag.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: the entity tag still matches."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Targets V2"
+      }
+    }
+  },
+  "tags": []
+}

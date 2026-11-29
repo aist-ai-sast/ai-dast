@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="604" viewBox="0 0 1160 604" role="img" aria-labelledby="title desc">
+ <title id="title">Which stand gets tested</title>
+ <desc id="desc">A tier can offer several stands of the target and only one is tested. When an operator starts the run they choose. When an external service triggers it, the system first drops every stand that the tier does not declare scannable, that the target's eligibility labels exclude, or whose deployed commit the machine's mirror does not hold. It then places the remaining stands on the target's commit history against the version the request named. A tag, a commit hash and any branch other than the repository's default branch each name one exact version, and such a request is answered only by a stand at or behind it, the nearest one winning; a stand ahead of it, or on a line that diverged from it, is excluded with its reason, and the request is refused if none qualifies. A request naming the default branch means whatever the product currently is, so when no stand sits at or behind the branch head the freshest deployed stand that shares the branch's history wins — whether it sits ahead of the head or on a release line cut off it. That is the only relaxation.</desc>
+ <defs><style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:14px}.s{font-size:12px;fill:#52616b}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}</style></defs>
+
+ <rect width="1160" height="604" fill="#fbfcfd"/>
+ <text x="50" y="40" class="h">A tier can offer several stands. Only one gets tested.</text>
+
+ <rect x="50" y="58" width="1060" height="124" class="lane"/>
+ <text x="74" y="86" class="h">1 — which stands are eligible at all</text>
+ <rect x="74" y="100" width="132" height="32" rx="10" fill="#ffffff" stroke="#8b98a4" stroke-width="1.5"/><text x="88" y="121" class="t">qa-1</text><text x="140" y="150" class="s" text-anchor="middle"></text>
+ <rect x="244" y="100" width="132" height="32" rx="10" fill="#ffffff" stroke="#8b98a4" stroke-width="1.5"/><text x="258" y="121" class="t">qa-2</text><text x="310" y="150" class="s" text-anchor="middle"></text>
+ <rect x="414" y="100" width="132" height="32" rx="10" fill="#ffffff" stroke="#8b98a4" stroke-width="1.5"/><text x="428" y="121" class="t">qa-3</text><text x="480" y="150" class="s" text-anchor="middle"></text>
+ <rect x="584" y="100" width="132" height="32" rx="10" fill="#fdf0f0" stroke="#b86161" stroke-width="1.5"/><text x="598" y="121" class="t">qa-4</text><circle cx="694" cy="116" r="10" fill="#b86161"/><path d="M690 112l8 8M698 112l-8 8" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/><text x="650" y="150" class="s" text-anchor="middle">not scannable</text>
+ <rect x="754" y="100" width="132" height="32" rx="10" fill="#fdf0f0" stroke="#b86161" stroke-width="1.5"/><text x="768" y="121" class="t">qa-5</text><circle cx="864" cy="116" r="10" fill="#b86161"/><path d="M860 112l8 8M868 112l-8 8" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/><text x="820" y="150" class="s" text-anchor="middle">label excluded</text>
+ <rect x="924" y="100" width="132" height="32" rx="10" fill="#fdf0f0" stroke="#b86161" stroke-width="1.5"/><text x="938" y="121" class="t">qa-6</text><circle cx="1034" cy="116" r="10" fill="#b86161"/><path d="M1030 112l8 8M1038 112l-8 8" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/><text x="990" y="150" class="s" text-anchor="middle">commit unknown</text>
+ <text x="74" y="172" class="s">none left → the run is refused, never retargeted</text>
+
+ <rect x="50" y="198" width="1060" height="186" class="lane"/>
+ <text x="74" y="226" class="h">2a — the request named one exact version</text>
+ <line x1="100" y1="330" x2="1056" y2="330" stroke="#c6d0d8" stroke-width="3"/>
+ <circle cx="110" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="227" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="344" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="461" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="578" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="695" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="812" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="929" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="1046" cy="330" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <line x1="578" y1="222" x2="578" y2="320" stroke="#52616b" stroke-width="2" stroke-dasharray="4 4"/><circle cx="578" cy="330" r="7" fill="#52616b"/><text x="578" y="214" class="s" text-anchor="middle">the version asked for</text>
+ <rect x="269" y="254" width="150" height="50" rx="10" fill="#ffffff" stroke="#8b98a4" stroke-width="1.5"/><text x="284" y="276" class="t">qa-2</text><text x="284" y="294" class="s">2 behind</text><line x1="344" y1="304" x2="344" y2="322" stroke="#8b98a4" stroke-width="1.5"/>
+ <rect x="503" y="254" width="150" height="50" rx="10" fill="#eef7f1" stroke="#4d9874" stroke-width="1.5"/><text x="518" y="276" class="t">qa-1</text><text x="518" y="294" class="s">exact match</text><circle cx="632" cy="278" r="11" fill="#4d9874"/><path d="M627 278l4 4l8-8" stroke="#ffffff" stroke-width="2.5" fill="none" stroke-linecap="round"/><line x1="578" y1="304" x2="578" y2="322" stroke="#8b98a4" stroke-width="1.5"/>
+ <rect x="737" y="254" width="150" height="50" rx="10" fill="#fdf0f0" stroke="#b86161" stroke-width="1.5"/><text x="752" y="276" class="t">qa-3</text><text x="752" y="294" class="s">ahead</text><circle cx="866" cy="278" r="11" fill="#b86161"/><path d="M862 274l8 8M870 274l-8 8" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/><line x1="812" y1="304" x2="812" y2="322" stroke="#8b98a4" stroke-width="1.5"/>
+ <text x="100" y="358" class="s">older</text>
+ <text x="1056" y="358" class="s" text-anchor="end">newer</text>
+ <text x="374" y="358" class="s">at or behind only — the nearest one wins</text>
+
+ <rect x="50" y="400" width="1060" height="186" class="lane"/>
+ <text x="74" y="428" class="h">2b — the request named the mainline</text>
+ <line x1="100" y1="532" x2="1056" y2="532" stroke="#c6d0d8" stroke-width="3"/>
+ <circle cx="110" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="227" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="344" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="461" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="578" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="695" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="812" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="929" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <circle cx="1046" cy="532" r="6" fill="#ffffff" stroke="#8b98a4" stroke-width="2"/>
+ <line x1="695" y1="424" x2="695" y2="522" stroke="#52616b" stroke-width="2" stroke-dasharray="4 4"/><circle cx="695" cy="532" r="7" fill="#52616b"/><text x="695" y="416" class="s" text-anchor="middle">branch head right now</text>
+ <rect x="269" y="456" width="150" height="50" rx="10" fill="#ffffff" stroke="#8b98a4" stroke-width="1.5"/><text x="284" y="478" class="t">qa-2</text><text x="284" y="496" class="s">diverged</text><line x1="344" y1="506" x2="344" y2="524" stroke="#8b98a4" stroke-width="1.5"/>
+ <rect x="854" y="456" width="150" height="50" rx="10" fill="#eef7f1" stroke="#4d9874" stroke-width="1.5"/><text x="869" y="478" class="t">qa-3</text><text x="869" y="496" class="s">freshest deployed</text><circle cx="983" cy="480" r="11" fill="#4d9874"/><path d="M978 480l4 4l8-8" stroke="#ffffff" stroke-width="2.5" fill="none" stroke-linecap="round"/><line x1="929" y1="506" x2="929" y2="524" stroke="#8b98a4" stroke-width="1.5"/>
+ <text x="100" y="560" class="s">older</text>
+ <text x="1056" y="560" class="s" text-anchor="end">newer</text>
+ <text x="374" y="560" class="s">nothing at or behind the head → the freshest sharing its history wins, ahead or diverged</text>
+</svg>

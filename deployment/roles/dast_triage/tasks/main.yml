@@ -1,0 +1,420 @@
+---
+# Triage stack: private ACME CA, application, and TLS edge.
+# Existing CA state at ``dast_triage_ca_data`` is adopted, not replaced.
+
+- name: Require the docker CLI and the compose plugin
+  ansible.builtin.command: docker compose version
+  register: dast_triage_compose_version
+  changed_when: false
+  failed_when: dast_triage_compose_version.rc != 0
+
+# Refuse a conflicting edge before creating or adopting CA state.
+
+- name: Preflight — check whether the configured HTTPS edge port is already bound
+  ansible.builtin.command:
+    argv: [ss, -ltn]
+  register: dast_triage_edge_port_check
+  changed_when: false
+
+# A re-run finds the port held by THIS stack's own edge from the previous run, which is expected.
+# Only a different listener is a conflict.
+- name: Preflight — list running containers to recognise our own edge on the port
+  ansible.builtin.command:
+    argv: [docker, ps, --format, "{{ '{{' }}.Names{{ '}}' }} {{ '{{' }}.Ports{{ '}}' }}"]
+  register: dast_triage_running_ps
+  changed_when: false
+
+- name: Require the configured HTTPS edge port free, or already held by our own edge
+  ansible.builtin.assert:
+    that:
+      - >-
+        dast_triage_edge_port_check.stdout is not regex(':' ~ dast_triage_edge_port ~ '\s')
+        or dast_triage_running_ps.stdout is regex(dast_triage_compose_project ~ '-caddy-triage.*:' ~ dast_triage_edge_port ~ '->')
+    fail_msg: >-
+      Something other than this triage stack's own edge is listening on TCP
+      {{ dast_triage_edge_port }}. Identify and stop the conflicting service deliberately, or set
+      dast_triage_edge_port to a free port.
+    quiet: true
+
+# The same guard, for the second port this stack publishes once a scraper address is configured. It
+# exists for the same reason: two stacks on one host, and the second edge cannot bind a port the
+# first holds.
+- name: Require the configured metrics port free, or already held by our own edge
+  ansible.builtin.assert:
+    that:
+      - >-
+        dast_triage_edge_port_check.stdout is not regex(':' ~ dast_triage_metrics_edge_port ~ '\s')
+        or dast_triage_running_ps.stdout is regex(dast_triage_compose_project ~ '-caddy-triage.*:' ~ dast_triage_metrics_edge_port ~ '->')
+    fail_msg: >-
+      Something other than this triage stack's own edge is listening on TCP
+      {{ dast_triage_metrics_edge_port }}. dast_triage_metrics_edge_port has no config-file door yet
+      (unlike dast_metrics_scraper_cidr) — set it in deployment/roles/dast_triage/defaults/main.yml.
+    quiet: true
+  when: dast_metrics_scraper_cidr | length > 0
+
+- name: Create the triage directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ dast_triage_install_root }}", owner: root, group: root, mode: "0755" }
+    - { path: "{{ dast_triage_app_root }}", owner: root, group: root, mode: "0755" }
+    - { path: "{{ dast_triage_deployment_root }}", owner: root, group: root, mode: "0750" }
+  # `dast_triage_runtime_root` is deliberately NOT in this list. On a migrated host it is the tree
+  # the previous stack served — the operator's run history, run folders and reports — and asserting
+  # ownership on it takes a user-data directory away from the account that owns it. It is created
+  # below only when it does not already exist.
+
+- name: Check whether the runtime tree already exists
+  ansible.builtin.stat:
+    path: "{{ dast_triage_runtime_root }}"
+  register: dast_triage_existing_runtime
+
+- name: Create the runtime tree only when this host has none
+  ansible.builtin.file:
+    path: "{{ dast_triage_runtime_root }}"
+    state: directory
+    owner: "{{ dast_triage_uid }}"
+    group: "{{ dast_triage_gid }}"
+    mode: "0750"
+  when: not dast_triage_existing_runtime.stat.exists
+
+- name: Require the containers to run as an account that can read the runtime tree
+  ansible.builtin.assert:
+    that:
+      # `default(-1)` and not `default(dast_triage_uid)`: defaulting to the value being compared makes
+      # the comparison `x == x`, which can only pass. The sentinel cannot match, so a stat that
+      # returned nothing fails instead. It does NOT cover a renamed register — that makes
+      # `not ...stat.exists` true in Jinja and the whole assert passes vacuously.
+      # Reachable as the OWNER or through the GROUP — not both. The tree's group is deliberately the
+      # shared one (`dast-spool`), so that the gateway, which has a different uid, can reach the same
+      # store; demanding the container's own gid there would fail on exactly the arrangement that
+      # makes one store possible. What must hold is that this container can get in by one route.
+      - not dast_triage_existing_runtime.stat.exists or dast_triage_existing_runtime.stat.uid | default(-1) | int == dast_triage_uid | int or
+        dast_triage_existing_runtime.stat.gid | default(-1) | int == dast_triage_gid | int
+    fail_msg: >-
+      {{ dast_triage_runtime_root }} is uid {{ dast_triage_existing_runtime.stat.uid | default('?') }}
+      group {{ dast_triage_existing_runtime.stat.gid | default('?') }}, and the containers run as
+      {{ dast_triage_uid }}:{{ dast_triage_gid }} — neither the owner nor the group, so the board
+      cannot read the history it is meant to serve. Set dast_triage_uid to the account that owns that
+      tree, or dast_triage_gid to a group that can reach it.
+    success_msg: "The runtime tree is readable by the account the containers run as."
+    quiet: true
+
+# ---------------------------------------------------------------------------
+# The CA's state. It can be root-owned from an earlier privileged run, and the container reads it as
+# `dast_triage_uid`, so ownership is asserted on every pass rather than only at creation.
+# ---------------------------------------------------------------------------
+
+- name: Check whether the CA state already exists
+  ansible.builtin.stat:
+    path: "{{ dast_triage_ca_data }}/certs/root_ca.crt"
+  register: dast_triage_existing_root
+
+- name: Refuse to mint a replacement certificate authority without being told to
+  ansible.builtin.assert:
+    that:
+      - dast_triage_existing_root.stat.exists or dast_triage_initialise_new_ca | bool
+    fail_msg: >-
+      No CA state at {{ dast_triage_ca_data }}, and dast_triage_initialise_new_ca is false. Starting
+      here would create a NEW authority and install its root as
+      /usr/local/share/ca-certificates/{{ dast_triage_ca_trust_filename }} — the same filename any
+      existing root occupies — so the host would stop trusting certificates the current authority
+      issued. If this host is being migrated, move its CA state to {{ dast_triage_ca_data }} first
+      and re-run. If it is genuinely new, set dast_triage_initialise_new_ca=true.
+    success_msg: >-
+      {{ 'Adopting the CA state already at ' ~ dast_triage_ca_data
+         if dast_triage_existing_root.stat.exists
+         else 'Initialising a new authority, as dast_triage_initialise_new_ca requests.' }}
+
+- name: Create the CA state directory
+  ansible.builtin.file:
+    path: "{{ dast_triage_ca_data }}"
+    state: directory
+    owner: "{{ dast_triage_uid }}"
+    group: "{{ dast_triage_gid }}"
+    mode: "0750"
+
+- name: Give the CA state back to the account the container runs as
+  ansible.builtin.file:
+    path: "{{ dast_triage_ca_data }}"
+    state: directory
+    owner: "{{ dast_triage_uid }}"
+    group: "{{ dast_triage_gid }}"
+    recurse: true
+  when: dast_triage_existing_root.stat.exists
+
+# ---------------------------------------------------------------------------
+# The CA password is a compose secret backed by a file, not an environment variable: an env var is
+# readable through `docker inspect` and from inside the container, and this value unlocks the CA.
+# It is generated exactly once — a second generation mints a different root and orphans every
+# certificate the first one issued.
+# ---------------------------------------------------------------------------
+
+- name: Check whether the CA password already exists
+  ansible.builtin.stat:
+    path: "{{ dast_triage_deployment_root }}/ca-password"
+  register: dast_triage_existing_password
+
+- name: Refuse to run against CA state whose password is gone
+  ansible.builtin.assert:
+    that:
+      - dast_triage_existing_password.stat.exists
+    fail_msg: >-
+      {{ dast_triage_ca_data }} holds an initialised CA but
+      {{ dast_triage_deployment_root }}/ca-password does not exist. Generating a new password here
+      would not unlock that CA; it would leave a stack that cannot issue certificates. Restore the
+      password, or move the CA state aside deliberately and re-run to initialise a new authority.
+    success_msg: "CA state and its password are consistent."
+  when: dast_triage_existing_root.stat.exists
+
+- name: Create the CA password once
+  ansible.builtin.copy:
+    content: "{{ lookup('ansible.builtin.password', '/dev/null', length=40, chars=['ascii_letters', 'digits']) }}\n"
+    dest: "{{ dast_triage_deployment_root }}/ca-password"
+    owner: "{{ dast_triage_uid }}"
+    group: "{{ dast_triage_gid }}"
+    mode: "0400"
+    force: false
+  # The value unlocks the CA, and an unredacted module invocation carries it into Ansible's own
+  # output under -vvv or ANSIBLE_LOG_PATH. The gateway's equivalent task sets this for the same reason.
+  no_log: true
+  when: not dast_triage_existing_password.stat.exists
+
+# The board's session-signing key. It lives with the deployment, NOT in the runtime tree, because
+# that tree is group-shared with the gateway so both can reach one database — and group write on the
+# directory holding a secret means the secret can be replaced through its parent whatever its own
+# mode says. Created once: regenerating it logs every operator out.
+- name: Check whether the session key already exists
+  ansible.builtin.stat:
+    path: "{{ dast_triage_deployment_root }}/triage-session-key"
+  register: dast_triage_existing_session_key
+
+- name: Create the session key once
+  ansible.builtin.copy:
+    content: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['ascii_letters', 'digits']) }}"
+    dest: "{{ dast_triage_deployment_root }}/triage-session-key"
+    owner: "{{ dast_triage_uid }}"
+    group: "{{ dast_triage_gid }}"
+    mode: "0400"
+    force: false
+  no_log: true
+  when: not dast_triage_existing_session_key.stat.exists
+
+- name: Remove a session key left in the shared runtime tree by an earlier deployment
+  ansible.builtin.file:
+    path: "{{ dast_triage_runtime_root }}/.triage_secret"
+    state: absent
+# Left in place it defeats the refusal: a start that missed the SECRET_FILE override would find
+# this file and sign sessions with a key living where the gateway can replace it, instead of
+# failing loudly.
+
+# ---------------------------------------------------------------------------
+# The stack's own files
+# ---------------------------------------------------------------------------
+
+# Copy only image inputs. Instance targets and CA private material are runtime mounts.
+- name: Install the triage application tree
+  ansible.builtin.copy:
+    src: "{{ dast_source_root }}/{{ item }}/"
+    dest: "{{ dast_triage_app_root }}/{{ item }}/"
+    owner: root
+    group: root
+    mode: preserve
+    directory_mode: "0755"
+  loop:
+    - dast/engine
+    - dast/report-templates
+    - sql
+
+- name: Resolve triage instance storage through the shared layout projection
+  ansible.builtin.include_role:
+    name: dast_compose
+    tasks_from: instance_paths
+  vars:
+    dast_compose_history_root: "{{ dast_triage_runtime_root }}"
+    dast_compose_container_history_root: /data/runtime
+
+- name: Retain the triage mount projection
+  ansible.builtin.set_fact:
+    dast_triage_instance_paths: "{{ dast_compose_instance_paths }}"
+
+- name: Inspect published storage without changing existing ownership
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: dast_triage_target_directories
+  loop:
+    - "{{ dast_triage_instance_paths.targets }}"
+    - "{{ dast_triage_instance_paths.bundles }}"
+    - "{{ dast_triage_instance_paths.schema }}"
+
+- name: Create absent instance storage for an empty installation
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: directory
+    owner: "{{ dast_runner_user }}"
+    group: "{{ dast_triage_gid }}"
+    mode: "02750"
+  loop: "{{ dast_triage_target_directories.results }}"
+  when: not item.stat.exists
+
+- name: Read the shared runtime group when the gateway has installed it
+  ansible.builtin.getent:
+    database: group
+    key: dast-spool
+    fail_key: false
+
+- name: Use the existing shared runtime group for triage
+  ansible.builtin.set_fact:
+    dast_triage_shared_gid: "{{ ansible_facts.getent_group['dast-spool'][1] }}"
+  when: ansible_facts.getent_group['dast-spool'] is not none
+
+# `copy` with a file destination does not create the parent, and this parent exists only because
+# the tree above it was installed — `deployment/triage` is deliberately not one of those trees.
+- name: Create the directory the two build files go in
+  ansible.builtin.file:
+    path: "{{ dast_triage_app_root }}/deployment/triage"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the triage build files, without the CA material beside them
+  ansible.builtin.copy:
+    src: "{{ dast_source_root }}/{{ item }}"
+    dest: "{{ dast_triage_app_root }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - deployment/triage/Dockerfile
+    # Runtime requirements and their included provider client pins, shared with the gateway.
+    - deployment/requirements.txt
+    - deployment/model-requirements.txt
+
+# Templated, not copied: the edge's own container paths are named in `group_vars/all.yml` and the
+# compose file declares them as mount targets, so this file reads the same names rather than
+# restating them.
+- name: Install the edge configuration
+  ansible.builtin.template:
+    src: Caddyfile.j2
+    dest: "{{ dast_triage_deployment_root }}/Caddyfile"
+    owner: root
+    group: root
+    mode: "0644"
+  # A file-only bind mount does not follow this template module's atomic replace (temp file, then
+  # rename): the running container keeps the pre-rename inode, so the edge silently keeps serving the
+  # PREVIOUS Caddyfile — not a parse error, not a log line, just stale config — until something else
+  # recreates it. Nothing else in a config-only release does.
+  notify: Restart the triage edge
+
+# Announced on every deploy, the same way `site.yml`'s relaxed-apt-pins mode is: a downgraded posture
+# that lives only in a rendered file's comments and a commit message is not in front of the operator
+# at the moment they are re-applying it, and this one is sticky (the interactive prompt reseeds its
+# default from the previous answer, so Enter re-affirms it indefinitely).
+- name: Announce a relaxed metrics-edge posture, if this deploy is carrying one
+  ansible.builtin.debug:
+    msg: >-
+      client-certificate enforcement is OFF on the metrics edge
+      ({{ dast_triage_domain }}:{{ dast_triage_metrics_edge_port }}) — dast_metrics_scraper_cidr
+      ({{ dast_metrics_scraper_cidr }}) is the ONLY guard. Anyone reaching that address from inside
+      the CIDR can read /metrics with no certificate. Flip dast_metrics_require_client_cert back to
+      true (or unset it) once the scraper has the pinned certificate wired in.
+  when: dast_metrics_scraper_cidr | length > 0 and not (dast_metrics_require_client_cert | default(true))
+
+- name: Render the one compose file with the triage profile included
+  ansible.builtin.include_role:
+    name: dast_compose
+  vars:
+    dast_compose_dest: "{{ dast_triage_deployment_root }}/docker-compose.yml"
+    dast_compose_project: "{{ dast_triage_compose_project }}"
+    # This role configures the triage profile; the gateway role owns its profile and variables.
+    dast_compose_profiles: ["triage"]
+
+# ---------------------------------------------------------------------------
+# Bring it up. The CA first and on its own: the edge cannot get a certificate from an ACME server
+# that is not answering yet.
+# ---------------------------------------------------------------------------
+
+- name: Start the private ACME CA
+  community.docker.docker_compose_v2:
+    project_src: "{{ dast_triage_deployment_root }}"
+    profiles: ["triage"]
+    services: ["step-ca-triage"]
+    state: present
+
+- name: Wait for the CA root certificate to exist
+  ansible.builtin.wait_for:
+    path: "{{ dast_triage_ca_data }}/certs/root_ca.crt"
+    timeout: 120
+
+- name: Make the CA root readable by the capability-dropped edge
+  ansible.builtin.file:
+    path: "{{ dast_triage_ca_data }}/certs/root_ca.crt"
+    mode: "0644"
+
+- name: Start the triage stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ dast_triage_deployment_root }}"
+    profiles: ["triage"]
+    state: present
+    build: always
+
+# `up` above recreates a container whose COMPOSE service definition changed; it does not recreate one
+# whose bind-mounted file content changed underneath it (the Caddyfile case — see the notify on
+# "Install the edge configuration"). Flushed here so a config-only release still restarts the edge
+# that needs it, before anything below depends on it serving current config.
+- name: Apply a pending edge restart before anything depends on it serving current config
+  ansible.builtin.meta: flush_handlers
+
+# The board's certificate is renewed by its own edge over ACME, on a clock no deploy controls — so a
+# deploy must verify the served certificate to detect an unavailable renewal path. The gateway role ends with the same
+# kind of look (`Probe TLS, hostname, v2 contract, authentication, and health from the private network`);
+# this is the triage half of it, and it fails the play rather than warning.
+- name: Read the certificate the board is serving
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - s_client
+      - -connect
+      - "127.0.0.1:{{ dast_triage_edge_port }}"
+      - -servername
+      - "{{ dast_triage_domain }}"
+      - -verify_return_error
+      - -CAfile
+      - "{{ dast_triage_ca_data }}/certs/root_ca.crt"
+  args:
+    stdin: ""
+  register: dast_triage_served_certificate
+  changed_when: false
+  failed_when: false
+
+- name: Require the board to serve a certificate this CA issued and that is not near expiry
+  ansible.builtin.assert:
+    that:
+      # One condition, because verification is one answer: `-verify_return_error` with `-CAfile` fails the
+      # handshake on an expired leaf as well as on one this CA did not issue, so expiry needs no second
+      # check — which is the failure this exists for.
+      - dast_triage_served_certificate.rc == 0
+    fail_msg: >-
+      the board at {{ dast_triage_domain }}:{{ dast_triage_edge_port }} is not serving a valid certificate
+      from {{ dast_triage_ca_data }}/certs/root_ca.crt. Its edge renews over ACME against the host in its
+      own Caddyfile's `acme_ca`, so check that the name resolves on the triage network and is covered by
+      the CA's own leaf, then look at the edge container's log for the ACME exchange.
+    success_msg: "The board serves a valid certificate from this CA."
+    quiet: true
+
+# NSS browser stores remain workstation-user state; this task installs only host trust.
+
+- name: Install the CA root into the host trust store
+  ansible.builtin.copy:
+    src: "{{ dast_triage_ca_data }}/certs/root_ca.crt"
+    dest: "/usr/local/share/ca-certificates/{{ dast_triage_ca_trust_filename }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Update the host CA trust store

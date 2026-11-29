@@ -1,0 +1,229 @@
+# The work queue
+
+A run owes a list of work: checks it is running right now, checks it has declared but not started,
+pauses an operator placed, and leads an agent raised that the run would not accept. That whole list
+is the queue. An operator reads it with `dast queue`, and an authorised external service reads and
+commands the same thing over HTTPS at `/integrations/v2/runs/{run_id}/queue`.
+
+This page is about steering a run that is already going — stopping it, taking work out of it, or
+pushing work to a later run.
+
+![How an operator steers a running scan](../assets/work-queue.svg)
+
+## Reading it
+
+The real listing is JSON; these are the same fields, abbreviated to one row each.
+
+```
+revision=4  state=active  counts={pending: 16, running: 1, completed: 30, planned: 4}
+row-floor-AUTH-7   job  running  wait=-                     actions=[cancel, delay]
+row-floor-IDOR-3   job  pending  wait=research-environment  actions=[cancel, delay, edit]
+```
+
+`counts` describes the whole queue under that read's filter, not the page: a page is capped at 500
+rows, so the totals have to come from the side that can see all of them. Filter by status, ask for
+one item, or leave out work the run owes but has not declared, and the rows and the counts narrow
+together — the two always describe one set. Its shape is
+
+```
+counts  by_status={pending: 16, running: 1, completed: 30}  planned=4  total=47
+```
+
+where `planned` counts rows that also appear in `by_status`, not a bucket beside them.
+
+`AUTH-7` has an agent in it. `IDOR-3` is waiting, and `wait` says why: the run's **research
+reservation**, which is the rule that **one investigating session at
+a time**. Every such session reaches the same stand and the same callback channel, so two at once
+make either one's evidence impossible to attribute to a cause. Work that only reads what the run
+already recorded — writing reports, repairs, skill review — takes no part of that and runs in
+parallel.
+
+`revision=4` is the queue's version — the whole queue's, not a single row's, and not the revision a
+verdict's reserved place carries. It matters because of the two checks below.
+
+`state=active` is the **queue's** state — whether work is being handed out — and it is not the run's.
+A run that finished an hour ago, with nobody holding a pause on it, reports `active` because nothing
+is stopping issuance; there is simply nothing left to issue. What the **run** is doing is a field of
+its own:
+
+```
+state             active | pausing | paused   is the queue issuing work?
+run_state         the run's lifecycle         is the run still going?
+mutations_frozen  true | false                is the run's lifecycle refusing commands?
+```
+
+The two disagreeing is the normal case, not a bug. `run_state` and `mutations_frozen` are read from
+the run's own state, the same one the command path's guard reads, so what the page advertises and
+what a command gets back are one answer. The wording for each `run_state` value — its label, help
+and icon — is in the descriptor's `vocabulary.run_state`, the same way a row's own ids are
+resolved; `run_state` itself is a field of the page, not of a row.
+
+`mutations_frozen` is true for a **terminal** lifecycle — `succeeded`,
+`completed_with_degradation`, `failed_with_partial_results`, `failed`, `stopped`. A run that is
+merely stopping is not one of them: `stop_requested` keeps the queue's full set of controls,
+because withdrawing the rest of the work is exactly what an operator wants there.
+
+## What a row is about
+
+A row names the work. `work_subjects` names the **verdicts** that work is about, which is what an
+operator steering the queue actually reads:
+
+One row contributes one line per subject. The columns below are the row's contract and id, then
+the subject's role, item, asset, status and conclusion:
+
+```
+check   ATHZ-idor     outcome   "Cross-tenant read of orders"  qa.example    vuln
+                                "Tenant A read tenant B's order through the export endpoint."
+check   SESS-fixation assigned  "SESS-fixation"                qa.example
+verify  verify-athz   source    "Cross-tenant read of orders"  qa.example    vuln
+                                "Tenant A read tenant B's order through the export endpoint."
+prodval prodval-athz  source    "Cross-tenant read of orders"  qa.example    vuln
+                                "Tenant A read tenant B's order through the export endpoint."
+prodval prodval-athz  assigned  "PRODVAL-ATHZ-idor"            prod.example
+```
+
+A row can carry more than one subject, and the one the work was raised from comes first. The
+wording for each role — its label, help and icon — is in the descriptor's `vocabulary.subject_role`;
+what the descriptor cannot say is that a production validation carries two, its source verdict and
+the slot it owes against production, which becomes an `outcome` once it records.
+
+A subject that holds a verdict carries the check's own name, the asset, the verdict's status and
+one line of the recorder's summary of the decision. An `assigned` subject carries the registered
+slot's id and the asset it is owed on, and nothing else, because there is nothing yet to report.
+Nothing is stored twice: both are read from the run's own recorded verdicts and decision traces
+when the page is projected, so a row cannot say something the run does not. The reasoning, the
+evidence and the report are not here — this page is for steering, and a full answer is published
+where it can be acted on.
+
+Work that names no verdict — reconnaissance, setup, a pause, a retained lead — carries none.
+
+`role`, the verdict's `status` and the row's `agent_contract` each render from the descriptor's
+vocabulary, so the sentence a consumer shows — "Verification · Working from · Cross-tenant read of
+orders · Vulnerable" — is composed from the payload rather than written on its side.
+
+## What a row offers
+
+Each row carries the actions it offers, not just their names: the method and address each one is
+sent to, and the exact fields it takes — their type, whether they are required, how long they may
+be, and what the row holds now. A reader of the queue builds its controls from the row rather than
+from knowledge of this system.
+
+- The actions are the ones the command path would accept, narrowed over HTTP to the ones the
+  calling integrator is permitted to use. If an action is not on the row, sending it is refused; if
+  a field is not on the action, so is that.
+- A field marked read-only is shown so an operator can see what the work carries, and is refused if
+  it is sent back. `inputs` is the one that is always read-only.
+- An asset and a methodology are offered as lists of what exists rather than as free text — the
+  assets the run may already reach, and the methodologies that resolve. Both advertised lists are
+  capped at a fixed length, so a run permitted more assets than the cap is advertised a
+  truncated list; the command path still accepts every value the run permits. An operator cannot widen
+  what the run may reach from here; an asset an agent proved related is admitted separately.
+- A refused change names the input it refused and, where it knows them, the values it would accept.
+- `allowed_actions` is the older field: bare names, no addresses and no fields, and for a retained
+  lead it still says `edit` where `actions` says `admit`. It is kept for one contract version so
+  the change is additive, and `actions` is what to read.
+
+Alongside, one description of the queue itself names the run's current `run_state`. It carries one
+closed vocabulary per value a row can show, the values each list-valued field accepts, and what
+every action does; `docs/architecture/integration-gateway.md` enumerates the vocabularies, which is
+the one place they are listed. A row names the list it draws on rather than repeating it, so
+a long page stays small. The description carries a digest that each page repeats, so a reader
+fetches it once and again only when it changes.
+
+## An operator note
+
+A row takes a note exactly when it offers `edit` — unclaimed work the operator may steer at all,
+which excludes the safety gates, setup, cleanup, repair and finalisation that no operator may touch.
+A note adds to the assignment and replaces no part of it — not the question, not the methodology,
+not the scope — so it carries no authority and work the run is otherwise bound to accepts one.
+
+That is the difference between a note and an edit. A check raised by the plan cannot have its
+question changed: the run must be able to say it executed that row, or say it did not. It can still
+be told something its session should know.
+
+## How a command is kept from landing twice, or too late
+
+- Every command carries its own id, so a retried or double-clicked command is applied once and the
+  first answer comes back again.
+- Every command names the queue version it was decided against. Decided at `revision=4`, sent when
+  the queue is at 6 → refused, so an operator cannot cancel whatever has since taken that row's
+  place.
+- What was applied, by whom and why is kept on record.
+
+## Pausing
+
+A pause is its own entry in the queue, not a fake piece of work. `pause` places one and `resume`
+lifts it.
+
+A pause stops every kind of work being handed out, reports and repairs included; an explicitly
+requested run stop and its required cleanup still proceed. It does not stop an experiment already
+running: the queue reads pausing while work already handed out finishes, then paused. `cancel` is
+what stops an experiment already running.
+
+Each pause is released individually, and lifting one does not lift the others. On a terminal run it
+releases the pause without restarting the run or authorising new work.
+
+Every other queue change on a terminal run is refused, and the queue says so before it is asked:
+the page reports `mutations_frozen: true`, and no row and no run-level control carries an action
+except a pause that still stands, which still offers `resume`. A consumer renders a finished run
+read-only from the payload and never shows a control the run's lifecycle would refuse. The
+descriptor's digest moves when the run ends, so a consumer caching it is told to read it again.
+
+Reads are not frozen with it. The page, the descriptor and a single item all keep answering after
+the run ends: a finished run's queue is the record of what it cancelled, delayed and never covered,
+which is exactly what someone opening a finished pipeline wants to see.
+
+What can stop answering is access, which [the integration gateway](integration-gateway.md) owns: an
+old run can start answering `UNKNOWN_RUN` or `POLICY_DENIED` long after it finished. That is
+expected, and a consumer renders it as "this run's queue is no longer available" rather than as an
+error.
+
+## Cancelling and deferring
+
+`cancel` drops the work from this run. The check is marked `operator-cancelled` — never done — and
+the run counts it as not covered.
+
+`delay` offers the work to the next run of the same target instead. The check is marked
+`operator-delayed` — never done — and this run counts it as not covered.
+
+Either way:
+
+- If nobody has started it, it leaves at once.
+- If an agent is in it, the wish is recorded and the work keeps running until the host confirms the
+  process has actually exited. Only then does it settle.
+- Coverage is never invented from an operator's action.
+
+If work was interrupted at a point where it may have changed the target, the run records that on the
+job and carries on. An unattended run has nobody to ask, so the gap is stated rather than waited on —
+and a verdict is never invented from it.
+
+## Editing, admitting, annotating
+
+An edit reaches only unclaimed pending work and never widens the run's authority. Work bound to a
+plan row or a source verdict keeps its assignment and takes an operator note.
+
+An edit that answers why the lead was refused turns it into executable work. It is admitted against
+this run's remaining check budget, which can refuse it. That is what a row calls `admit`: a separate
+affordance with its own outcome, sent as the same edit.
+
+`annotate` records a note against the run. A note reaches every session the run opens afterwards as
+context. It expands no scope, environment rule, tool or launch permission.
+
+## Where deferred work goes
+
+Nothing is launched. The work waits until the *next* run of the same target starts, and that run
+takes it up only if it matches: same owner, target, scenario, stand, tier, target host and
+environment rules; it
+started after the offer was made; and it has reached the stage the work belongs to.
+
+The question crosses; the authority does not:
+
+```
+carried    objective, skill, scope, inputs
+cleared    environment rules, launch mode, plan rows — the receiving run resolves its own
+recorded   which run and which work it was deferred from
+```
+
+Work tied to a plan row is not copied across. It waits for the new run's own plan to raise that row
+and attaches to it, so no duplicate appears. Report and verification work waits the same way for the
+verdict it belongs to.

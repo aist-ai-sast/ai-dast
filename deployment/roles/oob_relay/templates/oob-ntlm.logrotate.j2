@@ -1,0 +1,10 @@
+{{ (oob_relay_ntlm_dir ~ '/logs/*.txt') | to_json }} {{ (oob_relay_ntlm_dir ~ '/logs/*.log') | to_json }} {
+    daily
+    rotate {{ oob_relay_retention_days }}
+    maxage {{ oob_relay_retention_days }}
+    missingok
+    ifempty
+    copytruncate
+    compress
+    delaycompress
+}

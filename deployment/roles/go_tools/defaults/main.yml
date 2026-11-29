@@ -1,0 +1,5 @@
+---
+# This role installs the pinned Go tools and nothing else. The out-of-band callback channel's server is
+# named in dast/config/org.yaml (`oob.interactsh_server`) and passed to the client on the argv by the
+# engine; the server itself is built by the `oob_relay` role. Neither is configured from here, so that
+# the site fact has exactly one home.

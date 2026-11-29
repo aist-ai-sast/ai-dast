@@ -1,0 +1,49 @@
+---
+argument_specs:
+  main:
+    short_description: Render the one compose file, selecting stacks by profile.
+    options:
+      dast_compose_dest:
+        description: Absolute path the rendered compose file is written to.
+        type: str
+        required: true
+      dast_compose_project:
+        description:
+          - Compose project this render belongs to.
+          - >-
+            Required rather than defaulted: two renders sharing one project name means a `down` in
+            either directory tears down the other stack's containers.
+        type: str
+        required: true
+      dast_compose_profiles:
+        description: Which stacks the file covers.
+        type: list
+        elements: str
+        required: true
+        choices: [gateway, triage]
+      dast_metrics_scraper_cidr:
+        description:
+          - Address range each edge restricts its scrape port to.
+          - Empty publishes no metrics port and provisions no scraper certificate.
+        type: str
+        required: false
+      dast_metrics_scraper_certificate:
+        description: Host path of the scraper's client certificate, mounted into both edges.
+        type: path
+        required: false
+      dast_metrics_scraper_private_key:
+        description: Host path of the scraper's private key, mounted nowhere and handed to the scraper's owner.
+        type: path
+        required: false
+      dast_metrics_listener_port:
+        description: Port each application's metrics listener binds inside the container network.
+        type: int
+        required: false
+      dast_log_level:
+        description: Level every process logs at.
+        type: str
+        required: false
+      dast_environment:
+        description: Deployment name every record and metric series is labelled with.
+        type: str
+        required: false

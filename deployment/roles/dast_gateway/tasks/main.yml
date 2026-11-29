@@ -1,0 +1,1310 @@
+---
+- name: Require the supported x64 Kali or Debian-family target
+  ansible.builtin.assert:
+    that:
+      - ansible_architecture in ['x86_64', 'amd64']
+      - ansible_os_family == 'Debian'
+    fail_msg: The DAST gateway target must be an x64 Kali or Debian-family host
+    quiet: true
+
+# Preflight: Ansible cannot perform an interactive `aws sso login` or `claude login`, so it
+# must fail loudly here if these were skipped rather than silently finishing a deployment whose
+# runner and keepalive services will not actually work.
+
+- name: Require the host runner's operator account to already exist
+  ansible.builtin.command:
+    argv: [getent, passwd, "{{ dast_runner_user }}"]
+  register: dast_gateway_runner_user_lookup
+  changed_when: false
+  failed_when: dast_gateway_runner_user_lookup.rc != 0
+
+# The runner unit's PATH is composed from `dast_runner_home`, while `go_tools` and `pipx_tools` install
+# into `tools_home`. Disagreeing, the unit names bin directories nothing installed into, and the symptom
+# is the one that key exists to remove: a scan silently missing a tool an interactive run has. Compared
+# against `tools_home` rather than the account's passwd home, which is neither variable and would fail a
+# configuration where the two agree. Skipped when the role runs without `group_vars`, which is the case
+# its own defaults are written for.
+- name: Require the configured runner home to be where the toolchains install
+  ansible.builtin.assert:
+    that:
+      - dast_runner_home == tools_home
+    fail_msg: >-
+      dast_runner_home is {{ dast_runner_home }} but the toolchains install into {{ tools_home }}.
+      The scan session would resolve its tools against the first and find nothing there.
+    quiet: true
+  when: tools_home is defined
+
+- name: Preflight — check whether the configured HTTPS edge port is already bound
+  ansible.builtin.command:
+    argv: [ss, -ltn]
+  register: dast_gateway_edge_port_check
+  changed_when: false
+
+# A bootstrap re-run (documented: apply a role option, rotate a token, change a bound address)
+# finds the port held by THIS gateway's own edge from the previous run — that is expected, not a
+# conflict. Only a DIFFERENT listener on the port is a real conflict (e.g. a co-located triage).
+- name: Preflight — list running containers to recognise our own edge on the port
+  ansible.builtin.command:
+    argv: [docker, ps, --format, "{{ '{{' }}.Names{{ '}}' }} {{ '{{' }}.Ports{{ '}}' }}"]
+  register: dast_gateway_running_ps
+  changed_when: false
+
+- name: Require the configured HTTPS edge port free, or already held by our own edge
+  ansible.builtin.assert:
+    that:
+      - >-
+        dast_gateway_edge_port_check.stdout is not regex(':' ~ dast_gateway_edge_port ~ '\s')
+        or dast_gateway_running_ps.stdout is regex(dast_gateway_compose_project ~ '-caddy-gateway.*:' ~ dast_gateway_edge_port ~ '->')
+    fail_msg: >-
+      Something other than this gateway's own edge is listening on TCP {{ dast_gateway_edge_port }}.
+      Stop that TLS front end first (for example: cd <old-repo>/deployment/triage/tls &&
+      docker compose down), or set dast_gateway_edge_port to a free port.
+    quiet: true
+
+# The same guard as the edge port above, for the second port each stack now publishes. It exists for
+# the same reason: two stacks on one host, and the second edge cannot bind a port the first holds.
+- name: Require the configured metrics port free, or already held by our own edge
+  ansible.builtin.assert:
+    that:
+      - >-
+        dast_gateway_edge_port_check.stdout is not regex(':' ~ dast_gateway_metrics_edge_port ~ '\s')
+        or dast_gateway_running_ps.stdout is regex(dast_gateway_compose_project ~ '-caddy-gateway.*:' ~ dast_gateway_metrics_edge_port ~ '->')
+    fail_msg: >-
+      Something other than this gateway's own edge is listening on TCP
+      {{ dast_gateway_metrics_edge_port }}. dast_gateway_metrics_edge_port has no config-file door yet
+      (unlike dast_metrics_scraper_cidr) — set it in deployment/roles/dast_gateway/defaults/main.yml.
+    quiet: true
+  when: dast_metrics_scraper_cidr | length > 0
+
+- name: Preflight — gather host service facts
+  ansible.builtin.service_facts:
+
+- name: Require the legacy host dast-gateway.service to be inactive
+  ansible.builtin.assert:
+    that:
+      - >-
+        ansible_facts.services['dast-gateway.service'] is not defined
+        or ansible_facts.services['dast-gateway.service'].state != 'running'
+    fail_msg: >-
+      The replaced host install (dast-gateway.service) is still active. Disable it first:
+      sudo systemctl disable --now dast-gateway.service
+    quiet: true
+
+- name: Preflight — validate the scan runner's configured model backend
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', dast_runner_project_root ~ '/dast/engine/dast_engine.py',
+          'model-check', '--scan-cli', dast_runner_scan_cli_path]
+         + (['--onboarding'] if 'targets:onboard' in dast_gateway_capabilities else []) }}
+  environment:
+    HOME: "{{ dast_runner_home }}"
+    PATH: "{{ dast_runner_path }}"
+    DAST_ORG_CONFIG: "{{ dast_gateway_org_config }}"
+    DAST_PROJ: "{{ dast_runner_project_root }}"
+    DAST_INSTANCE_ROOT: "{{ dast_runner_instance_root }}"
+    DAST_HIST: "{{ dast_gateway_runtime_root }}"
+  changed_when: false
+
+- name: Preflight — verify an sso-session block exists in the scan runner's AWS config
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv: [grep, -q, '^\[sso-session ', "{{ dast_runner_home }}/.aws/config"]
+  register: dast_gateway_sso_session_check
+  changed_when: false
+  when: dast_gateway_aws_sso_profiles | length > 0
+
+- name: Require the sso-session block for a 90-day refreshable session
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_sso_session_check.rc == 0
+    fail_msg: >-
+      {{ dast_runner_home }}/.aws/config has no [sso-session ...] block. A profile configured
+      only with sso_start_url/sso_region (the pre-2023 form) never issues a refresh token, so
+      the keepalive timer cannot maintain a 90-day session — reconfigure with
+      `aws configure sso-session` first.
+    quiet: true
+  when: dast_gateway_aws_sso_profiles | length > 0
+
+- name: Preflight — verify each configured AWS SSO profile has a live session for the scan runner
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv: [aws, sts, get-caller-identity, --profile, "{{ item }}"]
+  register: dast_gateway_aws_sso_check
+  changed_when: false
+  loop: "{{ dast_gateway_aws_sso_profiles }}"
+  failed_when: dast_gateway_aws_sso_check.rc != 0
+
+# ── AWS profiles, read from the engine's own config rather than restated here ──────────────────
+# The profile names and how each obtains credentials are defined once, in org.yaml. This role reads
+# that file from the target so the two cannot drift, the same way `dast_backup` reads its settings.
+# Membership is checked here rather than in `meta/argument_specs.yml`: that is static YAML validated
+# before the first task, and it cannot see a block read from the host at run time.
+
+- name: Read the engine's org config from the target
+  ansible.builtin.slurp:
+    src: "{{ dast_gateway_org_config }}"
+  register: dast_gateway_org_raw
+
+- name: Resolve the AWS profiles the engine declares
+  ansible.builtin.set_fact:
+    dast_gateway_declared_aws: >-
+      {{ ((dast_gateway_org_raw.content | b64decode | from_yaml).aws | default({})).profiles | default({}) }}
+    dast_gateway_perimeter: >-
+      {{ (dast_gateway_org_raw.content | b64decode | from_yaml).perimeter | default({}) }}
+
+- name: Require every AWS profile named anywhere to be declared
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_referenced_aws_profiles | difference(dast_gateway_declared_aws | list) | length == 0
+    fail_msg: >-
+      These AWS profiles are used but not declared in {{ dast_gateway_org_config }} under aws.profiles:
+      {{ dast_gateway_referenced_aws_profiles | difference(dast_gateway_declared_aws | list) }}.
+      A name with no declaration is a configuration error, not a profile that needs no AWS — the login
+      gate branches on the declared source and would not run at all.
+    quiet: true
+  vars:
+    dast_gateway_referenced_aws_profiles: >-
+      {{ (dast_gateway_aws_sso_profiles
+          + (dast_gateway_perimeter.aws_profiles | default([]))
+          + ([dast_gateway_perimeter.route53_profile] if dast_gateway_perimeter.route53_profile | default('') else []))
+         | unique | list }}
+
+- name: Resolve the profile whose credentials come from a certificate
+  ansible.builtin.set_fact:
+    dast_gateway_roles_anywhere: >-
+      {{ dast_gateway_declared_aws | dict2items
+         | selectattr('value.source', 'equalto', 'roles-anywhere') | list }}
+
+- name: Require at most one certificate-backed profile
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_roles_anywhere | length <= 1
+    fail_msg: >-
+      {{ dast_gateway_org_config }} declares {{ dast_gateway_roles_anywhere | length }} profiles with
+      source roles-anywhere; this role renders exactly one profile section.
+    quiet: true
+
+# Every field the rendered `credential_process` line needs. Checked before it is rendered, because a
+# missing one becomes a bare flag on that line and argparse then consumes the NEXT flag as its value —
+# the profile mints nothing, and the error names an argument rather than the declaration behind it.
+- name: Require the certificate-backed profile to declare every field the credential process needs
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_roles_anywhere[0].value[item] | default('', true) | length > 0
+    fail_msg: >-
+      aws profile {{ dast_gateway_roles_anywhere[0].key }} in {{ dast_gateway_org_config }} declares no
+      {{ item }}, which the credential process needs.
+    quiet: true
+  loop: >-
+    {{ ['trust_anchor_arn', 'profile_arn', 'role_arn', 'region', 'certificate', 'private_key']
+       if dast_gateway_roles_anywhere | length > 0 else [] }}
+
+# ── The runtime tree: who owns it, and whether it is consistent ────────────────────────────────
+# Read in preflight, before anything on the host is mutated: the ownership guard below refuses a
+# deploy, and a refusal after `synchronize --delete` would leave the previous container running
+# against a replaced code tree.
+#
+# `Create gateway directories with explicit ownership` also creates the runtime root, as a parent of
+# `.deployment`, and `file` applies the task's own owner and mode to a parent it creates. Read after
+# that task the root therefore always looks adopted; read here it does not. Both orders reach the same
+# end state on a clean host, because the create/adopt pair below then lands the same owner, group and
+# mode either way — so this placement is for the refusal, and the accurate register is a consequence.
+- name: Check whether the runtime tree already exists
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+  register: dast_gateway_existing_runtime
+  loop:
+    # `02770`, not `0710`. Traverse-only was right when this tree belonged to the gateway alone; a
+    # shared store needs group WRITE here, because SQLite creates `-wal` and `-shm` beside the
+    # database and the directory is what must admit them. A clean machine created at 0710 would
+    # look correct and fail on the first write. Safe because no secret lives here — the board's
+    # session key is in its deployment directory, and that is enforced by test.
+    - {path: "{{ dast_gateway_runtime_root }}", mode: "02770"}
+    - {path: "{{ dast_gateway_runs_root }}", mode: "02770"}
+    - {path: "{{ dast_gateway_runtime_root }}/reports", mode: "02770"}
+
+# Selected by path, not by position in the loop above: an entry added or reordered there would
+# otherwise silently re-point "the root" at one of its children.
+#
+# An ADOPTED tree is one that exists and belongs to someone other than the service account. Stated
+# once, here, because the create path and the guard below both branch on it and two copies of a
+# three-term condition thirty lines apart is how they come to disagree.
+- name: Resolve the runtime root's own state and whether this tree is adopted
+  ansible.builtin.set_fact:
+    dast_gateway_runtime_root_stat: >-
+      {{ (dast_gateway_existing_runtime.results
+          | selectattr('item.path', 'eq', dast_gateway_runtime_root) | first).stat }}
+
+- name: Resolve whether the runtime tree is adopted rather than this role's own
+  ansible.builtin.set_fact:
+    dast_gateway_adopted_runtime: >-
+      {{ dast_gateway_runtime_root_stat.exists | default(false)
+         and dast_gateway_runtime_root_stat.uid | default(-1) | int != dast_gateway_service_uid | int }}
+
+# One tree, one owner. Where this role creates the tree, that owner is the service account; where it
+# adopts an existing tree, every directory it creates inside belongs to the account that already owns
+# the root. Creating a child as the service account under an operator-owned root is the same account
+# hand-off the guard below refuses, so the create path may not perform it either.
+#
+# The uid, not `pw_name`: `stat` returns a name only where the uid resolves on this host, so a tree
+# restored under numeric uids would fall back to the service account and hand it the operator's
+# children — the state this fact exists to prevent. `file` and `chown` both take a number.
+- name: Resolve the account the runtime directories belong to
+  ansible.builtin.set_fact:
+    dast_gateway_runtime_owner: >-
+      {{ dast_gateway_runtime_root_stat.uid if dast_gateway_adopted_runtime
+         else dast_gateway_service_uid }}
+
+# On an adopted tree, a subdirectory owned by anyone but the root's owner leaves that owner reaching
+# part of its own tree only through the shared group — and losing it in any session whose group set
+# predates that grant. The adopt path never returns an owner, so the state does not heal.
+#
+# Judged over the registered paths only. `.deployment` is deliberately the service account's inside an
+# adopted tree, so the invariant is over the directories the two processes exchange files through, not
+# over every entry in the tree.
+#
+# Refused rather than chowned: handing a directory between accounts is the action that produced this,
+# so it stays the operator's to authorise. The message carries the command.
+- name: Require an adopted runtime tree to own its own subdirectories
+  ansible.builtin.assert:
+    that:
+      - not item.stat.exists or item.stat.uid | int == dast_gateway_runtime_root_stat.uid | int
+    fail_msg: >-
+      {{ item.item.path }} is owned by uid {{ item.stat.uid | default('?') }} while
+      {{ dast_gateway_runtime_root }} is owned by uid {{ dast_gateway_runtime_owner }} — one tree with
+      two owners, so the account that owns the run history reaches part of it only through a group.
+      Hand it back, with the group this role creates:
+      chown {{ dast_gateway_runtime_owner }} {{ item.item.path }} && chgrp dast-spool
+      {{ item.item.path }} && chmod {{ item.item.mode }} {{ item.item.path }}
+    success_msg: "The adopted runtime tree owns the subdirectories this role manages."
+    quiet: true
+  loop: >-
+    {{ dast_gateway_existing_runtime.results
+       | rejectattr('item.path', 'eq', dast_gateway_runtime_root) | list }}
+  loop_control:
+    label: "{{ item.item.path }}"
+  # Where the root is the service account's, or absent, this role owns what it creates and the
+  # invariant is the create path working as written.
+  when: dast_gateway_adopted_runtime
+
+- name: Install base host prerequisites
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# Docker Engine + Compose may already be present from a non-Debian source (e.g. the official
+# download.docker.com repo, where the packages are docker-ce/docker-compose-plugin). Only fall back
+# to this distro's own names when the box has no working Docker Compose; the version assert below
+# validates whatever is present. `docker-compose` is the name that carries the CLI plugin here —
+# `docker-compose-v2` and `docker-compose-plugin` are not packages on this distro.
+- name: Check whether Docker Engine and Compose are already available
+  ansible.builtin.command:
+    argv: [docker, compose, version, --short]
+  register: dast_gateway_existing_compose
+  changed_when: false
+  failed_when: false
+
+- name: Install Docker Engine and Compose when not already present
+  ansible.builtin.apt:
+    name:
+      - docker.io
+      - docker-compose
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: dast_gateway_existing_compose.rc != 0
+
+- name: Read installed Docker Engine version
+  ansible.builtin.command:
+    argv: [docker, version, --format, "{{ '{{' }}.Server.Version{{ '}}' }}"]
+  register: dast_gateway_docker_version
+  changed_when: false
+
+- name: Read installed Docker Compose version
+  ansible.builtin.command:
+    argv: [docker, compose, version, --short]
+  register: dast_gateway_compose_version
+  changed_when: false
+
+- name: Require supported Docker Engine and Compose versions
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_docker_version.stdout is version(dast_gateway_minimum_docker_version, '>=')
+      - dast_gateway_compose_version.stdout is version(dast_gateway_minimum_compose_version, '>=')
+    fail_msg: Installed Docker Engine or Compose plugin is too old
+    quiet: true
+
+- name: Create the gateway installation root
+  ansible.builtin.file:
+    path: "{{ dast_gateway_install_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the shared spool group for the gateway/runner file handoff
+  ansible.builtin.group:
+    name: dast-spool
+    system: true
+
+- name: Create the non-interactive gateway identity for persistent files
+  ansible.builtin.user:
+    name: "{{ dast_gateway_service_user }}"
+    uid: "{{ dast_gateway_service_uid }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ dast_gateway_service_home }}"
+    create_home: true
+    password_lock: true
+    groups: dast-spool
+    append: true
+
+- name: Add the host runner identity to the shared spool group
+  ansible.builtin.user:
+    name: "{{ dast_runner_user }}"
+    groups: dast-spool
+    append: true
+
+- name: Create gateway directories with explicit ownership
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ dast_gateway_app_root }}", owner: root, group: root, mode: "0755"}
+    # group dast-spool + execute-only for group: dast_runner_user needs to traverse into
+    # runs/ below (path resolution needs +x on every ancestor), but gets nothing else here —
+    # history.db and .deployment/ stay reachable only to the gateway's own uid.
+    # `dast_gateway_runtime_root` is NOT here. On a host where it is the scan working tree it is the
+    # operator's run history, reports and database — user data — and asserting ownership on it takes
+    # that tree away from the account that owns it. It is handled below: created when absent, adopted
+    # when present. The same rule the triage role already follows.
+    - {path: "{{ dast_gateway_runtime_root }}/.deployment", owner: "{{ dast_gateway_service_uid }}", group: "{{ dast_gateway_service_uid }}", mode: "0700"}
+    # setgid + rwxrwx---: the gateway (this uid) publishes a run here and the host runner
+    # (dast_runner_user, a dast-spool member) creates exit.status and session logs in the
+    # same directory it does not own — the directory permission is what a different uid
+    # needs to create entries, not the individual files.
+    # reports/ is written and read only by the gateway container (uid 10001 on both ends via
+    # DAST_REPORTS); the host runner never touches it, so it stays single-owner like before.
+    - {path: "{{ dast_gateway_backup_root }}", owner: "{{ dast_gateway_service_uid }}", group: "{{ dast_gateway_service_uid }}", mode: "0700"}
+    - {path: "{{ dast_gateway_secret_root }}", owner: root, group: root, mode: "0700"}
+    - {path: "{{ dast_gateway_install_root }}/config", owner: root, group: "{{ dast_gateway_service_uid }}", mode: "0750"}
+    # Owned by the gateway service uid (0700), consistent with the rest of the runtime tree: the
+    # one-off bundle writer runs as that uid (it must read the uid-owned integrator credential, and
+    # cap_drop: ALL denies a root container the DAC_OVERRIDE it would need to cross ownership).
+    # Still unreadable to any other account; the controller fetches it as host-root afterwards.
+    - {path: "{{ dast_gateway_install_root }}/onboarding", owner: "{{ dast_gateway_service_uid }}", group: "{{ dast_gateway_service_uid }}", mode: "0700"}
+    - {path: "{{ dast_gateway_deployment_root }}", owner: root, group: root, mode: "0750"}
+    # Written on the host by the credential process and mounted read-only into the gateway, which reads
+    # it as metrics. Created here with the other mount sources: reached after `docker compose up`, the
+    # source is a root-owned directory the runner cannot write to. World-readable because the container
+    # runs as its own uid; the contents are a profile name, a role and two timestamps.
+    - {path: "{{ dast_gateway_credential_state_root }}", owner: "{{ dast_runner_user }}", group: "{{ dast_runner_user }}", mode: "0755"}
+    - {path: "{{ dast_gateway_deployment_root }}/step-ca-data", owner: "{{ dast_gateway_service_uid }}", group: "{{ dast_gateway_service_uid }}", mode: "0700"}
+    # Pre-create the certs subdir as the service uid. The gateway service bind-mounts it
+    # read-only, so Docker would otherwise auto-create the source as root before step-ca
+    # (running as the service uid) can, leaving step-ca unable to write root_ca.crt into it.
+    - path: "{{ dast_gateway_deployment_root }}/step-ca-data/certs"
+      owner: "{{ dast_gateway_service_uid }}"
+      group: "{{ dast_gateway_service_uid }}"
+      mode: "0755"
+
+# `file` creates missing parents; rsync does not, and fails the release on the first tree whose
+# parent is absent. One task below depends on a parent only this list creates: the `copy` of
+# `requirements.txt` into `<app_root>/deployment`, which with a file destination creates no parent
+# either. Dropping the `deployment/gateway` entry breaks it in a task that names no tree.
+- name: Create the application trees the install fills
+  ansible.builtin.file:
+    path: "{{ dast_gateway_app_root }}/{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ dast_gateway_app_trees }}"
+
+# Delete-sync the deployed tree and assign source files to root; exclude generated bytecode.
+- name: Install the reviewed DAST application tree, removing what the source no longer has
+  ansible.posix.synchronize:
+    src: "{{ dast_source_root }}/{{ item }}/"
+    dest: "{{ dast_gateway_app_root }}/{{ item }}/"
+    delete: true
+    recursive: true
+    rsync_opts:
+      - "--exclude=__pycache__"
+      - "--chown=root:root"
+  loop: "{{ dast_gateway_app_trees }}"
+
+# The removal below is a root-owned recursive delete composed from a list value. An empty, absolute or
+# `..`-bearing entry resolves to the application root itself or above it, and an entry that collides with
+# a shipped tree is deleted right after the sync installed it.
+#
+# Collision is tested on path boundaries, not on whole names.
+# Both directions are refused — a retired ancestor would take a shipped tree with it, and a
+# retired descendant would take part of one.
+- name: Refuse a retirement that names the application root or collides with a tree this release ships
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_retired_app_trees
+        | select('match', '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$')
+        | list | length == dast_gateway_retired_app_trees | length
+      - dast_gateway_retired_app_trees
+        | select('match', '^(' ~ (dast_gateway_app_trees | map('regex_escape') | join('|')) ~ ')(/|$)')
+        | list | length == 0
+      - dast_gateway_app_trees
+        | select('match', '^(' ~ (dast_gateway_retired_app_trees | map('regex_escape') | join('|')) ~ ')(/|$)')
+        | list | length == 0
+    fail_msg: >-
+      dast_gateway_retired_app_trees must hold relative tree names under {{ dast_gateway_app_root }}
+      and none that equals, contains or sits inside a tree dast_gateway_app_trees ships; it holds
+      {{ dast_gateway_retired_app_trees }} against {{ dast_gateway_app_trees }}.
+    quiet: true
+
+- name: Remove application trees this release no longer ships
+  ansible.builtin.file:
+    path: "{{ dast_gateway_app_root }}/{{ item }}"
+    state: absent
+  loop: "{{ dast_gateway_retired_app_trees }}"
+
+- name: Apply the project-owned supplemental target-schema lifecycle
+  ansible.builtin.include_tasks: supplemental_schema.yml
+
+- name: Read the shared spool group's numeric id
+  ansible.builtin.getent:
+    database: group
+    key: dast-spool
+
+- name: Keep the spool gid for the container's supplementary group
+  ansible.builtin.set_fact:
+    # The container runs as uid:uid, so its process is NOT in the spool group and cannot traverse a
+    # 2770 dast-spool directory — which is what an adopted runtime tree is. Compose takes a number.
+    dast_gateway_spool_gid: "{{ ansible_facts.getent_group['dast-spool'][1] }}"
+
+- name: Create the runtime directories only where this host has none
+  ansible.builtin.file:
+    path: "{{ item.item.path }}"
+    state: directory
+    owner: "{{ dast_gateway_runtime_owner }}"
+    group: dast-spool
+    mode: "{{ item.item.mode }}"
+    # Never follow a link planted between the preceding stat and this root-owned task.
+    follow: false
+  loop: "{{ dast_gateway_existing_runtime.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+  when: not item.stat.exists
+
+# Adopted runtime directories retain their owner and gain group write for SQLite sidecars.
+- name: Give the gateway group access to adopted runtime directories
+  ansible.builtin.file:
+    path: "{{ item.item.path }}"
+    state: directory
+    group: dast-spool
+    mode: g+rwxs
+    # As on the create task above: resolve nothing. A link left in place of one of these directories
+    # would otherwise take the group and the setgid bit to its target, as root.
+    follow: false
+  loop: "{{ dast_gateway_existing_runtime.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+  when: item.stat.exists
+
+# The grant above covers the three directories this role registers; the durable push walks everything
+# below them, in one pass, so one entry the group cannot read fails every push the run makes.
+#
+# Only the offending entries are touched. A recursive mode would also widen access to files the push
+# deliberately never carries — `session.log` is the raw session stream, kept out of the backup because it
+# holds credential-bearing command lines — so those are left exactly as they are.
+# What the run account cannot read, which is three terms and not one. The group and the mode are both
+# needed — the entries this repair exists for are `root:root 0660`, which HAS group read and is still
+# unreachable because the group is root's, while a `dast-spool` entry with the read bit cleared is
+# unreachable the other way round. And the account's OWN files are excluded, because it reads those as
+# owner: without that term this selects every evidence file the runner wrote and the repair
+# becomes one task per file.
+- name: Find runtime files the run account cannot read
+  ansible.builtin.command:
+    argv:
+      - find
+      - "{{ item }}"
+      - -type
+      - f
+      - "!"
+      - -user
+      - "{{ dast_runner_user }}"
+      - "("
+      - "!"
+      - -group
+      - dast-spool
+      - -o
+      - "!"
+      - -perm
+      - -g=r
+      - ")"
+      - "!"
+      - -name
+      - session.log
+      - "!"
+      - -name
+      - .integration-run-*.lock
+      - -print
+  register: dast_gateway_unreadable_files
+  changed_when: false
+  loop:
+    - "{{ dast_gateway_runs_root }}"
+    - "{{ dast_gateway_runtime_root }}/reports"
+  when: dast_gateway_runtime_root_stat.exists | default(false)
+
+- name: Give the run group read on those files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    group: dast-spool
+    mode: g+r
+    follow: false
+  loop: >-
+    {{ dast_gateway_unreadable_files.results | default([])
+       | selectattr('stdout_lines', 'defined')
+       | map(attribute='stdout_lines') | flatten | reject('equalto', '') | list }}
+
+# Setgid is what carries the group into whatever a run creates next, and it belongs on directories only —
+# on a file the same bit means something else entirely, which is why this is a pass of its own.
+# The same three terms as the file pass, and setgid on top of group access: a directory the run account
+# owns is one it already traverses, and one that is `root dast-spool 2770` is reachable through the group.
+- name: Find runtime subdirectories the run account cannot reach
+  ansible.builtin.command:
+    argv:
+      - find
+      - "{{ item }}"
+      - -type
+      - d
+      - "!"
+      - -user
+      - "{{ dast_runner_user }}"
+      - "("
+      - "!"
+      - -group
+      - dast-spool
+      - -o
+      - "!"
+      - -perm
+      - "-2070"
+      - ")"
+      - -print
+  register: dast_gateway_ungranted_dirs
+  changed_when: false
+  loop:
+    - "{{ dast_gateway_runs_root }}"
+    - "{{ dast_gateway_runtime_root }}/reports"
+  when: dast_gateway_runtime_root_stat.exists | default(false)
+
+- name: Give the run group access through those subdirectories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    group: dast-spool
+    mode: g+rwxs
+    # As on the tasks above: resolve nothing, so a link planted here cannot carry the group and the
+    # setgid bit to whatever it names, as root.
+    follow: false
+  loop: >-
+    {{ dast_gateway_ungranted_dirs.results | default([])
+       | selectattr('stdout_lines', 'defined')
+       | map(attribute='stdout_lines') | flatten | reject('equalto', '') | list }}
+
+- name: Install the shared runtime requirement files the image builds from
+  ansible.builtin.copy:
+    src: "{{ dast_source_root }}/deployment/{{ item }}"
+    dest: "{{ dast_gateway_app_root }}/deployment/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [requirements.txt, model-requirements.txt]
+
+- name: Write the validated autonomous policy
+  ansible.builtin.copy:
+    content: "{{ {'autonomous_policy': dast_gateway_autonomous_policy} | to_nice_yaml(indent=2) }}"
+    dest: "{{ dast_gateway_policy_file }}"
+    owner: root
+    group: "{{ dast_gateway_service_uid }}"
+    mode: "0640"
+
+- name: Install provided TLS material for validation and the edge
+  ansible.builtin.copy:
+    src: "{{ item.source }}"
+    dest: "{{ item.destination }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  loop:
+    - {source: "{{ dast_gateway_certificate_path | default('') }}", destination: "{{ dast_gateway_secret_root }}/gateway.crt"}
+    - {source: "{{ dast_gateway_private_key_path | default('') }}", destination: "{{ dast_gateway_secret_root }}/gateway.key"}
+  when: dast_gateway_tls_mode == 'provided_certificate'
+
+- name: Install an optional provided CA bundle
+  ansible.builtin.copy:
+    src: "{{ dast_gateway_ca_bundle_path }}"
+    dest: "{{ dast_gateway_secret_root }}/ca-bundle.crt"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - dast_gateway_tls_mode == 'provided_certificate'
+    - dast_gateway_ca_bundle_path is defined
+
+- name: Create the internal CA bootstrap secret once
+  ansible.builtin.copy:
+    content: "{{ lookup('ansible.builtin.password', '/dev/null', length=48, chars=['ascii_letters', 'digits']) }}\n"
+    dest: "{{ dast_gateway_deployment_root }}/ca-password"
+    # Owned by the gateway service uid: the step-ca container runs as that uid and reads this
+    # through the compose secret mount, which preserves the source file's ownership/mode.
+    owner: "{{ dast_gateway_service_uid }}"
+    group: "{{ dast_gateway_service_uid }}"
+    mode: "0600"
+    force: false
+  no_log: true
+  when: dast_gateway_tls_mode == 'internal_ca'
+
+# `deployment/deploy release` owns deployment guards and invokes this role's release sequence.
+# Render the edge configuration here without introducing another release entrypoint.
+- name: Render the edge configuration
+  ansible.builtin.template:
+    src: Caddyfile.j2
+    dest: "{{ dast_gateway_deployment_root }}/Caddyfile"
+    owner: root
+    group: root
+    mode: "0644"
+  # A file-only bind mount does not follow this template module's atomic replace (temp file, then
+  # rename): the running container keeps the pre-rename inode, so the edge silently keeps serving the
+  # PREVIOUS Caddyfile — not a parse error, not a log line, just stale config — until something else
+  # recreates it. Nothing else in a config-only release does.
+  notify: Restart the gateway edge
+
+# Announced on every deploy, the same way `site.yml`'s relaxed-apt-pins mode is: a downgraded posture
+# that lives only in a rendered file's comments and a commit message is not in front of the operator
+# at the moment they are re-applying it, and this one is sticky (the interactive prompt reseeds its
+# default from the previous answer, so Enter re-affirms it indefinitely).
+- name: Announce a relaxed metrics-edge posture, if this deploy is carrying one
+  ansible.builtin.debug:
+    msg: >-
+      client-certificate enforcement is OFF on the metrics edge
+      ({{ dast_gateway_fqdn }}:{{ dast_gateway_metrics_edge_port }}) — dast_metrics_scraper_cidr
+      ({{ dast_metrics_scraper_cidr }}) is the ONLY guard. Anyone reaching that address from inside
+      the CIDR can read /metrics with no certificate, including gateway auth-rejection-reason
+      counters. Flip dast_metrics_require_client_cert back to true (or unset it) once the scraper
+      has the pinned certificate wired in.
+  when: dast_metrics_scraper_cidr | length > 0 and not (dast_metrics_require_client_cert | default(true))
+
+- name: Resolve instance storage through the engine's layout owner
+  ansible.builtin.include_role:
+    name: dast_compose
+    tasks_from: instance_paths
+  vars:
+    dast_compose_history_root: "{{ dast_gateway_runtime_root }}"
+    dast_compose_container_history_root: "{{ dast_gateway_container_runtime_root }}"
+
+- name: Retain the resolved instance paths for services and mounts
+  ansible.builtin.set_fact:
+    dast_gateway_instance_paths: "{{ dast_compose_instance_paths }}"
+
+- name: Prepare instance storage for the runner and gateway
+  ansible.builtin.include_tasks: instance_storage.yml
+
+# The compose file is rendered by `dast_compose`, not here. One template, because two are how the
+# four `external` volume names come to disagree — and an orphaned caddy volume is lost TLS material.
+- name: Render the one compose file with the gateway profile included
+  ansible.builtin.include_role:
+    name: dast_compose
+  vars:
+    dast_compose_dest: "{{ dast_gateway_deployment_root }}/docker-compose.yml"
+    dast_compose_project: "{{ dast_gateway_compose_project }}"
+    dast_compose_profiles: ["gateway"]
+
+- name: Build the pinned Kali gateway image without starting the stack
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - --project-directory
+      - "{{ dast_gateway_deployment_root }}"
+      - build
+      - dast-gateway
+  register: dast_gateway_image_build
+  changed_when: "'writing image' in (dast_gateway_image_build.stderr | lower)"
+
+- name: Validate the provided certificate inside the gateway image
+  ansible.builtin.command:
+    argv:
+      - docker
+      - run
+      - --rm
+      - --read-only
+      - --user
+      - "0:0"
+      - --mount
+      - "type=bind,source={{ dast_gateway_app_root }},target={{ dast_gateway_container_app_root }},readonly"
+      - --mount
+      - "type=bind,source={{ dast_gateway_secret_root }},target={{ dast_gateway_container_tls_root }},readonly"
+      - --entrypoint
+      - python
+      - "{{ dast_gateway_image }}"
+      - "{{ dast_gateway_container_admin_cli }}"
+      - validate-certificate
+      - --certificate
+      - "{{ dast_gateway_container_certificate }}"
+      - --private-key
+      - "{{ dast_gateway_container_private_key }}"
+      - --fqdn
+      - "{{ dast_gateway_fqdn }}"
+  changed_when: false
+  no_log: true
+  when: dast_gateway_tls_mode == 'provided_certificate'
+
+- name: Back up and migrate the gateway database in a one-off container
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - --project-directory
+      - "{{ dast_gateway_deployment_root }}"
+      - run
+      - --rm
+      - --no-deps
+      - dast-gateway
+      - python
+      - "{{ dast_gateway_container_admin_cli }}"
+      - migrate
+      - --project-root
+      - "{{ dast_gateway_container_app_root }}"
+      - --database
+      - "{{ dast_gateway_container_database }}"
+      - --backup-dir
+      - "{{ dast_gateway_container_backup_root }}"
+  register: dast_gateway_migration
+  changed_when: (dast_gateway_migration.stdout | from_json).changed
+
+- name: Reconcile the named integrator without implicit token rotation
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['docker',
+        'compose',
+        '--project-directory',
+        dast_gateway_deployment_root,
+        'run',
+        '--rm',
+        '--no-deps',
+        'dast-gateway',
+        'python',
+        dast_gateway_container_admin_cli,
+        'ensure-integrator',
+        '--database',
+        dast_gateway_container_database,
+        '--name',
+        dast_gateway_integrator_name,
+        '--policy',
+        dast_gateway_container_policy,
+        '--credential-file',
+        dast_gateway_container_state_root ~ '/integrator-result.json']
+        + (dast_gateway_allowed_cidrs | map('regex_replace', '^(.*)$', '--cidr=\1') | list)
+        + (dast_gateway_allowed_targets | map('regex_replace', '^(.*)$', '--target=\1') | list)
+        + (dast_gateway_capabilities | map('regex_replace', '^(.*)$', '--capability=\1') | list)
+        + (['--rotate-token'] if dast_gateway_rotate_token else [])
+      }}
+  register: dast_gateway_integrator_result
+  changed_when: (dast_gateway_integrator_result.stdout | from_json).changed
+  no_log: true
+
+- name: Start the private ACME CA first
+  community.docker.docker_compose_v2:
+    project_src: "{{ dast_gateway_deployment_root }}"
+    # Every service in the merged template carries a `profiles:` key, so compose starts none of them
+    # unless the profile is named. Omitted, this task reports success having started nothing.
+    profiles: ["gateway"]
+    services: [step-ca]
+    state: present
+    wait: true
+    wait_timeout: 120
+  when: dast_gateway_tls_mode == 'internal_ca'
+
+- name: Wait for the internal CA root
+  ansible.builtin.wait_for:
+    path: "{{ dast_gateway_deployment_root }}/step-ca-data/certs/root_ca.crt"
+    state: present
+    timeout: 120
+  when: dast_gateway_tls_mode == 'internal_ca'
+
+# step-ca writes the root cert 0600 owned by its uid. The edge (Caddy) mounts it read-only
+# to trust the ACME CA, but runs with cap_drop: ALL — without CAP_DAC_OVERRIDE it cannot read
+# a file it does not own unless the world-read bit is set. The root CA cert is public (it is
+# also published in the AIST onboarding bundle), so make it world-readable.
+- name: Make the CA root certificate world-readable for the capability-dropped edge
+  ansible.builtin.file:
+    path: "{{ dast_gateway_deployment_root }}/step-ca-data/certs/root_ca.crt"
+    mode: "0644"
+  when: dast_gateway_tls_mode == 'internal_ca'
+
+- name: Start the isolated gateway and HTTPS-only edge
+  community.docker.docker_compose_v2:
+    project_src: "{{ dast_gateway_deployment_root }}"
+    profiles: ["gateway"]
+    state: present
+    wait: true
+    wait_timeout: 120
+
+# `up` above recreates a container whose COMPOSE service definition changed; it does not recreate one
+# whose bind-mounted file content changed underneath it (the Caddyfile case — see the notify on
+# "Render the edge configuration"). Flushed here so a config-only release still restarts the edge that
+# needs it, before anything below depends on the edge actually serving what was just rendered.
+- name: Apply a pending edge restart before anything depends on it serving current config
+  ansible.builtin.meta: flush_handlers
+
+# The reviewed application code is bind-mounted read-only into the gateway (app_root ->
+# the container's app root), not baked into a fresh image per release, so `up` does not recreate the
+# container when only the code changed and the long-lived gunicorn master keeps the previously
+# imported modules. Restart it on every bootstrap so a re-run always serves the reviewed code
+# it just installed (a bootstrap is not a hot path; one restart is cheap and guarantees this).
+- name: Reload the gateway so the freshly installed reviewed code takes effect
+  community.docker.docker_compose_v2:
+    project_src: "{{ dast_gateway_deployment_root }}"
+    profiles: ["gateway"]
+    services: [dast-gateway]
+    state: restarted
+    wait: true
+    wait_timeout: 120
+
+- name: Check for a newly issued credential
+  ansible.builtin.stat:
+    path: "{{ dast_gateway_credential_result }}"
+  register: dast_gateway_new_credential
+
+- name: Check for the protected existing onboarding bundle
+  ansible.builtin.stat:
+    path: "{{ dast_gateway_bundle }}"
+  register: dast_gateway_existing_bundle
+
+- name: Require a credential source for the authenticated health probe
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_new_credential.stat.exists or dast_gateway_existing_bundle.stat.exists
+    fail_msg: The onboarding bundle is missing and the integrator secret cannot be recovered; bootstrap with explicit token rotation
+    quiet: true
+
+- name: Probe TLS, hostname, v2 contract, authentication, and health from the private network
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['docker',
+        'compose',
+        '--project-directory',
+        dast_gateway_deployment_root,
+        'run',
+        '--rm',
+        '--no-deps',
+        '--volume',
+        ((dast_gateway_credential_result if dast_gateway_new_credential.stat.exists else dast_gateway_bundle) + ':/run/dast-credential.json:ro'),
+        'dast-gateway',
+        'python',
+        dast_gateway_container_admin_cli,
+        'probe',
+        '--connect-address',
+        'caddy-gateway',
+        '--port',
+        '443',
+        '--fqdn',
+        dast_gateway_fqdn,
+        '--credential-file',
+        '/run/dast-credential.json',
+        '--result',
+        dast_gateway_container_state_root ~ '/probe-result.json']
+        + (
+            ['--ca-bundle', dast_gateway_container_ca_certificate]
+            if dast_gateway_tls_mode == 'internal_ca'
+            else (
+              ['--ca-bundle', dast_gateway_container_ca_bundle]
+              if dast_gateway_ca_bundle_path is defined
+              else []
+            )
+          )
+      }}
+  changed_when: false
+  no_log: true
+
+- name: Read the verified gateway fingerprint
+  ansible.builtin.slurp:
+    src: "{{ dast_gateway_probe_result }}"
+  register: dast_gateway_probe_payload
+  no_log: true
+
+- name: Write or rotate the protected AIST onboarding bundle atomically in a one-off container
+  # Guarded on a newly minted credential, so reaching this task is itself the change.
+  changed_when: true
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['docker',
+        'compose',
+        '--project-directory',
+        dast_gateway_deployment_root,
+        'run',
+        '--rm',
+        '--no-deps',
+        '--volume',
+        (dast_gateway_install_root + '/onboarding:' ~ dast_gateway_container_onboarding_root),
+        'dast-gateway',
+        'python',
+        dast_gateway_container_admin_cli,
+        'bundle',
+        '--credential-file',
+        dast_gateway_container_state_root ~ '/integrator-result.json',
+        '--output',
+        dast_gateway_container_onboarding_root ~ '/dast-onboarding-v2.json',
+        '--gateway-url',
+        ('https://' + dast_gateway_fqdn + (':' + (dast_gateway_edge_port | default(443) | string) if (dast_gateway_edge_port | default(443)) != 443 else '')),
+        '--server-fingerprint',
+        ((dast_gateway_probe_payload.content | b64decode | from_json).server_fingerprint)]
+        + (
+            ['--ca-bundle', dast_gateway_container_ca_certificate]
+            if dast_gateway_tls_mode == 'internal_ca'
+            else (
+              ['--ca-bundle', dast_gateway_container_ca_bundle]
+              if dast_gateway_ca_bundle_path is defined
+              else []
+            )
+          )
+      }}
+  when: dast_gateway_new_credential.stat.exists
+  no_log: true
+
+- name: Remove one-time deployment artifacts
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ dast_gateway_credential_result }}"
+    - "{{ dast_gateway_probe_result }}"
+  no_log: true
+
+# systemd resolves no PATH, and this CLI's install method decides where it lands: a per-user install
+# under the runner's own home, a system-wide one under /usr/local/bin. Probe rather than assume — a
+# bare name in the runner's argv fails FileNotFoundError once per admitted run.
+- name: Locate the scan CLI on the host for the runner unit
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: dast_gateway_scan_cli_candidates
+  loop:
+    - "{{ dast_runner_home }}/.local/bin/claude"
+    - /usr/local/bin/claude
+    - /usr/bin/claude
+    - /bin/claude
+  when: not dast_runner_scan_cli_path
+
+# `dast_runner_scan_cli_path` keeps its name: it is a DECLARED option of this role, named for the
+# runner because that is whose command line it lands in, and the unit template and the argument spec
+# both use it. Renaming it to satisfy a prefix rule would break the contract with the typed config.
+- name: Adopt the discovered scan CLI path
+  ansible.builtin.set_fact:  # noqa: var-naming[no-role-prefix]
+    dast_runner_scan_cli_path: >-
+      {{
+        (
+          (dast_gateway_scan_cli_candidates.results | default([]))
+          | selectattr('stat.exists', 'defined')
+          | selectattr('stat.exists')
+          | selectattr('stat.executable')
+          | map(attribute='item')
+          | list
+          | first
+        ) | default('', true)
+      }}
+  when: not dast_runner_scan_cli_path
+
+# The runner refuses to serve without a resolvable CLI, so installing a unit that names none would
+# leave the service dead and every autonomous run unstartable. Stop here instead.
+- name: Require an absolute scan CLI path before installing the runner unit
+  ansible.builtin.assert:
+    that:
+      - dast_runner_scan_cli_path is match('^/')
+    fail_msg: >-
+      No executable scan CLI was found on the host (looked in {{ dast_runner_home }}/.local/bin,
+      /usr/local/bin, /usr/bin, /bin). Install it on the host, or set
+      dast_runner_scan_cli_path to its absolute path.
+
+# The skill and agent contracts invoke the engine as `dast <subcommand>`, so the name has to resolve
+# on PATH. Pointed at the runner's own project root — the working tree the CLI operates on, holding
+# the history a run compares against — not at the deployed read-only copy.
+# Import the executable entry module, not a hand-maintained dependency list. This exercises the same
+# composition and registry graph that every `dast` invocation loads.
+- name: Require the engine CLI to import in the deployed host environment
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - >-
+        import dast_engine, pydantic, structlog, prometheus_client;
+        assert pydantic.VERSION.startswith("2."), pydantic.VERSION
+  environment:
+    PYTHONPATH: "{{ dast_runner_project_root }}/dast/engine"
+  changed_when: false
+
+- name: Put the engine CLI on PATH
+  ansible.builtin.file:
+    src: "{{ dast_runner_project_root }}/dast/bin/dast"
+    dest: /usr/local/bin/dast
+    state: link
+    # `follow: false` or ansible resolves the link and applies owner/group to the TARGET — a file in
+    # the operator's working tree, taken to root:root, which is the ownership rule the runtime tree
+    # already carries for the same reason: this deployment adopts that tree and never owns it.
+    follow: false
+    owner: root
+    group: root
+    # A symlink whose target does not exist yet is a command that fails at first use, and the runner
+    # account cannot create it. Fail here instead, where the message names the path.
+    force: false
+
+# The unit's PATH is only worth stating if the directories in it exist: a nonexistent PATH element is
+# silent, so `npm`/`npx` could be absent from an autonomous run with the role reporting
+# success. Checked before the unit is rendered, so the failure names the directory rather than surfacing
+# later as a check that tested a smaller surface.
+#
+# Conditional on that directory actually being in the PATH being rendered: an operator who overrides
+# `dast_runner_path` to reach node another way owes nothing to nvm's layout, and demanding it would fail
+# a host that is correct.
+- name: Assert the runner's node bin directory carries the tools the checks shell out to
+  ansible.builtin.stat:
+    path: "{{ dast_runner_node_bin }}/{{ item }}"
+  register: dast_gateway_node_tools
+  failed_when: not dast_gateway_node_tools.stat.exists
+  changed_when: false
+  loop: [node, npm, npx]
+  when: dast_runner_node_bin in dast_runner_path
+
+- name: Render the shared scan and onboarding instance environment
+  ansible.builtin.template:
+    src: runner.env.j2
+    dest: "{{ dast_gateway_deployment_root }}/runner.env"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Render the host-side onboarding worker unit
+  ansible.builtin.template:
+    src: dast-onboarding.service.j2
+    dest: /etc/systemd/system/dast-onboarding.service
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Apply the onboarding worker's configured capability
+  ansible.builtin.systemd_service:
+    name: dast-onboarding.service
+    enabled: "{{ 'targets:onboard' in dast_gateway_capabilities }}"
+    state: "{{ 'restarted' if 'targets:onboard' in dast_gateway_capabilities else 'stopped' }}"
+    daemon_reload: true
+
+- name: Render the host-side scan runner unit
+  ansible.builtin.template:
+    src: dast-runner.service.j2
+    dest: /etc/systemd/system/dast-runner.service
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Enable and start the host-side scan runner
+  ansible.builtin.systemd_service:
+    name: dast-runner.service
+    enabled: true
+    state: restarted
+    daemon_reload: true
+
+# Wait beyond RestartSec so a crash loop is visible before checking service state.
+- name: Let the workers run past their restart interval before judging them
+  ansible.builtin.wait_for:
+    timeout: "{{ dast_runner_restart_seconds | int + 3 }}"
+
+- name: Read the enabled workers' state after the settle
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+  loop: >-
+    {{ ['dast-runner.service']
+       + (['dast-onboarding.service'] if 'targets:onboard' in dast_gateway_capabilities else []) }}
+  register: dast_gateway_worker_states
+  changed_when: false
+
+# `NRestarts` is reset by the explicit restart above, so any respawn it counts happened during the
+# settle — which is the difference between a unit that is running and one that keeps coming back.
+- name: Confirm each enabled worker is up without a restart loop
+  ansible.builtin.assert:
+    that:
+      - item.status.ActiveState == "active"
+      - item.status.NRestarts | int == 0
+    fail_msg: >-
+      {{ item.item }} is {{ item.status.ActiveState }} with
+      {{ item.status.NRestarts }} restart(s) since this deploy: it is not staying up.
+      Read `journalctl -u {{ item.item }}` on the target host.
+  loop: "{{ dast_gateway_worker_states.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# The keepalive unit's ExecStart needs an absolute path, and the install method decides which one:
+# the AWS CLI v2 bundle lands in /usr/local/bin, a distro package in /usr/bin. Probe the host rather
+# than assume either.
+- name: Locate the AWS CLI on the host for the keepalive units
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: dast_gateway_aws_cli_candidates
+  loop:
+    - /usr/local/bin/aws
+    - /usr/bin/aws
+    - /bin/aws
+    - /snap/bin/aws
+  when:
+    - dast_gateway_aws_sso_profiles | length > 0
+    - not dast_gateway_aws_cli_path
+
+- name: Adopt the discovered AWS CLI path
+  ansible.builtin.set_fact:
+    dast_gateway_aws_cli_path: >-
+      {{
+        (
+          (dast_gateway_aws_cli_candidates.results | default([]))
+          | selectattr('stat.exists', 'defined')
+          | selectattr('stat.exists')
+          | selectattr('stat.executable')
+          | map(attribute='item')
+          | list
+          | first
+        ) | default('', true)
+      }}
+  when:
+    - dast_gateway_aws_sso_profiles | length > 0
+    - not dast_gateway_aws_cli_path
+
+# A keepalive unit whose ExecStart names a nonexistent binary fails 203/EXEC on every timer tick
+# and silently never refreshes the SSO session, so the deploy stops here instead of installing one.
+- name: Require an absolute AWS CLI path before installing the keepalive units
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_aws_cli_path is match('^/')
+    fail_msg: >-
+      dast_gateway_aws_sso_profiles is set but no executable AWS CLI was found on the host
+      (looked in /usr/local/bin, /usr/bin, /bin, /snap/bin). Install the AWS CLI v2 on the host,
+      or set dast_gateway_aws_cli_path to its absolute path.
+  when: dast_gateway_aws_sso_profiles | length > 0
+
+- name: Render AWS SSO keepalive units when profiles are configured
+  ansible.builtin.template:
+    src: "{{ item.source }}"
+    dest: "/etc/systemd/system/{{ item.destination }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {source: aws-sso-keepalive@.service.j2, destination: aws-sso-keepalive@.service}
+    - {source: aws-sso-keepalive@.timer.j2, destination: aws-sso-keepalive@.timer}
+  when: dast_gateway_aws_sso_profiles | length > 0
+
+- name: Enable configured AWS SSO keepalive timers
+  ansible.builtin.systemd_service:
+    name: "aws-sso-keepalive@{{ item }}.timer"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: "{{ dast_gateway_aws_sso_profiles }}"
+
+# ── the certificate-backed AWS profile ─────────────────────────────────────────────────────────
+# Every task below is guarded on org.yaml declaring a profile with source `roles-anywhere` — by a
+# `when` or by a loop that is empty without one — so a clean machine with no certificate deploys in
+# full. The state directory that profile writes into is NOT here: the compose file mounts it whichever
+# profiles are declared, so it is created with the other mount sources above.
+
+- name: Put the credential process on PATH
+  ansible.builtin.file:
+    src: "{{ dast_runner_project_root }}/dast/bin/dast-aws-creds"
+    dest: /usr/local/bin/dast-aws-creds
+    state: link
+    # As with the engine CLI: resolve nothing, own nothing in the operator's working tree, and fail
+    # rather than create a link to a file that is not there.
+    follow: false
+    owner: root
+    group: root
+    force: false
+  when: dast_gateway_roles_anywhere | length > 0
+
+# The loop is built by mapping over the list, never by indexing it: ansible templates a task's `loop`
+# BEFORE it evaluates `when` per item, so an index into an empty list fails the play where this skips.
+- name: Require the certificate and key the profile names to be on the host
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: dast_gateway_roles_anywhere_material
+  loop: >-
+    {{ dast_gateway_roles_anywhere | map(attribute='value')
+       | map(attribute='certificate') | list
+       + dast_gateway_roles_anywhere | map(attribute='value')
+       | map(attribute='private_key') | list }}
+  failed_when: not dast_gateway_roles_anywhere_material.stat.exists
+
+# The operator places these two files; this role only asserts who may read them. The key is what
+# mints AWS credentials, so it belongs to the account the autonomous agent runs as and to nobody else.
+- name: Restrict the profile's private key to the runner account
+  ansible.builtin.file:
+    path: "{{ dast_gateway_roles_anywhere[0].value.private_key }}"
+    owner: "{{ dast_runner_user }}"
+    group: "{{ dast_runner_user }}"
+    mode: "0600"
+  when: dast_gateway_roles_anywhere | length > 0
+
+# An addition to the file, not a render of it: ~/.aws/config belongs to the operator, and this
+# deployment otherwise only reads it. The marker is what makes the addition idempotent and removable.
+#
+# `credential_process` is one line because botocore reads a continuation line as nested configuration.
+- name: Add the profile section to the runner's AWS config
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  vars:
+    dast_gateway_profile: "{{ dast_gateway_roles_anywhere[0] }}"
+    # Assembled as a list and joined, so each argument is one readable line here and one line there.
+    dast_gateway_credential_argv:
+      - /usr/local/bin/dast-aws-creds
+      - "--profile {{ dast_gateway_profile.key }}"
+      - "--certificate {{ dast_gateway_profile.value.certificate }}"
+      - "--private-key {{ dast_gateway_profile.value.private_key }}"
+      - "--trust-anchor-arn {{ dast_gateway_profile.value.trust_anchor_arn }}"
+      - "--profile-arn {{ dast_gateway_profile.value.profile_arn }}"
+      - "--role-arn {{ dast_gateway_profile.value.role_arn }}"
+      - "--region {{ dast_gateway_profile.value.region }}"
+      - "--session-duration {{ dast_gateway_profile.value.session_duration | default(3600, true) }}"
+      - "--state-dir {{ dast_gateway_credential_state_root }}"
+  ansible.builtin.blockinfile:
+    path: "{{ dast_runner_home }}/.aws/config"
+    marker: "# {mark} MANAGED BY dast_gateway — {{ dast_gateway_profile.key }}"
+    create: true
+    mode: "0600"
+    block: |
+      [profile {{ dast_gateway_profile.key }}]
+          credential_process = {{ dast_gateway_credential_argv | join(' ') }}
+          region = {{ dast_gateway_profile.value.region }}
+  when: dast_gateway_roles_anywhere | length > 0
+
+# Run as the runner, because the profile is in that account's home and the credential process reads a
+# key only it can read. A profile that cannot mint credentials is a deployment that has not finished.
+- name: Verify the certificate-backed profile issues credentials
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv: [aws, sts, get-caller-identity, --profile, "{{ dast_gateway_roles_anywhere[0].key }}"]
+  register: dast_gateway_roles_anywhere_check
+  changed_when: false
+  failed_when: dast_gateway_roles_anywhere_check.rc != 0
+  when: dast_gateway_roles_anywhere | length > 0

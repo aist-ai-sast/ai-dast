@@ -1,0 +1,181 @@
+"""Parse shell display text for report activity rows."""
+
+import shlex
+from pathlib import PurePosixPath
+
+
+def is_engine_executable(value: str) -> bool:
+    """Recognize current entry points and installation-prefixed legacy DAST commands in activity."""
+    name = PurePosixPath(value).name.removesuffix(".py")
+    return name in {"dast", "dast_engine"} or name.endswith("_dast")
+
+_VERB = {
+    "curl": "HTTP request",
+    "dig": "DNS lookup",
+    "host": "DNS lookup",
+    "nslookup": "DNS lookup",
+    "git": "git",
+    "grep": "source search",
+    "rg": "source search",
+    "sed": "read source",
+    "awk": "read source",
+    "find": "file search",
+    "cat": "read file",
+    "head": "read file",
+    "tail": "read file",
+    "python3": "script",
+    "python": "script",
+    "aws": "AWS query",
+    "openssl": "TLS probe",
+    "nc": "port probe",
+    "jq": "parse JSON",
+    "ls": "list files",
+}
+
+
+_COMMAND_BOUNDARIES = {";", "&&", "||", "\n"}
+
+
+def _protect_attached_redirections(command_text):
+    """Replace attached redirects with words so shlex cannot separate their syntax."""
+    protected = {}
+    placeholder_prefix = "__DAST_REDIRECT_"
+    while placeholder_prefix in command_text:
+        placeholder_prefix = "_" + placeholder_prefix
+    output = []
+    index = 0
+    quote = ""
+    while index < len(command_text):
+        character = command_text[index]
+        if quote:
+            output.append(character)
+            if character == quote:
+                quote = ""
+            elif character == "\\" and quote == '"' and index + 1 < len(command_text):
+                index += 1
+                output.append(command_text[index])
+            index += 1
+            continue
+        if character in {"'", '"'}:
+            quote = character
+            output.append(character)
+            index += 1
+            continue
+        if character == "\\" and index + 1 < len(command_text):
+            output.extend(command_text[index : index + 2])
+            index += 2
+            continue
+
+        redirect_start = index
+        operator_start = index
+        at_word_boundary = index == 0 or command_text[index - 1].isspace() or command_text[index - 1] in ";&|\n"
+        if character.isdigit() and at_word_boundary:
+            while operator_start < len(command_text) and command_text[operator_start].isdigit():
+                operator_start += 1
+        ampersand_redirect = (
+            operator_start + 1 < len(command_text)
+            and command_text[operator_start] == "&"
+            and command_text[operator_start + 1] == ">"
+        )
+        if operator_start >= len(command_text) or (command_text[operator_start] not in "<>" and not ampersand_redirect):
+            output.append(character)
+            index += 1
+            continue
+
+        end = operator_start + (2 if ampersand_redirect else 1)
+        while end < len(command_text) and command_text[end] in "<>&|":
+            end += 1
+        if end < len(command_text) and not command_text[end].isspace() and command_text[end] not in ";&|<>\n'\"":
+            while end < len(command_text) and not command_text[end].isspace() and command_text[end] not in ";&|<>\n":
+                end += 1
+        raw = command_text[redirect_start:end]
+        placeholder = f"{placeholder_prefix}{len(protected)}__"
+        protected[placeholder] = raw
+        output.extend((" ", placeholder, " "))
+        index = end
+    return "".join(output), protected
+
+
+def _shell_parts(command_text):
+    command_text, protected = _protect_attached_redirections(command_text)
+    lexer = shlex.shlex(command_text, posix=False, punctuation_chars=";&|<>\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    parts = []
+    current = []
+    for token in lexer:
+        token = protected.get(token, token)
+        token_without_newlines = token.strip("\n")
+        if token_without_newlines in _COMMAND_BOUNDARIES or not token_without_newlines:
+            parts.append(current)
+            parts.append(token_without_newlines or "\n")
+            current = []
+            continue
+        current.append(token_without_newlines)
+    parts.append(current)
+    return parts
+
+
+def _fallback_step_label(clean_command):
+    command_name = (clean_command.split() or [""])[0].split("/")[-1]
+    return _VERB.get(command_name, "probe")
+
+
+def _echo_label(command):
+    if not command or command[0] != "echo":
+        return ""
+    if any("<" in token or ">" in token or all(character in ";&|" for character in token) for token in command[1:]):
+        return ""
+    try:
+        words = shlex.split(" ".join(command[1:]))
+    except ValueError:
+        return ""
+    return " ".join(words).strip("= ")
+
+
+def _without_banner(parts, index):
+    """Remove an echo segment only across unconditional boundaries."""
+    before = parts[index - 1] if index > 0 else None
+    after = parts[index + 1] if index + 1 < len(parts) else None
+    unconditional = {";", "\n"}
+    if before is None and after in unconditional:
+        return parts[:index] + parts[index + 2 :]
+    if after is None and before in unconditional:
+        return parts[: index - 1] + parts[index + 1 :]
+    if before in unconditional and after in unconditional:
+        return parts[:index] + parts[index + 2 :]
+    return parts
+
+
+def _render_shell_parts(parts):
+    rendered = " ".join(token for part in parts for token in (part if isinstance(part, list) else [part]))
+    return rendered.replace(" \n ", "\n").replace("\n ", "\n").replace(" \n", "\n").strip()
+
+
+def describe_step(command_text):
+    """Return a label and command with banner-only echo statements removed."""
+    command_text = command_text or ""
+    try:
+        parts = _shell_parts(command_text)
+    except ValueError:
+        return _fallback_step_label(command_text), command_text
+    labels = [_echo_label(part) for part in parts if isinstance(part, list)]
+    label = next((candidate for candidate in labels if candidate), "")
+    clean_parts = parts
+    removed_banner = False
+    index = 0
+    while index < len(clean_parts):
+        part = clean_parts[index]
+        if isinstance(part, list) and _echo_label(part):
+            without_banner = _without_banner(clean_parts, index)
+            if without_banner is not clean_parts:
+                clean_parts = without_banner
+                removed_banner = True
+                index = max(0, index - 2)
+                continue
+        index += 1
+    if not removed_banner:
+        return label or _fallback_step_label(command_text), command_text
+    clean_command = _render_shell_parts(clean_parts)
+    return label, (clean_command or command_text)

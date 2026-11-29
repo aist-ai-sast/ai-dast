@@ -1,0 +1,77 @@
+---
+# Clone nuclei-templates from the official repository at the configured release tag
+# so provisioning does not silently select a newer rolling template set.
+
+- name: Check existing nuclei-templates version marker
+  ansible.builtin.command: >
+    grep -o '"nuclei-templates-version":"[^"]*"'
+    {{ tools_home }}/.config/nuclei/.templates-config.json
+  register: nuclei_templates_nt_marker
+  changed_when: false
+  failed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+
+# The dest may already hold a nuclei-MANAGED download (no `.git`), which the git module cannot clone
+# over ("destination path already exists and is not an empty directory"). `force` only discards repo
+# modifications, so a non-git directory has to be removed first — it is a regenerable template cache.
+- name: Detect whether the existing nuclei-templates dir is a git checkout
+  ansible.builtin.stat:
+    path: "{{ tools_home }}/.local/nuclei-templates/.git"
+  register: nuclei_templates_git_dir
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Remove a non-git nuclei-templates download so the pinned clone can replace it
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.local/nuclei-templates"
+    state: absent
+  become: true
+  become_user: "{{ tools_user }}"
+  when:
+    - nuclei_templates_version not in (nuclei_templates_nt_marker.stdout | default(''))
+    - not nuclei_templates_git_dir.stat.exists
+
+- name: Clone nuclei-templates at pinned tag
+  ansible.builtin.git:
+    repo: "https://github.com/projectdiscovery/nuclei-templates"
+    dest: "{{ tools_home }}/.local/nuclei-templates"
+    version: "{{ nuclei_templates_version }}"
+    depth: 1
+    force: true
+  become: true
+  become_user: "{{ tools_user }}"
+  when: nuclei_templates_version not in (nuclei_templates_nt_marker.stdout | default(''))
+
+- name: Ensure ~/.config/nuclei exists
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.config/nuclei"
+    state: directory
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0755"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Write nuclei templates-config pinning the version
+  ansible.builtin.copy:
+    dest: "{{ tools_home }}/.config/nuclei/.templates-config.json"
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0644"
+    content: |
+      {"nuclei-templates-directory":"{{ tools_home }}/.local/nuclei-templates","nuclei-templates-version":"{{ nuclei_templates_version }}"}
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Report template count
+  ansible.builtin.shell:
+    cmd: "set -o pipefail; find {{ tools_home }}/.local/nuclei-templates -name '*.yaml' | wc -l"
+  register: nuclei_templates_nt_count
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Show template count
+  ansible.builtin.debug:
+    msg: "nuclei-templates {{ nuclei_templates_version }}: {{ nuclei_templates_nt_count.stdout }} yaml templates"

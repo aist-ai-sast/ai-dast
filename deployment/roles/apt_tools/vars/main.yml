@@ -1,0 +1,229 @@
+---
+# Kali security-tool package inventory. Versionless entries intentionally follow the configured repository.
+apt_tools_apt_security_tools:
+  # --- recon / subdomain ---
+  # ``bind9-dnsutils`` provides dig/nslookup; ``bind9-host`` provides host.
+  - "bind9-dnsutils=1:9.20.23-1"
+  - "bind9-host=1:9.20.23-1"
+  - "amass=5.1.1-0kali1"
+  # Required by the distribution's amass wrapper before it starts the binary.
+  - "libpostal-data"
+  - "massdns"
+  - "dnsrecon=1.3.1-3"
+  - "dnsenum=1.3.2-1"
+  - "fierce=1.6.0-2"
+  - "theharvester=4.10.1-0kali2"
+  - "recon-ng=5.1.2-2"
+  - "spiderfoot=4.0-0kali5"
+  # --- http probing / crawling / screenshot ---
+  - "httpx-toolkit=1.9.0-0kali2" # ProjectDiscovery httpx (NOT python3-httpx)
+  - "gospider" # `secrets` crawls JS with it
+  - "eyewitness=20230525.1+git20230720-0kali4" # also provides geckodriver 0.33.0
+  # Python HTTP/2 libraries; the ProjectDiscovery CLI remains ``httpx-toolkit``.
+  - "python3-httpx"
+  - "python3-h2"
+  # --- content discovery / fuzzing ---
+  - "ffuf=2.1.0-1+b11"
+  - "feroxbuster=2.13.1-0kali3"
+  - "gobuster=3.8.2-1"
+  - "dirb=2.22+dfsg-7"
+  - "wfuzz=3.1.0-6"
+  # --- port scan / network services ---
+  - "nmap=7.99+dfsg-1kali1"
+  - "masscan=2:1.3.2+ds1-2"
+  - "rustscan=2.3.0"
+  - "enum4linux=0.9.1-0kali2"
+  - "smbclient=2:4.24.3+dfsg-1" # also provides rpcclient
+  - "smbmap=1.10.7-1"
+  - "nbtscan=1.7.2-3"
+  - "ldap-utils=2.6.10+dfsg-1+b2" # ldapsearch
+  - "onesixtyone=0.3.4-1"
+  - "snmp=5.9.5.2+dfsg-2.1+b1" # snmpwalk
+  - "snmpcheck=1.9-0kali2" # snmp-check
+  - "ike-scan=1.9.5-2"
+  # --- web fingerprint / scan ---
+  - "whatweb=0.6.4-1"
+  - "nikto=1:2.6.0-0kali4"
+  - "wpscan=3.8.28-0kali1"
+  - "nuclei=3.8.0-0kali1"
+  # --- web injection / exploitation ---
+  - "sqlmap=1.10.5-1"
+  - "commix=4.1-0kali1"
+  # Automated SSTI payload and blind/error modes.
+  - "sstimap=1.4-0kali1"
+  # --- tls/ssl ---
+  - "sslscan=2.1.5-1"
+  - "sslyze=6.3.1-0kali1"
+  # The package is `testssl.sh`; the BINARY it installs is `testssl`. A check that calls `testssl.sh`
+  # gets "command not found" with the package installed, so the skills call `testssl`.
+  - "testssl.sh"
+  # --- wordlists the checks name by absolute path ---
+  # Provide the /usr/share/seclists and /usr/share/wordlists paths used by scanner operations.
+  - "seclists"
+  - "wordlists"
+  # --- crypto attack tools the tls and signature checks conclude with ---
+  # Without these, `crypto-tls` and `signature-abuse` detect a weakness and cannot demonstrate it:
+  # padbuster is the padding oracle, and the length-extension half is `hash_extender` (git_tools,
+  # which needs `libssl-dev` below to build).
+  - "padbuster"
+  # `hash_extender` compiles against OpenSSL's legacy MD4/MD5 headers; without this its build stops at
+  # `openssl/md4.h: No such file or directory`.
+  - "libssl-dev"
+  # --- protocol clients the service checks shell out to ---
+  - "redis-tools"  # redis-cli
+  - "mosquitto-clients"  # mosquitto_sub / mosquitto_pub
+  - "swaks"  # SMTP transaction tester
+  - "ssh-audit"
+  # `mongo` is the legacy shell. `network-services` calls `mongosh`, which no apt repository here
+  # carries; binary_tools installs that one. Both are kept: the legacy shell is the fallback when the
+  # target speaks an older wire protocol.
+  - "mongodb-clients"
+  - "xmlstarlet"  # `saml-xml-sig` strips <ds:Signature> with it — the core XSW step
+  # `saml-xml-sig` uses xmlsec1 as the offline XML-DSig CLI — verify a captured assertion's signature,
+  # re-sign one with your own key, and exercise the C14N behaviours the parser-differential section turns
+  # on. `xmlsec1` is the binary (libxmlsec1-dev's xmlsec1-config is a different package).
+  - "xmlsec1"
+  - "ncat"  # `java-rmi` listener
+  # --- kubernetes and cloud control planes the checks enumerate ---
+  # `k8s-docker` finds the ports without these and can conclude nothing: RBAC reach, kubelet exec and
+  # etcd secret reads are all client-side. `kubectl` is what the skill calls; the package is named for
+  # the distribution.
+  - "kubernetes-client"  # kubectl
+  - "etcd-client"  # etcdctl
+  - "azure-cli"  # az — the Azure half of `cloud`; the GCP half is binary_tools
+  # --- windows domain, for the active-directory check ---
+  # The package installs the binary as `certipy-ad`; every public playbook and this skill call it
+  # `certipy`, so the task below links the public name — the same defect class as `httpx`.
+  - "coercer"
+  - "gpp-decrypt"
+  # The binary is `xfreerdp3`; the skill and every PtH playbook call it `xfreerdp`, linked below.
+  - "freerdp3-x11"
+  # --- local analysis the rce and latex checks perform on a downloaded client ---
+  - "strace"
+  - "clang"
+  # `java-rmi` drives MJET, which is a jython program.
+  - "jython"
+  # `secrets` mirrors a site with it and greps the mirror offline, which reaches pages no single fetch
+  # does. Absent, that whole technique is skipped and the check says so instead of finding nothing.
+  - "httrack"
+  # jq parses scanner output and builds configs; zip rebuilds generated document payloads.
+  - "jq"
+  - "zip"
+  # --- document and archive handling ---
+  - "poppler-utils"  # pdftotext, pdfinfo
+  - "pandoc"
+  - "skopeo"  # container-image inspection without pulling
+  # --- java / deserialization ---
+  - "maven"  # mvn, for building a gadget PoC
+  # `salesforce` builds SALSA from source with mvn. SALSA targets Java 17 and its pinned Lombok breaks
+  # on JDK 25, so the build runs under JDK 21's javac (git_tools sets JAVA_HOME to
+  # salsa_build_java_home); the jar then runs on the default JRE. Declared so the build JDK is present,
+  # not incidental — `maven`'s default-jdk dependency does not guarantee the 21 the build path needs.
+  - "openjdk-21-jdk-headless"
+  - "phpggc"
+  # --- android client review ---
+  - "apktool"
+  - "jadx"
+  - "aapt"
+  - "androguard"
+  - "adb"
+  - "radare2"  # rabin2
+  # --- cloud and AD enumeration the skills name directly ---
+  - "cloud-enum"
+  - "enum4linux-ng"
+  # --- exploitation frameworks ---
+  - "metasploit-framework=6.4.133-0kali1"
+  - "exploitdb=20260516-0kali1" # searchsploit + offline DB
+  # `searchsploit -p` shells out to /usr/bin/rev, which this distro ships in bsdextrautils, NOT in
+  # util-linux. Without it that subcommand fails as "[!] Could not find EDB-ID #", which reads as
+  # "no such exploit" rather than "a dependency is missing" — a silently blind CVE sweep.
+  - "bsdextrautils=2.42.2-2"
+  # --- AD / Windows ---
+  - "netexec=1.5.1-0kali2" # nxc / netexec (supersedes crackmapexec)
+  - "python3-impacket=0.13.0+git20251120-9c2d8b6-0kali1"
+  - "impacket-scripts=1.10" # impacket-secretsdump, impacket-GetUserSPNs, ...
+  - "bloodhound.py=1.9.0-0kali1" # bloodhound-python
+  - "certipy-ad=5.0.4-0kali3"
+  - "bloodyad=2.5.5-0kali1" # DACL / shadow-credential / RBCD weaponization for active-directory
+  - "responder=3.2.2.0-0kali1"
+  - "evil-winrm=3.9-0kali2"
+  - "mimikatz=2.2.0-git20220919-0kali1"
+  - "python3-pypykatz=0.6.13-0kali1"
+  # --- password attacks / cracking ---
+  - "hydra=9.7-1"
+  - "medusa=2.3-3"
+  # ncrack: SSH/RDP-at-scale auth cracking that default-credentials names beside hydra.
+  - "ncrack=0.7+debian-6"
+  - "patator=1.1.0-1"
+  - "john=1.9.0-Jumbo-1+git20211102-0kali10"
+  - "hashcat=7.1.2+ds1-4"
+  # CPU OpenCL runtime required for hashcat on hosts without a GPU runtime.
+  - "pocl-opencl-icd"
+  # Fast big integers used by JWT RSA-modulus recovery.
+  - "python3-gmpy2"
+  # UTS#39 confusables database for unicode-normalization.
+  - "python3-confusable-homoglyphs"
+  # Independent IDNA encoder used by the round-trip differential.
+  - "idn2"
+  # Runtime dependency imported by jwt_tool.
+  - "python3-ratelimit"
+  - "ophcrack=3.8.0-4"
+  - "hashid=3.1.4-5"
+  - "hash-identifier=1.2+git20180314-0kali3"
+  - "cewl=6.2.1-1"
+  - "crunch=3.6-3.1"
+  # --- source review ---
+  # Every check that hunts a code pattern invokes `rg`. Without this package the name resolves only to
+  # a shell function the agent harness injects into its own sessions, so the same check finds nothing
+  # from a script, a `bash -c`, or an unattended shell that never sourced it.
+  - "ripgrep"
+  # --- secrets / metadata ---
+  - "libimage-exiftool-perl=13.55+dfsg-1" # exiftool
+  # --- OSINT search engines ---
+  - "python3-shodan=1.31.0-2"
+  - "python3-censys=2.2.19-2"
+  # --- egress / anonymity ---
+  - "tor=0.4.9.8-1"
+  - "torsocks=2.5.0-6"
+  - "proxychains4=4.17-3.1" # proxychains + proxychains4
+  - "proton-vpn-cli=1.0.1-1" # protonvpn
+  - "openvpn=2.7.3-1"
+  # --- proxies / intercept ---
+  - "mitmproxy=12.2.3-0kali2"
+  - "burpsuite=2026.3.2-0kali1"
+  - "zaproxy=2.17.0-0kali1"
+  # --- containers ---
+  - "docker-cli=28.5.2+dfsg4-2"
+  # The daemon, not just the client — needed for `docker compose up`/`docker ps` to work at all
+  # (deployment/triage, deployment/gateway). Same source package as docker-cli.
+  - "docker.io=28.5.2+dfsg4-2"
+  # envsubst — the deployment's templated configuration
+  # both template systemd units / Caddy config through it.
+  - "gettext-base=0.26-1"
+
+# Packages the product cannot run without, kept apart so release-only gateway/triage/backup tags install
+# the runtime imports without rebuilding the full scanning host toolchain.
+#
+# Unpinned, deliberately. Exact container versions live in `deployment/requirements.txt`; the host CLI
+# uses Kali's matching library packages and the gateway role verifies its complete import graph.
+apt_tools_required:
+  # `docker compose`, which both stacks are brought up with. On this distro the CLI plugin comes from
+  # `docker-compose`; Docker's own `docker-compose-plugin` and Debian's `docker-compose-v2` are not
+  # packages here — `apt-cache policy` returns nothing for either.
+  - docker-compose
+  # Shared by Python checks and the deployment's Docker volume module.
+  - python3-requests
+  # The engine's module-scope imports for the host CLI.
+  - python3-yaml
+  - python3-git
+  - python3-jsonschema
+  - python3-pygments
+  - python3-jinja2
+  - python3-markupsafe
+  - python3-werkzeug
+  - python3-pydantic
+  - python3-zxcvbn
+  - python3-bs4
+  - python3-idna
+  - python3-structlog
+  - python3-prometheus-client

@@ -1,0 +1,63 @@
+---
+# Where this host's records are shipped, and the whole off-switch. Empty installs nothing on a host
+# that never shipped, and on one that did it takes the retraction branch instead.
+dast_log_shipper_endpoint: ""
+# Multi-tenant Loki only, sent as X-Scope-OrgID. Empty sends no tenant header.
+dast_log_shipper_tenant: ""
+# The endpoint names the scheme and host; a bare host — or one with a trailing slash — takes the
+# platform's own push path.
+dast_log_shipper_push_path: >-
+  {{ dast_log_shipper_endpoint | urlsplit('path') if (dast_log_shipper_endpoint | urlsplit('path')) not in ['', '/']
+     else '/loki/api/v1/push' }}
+# Whether a deploy fails when the shipper is not delivering. False while the network path to the
+# endpoint is still being opened: the service is installed, configured and started regardless.
+dast_log_shipper_require_delivery: false
+
+# The vendor publishes per Debian codename and has none for kali-rolling, so the codename is named
+# rather than derived from the target's own.
+dast_log_shipper_apt_codename: trixie
+dast_log_shipper_apt_key_url: https://packages.fluentbit.io/fluentbit.key
+# 4.2.x is the first series carrying Loki structured metadata, which is what keeps run_id off the
+# label set. Relax the pin where the vendor no longer carries this exact build.
+dast_log_shipper_version: "4.2.3"
+dast_log_shipper_pin_version: true
+
+# The identifier the deploy's own delivery probe writes under — the role's, not the engine's, so no
+# record the engine did not emit appears under an engine identity.
+dast_log_shipper_probe_identifier: dast-log-shipper
+# The environment label that probe carries; the deployment sets `dast_environment` for every process.
+dast_log_shipper_environment: "{{ dast_environment | default('') }}"
+
+# The identifiers this deployment writes under. Everything else in the host journal stays on the box.
+# The probe's own identifier is shipped whether or not it appears here.
+dast_log_shipper_units:
+  - dast-engine
+  - dast-gateway
+  - dast-triage
+  - dast-runner
+  - dast-aws-creds
+
+# Loki turns labels into streams, so this set stays bounded and per-record values ride as structured
+# metadata instead.
+dast_log_shipper_service_label: ai-dast
+# The name the host answers to on the network, which is the one a monitoring team already knows it by.
+dast_log_shipper_host_label: "{{ ansible_facts.fqdn }}"
+
+# The bearer token is read from the engine's credentials store under this ref, so the deployment
+# carries no second secret channel. The store's path comes from the engine's own config.
+dast_log_shipper_token_ref: log-shipping-token
+dast_log_shipper_org_config: "{{ dast_log_shipper_project_root }}/dast/config/org.yaml"
+dast_log_shipper_owner_home: "/home/{{ dast_log_shipper_owner }}"
+
+# The vendor's own fluent-bit.conf is left alone: a modified conffile prompts on package upgrade,
+# and an unattended deploy has nobody to answer it.
+dast_log_shipper_config: /etc/fluent-bit/dast-log-shipping.conf
+dast_log_shipper_parsers: /etc/fluent-bit/dast-parsers.conf
+dast_log_shipper_environment_file: /etc/fluent-bit/dast-log-shipping.env
+# Under the vendor's state root, but the role's own subtree: the off branch removes this path
+# unconditionally, and a Fluent Bit some other mechanism owns keeps its cursor and its buffer.
+dast_log_shipper_state_directory: /var/lib/fluent-bit/dast-log-shipping
+# Also what the off branch reads to tell a shipper this deployment configured from any other.
+dast_log_shipper_unit_dropin: /etc/systemd/system/fluent-bit.service.d/10-dast-log-shipping.conf
+# Loopback only; it is how this role proves the shipper is alive and delivering.
+dast_log_shipper_monitor_port: 2020

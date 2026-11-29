@@ -1,0 +1,256 @@
+"""Shared domain models for persisted artifacts."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Annotated, Any, Literal
+
+from pydantic import AfterValidator, AliasChoices, BeforeValidator, Field, model_validator
+
+from dastlib.domain.domain_base import (
+    ArtifactModel,
+    Bullets,
+    Count,
+    EvidenceSeqs,
+    Flag,
+    Rows,
+    Text,
+)
+
+
+class TrackerSyncStatus(StrEnum):
+    """What a run knows about its tracker input, written to `artifacts/jira-known-issues.json`.
+
+    `PARTIAL` and `FAILED` are degraded inputs the run carries, not an absent source — the stage that
+    reads them holds either way and names which it was.
+
+    `MISSING` and `DISABLED` are the plan's own answers rather than the sync's: one field carries both,
+    so one vocabulary names both. A plan that found no artifact records `MISSING`; a target whose
+    tracker is switched off records `DISABLED`, and neither is a sync that ran and went wrong.
+    """
+
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    MISSING = "missing"
+    DISABLED = "disabled"
+
+    @classmethod
+    def usable(cls) -> tuple[TrackerSyncStatus, ...]:
+        """The statuses whose issues a run may plan from, named once for every reader."""
+        return (cls.COMPLETE, cls.PARTIAL)
+
+    @classmethod
+    def recorded_by_sync(cls) -> tuple[TrackerSyncStatus, ...]:
+        """The statuses the sync itself writes into the artifact.
+
+        Asked separately from the whole vocabulary because the other two are the plan's answers: a
+        reader that validates a recorded status by membership of the type would accept, from a damaged
+        artifact, a word no sync can write, and report it as a degradation the stage may continue on.
+        """
+        return (cls.COMPLETE, cls.PARTIAL, cls.FAILED)
+
+
+def _rows_named_by(key: str):
+    """Rows where a scalar entry is the one thing it names.
+
+    A discovery agent lists a proposed skill change as `"authn.md"` and a candidate as its title, which is the
+    simple form the contracts allow — and the mapping this replaced handled it. Dropped instead, the row vanishes
+    from the run index with nothing saying so.
+    """
+
+    def rows(value: Any) -> Any:
+        # A non-list is handed on for `Rows` to answer `[]` for. Iterating it here would wrap a mapping's KEYS, or
+        # a string's characters, as one phantom row each.
+        if not isinstance(value, list):
+            return value
+        return [row if isinstance(row, dict) else {key: row} for row in value]
+
+    return BeforeValidator(rows)
+
+
+def _named_by(*keys: str, fallback: str) -> Any:
+    """A `Field` taking the first of `keys` the payload carries, defaulting to `fallback`.
+
+    The fallback is a label rather than a blank because every one of these becomes an index row's `item`, and a row
+    with no name is a row nobody can look up. `AliasChoices` is the preference; `default` is what remains.
+    """
+    return Field(default=fallback, validation_alias=AliasChoices(*keys))
+
+
+class Evidenced(ArtifactModel):
+    """A row that cites the run's own activity for what it claims.
+
+    Declared once and inherited, so every row type settled by measurement carries the same key in the same
+    shape. Declared per row they drift, and the drift is silent in both directions: a row typed as text
+    answers `""` for the list an agent wrote, and a row that declares nothing keeps the key raw as an
+    extra — so the same spelling is lost on one sibling and kept on the next.
+    """
+
+    evidence_seqs: EvidenceSeqs = []
+
+
+class DiscoveryCveCheck(Evidenced):
+    identifier: Text = _named_by("id", "cve", fallback="item")
+    status: Text = ""
+    reason: Text = ""
+
+
+class DiscoveryCheck(Evidenced):
+    item: Text = _named_by("item", "check_id", fallback="item")
+    status: Text = ""
+    check_id: Text = ""
+    skill: Text = ""
+    scope: Text = ""
+    reason: Text = ""
+
+
+class DiscoveryCandidate(ArtifactModel):
+    item: Text = _named_by("item", "title", fallback="candidate")
+    status: Text = _named_by("status", "verdict", fallback="candidate")
+    detail: Text = _named_by("reasoning", "hypothesis", fallback="")
+
+
+class DiscoverySkillGrowth(ArtifactModel):
+    item: Text = _named_by("skill", "file", fallback="item")
+    #: The row itself. The index shows a proposed skill change as JSON text, and rendering it is `indexing`'s own
+    #: `json_text` — the same call it makes for every runbook record — rather than a renderer passed down into the
+    #: model, which is what the mapping this replaced did.
+    payload: Any = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _keep_the_whole_row(cls, payload):
+        """A row's own `payload` is the row, so the reader can render it without this module knowing how.
+
+        Anything that is not a mapping is handed on unchanged: `Rows` accepts an already-built model as an entry, and
+        this runs on those too.
+        """
+        if isinstance(payload, dict) and "payload" not in payload:
+            return {**payload, "payload": payload}
+        return payload
+
+
+class DiscoverySecuritySignal(ArtifactModel):
+    identifier: Text = _named_by("id", "signal_id", "resource", "package", "component", fallback="signal")
+    provider: Text = ""
+    source_tier: Text = ""
+    source_account: Text = ""
+    source_region: Text = ""
+    resource: Text = ""
+    package: Text = ""
+    component: Text = ""
+    known_version: Text = ""
+    severity: Text = ""
+    mapped_target_surface: Text = ""
+    correlation_type: Text = ""
+    validation_status: Text = ""
+
+
+class DiscoverySignalCorrelation(ArtifactModel):
+    signal_key: Text = _named_by("signal_key", "signal_id", "id", fallback="signal")
+    target_surface: Text = _named_by("target_surface", "mapped_target_surface", fallback="")
+    correlation_type: Text = ""
+    rationale: Text = _named_by("rationale", "reason", fallback="")
+    validation_status: Text = _named_by("validation_status", "status", fallback="")
+
+
+class DiscoveryAdvisoryCorrelation(ArtifactModel):
+    advisory_id: Text = _named_by("advisory_id", "id", fallback="advisory")
+    advisory_source: Text = _named_by("advisory_source", "source", fallback="")
+    subject: Text = _named_by("subject", "package", "component", fallback="")
+    severity: Text = ""
+    applicability: Text = _named_by("applicability", "status", fallback="")
+    detail: Text = _named_by("detail", "reason", fallback="")
+
+
+class DiscoveryValidationCandidate(ArtifactModel):
+    item: Text = _named_by("item", "title", fallback="candidate")
+    target_surface: Text = ""
+    #: Blanks dropped on top of `Bullets`: `indexing` joins these into one detail string, where a blank entry shows
+    #: as a stray separator — and `Bullets` first, because composing the filter straight onto `Texts` iterated a bare
+    #: string into one entry per character, the phantom-row defect this module's own cases exist to prevent.
+    source_signals: Annotated[Bullets, AfterValidator(lambda v: [x for x in v if x not in (None, "")])] = []
+    status: Text = ""
+    reason: Text = _named_by("reason", "rationale", fallback="")
+
+
+def _fingerprint_rows(value: Any) -> Any:
+    """A flat `component: version` mapping is the simple form the contracts allow; keep it as rows."""
+    if isinstance(value, dict):
+        return [{"component": key, "version": version} for key, version in value.items()]
+    return value
+
+
+class DiscoveryVersionFingerprint(Evidenced):
+    #: One version this run established. `asset` names which endpoint it was read from, and is blank for a
+    #: run with a single host; `how` is the measurement that established it.
+    component: Text = _named_by("component", "product", fallback="component")
+    version: Text = ""
+    asset: Text = ""
+    revision: Text = ""
+    how: Text = _named_by("how", "evidence", fallback="")
+
+
+class DiscoveryArtifact(ArtifactModel):
+    #: The versions this run established, one row each. A pool scenario establishes one per asset, so this is a
+    #: sequence rather than a component-keyed mapping — which silently held nothing for a run that wrote rows.
+    version_fingerprints: Annotated[Rows[DiscoveryVersionFingerprint], BeforeValidator(_fingerprint_rows)] = []
+    cves_checked: Rows[DiscoveryCveCheck] = []
+    new_checks: Rows[DiscoveryCheck] = []
+    candidate_findings: Annotated[Rows[DiscoveryCandidate], _rows_named_by("item")] = []
+    security_signals: Rows[DiscoverySecuritySignal] = []
+    signal_correlations: Rows[DiscoverySignalCorrelation] = []
+    advisory_correlations: Rows[DiscoveryAdvisoryCorrelation] = []
+    validation_candidates: Rows[DiscoveryValidationCandidate] = []
+    skill_growth: Annotated[Rows[DiscoverySkillGrowth], _rows_named_by("skill")] = []
+
+
+class ReconObservation(ArtifactModel):
+    """One Phase-0 observation, with a durable evidence handle rather than an ungrounded claim."""
+
+    item: Text = _named_by("item", "surface", "title", fallback="observation")
+    kind: Text = ""
+    detail: Text = _named_by("detail", "reason", "summary", fallback="")
+    evidence: Bullets = []
+
+
+class ReconArtifact(ArtifactModel):
+    """Investigative reconnaissance that feeds depth without impersonating the Phase-6 CVE sweep."""
+
+    target: Text = ""
+    summary: Text = ""
+    observations: Rows[ReconObservation] = []
+    candidate_surfaces: Annotated[Rows[DiscoveryCandidate], _rows_named_by("item")] = []
+    anomalies: Annotated[Rows[DiscoveryCandidate], _rows_named_by("item")] = []
+    evidence_files: Bullets = []
+    next_hypotheses: Bullets = []
+
+
+class CleanupResource(ArtifactModel):
+    """One run-owned resource and the Phase-9 agent's evidenced cleanup outcome."""
+
+    resource: Text = ""
+    resource_id: Text = ""
+    kind: Text = ""
+    created_this_run: Flag = False
+    ownership_verified: Flag = False
+    action: Text = ""
+    outcome: Literal["cleaned", "not-created", "left-standing", "failed", ""] = Field(
+        default="", description="cleaned: run-owned resource removed and absence verified; not-created: "
+        "pre-existing resource left unchanged; left-standing: retained under the tier policy; "
+        "failed: required cleanup could not be verified. Empty is not a completed cleanup outcome.",
+    )
+    detail: Text = ""
+    evidence_seqs: EvidenceSeqs = []
+
+
+class CleanupArtifact(ArtifactModel):
+    """Product-independent handoff from cleanup research to deterministic final teardown."""
+
+    version: Count = 1
+    run_id: Text = ""
+    job_id: Text = ""
+    attempt: Count = 0
+    complete: Flag = False
+    resources: Rows[CleanupResource] = []

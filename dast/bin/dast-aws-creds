@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""AWS credentials from an X.509 certificate, with the refresh recorded.
+
+The AWS CLI runs this as a profile's `credential_process`: it prints the signing helper's JSON on
+stdout unchanged and exits non-zero when the helper does. It exists because the helper is silent, and
+the use of this access has to be visible — so every refresh becomes a journal event and a state file
+the gateway's metrics listener reads.
+
+Nothing about the credentials themselves is logged or written: the state file carries the profile, the
+role and two timestamps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+
+from dastlib import (  # noqa: E402  (import follows sys.path setup)
+    current_run,
+    kernel as kernel_mod,
+    observability,
+    settings as settings_mod,
+)
+
+HELPER_NAME = "aws_signing_helper"
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True, help="the AWS profile these credentials are for")
+    parser.add_argument("--certificate", required=True)
+    parser.add_argument("--private-key", dest="private_key", required=True)
+    parser.add_argument("--trust-anchor-arn", dest="trust_anchor_arn", required=True)
+    parser.add_argument("--profile-arn", dest="profile_arn", required=True)
+    parser.add_argument("--role-arn", dest="role_arn", required=True)
+    parser.add_argument("--region", default="")
+    parser.add_argument("--session-duration", dest="session_duration", type=int, default=3600)
+    parser.add_argument(
+        "--history-dir", dest="history_dir", default="",
+        help="where the armed-run pointer is; defaults to the engine's own resolved runtime directory",
+    )
+    parser.add_argument(
+        "--state-dir", dest="state_dir", required=True,
+        help="where this profile's refresh state is written for the metrics listener to read",
+    )
+    parser.add_argument("--signing-helper", dest="signing_helper", default="")
+    return parser.parse_args(argv)
+
+
+def helper_command(args, helper):
+    command = [
+        helper, "credential-process",
+        "--certificate", args.certificate,
+        "--private-key", args.private_key,
+        "--trust-anchor-arn", args.trust_anchor_arn,
+        "--profile-arn", args.profile_arn,
+        "--role-arn", args.role_arn,
+        "--session-duration", str(args.session_duration),
+    ]
+    if args.region:
+        command += ["--region", args.region]
+    return command
+
+
+def write_state(state_dir, *, profile, role, expires_at, refreshed_at):
+    """Record this profile's refresh where the metrics listener reads it.
+
+    One file per profile, replaced by a rename, so a scrape reads either the previous refresh or the
+    whole new one and never a half-written file.
+    """
+    os.makedirs(state_dir, exist_ok=True)
+    kernel_mod.atomic_write(
+        os.path.join(state_dir, f"{profile}.json"),
+        json.dumps(
+            {
+                "profile": profile,
+                "role": role,
+                "expires_at": expires_at,
+                "refreshed_at": refreshed_at,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+    )
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    # The AWS CLI starts this process, so it inherits no target from the engine's own wrapper and would
+    # otherwise take the discarding default — and a silent credential process is the one thing this
+    # program exists to prevent. A target set in the environment still wins; none of the three writes to
+    # stdout, which belongs to the credential protocol.
+    env = dict(os.environ)
+    if args.history_dir:
+        env["DAST_HIST"] = args.history_dir
+    env.setdefault("DAST_LOG_TARGET", "journal")
+    settings = settings_mod.resolve_settings(env)
+    observability.configure(
+        service="dast-aws-creds", env=env, layout=settings.layout, org=settings.org
+    )
+    # The pointer's address comes from the engine's own resolution rather than from a caller-supplied
+    # path, so this reader and the session that armed the run agree on which tree holds it.
+    #
+    # The per-session pointer, not the global one: this runs inside an agent's session and inherits its
+    # id through the environment the AWS CLI passes on. An unresolved run leaves the field empty, which
+    # is honest — the global pointer can name a run that finished.
+    observability.bind_run(current_run.read_for_session(settings.layout.history_dir) or "")
+    logger = observability.get_logger()
+
+    helper = args.signing_helper or shutil.which(HELPER_NAME) or ""
+    if not helper:
+        logger.error("aws.credential.failed", profile=args.profile, reason=f"{HELPER_NAME} is not on PATH")
+        print(f"dast-aws-creds: {HELPER_NAME} is not on PATH", file=sys.stderr)
+        return 1
+
+    started = time.perf_counter()
+    completed = subprocess.run(  # noqa: S603 — the argv is built here, never from a shell string
+        helper_command(args, helper), capture_output=True, text=True, check=False,
+    )
+    duration_ms = round((time.perf_counter() - started) * 1000)
+
+    if completed.returncode != 0:
+        logger.error(
+            "aws.credential.failed",
+            profile=args.profile,
+            role=args.role_arn,
+            duration_ms=duration_ms,
+            outcome="failed",
+            exit_code=completed.returncode,
+            reason=completed.stderr.strip()[:500],
+        )
+        sys.stderr.write(completed.stderr)
+        return completed.returncode
+
+    # Printed exactly as the helper produced it: the AWS CLI reads this as the credential protocol.
+    sys.stdout.write(completed.stdout)
+    try:
+        expires_at = str((json.loads(completed.stdout) or {}).get("Expiration") or "")
+    except ValueError:
+        expires_at = ""
+    refreshed_at = kernel_mod.now_utc_z()
+    write_state(
+        args.state_dir,
+        profile=args.profile,
+        role=args.role_arn,
+        expires_at=expires_at,
+        refreshed_at=refreshed_at,
+    )
+    logger.info(
+        "aws.credential.refreshed",
+        profile=args.profile,
+        role=args.role_arn,
+        expires_at=expires_at,
+        duration_ms=duration_ms,
+        outcome="succeeded",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

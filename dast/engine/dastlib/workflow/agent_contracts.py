@@ -1,0 +1,360 @@
+"""The sole registry joining each agent input, transport result and owner applicator."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from dastlib.domain import agent_execution_models as execution_models
+from dastlib.domain.workflow_models import AgentContractName, LaunchMode
+from dastlib.workflow import (
+    agent_input_models as input_models,
+    agent_input_projection as input_projection_mod,
+    agent_result_publication as result_publication_mod,
+)
+from dastlib.workflow.agent_result_models import AgentResultApplicator
+from dastlib.workflow.agent_result_policy import DISCOVERY_WITHHELD_PAYLOAD_FIELDS
+
+
+@dataclass(frozen=True)
+class AgentContract:
+    """Which owner artifacts one contract's packet is built from, and what its result may carry."""
+
+    profile: str
+    projector: Callable
+    context_model: type[input_models.AgentContextModel]
+    result_model: type
+    applicator: AgentResultApplicator
+    mandatory: tuple[str, ...]
+    optional: tuple[str, ...] = ()
+    resolved_fields: tuple[str, ...] = ()
+    methodology_required: bool = False
+
+    #: Whether this contract's methodology reaches its session as a skill invocation rather than as text
+    #: inlined in the packet. Invoked, the runtime substitutes the skill's declared arguments, and a
+    #: value the run cannot supply refuses the job instead of expanding to an empty string.
+    methodology_invoked: bool = False
+
+    allow_new_jobs: bool = False
+    allow_scope_relations: bool = False
+    allow_host_packages: bool = True
+    allow_operation: bool = True
+    #: Closing continues after research stops so it can release the run's owned resources.
+    watches_stop: bool = True
+
+    #: Whether a job under this contract gets its own out-of-band callback channel registered before its
+    #: packet is projected. Declared here rather than performed by the projector, which reads prepared
+    #: artifacts and must stay free of side effects; `build_agent_invocation` does the registering.
+    needs_callback_channel: bool = False
+
+    #: Whether a job under this contract gets its own directory to write the files its techniques
+    #: produce. Same reason as the channel above, and created by the same caller: a directory is a side
+    #: effect, and a projector that creates one can no longer be replayed to inspect what a packet
+    #: would hold. The path is handed to the projector, never derived by it.
+    needs_work_dir: bool = False
+
+    #: Payload fields this contract does not accept. Declared here so the schema the agent is given and
+    #: the applicator that drops them read one answer — the same reason `withheld_result_fields` exists,
+    #: applied a level down, where a payload model is shared with the stored artifact and cannot simply
+    #: drop the field. A result carrying one is settled by dropping the field and announcing the drop.
+    withheld_payload_fields: tuple[str, ...] = ()
+
+    def delegates_operations(self, launch_mode) -> bool:
+        """Both adapters attach the same host driver after accepting an interim result."""
+        del launch_mode
+        return self.allow_operation
+
+    def result_schema(self, launch_mode=LaunchMode.UNATTENDED):
+        """The exact schema an agent under this contract is handed for a run launched this way.
+
+        One expression, because what the agent is offered and what the applicator keeps are one claim:
+        composed at the call site instead, the schema could quietly stop withholding a field while every
+        check that built its own copy still agreed with itself.
+        """
+        delegating = self.delegates_operations(launch_mode)
+        return execution_models.closed_json_schema(
+            self.result_model,
+            self.withheld_result_fields(launch_mode),
+            self.withheld_payload_fields,
+            outcomes=() if delegating else execution_models.SETTLING_OUTCOMES,
+        )
+
+    def withheld_result_fields(self, launch_mode=LaunchMode.UNATTENDED) -> tuple[str, ...]:
+        """Envelope fields this contract's result may not carry.
+
+        One answer serves the schema the agent is given and the validator that refuses a result, so a
+        field can never be advertised by one and punished by the other.
+        """
+        return tuple(
+            field
+            for field, permitted in (
+                ("new_jobs", self.allow_new_jobs),
+                ("scope_relations", self.allow_scope_relations),
+                ("host_packages", self.allow_host_packages),
+                ("operation", self.delegates_operations(launch_mode)),
+            )
+            if not permitted
+        )
+
+
+AGENT_CONTRACTS = {
+    AgentContractName.RECON.value: AgentContract(
+        profile="dast-recon",
+        projector=input_projection_mod.project_recon,
+        context_model=input_models.ReconContext,
+        result_model=execution_models.ReconResult,
+        applicator=result_publication_mod.RECON_APPLICATOR,
+        mandatory=("recon_collection",),
+        optional=("auth_refs",),
+        methodology_required=True,
+        allow_new_jobs=True,
+        allow_scope_relations=True,
+    ),
+    AgentContractName.ACCOUNT_PROVISION.value: AgentContract(
+        profile="dast-runbook",
+        projector=input_projection_mod.project_account,
+        context_model=input_models.AccountContext,
+        result_model=execution_models.AccountProvisionResultEnvelope,
+        applicator=result_publication_mod.ACCOUNT_APPLICATOR,
+        mandatory=("missing_account_refs", "provisioning_instructions"),
+        optional=("prepared_resources",),
+        allow_new_jobs=True,
+    ),
+    AgentContractName.ENVIRONMENT_PREPARATION.value: AgentContract(
+        profile="dast-runbook",
+        projector=input_projection_mod.project_environment,
+        context_model=input_models.EnvironmentContext,
+        result_model=execution_models.EnvironmentPreparationResult,
+        applicator=result_publication_mod.ENVIRONMENT_APPLICATOR,
+        mandatory=(
+            "unmet_dependencies",
+            "setup_fixture_instructions",
+            "prepared_resources",
+            "auth_refs",
+        ),
+        optional=("recon",),
+        resolved_fields=(
+            "stand",
+            "run_type",
+            "target_host",
+            "env_rules",
+            "component_type",
+            "depends_on",
+            "resolved_dep_artifacts",
+            "capabilities",
+        ),
+        allow_new_jobs=True,
+    ),
+    AgentContractName.CHANGE_ANALYSIS.value: AgentContract(
+        profile="dast-change-analyst",
+        projector=input_projection_mod.project_change,
+        context_model=input_models.ChangeContext,
+        result_model=execution_models.ChangeAnalysisResult,
+        applicator=result_publication_mod.CHANGE_APPLICATOR,
+        mandatory=("source_pin", "change_intelligence", "bounded_diff"),
+        optional=("recon",),
+        resolved_fields=("target_host", "product_family", "component_type", "sources", "source_pin"),
+        allow_new_jobs=True,
+    ),
+    AgentContractName.CHECK.value: AgentContract(
+        profile="dast-check-runner",
+        projector=input_projection_mod.project_check,
+        context_model=input_models.CheckContext,
+        result_model=execution_models.CheckResult,
+        applicator=result_publication_mod.CHECK_APPLICATOR,
+        mandatory=(
+            "exact_assignment",
+            "prepared_resources",
+        ),
+        # `callback` is optional rather than mandatory on purpose: a mandatory section refuses the packet
+        # when it is unusable, which would stop every check of a run whose work needs no callback at all.
+        # It is always present in the context; its `status` is what a blind check branches on.
+        optional=("callback", "recon", "change", "discovery"),
+        resolved_fields=(
+            "stand",
+            "run_type",
+            "target_host",
+            "env_rules",
+            "component_type",
+            "auth_methods",
+            "account_refs",
+            "sources",
+            "source_pin",
+            "depends_on",
+            "resolved_dep_artifacts",
+            "capabilities",
+        ),
+        methodology_invoked=True,
+        allow_new_jobs=True,
+        allow_scope_relations=True,
+        needs_callback_channel=True,
+        needs_work_dir=True,
+    ),
+    AgentContractName.DISCOVERY.value: AgentContract(
+        profile="dast-discovery",
+        projector=input_projection_mod.project_discovery,
+        context_model=input_models.DiscoveryContext,
+        result_model=execution_models.DiscoveryResult,
+        applicator=result_publication_mod.DISCOVERY_APPLICATOR,
+        mandatory=(
+            "worklist",
+            "prepared_resources",
+            "skill_catalog",
+        ),
+        # A candidate and a validation candidate reach the run as pending `new_checks`, so the normal
+        # check and verify owners consume them. `prepare_discovery` drops these two and announces the
+        # drop, and the agent's schema does not offer what the applicator will not keep.
+        withheld_payload_fields=DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
+        optional=("recon", "change", "recorded_results"),
+        resolved_fields=(
+            "stand",
+            "run_type",
+            "target_host",
+            "component_type",
+            "auth_methods",
+            "account_refs",
+            "sources",
+            "source_pin",
+            "depends_on",
+            "capabilities",
+        ),
+        allow_scope_relations=True,
+    ),
+    AgentContractName.VERIFY.value: AgentContract(
+        profile="dast-verify",
+        projector=input_projection_mod.project_verify,
+        context_model=input_models.VerifyContext,
+        result_model=execution_models.VerifyResult,
+        applicator=result_publication_mod.VERIFY_APPLICATOR,
+        mandatory=("candidate", "decision_evidence"),
+        optional=("prepared_resources", "tracker", "discovery_origin"),
+        resolved_fields=(
+            "stand",
+            "target_host",
+            "env_rules",
+            "auth_methods",
+            "account_refs",
+            "capabilities",
+        ),
+        allow_new_jobs=True,
+    ),
+    AgentContractName.PRODVAL.value: AgentContract(
+        profile="dast-check-runner",
+        projector=input_projection_mod.project_prodval,
+        context_model=input_models.ProdvalContext,
+        result_model=execution_models.ProdvalResult,
+        applicator=result_publication_mod.PRODVAL_APPLICATOR,
+        mandatory=("source_verdict_evidence", "validation_asset", "prod_access"),
+        optional=("prepared_resources",),
+        resolved_fields=("stand", "target_host", "env_rules", "auth_methods", "account_refs", "capabilities"),
+        allow_new_jobs=True,
+    ),
+    AgentContractName.REPORT.value: AgentContract(
+        profile="dast-report-writer",
+        projector=input_projection_mod.project_report,
+        context_model=input_models.ReportContext,
+        result_model=execution_models.ReportResult,
+        applicator=result_publication_mod.REPORT_APPLICATOR,
+        allow_new_jobs=True,
+        allow_operation=False,
+        withheld_payload_fields=("tracker_record",),
+        mandatory=(
+            "report_kind",
+            "verdict",
+            "verification",
+            "decision_trace",
+            "cited_evidence",
+        ),
+        optional=("tracker",),
+        resolved_fields=(
+            "stand",
+            "target_host",
+            "product_family",
+            "component_type",
+            "source_pin",
+            "capabilities",
+        ),
+    ),
+    AgentContractName.CLOSE.value: AgentContract(
+        watches_stop=False,
+        profile="dast-closer",
+        projector=input_projection_mod.project_close,
+        context_model=input_models.CloseContext,
+        result_model=execution_models.CloseResult,
+        applicator=result_publication_mod.CLOSE_APPLICATOR,
+        mandatory=(
+            "created_resources",
+            "cleanup_instructions",
+            "discovery_tool_growth",
+            "current_findings",
+        ),
+        optional=("skill_proposals",),
+    ),
+    AgentContractName.SKILL_AUDIT.value: AgentContract(
+        profile="dast-skill-auditor",
+        projector=input_projection_mod.project_skill_audit,
+        context_model=input_models.SkillAuditContext,
+        result_model=execution_models.SkillAuditResult,
+        applicator=result_publication_mod.SKILL_AUDIT_APPLICATOR,
+        mandatory=("proposed_path", "proposed_body", "current_body"),
+        optional=("source_verdict",),
+    ),
+    AgentContractName.SKILL_REVISION.value: AgentContract(
+        profile="dast-skill-reviser",
+        projector=input_projection_mod.project_skill_revision,
+        context_model=input_models.SkillRevisionContext,
+        result_model=execution_models.SkillRevisionResult,
+        applicator=result_publication_mod.SKILL_REVISION_APPLICATOR,
+        mandatory=("proposed_path", "proposed_body", "current_body", "ruling"),
+        optional=("source_verdict",),
+    ),
+    AgentContractName.REPAIR.value: AgentContract(
+        allow_operation=False,
+        profile="dast-repair",
+        projector=input_projection_mod.project_repair,
+        context_model=input_models.RepairContext,
+        result_model=execution_models.RepairResult,
+        applicator=result_publication_mod.REPAIR_APPLICATOR,
+        mandatory=(
+            "validation_failures",
+            "authoritative_source",
+            "authorized_staged_destinations",
+        ),
+        optional=("existing_evidence",),
+        allow_host_packages=False,
+    ),
+    AgentContractName.RESEARCH.value: AgentContract(
+        profile="dast-research",
+        projector=input_projection_mod.project_research,
+        context_model=input_models.ResearchContext,
+        result_model=execution_models.ResearchResult,
+        applicator=result_publication_mod.RESEARCH_APPLICATOR,
+        mandatory=(),
+        optional=("recon", "change", "prepared_resources"),
+        resolved_fields=(
+            "stand",
+            "run_type",
+            "target_host",
+            "env_rules",
+            "component_type",
+            "auth_methods",
+            "account_refs",
+            "sources",
+            "source_pin",
+            "depends_on",
+            "capabilities",
+        ),
+        allow_new_jobs=True,
+        allow_scope_relations=True,
+    ),
+}
+
+if set(AGENT_CONTRACTS) != {name.value for name in AgentContractName}:
+    raise RuntimeError("agent contract registry must cover the canonical domain names in order")
+
+
+def contract_for(name: str) -> AgentContract:
+    try:
+        return AGENT_CONTRACTS[name]
+    except KeyError:
+        raise input_projection_mod.AgentInputBuildError(f"unknown agent_contract {name!r}") from None

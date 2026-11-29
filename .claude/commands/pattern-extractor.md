@@ -1,0 +1,1 @@
+checks/.support/pattern-extractor.md

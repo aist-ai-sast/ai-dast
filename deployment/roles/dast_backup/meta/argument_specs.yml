@@ -1,0 +1,53 @@
+---
+argument_specs:
+  main:
+    short_description: Provision the durable-backup mechanism (restic over the configured transport)
+    description:
+      - Single owner of durable-backup provisioning - tooling, shell environment, repository password and the reachability assert.
+      - Invoked from bootstrap.yml (clean machine / workstation) and from site.yml (gateway host). Both callers use this one role; the backup is never
+        configured in a second place.
+      - The repository, password-file path and transport arguments are read from the engine's own org.yaml on the target, so this role holds no
+        organization-specific value.
+      - Tags - `verify` re-checks the repository against its own hashes; `restore` hydrates the runtime tree from the newest snapshot. Both are opt-in and never
+        run in a default apply.
+    options:
+      dast_backup_project_root:
+        description: Absolute path of the project tree on the target (locates org.yaml and the engine).
+        type: path
+        required: true
+      dast_backup_owner:
+        description: Account that runs DAST and owns the repository password file.
+        type: str
+        required: true
+      dast_backup_owner_home:
+        description: Home directory of that account; expands a `~` in the configured password path.
+        type: path
+        required: false
+      dast_backup_org_config:
+        description: Path on the target to the engine config carrying the `backup:` block.
+        type: path
+        required: false
+      dast_backup_password:
+        description: Repository password supplied from an ansible-vault variable. Never logged.
+        type: str
+        required: false
+      dast_backup_password_src:
+        description: Path on the CONTROLLER to a file holding the repository password. Never logged.
+        type: path
+        required: false
+      dast_backup_restic_version:
+        description: apt version of restic to pin.
+        type: str
+        required: false
+      dast_backup_rclone_version:
+        description: apt version of rclone to pin (transport for the restic remote).
+        type: str
+        required: false
+      dast_backup_fuse_version:
+        description: apt version of fuse3 to pin (provides fusermount, required by `restic mount`).
+        type: str
+        required: false
+      dast_backup_pin_versions:
+        description: Install the exact pinned versions; false keeps the package set and drops the pins.
+        type: bool
+        required: false

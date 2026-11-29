@@ -1,0 +1,4 @@
+abi <abi/4.0>,
+profile dast-deployment-acceptance flags=(unconfined) {
+  userns,
+}

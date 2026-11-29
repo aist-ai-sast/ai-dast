@@ -1,0 +1,857 @@
+---
+# Third-party prebuilt binary releases that are not in apt/go/pipx.
+#
+# Every download below names x86_64/amd64 in its URL, and that is a standing decision rather than an
+# oversight per URL: the scanning host is amd64, and `apt_tools/vars/main.yml` pins Kali builds by their
+# amd64 revisions, so an arm64 host is not a deployment target for this role. Stated once here so a
+# reader meets the assumption before the URLs rather than re-deriving it from each of them.
+# trufflehog: version-pinned static ELF installed to /usr/local/bin via the vendor install.sh.
+# awscli uses AWS's own official installer/updater rather than the Kali apt package,
+# since that's what `aws configure`/`aws sso login` workflows expect. No
+# version pin — `--update` always tracks AWS's current v2 release.
+
+- name: Check installed trufflehog version
+  ansible.builtin.command: /usr/local/bin/trufflehog --version
+  register: binary_tools_th_ver
+  changed_when: false
+  failed_when: false
+
+- name: Install pinned trufflehog
+  # The install is the change, and the version guard above decides whether this runs at all.
+  changed_when: true
+  ansible.builtin.shell:
+    cmd: >
+      set -o pipefail;
+      curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh
+      | sh -s -- -b /usr/local/bin v{{ trufflehog_version }}
+  args:
+    executable: /bin/bash
+  when: "trufflehog_version not in (binary_tools_th_ver.stdout | default(''))"
+
+- name: Verify trufflehog version
+  ansible.builtin.command: /usr/local/bin/trufflehog --version
+  register: binary_tools_th_ver_after
+  changed_when: false
+
+- name: Assert trufflehog pinned version
+  ansible.builtin.assert:
+    that: "trufflehog_version in binary_tools_th_ver_after.stdout"
+    fail_msg: "trufflehog is '{{ binary_tools_th_ver_after.stdout }}', expected {{ trufflehog_version }}"
+
+- name: Check for existing AWS CLI v2 install
+  ansible.builtin.stat:
+    path: /usr/local/bin/aws
+  register: binary_tools_aws_bin
+
+- name: Download AWS CLI v2 installer
+  ansible.builtin.get_url:
+    url: https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+    dest: /tmp/awscliv2.zip
+    mode: "0644"
+  when: not binary_tools_aws_bin.stat.exists
+
+- name: Unzip AWS CLI v2 installer
+  ansible.builtin.unarchive:
+    src: /tmp/awscliv2.zip
+    dest: /tmp
+    remote_src: true
+  when: not binary_tools_aws_bin.stat.exists
+
+- name: Run AWS CLI v2 installer
+  # Guarded on the binary being absent, so reaching this task IS the change.
+  changed_when: true
+  ansible.builtin.command: /tmp/aws/install
+  when: not binary_tools_aws_bin.stat.exists
+
+- name: Clean up installer artifacts
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /tmp/awscliv2.zip
+    - /tmp/aws
+  when: not binary_tools_aws_bin.stat.exists
+
+- name: Verify AWS CLI version
+  ansible.builtin.command: /usr/local/bin/aws --version
+  register: binary_tools_aws_ver
+  changed_when: false
+
+# The IAM Roles Anywhere signing helper, which the certificate-backed AWS profile's credential process
+# runs. Verified by digest, which nothing else in this role does: the others are scanning tools, and
+# this one reads a private key and issues AWS credentials, so the version alone is not enough.
+# Tagged for the gateway as well as for `os`: `dast-aws-creds` — which the gateway role points a profile's
+# `credential_process` at — runs this binary, and the same role then verifies the profile mints
+# credentials. A release that shipped the one without the other would fail at that verification with no
+# task in the run able to install it.
+#
+# Restricted to the host the stacks deploy to. `inventory.yml` invites a second `tools_vm` host that is
+# NOT a deployment target, and this trio downloads an x86_64 binary and asserts its version — on such a
+# host a release would either install a credential minter nothing there uses, or fail on the arch.
+- name: Install the pinned AWS signing helper
+  ansible.builtin.get_url:
+    url: >-
+      https://rolesanywhere.amazonaws.com/releases/{{ aws_signing_helper_version }}/X86_64/Linux/aws_signing_helper
+    dest: /usr/local/bin/aws_signing_helper
+    checksum: "sha256:{{ aws_signing_helper_sha256 }}"
+    owner: root
+    group: root
+    mode: "0755"
+  tags: ["gateway"]
+  when: inventory_hostname in groups['dast_gateway']
+
+- name: Verify the AWS signing helper version
+  ansible.builtin.command: /usr/local/bin/aws_signing_helper version
+  register: binary_tools_signing_helper_version
+  changed_when: false
+  tags: ["gateway"]
+  when: inventory_hostname in groups['dast_gateway']
+
+- name: Assert the AWS signing helper is the pinned version
+  ansible.builtin.assert:
+    that: "aws_signing_helper_version in binary_tools_signing_helper_version.stdout"
+    fail_msg: >-
+      aws_signing_helper reports '{{ binary_tools_signing_helper_version.stdout }}',
+      expected {{ aws_signing_helper_version }}
+  tags: ["gateway"]
+  when: inventory_hostname in groups['dast_gateway']
+
+# Two single-file release binaries whose tools no apt/go/pipx channel on this host provides. Fetched to a
+# VERSIONED path and linked from PATH, because `get_url` does not re-transfer over an existing `dest`:
+# with an unversioned destination, bumping the pin is a silent no-op on a provisioned host. Same shape
+# as mongosh below. The assertions run them, because a downloaded file that cannot execute is the
+# failure this role exists to prevent.
+- name: Install the pinned single-file release binaries
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "/opt/{{ item.name }}-{{ item.version }}"
+    mode: "0755"
+    owner: root
+    group: root
+  become: true
+  loop:
+    - name: kubeletctl
+      version: "{{ kubeletctl_version }}"
+      url: >-
+        https://github.com/cyberark/kubeletctl/releases/download/{{ kubeletctl_version }}/kubeletctl_linux_amd64
+    - name: websocat
+      version: "{{ websocat_version }}"
+      url: >-
+        https://github.com/vi/websocat/releases/download/{{ websocat_version }}/websocat.x86_64-unknown-linux-musl
+  loop_control:
+    label: "{{ item.name }} {{ item.version }}"
+
+- name: Expose the release binaries on PATH at their pinned version
+  ansible.builtin.file:
+    src: "/opt/{{ item.name }}-{{ item.version }}"
+    dest: "/usr/local/bin/{{ item.name }}"
+    state: link
+    force: true
+  become: true
+  loop:
+    - { name: kubeletctl, version: "{{ kubeletctl_version }}" }
+    - { name: websocat, version: "{{ websocat_version }}" }
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Read back what the release binaries report
+  ansible.builtin.command: "{{ item }}"
+  changed_when: false
+  register: binary_tools_release_versions
+  loop:
+    - /usr/local/bin/kubeletctl version
+    - /usr/local/bin/websocat --version
+
+- name: Assert websocat is the pinned version
+  # kubeletctl prints a banner rather than a parseable version, so only the one that states its version
+  # is asserted on it; both are asserted to run by the task above.
+  ansible.builtin.assert:
+    that: "websocat_version | regex_replace('^v', '') in binary_tools_release_versions.results[1].stdout"
+    fail_msg: >-
+      websocat reports '{{ binary_tools_release_versions.results[1].stdout }}',
+      expected {{ websocat_version }}
+
+# ---------------- codeql ----------------
+# Versioned path and a PATH symlink, like the release binaries above. The checksum is verified by
+# `get_url` before anything is unpacked: this archive ships an interpreter that then runs over target
+# source, so a substituted download has to fail the release rather than execute.
+- name: Check for the pinned CodeQL CLI
+  ansible.builtin.stat:
+    path: "/opt/codeql-{{ codeql_version }}/codeql"
+  register: binary_tools_codeql
+
+# Staged under /opt rather than /tmp. A predictable name in a world-writable directory lets any local
+# account pre-create it as a symlink, and `get_url` running as root then writes the archive through
+# that link to a root-owned path of the attacker's choosing — on a host that also holds the
+# credentials store and runs agent-authored shell.
+- name: Download the CodeQL CLI release
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/github/codeql-cli-binaries/releases/download/v{{ codeql_version }}/codeql-linux64.zip
+    dest: "/opt/codeql-{{ codeql_version }}.zip"
+    checksum: "sha256:{{ codeql_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: not binary_tools_codeql.stat.exists
+
+# Before unpacking, not after: a run that died between the unpack and the rename below leaves
+# `/opt/codeql` unversioned, and unpacking a bumped release onto it would merge two trees into one
+# that then reports the new version. Clearing it first is what keeps the versioned directory holding
+# exactly one release.
+- name: Discard an unversioned CodeQL tree left by an interrupted run
+  ansible.builtin.file:
+    path: /opt/codeql
+    state: absent
+  become: true
+  when: not binary_tools_codeql.stat.exists
+
+- name: Unpack the CodeQL CLI to its pinned path
+  ansible.builtin.unarchive:
+    src: "/opt/codeql-{{ codeql_version }}.zip"
+    dest: "/opt"
+    remote_src: true
+    owner: root
+    group: root
+  become: true
+  when: not binary_tools_codeql.stat.exists
+
+# The archive unpacks to a bare `codeql/`, so the version lives only in the directory this renames it
+# to — which is what makes a bumped pin install rather than find the old tree already present.
+#
+# A run that dies between the unpack and this rename leaves `/opt/codeql` unversioned; the next run
+# with a bumped pin would unpack the new archive ONTO that stale tree and rename the merge of two
+# releases, which then reports the new version. `when:` ties the rename to the same condition the
+# unpack ran under, and the removal below clears the residue rather than merging into it.
+- name: Name the unpacked CodeQL tree by its version
+  ansible.builtin.command: "mv /opt/codeql /opt/codeql-{{ codeql_version }}"
+  args:
+    creates: "/opt/codeql-{{ codeql_version }}/codeql"
+  become: true
+  when: not binary_tools_codeql.stat.exists
+
+# ppfuzz — the Rust prototype-pollution fuzzer `prototype` drives. A pinned static (musl) release binary,
+# not on PyPI or a go module, so it comes in the CodeQL way: a checksummed tarball staged under a
+# root-owned /opt directory (never world-writable /tmp), then the binary copied onto PATH.
+- name: Check the installed ppfuzz version
+  ansible.builtin.command: /usr/local/bin/ppfuzz --version
+  register: binary_tools_ppfuzz_ver
+  changed_when: false
+  failed_when: false
+
+- name: Create the root-owned ppfuzz staging directory
+  ansible.builtin.file:
+    path: "/opt/ppfuzz-{{ ppfuzz_version }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: ppfuzz_version not in (binary_tools_ppfuzz_ver.stdout | default(''))
+
+- name: Download the pinned ppfuzz release tarball
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/dwisiswant0/ppfuzz/releases/download/v{{ ppfuzz_version }}/ppfuzz-v{{ ppfuzz_version }}-x86_64-unknown-linux-musl.tar.gz
+    dest: "/opt/ppfuzz-{{ ppfuzz_version }}/ppfuzz.tar.gz"
+    checksum: "sha256:{{ ppfuzz_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: ppfuzz_version not in (binary_tools_ppfuzz_ver.stdout | default(''))
+
+- name: Unpack ppfuzz
+  ansible.builtin.unarchive:
+    src: "/opt/ppfuzz-{{ ppfuzz_version }}/ppfuzz.tar.gz"
+    dest: "/opt/ppfuzz-{{ ppfuzz_version }}"
+    remote_src: true
+    owner: root
+    group: root
+  become: true
+  when: ppfuzz_version not in (binary_tools_ppfuzz_ver.stdout | default(''))
+
+- name: Install the ppfuzz binary
+  ansible.builtin.copy:
+    src: "/opt/ppfuzz-{{ ppfuzz_version }}/ppfuzz"
+    dest: /usr/local/bin/ppfuzz
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: ppfuzz_version not in (binary_tools_ppfuzz_ver.stdout | default(''))
+
+- name: Verify the ppfuzz version
+  ansible.builtin.command: /usr/local/bin/ppfuzz --version
+  register: binary_tools_ppfuzz_after
+  changed_when: false
+
+- name: Assert ppfuzz is the pinned version
+  ansible.builtin.assert:
+    that: "ppfuzz_version in binary_tools_ppfuzz_after.stdout"
+    fail_msg: "ppfuzz is '{{ binary_tools_ppfuzz_after.stdout }}', expected {{ ppfuzz_version }}"
+
+- name: Remove the CodeQL download
+  ansible.builtin.file:
+    path: "/opt/codeql-{{ codeql_version }}.zip"
+    state: absent
+  become: true
+
+- name: Expose codeql on PATH
+  ansible.builtin.file:
+    src: "/opt/codeql-{{ codeql_version }}/codeql"
+    dest: /usr/local/bin/codeql
+    state: link
+    force: true
+  become: true
+
+- name: Read back the CodeQL version and the languages it can build a database for
+  ansible.builtin.command: "{{ item }}"
+  changed_when: false
+  register: binary_tools_codeql_state
+  loop:
+    - /usr/local/bin/codeql version --format=terse
+    - /usr/local/bin/codeql resolve languages
+
+- name: Assert CodeQL is the pinned version and carries the languages the checks analyse
+  # Resolving the languages is the part worth asserting: a CLI that runs but carries no extractor
+  # builds no database, and `source-review` would report the step skipped rather than failing.
+  ansible.builtin.assert:
+    that:
+      - "codeql_version in binary_tools_codeql_state.results[0].stdout"
+      - "'python' in binary_tools_codeql_state.results[1].stdout"
+      - "'javascript' in binary_tools_codeql_state.results[1].stdout"
+    fail_msg: >-
+      codeql reports '{{ binary_tools_codeql_state.results[0].stdout }}',
+      expected {{ codeql_version }} with python and javascript extractors
+
+# Compile a minimal query to prove the required language packs are installed and runnable.
+# Create copy destinations explicitly before writing the self-test project.
+- name: Create the self-test directories the checks below write into
+  ansible.builtin.file:
+    path: "{{ tools_home }}/{{ item }}"
+    state: directory
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0755"
+  become: true
+  loop:
+    - .codeql-selftest
+    - .bundler-audit-selftest
+
+- name: Stage a minimal query that imports a language library
+  ansible.builtin.copy:
+    dest: "{{ tools_home }}/.codeql-selftest/{{ item.name }}"
+    content: "{{ item.body }}"
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0644"
+  become: true
+  loop:
+    - name: qlpack.yml
+      body: |
+        name: dast/codeql-selftest
+        version: 0.0.1
+        dependencies:
+          codeql/javascript-all: "*"
+    - name: selftest.ql
+      body: |
+        import javascript
+        from CallExpr c select c
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Assert a query importing a language library resolves and compiles
+  ansible.builtin.shell: |
+    set -e
+    cd "{{ tools_home }}/.codeql-selftest"
+    /usr/local/bin/codeql pack install
+    /usr/local/bin/codeql query compile selftest.ql
+  # noqa: command-instead-of-shell  two commands sharing a working directory, under `set -e`.
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+
+# ---------------- bundler-audit ----------------
+# A gem, installed system-wide so the binary lands in /usr/local/bin. A user-install puts it under
+# ~/.local/share/gem/ruby/<abi>/bin, which the unattended shell's PATH does not carry — the tool would
+# resolve interactively and be absent in a run.
+# `gem` itself comes from the `ruby` package the `base` role pins as `ver_ruby`; `site.yml` runs that
+# role first, so `--tags binary` on a host that has never run `base` fails here rather than silently.
+- name: Install the pinned bundler-audit gem
+  community.general.gem:
+    name: bundler-audit
+    version: "{{ bundler_audit_version }}"
+    state: present
+    user_install: false
+    include_doc: false
+  become: true
+
+- name: Read back the bundler-audit version
+  ansible.builtin.command: /usr/local/bin/bundle-audit --version
+  changed_when: false
+  register: binary_tools_bundler_audit
+
+- name: Assert bundle-audit is on PATH at the pinned version
+  ansible.builtin.assert:
+    that: "bundler_audit_version in binary_tools_bundler_audit.stdout"
+    fail_msg: >-
+      bundle-audit reports '{{ binary_tools_bundler_audit.stdout }}',
+      expected {{ bundler_audit_version }}
+
+# The version proves the gem, not that the tool can reach a verdict: every advisory it reports comes from
+# the ruby-advisory-db, which the gem does not carry — it git-clones it on first use, per user, under
+# ~/.local/share. A host without git or without that fetch answers "No vulnerabilities found" for a
+# manifest full of them. So the assertion is a lockfile pinned to a gem release with published CVEs, and
+# what it asserts is that a CVE comes back. This also warms the database for the run user's first check.
+- name: Stage a lockfile pinned to a gem release with published advisories
+  ansible.builtin.copy:
+    dest: "{{ tools_home }}/.bundler-audit-selftest/Gemfile.lock"
+    content: |
+      GEM
+        remote: https://rubygems.org/
+        specs:
+          rack (2.0.1)
+
+      PLATFORMS
+        ruby
+
+      DEPENDENCIES
+        rack (= 2.0.1)
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0644"
+  become: true
+
+- name: Assert bundle-audit reports the advisories that lockfile carries
+  ansible.builtin.shell: |
+    cd "{{ tools_home }}/.bundler-audit-selftest"
+    /usr/local/bin/bundle-audit check > audit.out 2>&1 || true
+    grep -q 'CVE-2018-16471' audit.out
+  # noqa: command-instead-of-shell  the grep is the assertion. `check` exits 1 precisely BECAUSE it found
+  # what this asserts, so its own status is discarded and never piped — under `pipefail` that exit would
+  # fail the task on the success case.
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+
+# ---------------- mongosh ----------------
+- name: Check for the pinned mongosh
+  ansible.builtin.stat:
+    path: "/opt/mongosh-{{ mongosh_version }}-linux-x64/bin/mongosh"
+  register: binary_tools_mongosh
+
+- name: Unpack the pinned mongosh
+  ansible.builtin.unarchive:
+    src: >-
+      https://downloads.mongodb.com/compass/mongosh-{{ mongosh_version }}-linux-x64.tgz
+    dest: /opt
+    remote_src: true
+    creates: "/opt/mongosh-{{ mongosh_version }}-linux-x64/bin/mongosh"
+  become: true
+  when: not binary_tools_mongosh.stat.exists
+
+- name: Expose mongosh on PATH
+  ansible.builtin.file:
+    src: "/opt/mongosh-{{ mongosh_version }}-linux-x64/bin/mongosh"
+    dest: /usr/local/bin/mongosh
+    state: link
+    force: true
+  become: true
+
+# ---------------- Google Cloud SDK ----------------
+# `cloud` enumerates GCP buckets, IAM policies and secrets through these three, and `secrets` queries
+# the GitHub archive with `bq`. One SDK installs all three; no apt repository here carries it.
+# The tarball's own root is the unversioned `google-cloud-sdk/`, so it is unpacked under a versioned
+# parent, as mongosh above is. Extracting two versions onto one tree would merge them, and an
+# unversioned `creates:` would skip the unpack on any host that already carries an older SDK — which is
+# the silent no-op a bumped pin must not become.
+- name: Check for the pinned Cloud SDK
+  ansible.builtin.stat:
+    path: "/opt/gcloud-{{ gcloud_sdk_version }}/google-cloud-sdk/bin/gcloud"
+  register: binary_tools_gcloud
+
+- name: Create the versioned Cloud SDK directory
+  ansible.builtin.file:
+    path: "/opt/gcloud-{{ gcloud_sdk_version }}"
+    state: directory
+    mode: "0755"
+  become: true
+  when: not binary_tools_gcloud.stat.exists
+
+- name: Unpack the Cloud SDK
+  ansible.builtin.unarchive:
+    src: >-
+      https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-{{ gcloud_sdk_version }}-linux-x86_64.tar.gz
+    dest: "/opt/gcloud-{{ gcloud_sdk_version }}"
+    remote_src: true
+    creates: "/opt/gcloud-{{ gcloud_sdk_version }}/google-cloud-sdk/bin/gcloud"
+  become: true
+  when: not binary_tools_gcloud.stat.exists
+
+- name: Run the Cloud SDK's own installer
+  # Guarded on the pinned SDK being absent, so reaching this task IS the change. Usage reporting off and
+  # no profile edits: the PATH entries below are what exposes it.
+  changed_when: true
+  ansible.builtin.command: >-
+    /opt/gcloud-{{ gcloud_sdk_version }}/google-cloud-sdk/install.sh --quiet --usage-reporting=false
+    --path-update=false --command-completion=false
+  become: true
+  when: not binary_tools_gcloud.stat.exists
+
+- name: Expose the Cloud SDK commands on PATH
+  ansible.builtin.file:
+    src: "/opt/gcloud-{{ gcloud_sdk_version }}/google-cloud-sdk/bin/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: true
+  become: true
+  loop: [gcloud, gsutil, bq]
+
+- name: Verify the Cloud SDK commands run
+  ansible.builtin.command: "{{ item }}"
+  changed_when: false
+  register: binary_tools_sdk_versions
+  loop:
+    - /usr/local/bin/gcloud --version
+    - /usr/local/bin/gsutil version
+    - /usr/local/bin/bq version
+    - /usr/local/bin/mongosh --version
+
+# ---------------- ds-store (.DS_Store parser) ----------------
+# Its own venv rather than a `--break-system-packages` install: this is a check dependency, and putting
+# it on the system interpreter puts it in front of every other tool on the host.
+- name: Give the .DS_Store parser its own venv
+  ansible.builtin.command: /usr/bin/python3 -m venv /opt/ds-store-venv
+  args:
+    creates: /opt/ds-store-venv/bin/python
+  become: true
+
+- name: Install the pinned ds-store library into it
+  ansible.builtin.pip:
+    name: "ds-store=={{ ds_store_version }}"
+    virtualenv: /opt/ds-store-venv
+    state: present
+  become: true
+
+# A command, so a check can gate on it with `command -v` — which can never see a library.
+- name: Expose the .DS_Store parser as a command
+  ansible.builtin.copy:
+    dest: /usr/local/bin/ds-store-list
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/opt/ds-store-venv/bin/python
+      """Print every filename recorded in a .DS_Store, one per line."""
+      import sys
+      import ds_store
+      if len(sys.argv) != 2:
+          sys.exit("usage: ds-store-list <DS_Store file>")
+      with ds_store.DSStore.open(sys.argv[1], "r") as store:
+          for name in sorted({entry.filename for entry in store}):
+              print(name)
+  become: true
+
+# No temp file. This task runs as root under the play's `become`, and the codeql block above states the
+# project's position on exactly that shape: a predictable name in a world-writable directory lets any
+# local account pre-create it as a symlink and have root write through it. The tool's own output is
+# captured in a shell variable instead, which needs no file at all.
+- name: Assert the .DS_Store parser runs and reports its usage
+  ansible.builtin.shell: |
+    set -o pipefail
+    out="$(ds-store-list 2>&1 || true)"
+    printf '%s' "$out" | grep -q 'usage: ds-store-list'
+  # noqa: command-instead-of-shell  the grep is the assertion. The tool exits non-zero on its usage
+  # line, which is the SUCCESS case here — capturing it in `out` first is what keeps that exit out of
+  # the pipeline, so `pipefail` can be set (ansible-lint requires it) without failing the task exactly
+  # when the tool works.
+  args:
+    chdir: /
+    executable: /bin/bash
+  changed_when: false
+
+# ---------------- Java deserialization / RMI-JMX jars ----------------
+# Versioned destination and a PATH wrapper, the same shape as the single-file binaries above — except
+# that a JAR is not executable, so what goes on PATH is a two-line shell wrapper rather than a symlink.
+# `command -v` is how every check gates on a tool, and it can never see a bare jar under /opt.
+- name: Install the pinned Java security jars
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "/opt/{{ item.name }}-{{ item.version }}.jar"
+    mode: "0644"
+    owner: root
+    group: root
+  become: true
+  loop:
+    - name: ysoserial
+      version: "{{ ysoserial_version }}"
+      url: >-
+        https://github.com/frohoff/ysoserial/releases/download/v{{ ysoserial_version }}/ysoserial-all.jar
+    - name: rmg
+      version: "{{ rmg_version }}"
+      url: >-
+        https://github.com/qtc-de/remote-method-guesser/releases/download/v{{ rmg_version }}/rmg-{{ rmg_version }}-jar-with-dependencies.jar
+    - name: beanshooter
+      version: "{{ beanshooter_version }}"
+      url: >-
+        https://github.com/qtc-de/beanshooter/releases/download/v{{ beanshooter_version }}/beanshooter-{{ beanshooter_version }}-jar-with-dependencies.jar
+    - name: rmiscout
+      version: "{{ rmiscout_version }}"
+      url: >-
+        https://github.com/BishopFox/rmiscout/releases/download/v{{ rmiscout_version }}/rmiscout-{{ rmiscout_version }}-SNAPSHOT-all.jar
+    - name: BaRMIe
+      version: "{{ barmie_version }}"
+      url: >-
+        https://github.com/NickstaDB/BaRMIe/releases/download/v{{ barmie_version }}/BaRMIe_v{{ barmie_version }}.jar
+    - name: jmxterm
+      version: "{{ jmxterm_version }}"
+      url: >-
+        https://github.com/jiaqi/jmxterm/releases/download/v{{ jmxterm_version }}/jmxterm-{{ jmxterm_version }}-uber.jar
+  loop_control:
+    label: "{{ item.name }} {{ item.version }}"
+
+- name: Expose each jar on PATH as a command
+  ansible.builtin.copy:
+    dest: "/usr/local/bin/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0755"
+    # `item.opens` carries the JVM flags a jar needs; ysoserial fails on Java 16+ with
+    # InaccessibleObjectException unless java.net/java.util/java.lang/xalan are opened, and its stream
+    # guards then read the empty output as "no gadget". The other jars need none, so they default to "".
+    content: |
+      #!/bin/sh
+      exec java {{ item.opens | default('') }} -jar /opt/{{ item.name }}-{{ item.version }}.jar "$@"
+  become: true
+  loop:
+    - name: ysoserial
+      version: "{{ ysoserial_version }}"
+      opens: >-
+        --add-opens=java.base/java.net=ALL-UNNAMED
+        --add-opens=java.base/java.util=ALL-UNNAMED
+        --add-opens=java.base/java.lang=ALL-UNNAMED
+        --add-opens=java.xml/com.sun.org.apache.xalan.internal.xsltc.trax=ALL-UNNAMED
+    - { name: rmg, version: "{{ rmg_version }}" }
+    - { name: beanshooter, version: "{{ beanshooter_version }}" }
+    - { name: rmiscout, version: "{{ rmiscout_version }}" }
+    - { name: BaRMIe, version: "{{ barmie_version }}" }
+    - { name: jmxterm, version: "{{ jmxterm_version }}" }
+  loop_control:
+    label: "{{ item.name }}"
+
+# mjet loads `./jars/ysoserial.jar` relative to its own clone, so the PATH wrapper above does not reach
+# it. Without this link its `deserialize` and `cve-2016-3427` modes print "did not find ysoserial.jar"
+# and stop — which `java-rmi` Block 1 reports on, and which is why the link is part of this release
+# rather than a note in a check.
+- name: Give mjet the ysoserial jar it loads by relative path
+  ansible.builtin.file:
+    src: "/opt/ysoserial-{{ ysoserial_version }}.jar"
+    dest: /opt/mjet/jars/ysoserial.jar
+    state: link
+    force: true
+  become: true
+
+# rmiscout's `wordlist` mode needs the prototype list via `-i`; the release jar does NOT carry it (it
+# lives in the repo under `lists/prototypes.txt`). `java-rmi`'s method-signature guessing references it,
+# so fetch it from the pinned commit to the path that check names.
+- name: Create the rmiscout wordlist directory
+  ansible.builtin.file:
+    path: /opt/rmiscout/wordlists
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Fetch the rmiscout prototype wordlist (pinned commit + sha256)
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/BishopFox/rmiscout/{{ rmiscout_wordlist_ref }}/lists/prototypes.txt"
+    dest: /opt/rmiscout/wordlists/prototypes.txt
+    checksum: "sha256:{{ rmiscout_wordlist_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: Verify rmiscout runs its wordlist mode against the deployed prototype list
+  # The CORBA warning is noise on a working tool (documented above). rmiscout must parse args and reach
+  # "Attempting operation" with the deployed `-i` list — a broken jar fails here. The connection to the
+  # local registry is expected to be refused; the assertion is only that rmiscout got that far.
+  ansible.builtin.shell: >
+    rmiscout wordlist -i /opt/rmiscout/wordlists/prototypes.txt -n jmxrmi 127.0.0.1 1099 2>&1
+    | grep -q 'Attempting operation'
+  # noqa: risky-shell-pipe  rmiscout exits non-zero on the (expected) refused connection; pipefail would
+  # fail the task on that success path — the `grep -q` is the assertion.
+  changed_when: false
+  become: true
+
+# ---------------- csp_evaluator (npm library + CLI wrapper) ----------------
+# The npm package ships NO executable (it is a library), so `csp-bypass` cannot call `csp_evaluator`
+# directly. Install the library globally under the tools user's nvm node, then expose a wrapper on PATH
+# that feeds a policy string through the library's parser+evaluator.
+- name: Install the csp_evaluator npm library
+  ansible.builtin.command:
+    cmd: npm install -g csp_evaluator@{{ csp_evaluator_version }}
+  environment:
+    PATH: "{{ tools_home }}/.config/nvm/versions/node/{{ node_version }}/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  args:
+    creates: "{{ tools_home }}/.config/nvm/versions/node/{{ node_version }}/lib/node_modules/csp_evaluator/package.json"
+
+- name: Expose csp_evaluator as a CLI wrapper over the library
+  ansible.builtin.copy:
+    dest: /usr/local/bin/csp_evaluator
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/usr/bin/env bash
+      # Thin CLI over the csp_evaluator npm library (Google CSP Evaluator logic). Arg 1 = policy string.
+      # `--` stops node parsing a policy that starts with a dash (a target's "--eval=…") as a node option
+      # — without it a crafted CSP header is argument-injected into node and runs as code (CWE-88 → RCE).
+      export NGL="$(npm root -g 2>/dev/null)"
+      exec node -e '
+      const P=require(process.env.NGL+"/csp_evaluator/dist/parser");
+      const E=require(process.env.NGL+"/csp_evaluator/dist/evaluator");
+      const csp=new P.CspParser(process.argv[1]||"").csp;
+      new E.CspEvaluator(csp).evaluate().forEach(f=>console.log(f.severity, f.description));
+      ' -- "$1"
+  become: true
+
+- name: Verify csp_evaluator wrapper parses a policy and prints findings
+  ansible.builtin.command:
+    cmd: /usr/local/bin/csp_evaluator "script-src 'unsafe-inline'"
+  environment:
+    PATH: "{{ tools_home }}/.config/nvm/versions/node/{{ node_version }}/bin:/usr/local/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  register: binary_tools_csp_eval_check
+  changed_when: false
+  failed_when: "'unsafe-inline' not in binary_tools_csp_eval_check.stdout"
+
+# ---------------- marshalsec (built, not downloaded) ----------------
+# It publishes no release artifact, so this is the one Java tool here built from a pinned commit.
+# `all.yml` carries why JDK 11 and why there is no PATH wrapper.
+- name: Install the marshalsec build toolchain
+  ansible.builtin.apt:
+    name:
+      - maven
+      - openjdk-11-jdk-headless
+    state: present
+    install_recommends: false
+  become: true
+
+- name: Clone marshalsec at its pinned commit
+  ansible.builtin.git:
+    repo: "{{ marshalsec_repo }}"
+    dest: /opt/marshalsec-src
+    version: "{{ marshalsec_ref }}"
+  become: true
+  register: binary_tools_marshalsec_src
+
+- name: Build marshalsec on JDK 11
+  ansible.builtin.command:
+    cmd: mvn -B clean package -DskipTests
+    chdir: /opt/marshalsec-src
+    creates: "/opt/marshalsec-src/target/marshalsec-{{ marshalsec_version }}-SNAPSHOT-all.jar"
+  environment:
+    JAVA_HOME: /usr/lib/jvm/java-11-openjdk-amd64
+  become: true
+
+- name: Install the built marshalsec jar where the checks discover it
+  ansible.builtin.copy:
+    src: "/opt/marshalsec-src/target/marshalsec-{{ marshalsec_version }}-SNAPSHOT-all.jar"
+    dest: "/opt/marshalsec-{{ marshalsec_version }}.jar"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+# The fat jar has no Main-Class, so this invokes the referral server class directly — the same form
+# `jndi-log4shell` uses. Called with no arguments it prints its usage and exits non-zero, which is the
+# success case here, exactly as for the downloaded jars below.
+- name: Read back what marshalsec reports
+  ansible.builtin.shell: >-
+    java -cp /opt/marshalsec-{{ marshalsec_version }}.jar
+    marshalsec.jndi.LDAPRefServer 2>&1 | head -5 || true
+  # noqa: command-instead-of-shell risky-shell-pipe  the pipe and the discarded exit status are the point;
+  # `head` closing early SIGPIPEs java, so pipefail would fail this on the success path.
+  changed_when: false
+  register: binary_tools_marshalsec
+
+- name: Assert marshalsec runs and identifies its referral server
+  ansible.builtin.assert:
+    that:
+      - "'LDAPRefServer' in binary_tools_marshalsec.stdout"
+    fail_msg: >-
+      marshalsec did not run:
+      {{ binary_tools_marshalsec.stdout_lines | default([]) | first | default('') }}
+
+# RUN each one. A downloaded jar that cannot execute is precisely the failure this role exists to
+# prevent, and most of these tools exit non-zero on a bare invocation while still printing their usage —
+# so the assertion reads the OUTPUT, and the exit status is discarded deliberately. jmxterm is the
+# exception: a bare invocation opens an interactive console and BLOCKS on stdin, so it is run with `-h`,
+# which prints its usage and exits.
+- name: Read back what each Java security tool reports
+  ansible.builtin.shell: "{{ item }} 2>&1 | head -20 || true"
+  # noqa: command-instead-of-shell risky-shell-pipe  the pipe and the discarded exit status are the point:
+  # these tools exit non-zero on their own usage text (and `head` SIGPIPEs them), which is the success case.
+  changed_when: false
+  register: binary_tools_java_sec
+  loop:
+    - /usr/local/bin/ysoserial
+    - /usr/local/bin/rmg
+    - /usr/local/bin/beanshooter
+    - /usr/local/bin/rmiscout
+    - /usr/local/bin/BaRMIe
+    - /usr/local/bin/jmxterm -h
+
+- name: Assert each Java security tool runs and identifies itself
+  # Match stable usage text emitted by each tool on the provisioned JDK.
+  ansible.builtin.assert:
+    that:
+      - "'Y SO SERIAL?' in binary_tools_java_sec.results[0].stdout"
+      - "'remote-method-guesser' in binary_tools_java_sec.results[1].stdout"
+      - "'beanshooter' in binary_tools_java_sec.results[2].stdout"
+      - "'rmiscout' in binary_tools_java_sec.results[3].stdout"
+      - "'Java RMI enumeration tool' in binary_tools_java_sec.results[4].stdout"
+      - "'jmxterm' in binary_tools_java_sec.results[5].stdout"
+    fail_msg: >-
+      one of the Java security jars did not run:
+      ysoserial={{ binary_tools_java_sec.results[0].stdout_lines | default([]) | first | default('') }};
+      rmg={{ binary_tools_java_sec.results[1].stdout_lines | default([]) | first | default('') }};
+      beanshooter={{ binary_tools_java_sec.results[2].stdout_lines | default([]) | first | default('') }};
+      rmiscout={{ binary_tools_java_sec.results[3].stdout_lines | default([]) | first | default('') }};
+      BaRMIe={{ binary_tools_java_sec.results[4].stdout_lines | default([]) | first | default('') }};
+      jmxterm={{ binary_tools_java_sec.results[5].stdout_lines | default([]) | first | default('') }}
+
+# The link, asserted separately: it is a different failure from the jar not running, and mjet is the
+# only tool here whose dependency is a PATH inside another tool's clone.
+- name: Assert mjet can see the ysoserial jar it needs
+  ansible.builtin.stat:
+    path: /opt/mjet/jars/ysoserial.jar
+    follow: true
+  register: binary_tools_mjet_yso
+
+- name: Assert the mjet ysoserial link resolves to a real jar
+  ansible.builtin.assert:
+    that:
+      - binary_tools_mjet_yso.stat.exists
+      - binary_tools_mjet_yso.stat.size > 1000000
+    fail_msg: >-
+      /opt/mjet/jars/ysoserial.jar does not resolve to the pinned jar, so mjet deserialize and
+      cve-2016-3427 will stop on a missing file
+
+- name: Assert the Cloud SDK on PATH is the pinned version
+  # `gcloud --version` opens with "Google Cloud SDK <version>". Running it proves the symlink resolves;
+  # only this says the pin is what a bump asked for, the same way websocat is asserted above.
+  ansible.builtin.assert:
+    that: "gcloud_sdk_version in binary_tools_sdk_versions.results[0].stdout"
+    fail_msg: >-
+      gcloud reports '{{ binary_tools_sdk_versions.results[0].stdout_lines | first | default('') }}',
+      expected {{ gcloud_sdk_version }}

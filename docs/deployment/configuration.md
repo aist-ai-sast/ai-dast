@@ -1,0 +1,280 @@
+# Configuration
+
+There are three places a setting can live, and they are read by different things at different times.
+Knowing which is which is most of what makes a setting easy to find.
+
+| Surface | Read by | Read when | Holds |
+|---|---|---|---|
+| The deployment configuration | the deploy entry point | at deploy time | everything about the machine: hosts, addresses, ports, identities, allowlists, policy |
+| The organisation configuration | the engine | at run time | everything about the organisation: source repositories, the durable backup repository, cloud profiles, logging |
+| A small set of environment values | each running process | at start-up | where a process logs, at what level, and whether it publishes metrics |
+
+Keep secrets out of the deployment and organisation configuration. Run credentials live in the
+credentials store and are referenced by name; deployed services keep their generated secrets in
+protected files.
+
+## The deployment configuration
+
+One file for the whole deployment, not one per component. It is written by answering the questions
+`init-config` asks, and it is kept outside the repository because it names hosts and addresses.
+
+It holds no secret. The certificate authority password, the board's session-signing key and the
+integration token are generated on the host. The integration token is included in the protected
+onboarding bundle downloaded to the controller for handover to the calling system; the authority's
+private material and the session-signing key stay on the host.
+
+Log shipping is configured here as well, and its token is not — that one is read from the credentials
+store. What the settings mean, and what naming no destination does to a host
+that was shipping, is in
+[Logs and metrics](../operations/telemetry.md#shipping-records-to-a-log-platform).
+
+Configuration validation rejects unknown names and checks declared constraints such as port ranges,
+absolute install paths, service identities, network ranges and TLS setting combinations. Relay service
+switches require YAML booleans (`true` or `false`), not quoted strings. Gateway bind addresses and
+interfaces are additionally checked against host facts before its roles run. Acceptance of the
+configuration does not prove DNS, SSH access or service reachability; deployment probes establish those
+separately.
+
+For an existing triage authority, preserve `dast_triage_ca_name` and
+`dast_triage_ca_trust_filename` explicitly in the instance's deployment configuration.
+The latter is a `.crt` filename inside the system CA directory, without a directory
+component. Keep `dast_triage_initialise_new_ca: false` and retain the existing CA data.
+Generic role defaults are intended for a new installation.
+
+Two settings deserve to be read twice:
+
+- **Where the shared store lives.** Point it at the tree the scans actually use. That single choice
+  is what makes an unattended run and an operator's run share one history.
+- **Which account runs scans.** It has to be a real operator account, distinct from the gateway's own
+  service identity, already logged in once as itself. The path that account's tools are found on is
+  configured too: a scan resolves its tools at run time, so an account keeping tools in its own
+  directories needs those directories on that path — otherwise an unattended run silently has fewer
+  tools available than the same scan run by hand.
+
+## The organisation configuration
+
+This is what makes the system portable: everything specific to an organisation, nothing specific to a
+target, in one file. A different organisation edits this file rather than the product.
+
+What it declares:
+
+- which local directories hold which source repositories
+- which schema endpoints to snapshot when watching for drift
+- where the durable backup repository is, and which file holds its password
+- the board's hostname
+- the Atlassian site and credential references, the Jira transport limits, the Confluence perimeter
+  pages
+- every cloud profile the organisation uses
+- optional product token prefixes for redacting target-issued credentials before they reach logs or reports
+
+Product- and asset-specific JQL is deliberately **not** here. It lives in each target's
+`tracker.queries`, beside the surface that gives the query its meaning.
+
+`redaction.token_prefixes` is a list of literal prefixes, for example
+`["application-bearer-"]`. It supplements the existing credential-store values and
+JWT recognition; it does not create another credential store or broaden masking
+to arbitrary long identifiers. Product-specific prefixes belong to the instance
+configuration and must be carried along when migrating that instance.
+
+### The Atlassian readers
+
+They are ordinary engine operations, not agent connector calls.
+
+| Reader | Does | Stores |
+|---|---|---|
+| Jira sync | runs the target's reviewed JQL through Jira Cloud REST | the bounded, normalised result in `artifacts/jira-known-issues.json` |
+| `perimeter-discover` | fetches the configured Confluence pages through Confluence Cloud REST | domains, taken only from explicitly named table columns, or from a page configured as an explicit line list |
+
+Page bodies and Jira issue descriptions are never retained in run artifacts.
+
+Both resolve Basic-auth credentials by the refs under `atlassian` in `org.yaml`. Each
+credentials-store entry has this shape:
+
+```json
+{"email": "service-account@example.com", "secret": "Atlassian API token"}
+```
+
+Use **separate read-only refs** for Jira and Confluence, even where the service account is shared
+today.
+
+### What a tracker query declares: the two JQL placeholders and the regression obligations
+
+| Placeholder | Expands to |
+|---|---|
+| `${asset_clause}` | escaped `text ~ "..."` terms from the resolved host, the selected perimeter assets where enabled, and the target's reviewed aliases |
+| `${key_clause}` | empty for the ordered selection request; a bounded `AND key in (...)` filter for exact per-asset attribution |
+
+Place `${key_clause}` explicitly **before** the target's `ORDER BY` — that avoids parsing JQL text.
+
+Every query used for regression must opt into the asset bound and name the check that re-tests its
+issues: target validation rejects one that omits `require_asset_match: true`, `${asset_clause}`,
+`${key_clause}` or `skill`, and one whose `skill` is not the lowercase id of a check that exists. A
+Jira issue records no work this engine performed, so `skill` is the only statement of what a re-test
+runs; a `dedup` query owes no `skill`, though an asset-bounded one still owes both placeholders.
+Validation **cannot** prove JQL Boolean grouping, so review the query yourself to confirm the
+placeholder is a restrictive condition and not an alternative branch.
+
+### Cloud profiles
+
+This file is the one place a profile is **defined**. A profile named anywhere else — a target's
+environment tier, the perimeter asset sources, a deployment setting — is a reference checked against
+it. A reference with no definition is a configuration error, not a profile that quietly has no
+access, because the definition is what decides whether a run needs an interactive login at all. See
+[AWS access](../operations/aws-access.md).
+
+### Claude backend
+
+Scan jobs and onboarding use the same `claude` configuration in `org.yaml`:
+
+```yaml
+claude:
+  backend: anthropic
+  backends:
+    anthropic: {}
+    local:
+      provider: ollama
+      base_url: http://127.0.0.1:11434
+      model: qwen3-coder:30b
+```
+
+Select `local` to use an Anthropic-compatible server such as Ollama. The process-level
+`DAST_CLAUDE_BACKEND=local` override selects that configured backend for an attended
+run, a runner service or the onboarding worker. An unknown name refuses execution.
+Already running CLI processes keep their connection; selection applies to new sessions.
+Without a `claude` block, the CLI's existing authentication and model defaults apply.
+
+Run `dast model-check` as the runner account to validate the selected configuration.
+Use `--onboarding` to check authentication with the isolated research environment;
+deployment selects this mode when `targets:onboard` is enabled. A login available
+only through the operator's ordinary home does not establish onboarding readiness.
+The deployment uses this same command: native profiles check authentication through
+`claude auth status`; compatible profiles resolve their configured credentials without
+requiring a Claude subscription login. Ollama profiles also perform the capacity
+discovery described below. This preflight does not send a research prompt or certify
+the model's tool use; the real model integration suite checks that behavior.
+
+The adapter uses Claude Code's native `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` and
+model-alias environment variables; DAST implements no model protocol or proxy.
+For a compatible server, Claude aliases resolve to the profile's selected model.
+With `provider: ollama`, the official Ollama client loads that installed model
+without a prompt or option overrides, then reads its effective `context_length`
+from the running-model API. DAST supplies this capacity through the native
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` setting. It neither guesses from a model-name table
+nor changes Ollama's memory allocation, sampling or output limits. Configure model
+capacity on the inference server; a new CLI session discovers it again.
+
+If Ollama cannot report an effective window, session launch reports the missing
+capacity instead of substituting a fixed limit. Other Anthropic-compatible
+servers without a provider adapter retain native CLI context behavior. With
+`provider: llamacpp`, DAST verifies the selected model through `/v1/models` and reads
+the server's allocated `default_generation_settings.n_ctx` through `/props`.
+It does not substitute the model's training maximum or change the server's automatic
+memory fitting. Native Claude profiles remain
+unchanged. A backend change never modifies an already running CLI process.
+See [Claude model configuration](https://code.claude.com/docs/en/model-config) and
+[Ollama's Claude Code integration](https://docs.ollama.com/integrations/claude-code).
+The llama.cpp endpoints are documented in its
+[server API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
+
+For an authenticated endpoint, set `auth_token_ref` to a credential-store record
+containing `token`, or set `auth_token_env` to a protected environment variable name.
+Do not put token values in `org.yaml`. A compatible backend with neither uses a
+non-secret placeholder for servers that require the header but do not authenticate it.
+Ambient Anthropic credentials are removed when selecting a compatible backend.
+Its CLI state is private and excluded from durable backup. There is no automatic
+fallback to a paid provider if a local backend fails.
+
+An explicit compatible connection is supplied through Claude's `--settings` file
+so project settings cannot silently redirect its endpoint or replace its authentication.
+The file is owner-readable, outside the research file allowlist, and removed after
+the CLI exits. Existing project hooks and permissions continue to load for scan jobs.
+
+A native profile can set `auth_directory` to a dedicated Claude configuration
+directory for its own login and refresh mechanism. Onboarding mounts only that
+directory, excludes it from research file reads and keeps the operator's home hidden.
+For native onboarding, configure that directory or explicit model-auth environment
+variables; an implicit login in the hidden operator home is not available to research.
+
+### Source access for onboarding
+
+The host operator grants source access with the existing `onboarding grant` command.
+Its `TaskAccess` JSON replaces the task's grants, so retain any credential references
+or AWS profiles the investigation still needs. Repository paths use the ordinary
+instance `source-target` root:
+
+```json
+{
+  "source_repositories": {"application": "applications/catalog"},
+  "source_origins": {
+    "application": {
+      "remote": "git@git.example.test:applications/catalog.git",
+      "initial_ref": "main"
+    }
+  }
+}
+```
+
+`source_origins` is optional for existing checkouts. For an absent checkout the
+engine clones into temporary storage, resolves `initial_ref` through the normal
+source-sync owner, initializes submodules, and publishes the complete checkout.
+Git uses the host's existing authentication; credentials must not be embedded in
+the remote address. A prompt containing a Git URL does not grant this host access.
+Existing locations must have the granted origin; onboarding leaves their HEAD and
+working tree untouched. Research gets committed exports, and the subsequent scan
+uses the same checkout with the existing source sync/pin mechanisms.
+
+### Two more things
+
+- Each backup setting has a per-run environment override, for pointing one run elsewhere without
+  editing the file.
+- The ordinary run backup excludes the onboarding conversation/intake directory and the host's
+  private onboarding workspace, including when the operator workspace is configured inside history.
+  Uploaded credentials, host grants and recipe scratch remain on persistent local storage.
+  Approved target bundles remain in the history backup. Recovering unpublished conversations
+  after loss of the instance disk requires a separate protected backup of both onboarding stores;
+  the run backup does not provide it.
+- Callback infrastructure spans deployment **and** organisation settings. The
+  [out-of-band relay](oob-relay.md) explains how to keep its switches, addresses and retention
+  aligned with what runs use.
+
+## Environment values
+
+A handful of values are set by the deployment on the processes it starts, and control only
+observability: where a process's structured records go, at what level, which environment label they
+carry, and which port — if any — serves metrics.
+
+One default is deliberate and should stay: anything an agent invokes directly logs nowhere by
+default. A run captures the output of every command it executes into its own evidence, so a process
+that wrote log records to that same output would end up quoting its own logs inside a published
+finding. The wrapper used by scans turns journal logging on explicitly, which gets the records
+without ever writing to a stream the run is reading.
+
+See [Logs and metrics](../operations/telemetry.md) for what those records look like and how to read
+them.
+
+## Placeholders used in these pages
+
+| Placeholder | What to substitute |
+|---|---|
+| `<config>` | path to your deployment configuration file, kept outside the repository |
+| `<known-hosts>` | the SSH known-hosts file the host is verified against |
+| `<bundle>` | the file the onboarding bundle is written to, owner-readable only |
+| `<deploy key>` | the private key the deploy account authenticates with |
+| `<user>@<host>` | the account and hostname to reach the target over SSH |
+| `<install root>` | the root the deployment lays out on the host — the code tree is its `current` child, the shared store its `runtime` child |
+| `<gateway install root>` / `<triage install root>` | the install root of that one stack. The two stacks have separate roots and separate compose files, each rendered with only its own profile, so a command naming one stack's compose file takes that stack's root and the other stack's services are not in it |
+| `<fqdn>` | the name an edge serves and holds a certificate for |
+| `<edge port>` | the host port that edge publishes |
+| `<runner>` | the account that executes scans on the host |
+| `<project root>` | the working tree scans run from, which holds the target source root and the runtime tree |
+| `<clone>` | the directory name of one target's source clone, as the organisation configuration maps it |
+| `<profile>` | a cloud profile name, as defined in the organisation configuration |
+| `<package...>` | one or more distribution package names, spelled as the host's package manager knows them |
+| `<metrics listener port>` | the port a stack's application serves metrics on, inside its own network — `dast_metrics_listener_port` |
+| `<metrics edge port>` | the host port that stack's edge publishes metrics on — `dast_gateway_metrics_edge_port` or `dast_triage_metrics_edge_port` |
+| `<shipper monitor port>` | the loopback port the log shipper answers its own status on — `dast_log_shipper_monitor_port` |
+| `<run id>` / `<job id>` | the recorded run identity and the job identity within that run |
+
+Where a setting carries a description at its declaration, the deployment prints it when it refuses a
+value. Many do not yet, so a refusal may name only the setting and its type; when that happens the
+component note beside the role is where the meaning is written down.

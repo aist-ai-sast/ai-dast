@@ -1,0 +1,95 @@
+<!-- Feather icon geometry; license follows.
+The MIT License (MIT)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="680" viewBox="0 0 1160 680" role="img" aria-labelledby="title desc">
+ <title id="title">What a deployment puts on the host</title>
+ <desc id="desc">The machine you deploy from needs docker, git, python with PyYAML, ansible on the path and a live ssh-agent, and runs the playbook inside a pinned container, reaching the host over SSH. On the host: a gateway stack of three containers where only the TLS edge publishes a port, an optional triage stack with its own separate certificate authority and its own edge, two units running outside every container as the operator's own account, and two areas on disk — one shared store holding history, runs and reports that the gateway, the board and a scan all use, and the deployed code tree which is root-owned and read-only.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <marker id="g" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#8b98a4"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.i{stroke:#8b98a4;stroke-width:1.2;rx:9;fill:#ffffff}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.d{stroke:#8b98a4;stroke-width:1.5;stroke-dasharray:6 5;fill:none}.da{stroke:#8b98a4;stroke-width:1.5;stroke-dasharray:6 5;fill:none;marker-end:url(#g)}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
+  <symbol id="ico-terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2" fill="none" stroke="#3f7d92" stroke-width="1.8"/><path d="M6 9l4 3-4 3M12 15h6" fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="ico-server" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 4h18a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm0 9h18a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z"/><circle cx="6" cy="8" r="1" fill="#3f7d92" stroke="none"/><circle cx="6" cy="17" r="1" fill="#3f7d92" stroke="none"/></symbol>
+  <symbol id="ico-eye" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="none" stroke="#7d69aa" stroke-width="1.8"/></symbol>
+  <symbol id="ico-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="none" stroke="#4d9874" stroke-width="1.8"/><path d="M4 21a8 8 0 0 1 16 0" fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="ico-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="#9e751d" stroke-width="2"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7" fill="none" stroke="#9e751d" stroke-width="2"/></symbol>
+ </defs>
+
+ <rect width="1160" height="680" fill="#fbfcfd"/>
+ <text x="50" y="48" class="h">One controller, one host, three stacks, and one shared store</text>
+
+ <rect x="50" y="76" width="290" height="280" class="lane"/>
+ <text x="74" y="106" class="h">Where you deploy from</text>
+ <rect x="74" y="120" width="242" height="152" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="96" y="146" class="t">What it needs</text>
+ <text x="96" y="172" class="s">docker</text>
+ <text x="96" y="192" class="s">git</text>
+ <text x="96" y="212" class="s">python 3 with PyYAML</text>
+ <text x="96" y="232" class="s">ansible on the path</text>
+ <text x="96" y="252" class="s">a live ssh-agent</text>
+ <circle cx="300" cy="133" r="11" class="chip"/><use href="#ico-terminal" x="292" y="125" width="16" height="16" aria-hidden="true"/>
+ <text x="74" y="300" class="s">Nothing here installs itself.</text>
+ <text x="74" y="320" class="s">The playbook itself runs inside a</text>
+ <text x="74" y="340" class="s">pinned container built on this box.</text>
+
+ <path d="M340 216L388 216" class="l"/>
+ <text x="344" y="204" class="s">over SSH</text>
+
+ <rect x="390" y="76" width="720" height="534" class="lane"/>
+ <text x="414" y="106" class="h">The host — one machine, x64</text>
+
+ <rect x="414" y="120" width="672" height="110" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="434" y="146" class="t">Gateway stack</text>
+ <circle cx="1066" cy="133" r="11" class="chip"/><use href="#ico-server" x="1058" y="125" width="16" height="16" aria-hidden="true"/>
+ <rect x="434" y="158" width="196" height="54" class="i"/><text x="450" y="180" class="s">the gateway service</text><text x="450" y="200" class="s">no published port</text>
+ <rect x="646" y="158" width="196" height="54" class="i"/><text x="662" y="180" class="s">a private certificate</text><text x="662" y="200" class="s">authority</text>
+ <rect x="858" y="158" width="208" height="54" class="i"/><text x="874" y="180" class="s">the TLS edge</text><text x="874" y="200" class="s">publishes one host port</text>
+
+ <rect x="414" y="246" width="672" height="110" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="434" y="272" class="t">Triage stack</text>
+ <text x="556" y="272" class="s">— not installed at all when no board hostname is configured</text>
+ <circle cx="1066" cy="259" r="11" class="chip"/><use href="#ico-eye" x="1058" y="251" width="16" height="16" aria-hidden="true"/>
+ <rect x="434" y="284" width="196" height="54" class="i"/><text x="450" y="306" class="s">the board</text><text x="450" y="326" class="s">no published port</text>
+ <rect x="646" y="284" width="196" height="54" class="i"/><text x="662" y="306" class="s">its own separate</text><text x="662" y="326" class="s">certificate authority</text>
+ <rect x="858" y="284" width="208" height="54" class="i"/><text x="874" y="306" class="s">its own TLS edge</text><text x="874" y="326" class="s">publishes one host port</text>
+
+ <rect x="414" y="372" width="672" height="96" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="434" y="398" class="t">Outside every container, as the operator's own account</text>
+ <circle cx="1066" cy="385" r="11" class="chip"/><use href="#ico-user" x="1058" y="377" width="16" height="16" aria-hidden="true"/>
+ <rect x="434" y="410" width="316" height="44" class="i"/><text x="450" y="438" class="s">the service that executes a scan</text>
+ <rect x="766" y="410" width="300" height="44" class="i"/><text x="782" y="438" class="s">a timer keeping the cloud session warm</text>
+
+ <rect x="414" y="484" width="672" height="106" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="434" y="510" class="t">On disk</text>
+ <circle cx="1066" cy="497" r="11" class="chip"/><use href="#ico-database" x="1058" y="489" width="16" height="16" aria-hidden="true"/>
+ <rect x="434" y="522" width="316" height="52" class="i"/><text x="450" y="544" class="s">the shared store</text><text x="450" y="564" class="s">history, runs and reports — one copy</text>
+ <rect x="766" y="522" width="300" height="52" class="i"/><text x="782" y="544" class="s">the deployed code</text><text x="782" y="564" class="s">root-owned, read-only</text>
+
+ <path d="M414 185L402 185L402 548L430 548" class="da"/>
+ <path d="M414 311L402 311" class="d"/>
+ <path d="M414 432L402 432" class="d"/>
+
+ <text x="50" y="644" class="s">The gateway, the board and a scan all read and write that one store, through a shared group — so a scan started by hand and one started over the network</text>
+ <text x="50" y="664" class="s">share the same history. Where the store already exists, the deployment adopts it rather than taking ownership away from the operator.</text>
+</svg>

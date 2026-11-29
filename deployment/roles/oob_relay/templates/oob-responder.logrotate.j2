@@ -1,0 +1,12 @@
+/var/log/oob-responder/access.log /var/log/oob-responder/error.log {
+    daily
+    rotate {{ oob_relay_retention_days }}
+    maxage {{ oob_relay_retention_days }}
+    missingok
+    notifempty
+    compress
+    sharedscripts
+    postrotate
+        [ ! -s /run/oob-responder.pid ] || kill -USR1 "$(cat /run/oob-responder.pid)"
+    endscript
+}

@@ -1,0 +1,33 @@
+---
+# Configure project-owned durable backup for a checkout-based DAST installation.
+# Apply on the box itself:
+#   ansible-playbook bootstrap.yml -i 'localhost,' -c local -e dast_backup_owner=$USER
+# Supply a missing repository password with:
+#   ... -e dast_backup_password_src=/path/on/controller/restic-password
+# Optional operations:
+#   -e dast_backup_verify=true                 re-check the repository against its own hashes
+#   -e dast_backup_restore_from_snapshot=true  hydrate the runtime tree from the newest snapshot
+# Unlike site.yml, this playbook targets a working tree rather than a deployed tree.
+- name: Bootstrap the DAST project layer
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # The project tree this playbook lives in — bootstrap.yml sits at
+    # <project_root>/deployment/.
+    dast_backup_project_root: "{{ (playbook_dir + '/..') | ansible.builtin.realpath }}"
+
+  pre_tasks:
+    - name: Require the account that will own the repository password
+      ansible.builtin.assert:
+        that:
+          - (dast_backup_owner | default('')) | length > 0
+        fail_msg: >-
+          Pass -e dast_backup_owner=<account that runs DAST>. Guessing it would create a credential
+          the wrong account cannot read.
+        quiet: true
+      tags: ['always']
+
+  roles:
+    - role: dast_backup

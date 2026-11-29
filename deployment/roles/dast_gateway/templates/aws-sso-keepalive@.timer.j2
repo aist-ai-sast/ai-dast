@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh cached AWS SSO session for %i
+
+[Timer]
+Unit=aws-sso-keepalive@%i.service
+OnBootSec=5m
+# The cached SSO access token lives one hour. An interval of 40m+2m jitter leaves a window in which
+# the token is already expired and the next tick has not fired; 20m keeps a valid token cached at
+# all times, so a run's own AWS gate never has to refresh before it can start.
+OnUnitActiveSec=20m
+Persistent=true
+RandomizedDelaySec=2m
+
+[Install]
+WantedBy=timers.target

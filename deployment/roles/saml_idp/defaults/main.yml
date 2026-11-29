@@ -1,0 +1,62 @@
+---
+# A SAML/OIDC identity provider WE control, hosted beside the out-of-band relay.
+#
+# Why it exists: a target that federates identity can only be tested end to end against an IdP whose
+# assertions the tester authors. Without one, every claim about a federation flow — the identity an
+# assertion maps to, what a broker accepts when a signature is absent or re-shaped, what a callback
+# mints for a user the IdP just invented — stops at "we could not log in", and the checks that need a
+# federated principal settle inconclusive.
+#
+# Place the IdP where both the browser and the target's broker can reach it. Sharing the relay host
+# allows reuse of its certificate provisioning. The IdP holds synthetic fixture users; keep target
+# credentials and findings in their existing stores.
+#
+# What a RUN addresses it by is `operator.idp_host` / `operator.idp_realm` in dast/config/org.yaml;
+# this file is where the listener is built, that file is where a check reads its address. The two
+# name the same listener, so a change here is a change there.
+saml_idp_enabled: false
+
+# Keycloak's admin REST API lets a fixture create a realm, client and user deterministically.
+saml_idp_version: "26.8.1"
+# Checksum of the release tarball; empty skips the check. The project publishes md5 and sha1 beside
+# the asset and no sha256, so this digest is computed from a download whose published sha1 matched —
+# a digest the project does not publish is still the stronger pin once the file it names is the
+# published one. Recompute it the same way when raising the version above.
+saml_idp_checksum: "sha256:4e2740b181faa2ea623a1c2ecf00855935311e546046e2f857615a47ed24cbe8"
+saml_idp_install_dir: /opt/keycloak
+saml_idp_conf_dir: /etc/keycloak
+saml_idp_user: keycloak
+# Java 21 rather than the newest available: it is the runtime this Keycloak line is tested on.
+saml_idp_java_package: openjdk-21-jre-headless
+# Explicit Keycloak heap allocation; size it for the host and its other services.
+saml_idp_heap_mb: 512
+
+# The loopback listener. Keycloak serves its admin console on the same port as the federation
+# endpoints, so the port itself is never exposed: nginx publishes the federation paths and the admin
+# console is reachable only through an SSH tunnel to this address.
+saml_idp_http_host: 127.0.0.1
+saml_idp_http_port: 8081
+
+# The public name and port. The name has to be one the zone's wildcard certificate covers — a CA
+# issues those one level deep only — which the first task asserts against the zone below. 9443 keeps
+# the relay's own 443 (interactsh) and the responder's 8443 untouched.
+saml_idp_hostname: ""
+saml_idp_public_port: 9443
+
+# The certificate nginx presents, and where it comes from. The zone and the directory are `oob_relay`'s
+# facts, consumed from that role rather than restated here: it owns the ACME client that writes them.
+# Set the two paths below to present a certificate from somewhere else instead.
+saml_idp_certificate_zone: "{{ oob_relay_zone }}"
+saml_idp_certificate_dir: "{{ oob_relay_certificate_dir }}"
+saml_idp_tls_certificate: ""
+saml_idp_tls_key: ""
+
+# The bootstrap administrator. The password is generated on the host when absent and never travels in
+# a config file, the same way the relay's own shared token is handled; a fixture reads it over SSH.
+saml_idp_admin_user: admin
+saml_idp_admin_password_file: /etc/keycloak/admin-password
+
+saml_idp_nginx_conf: /etc/nginx/saml-idp.conf
+saml_idp_log_dir: /var/log/saml-idp
+# How long the listener's own logs stay, matching what the relay keeps of its interactions.
+saml_idp_log_retention_days: "{{ oob_relay_retention_days | default(90) }}"

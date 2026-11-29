@@ -1,0 +1,31 @@
+---
+# Raw-socket privileges for SYN scanning (nmap -sS, masscan, naabu, rustscan).
+#
+# File capabilities are opt-in. Set `grant_rawsocket_caps: true` to allow these
+# tools to perform SYN scans as the non-root tools user without sudo.
+
+- name: (Optional) Grant raw-socket capabilities to scanners
+  community.general.capabilities:
+    path: "{{ item }}"
+    capability: cap_net_raw,cap_net_admin+eip
+    state: present
+  loop:
+    - /usr/bin/nmap
+    - /usr/bin/masscan
+    - /usr/bin/rustscan
+  when: grant_rawsocket_caps | default(false) | bool
+
+- name: Record current scanner capabilities (audit)
+  ansible.builtin.command: "getcap {{ item }}"
+  loop:
+    - /usr/bin/nmap
+    - /usr/bin/masscan
+    - /usr/bin/rustscan
+    - /usr/bin/dumpcap
+  register: capabilities_cap_audit
+  changed_when: false
+  failed_when: false
+
+- name: Show capability audit
+  ansible.builtin.debug:
+    msg: "{{ capabilities_cap_audit.results | map(attribute='stdout') | select('string') | list }}"

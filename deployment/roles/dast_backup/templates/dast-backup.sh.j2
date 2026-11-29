@@ -1,0 +1,27 @@
+# Managed by the dast_backup ansible role — edit dast/config/org.yaml, not this file.
+#
+# The durable-backup environment for interactive shells. It lives here rather than in a user's
+# ~/.bashrc because a rebuilt machine has to come back with the same durability: configuration that
+# exists only in one operator's shell profile is configuration a rebuild loses.
+#
+# The engine reads these same values from dast/config/org.yaml on its own; these exports are for
+# running `restic` by hand (check, snapshots, mount, forget) against the same repository.
+#
+# `restic backup` is NOT among them. The engine passes --exclude-file <project>/dast/config/backup-excludes.txt
+# on every push; restic reads the repository and the password from the environment, but exclusions are flag-only
+# and no environment variable can carry them — so a backup run by hand from this environment passes none. That
+# list is what keeps live local state and secrets out of third-party storage — among them a live SQLite
+# database, the triage session store and the armed-run pointer — against the last copy of a run's evidence. The
+# list is the authority on its own contents; this file names the path, not the entries.
+#
+# To add a snapshot by hand, run the engine's own sync rather than restic:
+#   python3 {{ dast_backup_project_root }}/dast/engine/dast_engine.py sync
+# That is the interpreter form this role uses for its own verify and restore steps, so it resolves on a host
+# provisioned by ansible alone — where no `dast` wrapper and no virtualenv exist.
+export RESTIC_REPOSITORY={{ dast_backup_settings.repo | quote }}
+export RESTIC_PASSWORD_FILE={{ dast_backup_password_path | quote }}
+{% if dast_backup_settings.transport_args | default('') | length > 0 %}
+# Transport pacing for a rate-limited backend. Pass it to restic as:
+#   restic -o rclone.args="$DAST_BACKUP_TRANSPORT_ARGS" <command>
+export DAST_BACKUP_TRANSPORT_ARGS={{ dast_backup_settings.transport_args | quote }}
+{% endif %}

@@ -1,0 +1,13 @@
+---
+# Log shipping, in one place: the vendor source, the pinned agent, its configuration, the ingest token
+# and what the deploy proves. The role runs on every host; the endpoint decides which branch it takes,
+# and the off branch retracts rather than skips — a host whose endpoint is withdrawn would otherwise
+# keep pushing records, with the previous token, to a destination the config no longer names.
+
+- name: Ship this host's records to the configured endpoint
+  ansible.builtin.include_tasks: install.yml
+  when: dast_log_shipper_endpoint | length > 0
+
+- name: Leave this host shipping nothing
+  ansible.builtin.include_tasks: retract.yml
+  when: dast_log_shipper_endpoint | length == 0

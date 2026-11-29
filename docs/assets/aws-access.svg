@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="626" viewBox="0 0 1160 626" role="img" aria-labelledby="title desc">
+ <title id="title">The two ways a cloud profile obtains credentials</title>
+ <desc id="desc">The organisation configuration is the one place a cloud profile is defined, and how it is declared decides how credentials are obtained. An interactive profile requires a person to log in once on the host; the cached session is then refreshed by a timer every twenty minutes, staying under the one-hour token lifetime. A certificate-backed profile needs no person: a certificate and private key placed on the host are exchanged by a helper for a short-lived session that is never written to disk. A profile name used anywhere else is a reference, and an undeclared reference is refused — by specification validation for a target, and at deploy time for a deployment setting.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
+  <symbol id="ico-sliders" viewBox="0 0 24 24"><path fill="none" stroke="#9e751d" stroke-width="1.8" stroke-linecap="round" d="M2 6h20M2 12h20M2 18h20"/><circle cx="14" cy="6" r="2.2" fill="#9e751d"/><circle cx="8" cy="12" r="2.2" fill="#9e751d"/><circle cx="17" cy="18" r="2.2" fill="#9e751d"/></symbol>
+  <symbol id="ico-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="none" stroke="#3f7d92" stroke-width="1.8"/><path d="M4 21a8 8 0 0 1 16 0" fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="ico-save" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2zM17 21v-8H7v8M7 3v5h8"/></symbol>
+  <symbol id="ico-clock" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 6.5v6l4 2"/></symbol>
+  <symbol id="ico-key" viewBox="0 0 24 24"><circle cx="8" cy="12" r="5" fill="none" stroke="#4d9874" stroke-width="2"/><path d="M13 12h9M18 12v3M21 12v3" stroke="#4d9874" stroke-width="2" fill="none"/></symbol>
+  <symbol id="ico-refresh" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/></symbol>
+  <symbol id="ico-bolt" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+  <symbol id="ico-x-circle" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM15 9l-6 6M9 9l6 6"/></symbol>
+ </defs>
+
+ <rect width="1160" height="626" fill="#fbfcfd"/>
+ <text x="50" y="48" class="h">One place declares a profile; how it is declared decides how it is obtained</text>
+
+ <rect x="50" y="180" width="290" height="120" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="72" y="210" class="t">The organisation</text><text x="72" y="232" class="t">configuration</text>
+ <text x="72" y="258" class="s">the one place a profile is</text><text x="72" y="278" class="s">defined at all</text>
+ <circle cx="324" cy="193" r="11" class="chip"/><use href="#ico-sliders" x="316" y="185" width="16" height="16" aria-hidden="true"/>
+ <path d="M340 214L360 214L360 195L380 195" class="l"/>
+ <path d="M340 262L360 262L360 395L380 395" class="l"/>
+
+ <rect x="380" y="110" width="730" height="170" class="lane"/>
+ <text x="404" y="140" class="h">Declared as an interactive session</text>
+ <rect x="404" y="156" width="216" height="90" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="424" y="188" class="t">a person logs in</text><text x="424" y="210" class="s">once, on the host, as</text><text x="424" y="230" class="s">the account that scans</text>
+ <circle cx="604" cy="169" r="11" class="chip"/><use href="#ico-user" x="596" y="161" width="16" height="16" aria-hidden="true"/>
+ <path d="M620 201L644 201" class="l"/>
+ <rect x="644" y="156" width="216" height="90" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="664" y="188" class="t">a cached session</text><text x="664" y="210" class="s">held by that account,</text><text x="664" y="230" class="s">in its own home</text>
+ <circle cx="844" cy="169" r="11" class="chip"/><use href="#ico-save" x="836" y="161" width="16" height="16" aria-hidden="true"/>
+ <path d="M860 201L884 201" class="l"/>
+ <rect x="884" y="156" width="202" height="90" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="904" y="188" class="t">a timer refreshes it</text><text x="904" y="210" class="s">every 20 minutes,</text><text x="904" y="230" class="s">under the 1-hour life</text>
+ <circle cx="1070" cy="169" r="11" class="chip"/><use href="#ico-clock" x="1062" y="161" width="16" height="16" aria-hidden="true"/>
+
+ <rect x="380" y="310" width="730" height="170" class="lane"/>
+ <text x="404" y="340" class="h">Declared as certificate-backed</text>
+ <rect x="404" y="356" width="216" height="90" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="424" y="388" class="t">a certificate and key</text><text x="424" y="410" class="s">placed on the host by</text><text x="424" y="430" class="s">a person, once</text>
+ <circle cx="604" cy="369" r="11" class="chip"/><use href="#ico-key" x="596" y="361" width="16" height="16" aria-hidden="true"/>
+ <path d="M620 401L644 401" class="l"/>
+ <rect x="644" y="356" width="216" height="90" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="664" y="388" class="t">a helper exchanges</text><text x="664" y="410" class="s">them, on every call —</text><text x="664" y="430" class="s">nothing is cached</text>
+ <circle cx="844" cy="369" r="11" class="chip"/><use href="#ico-refresh" x="836" y="361" width="16" height="16" aria-hidden="true"/>
+ <path d="M860 401L884 401" class="l"/>
+ <rect x="884" y="356" width="202" height="90" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="904" y="388" class="t">a short session</text><text x="904" y="410" class="s">as long as declared,</text><text x="904" y="430" class="s">never written to disk</text>
+ <circle cx="1070" cy="369" r="11" class="chip"/><use href="#ico-bolt" x="1062" y="361" width="16" height="16" aria-hidden="true"/>
+
+ <rect x="50" y="510" width="1060" height="86" class="lane"/>
+ <circle cx="88" cy="546" r="14" class="chip"/><use href="#ico-x-circle" x="78" y="536" width="20" height="20" aria-hidden="true"/>
+ <text x="120" y="542" class="t">A profile name used anywhere else is a reference, and an undeclared one is refused.</text>
+ <text x="120" y="568" class="s">A target's tier is caught when its specification is validated and on every load during a run; a deployment setting is caught at deploy time.</text>
+ <text x="120" y="588" class="s">The declaration is what decides whether a login gate happens at all, so an undeclared name would mean no gate rather than no access.</text>
+</svg>

@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>{{ oob_relay_zone }}</title>
+<h1>Authorized security research</h1>
+<p>This host receives out-of-band callbacks generated during authorized penetration testing and
+bug-bounty work. Traffic you observe from your systems to this domain originates from a test we were
+engaged to run, not from an attack.</p>
+{% if oob_relay_contact | length > 0 %}
+<p>Questions or takedown: <a href="mailto:{{ oob_relay_contact }}">{{ oob_relay_contact }}</a></p>
+{% endif %}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Reload the identity provider's listener so a renewed certificate is served
+# The certificate is the relay's own ACME-maintained wildcard, renewed in place by interactsh. nginx
+# reads a certificate at start and reload only, so without this it would serve the previous one until
+# something restarted it — and the expiry would land mid-engagement.
+After=saml-idp-nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl reload-or-restart saml-idp-nginx.service

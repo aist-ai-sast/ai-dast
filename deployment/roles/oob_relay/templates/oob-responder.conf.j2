@@ -1,0 +1,162 @@
+# The relay's programmable HTTP responder.
+#
+# Provides path-based redirects, redirect ladders and paced body delivery. interactsh's optional
+# dynamic responses also support status and headers, but its delay precedes the response body.
+#
+# A COMPLETE config, not a snippet under conf.d: the distribution's default site binds 80, which the
+# relay owns, so this file is loaded by our own unit with `-c` and the packaged `nginx.service` is
+# masked. Nothing here can take a port from interactsh.
+#
+# Redirect handling relies on two nginx constraints:
+#
+#   `return` REFUSES a variable status code (`invalid return code "$code"`), so each status is its own
+#   location rather than one parameterised block.
+#
+#   `return <code> "<url>"` emits exactly ONE `Location`, and it carries a NON-http scheme intact —
+#   `gopher://host:6379/_x` arrives spelled as written, though the documentation names only http,
+#   https and $scheme. The alternative spelling, `add_header Location … always` beside a bare
+#   `return <code>`, emits TWO headers: nginx's own empty one and then ours. A client taking the first
+#   follows nothing, which is the silent failure this whole service exists to remove.
+
+user www-data;
+worker_processes 1;
+pid /run/oob-responder.pid;
+error_log /var/log/oob-responder/error.log warn;
+
+events { worker_connections 512; }
+
+http {
+    limit_conn_zone $server_name zone=oob_slow_total:1m;
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    # The operator's record of what the target actually did. A run reads its evidence from the
+    # callback channel, never from here; this is what answers "did it follow all five hops" when a
+    # chain lands somewhere that reports nothing of its own.
+    log_format oob '$time_iso8601 $remote_addr "$request" -> $status "$sent_http_location"';
+    access_log /var/log/oob-responder/access.log oob;
+
+    sendfile on;
+    server_tokens off;
+    types_hash_max_size 4096;
+
+    # The delivery rate for `/slow/`, chosen per request with `?rate=<bytes per second>`. A variable
+    # is accepted here from nginx 1.17.0. The default is deliberately slow enough that a debounce or a
+    # race has time to resolve while the body is still arriving.
+    map $arg_rate $oob_rate {
+        default 64;
+        "~^[1-9][0-9]*$" $arg_rate;
+        ""      64;
+    }
+
+    # THE DESTINATION IS TAKEN FROM `$request_uri`, WHICH IS THE RAW REQUEST LINE, and every redirect
+    # below depends on it. A location's own regex matches the DECODED, normalised URI, and the payload
+    # this service exists to carry is full of encoded CRLF — a Redis `gopher://` line is almost nothing
+    # else. For example, `/r/301/gopher://…/_%2A1%0D%0A%244%0D%0AINFO%0D%0A` decodes to a URI containing
+    # literal newlines that PCRE's `.` does not cross. Against `$request_uri` the
+    # sequence is still `%0D%0A`, the match succeeds, and the `Location` goes out percent-encoded —
+    # which is also the only safe way to emit it, since a raw CR in a response header is header
+    # injection. The client decodes it when it builds the gopher request.
+    #
+    # `$request_uri` carries the query string already, so nothing here appends `$is_args$args`.
+    map $request_uri $oob_r301 { default ""; "~^/r/301/(.+)$" $1; }
+    map $request_uri $oob_r302 { default ""; "~^/r/302/(.+)$" $1; }
+    map $request_uri $oob_r303 { default ""; "~^/r/303/(.+)$" $1; }
+    map $request_uri $oob_r307 { default ""; "~^/r/307/(.+)$" $1; }
+    map $request_uri $oob_r308 { default ""; "~^/r/308/(.+)$" $1; }
+    map $request_uri $oob_chain { default ""; "~^/chain/[0-9]+/(.+)$" $1; }
+
+    server {
+        listen {{ oob_relay_responder_port }} default_server;
+        listen [::]:{{ oob_relay_responder_port }} default_server;
+        listen {{ oob_relay_responder_tls_port }} ssl default_server;
+        listen [::]:{{ oob_relay_responder_tls_port }} ssl default_server;
+        server_name _;
+
+        # A self-signed certificate, because this listener answers every name in the zone — a job's
+        # callback host is one label deep and the staged-file names go deeper — while the ACME client's
+        # wildcard covers one level only. A fetcher that validates will refuse the TLS listener and has
+        # the plain one beside it; the fetchers this serves are the ones that do not validate, which is
+        # most of the code that is vulnerable to SSRF in the first place. (The real certificate is on
+        # disk and readable: `saml_idp` presents it, for its one name.)
+        ssl_certificate     {{ oob_relay_install_dir }}/responder.crt;
+        ssl_certificate_key {{ oob_relay_install_dir }}/responder.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+
+        # The destinations come from `$request_uri`, which slash merging never touches, so this is not
+        # what keeps `gopher://host` from collapsing to `gopher:/host` — the maps above are. It stays
+        # off so the URI a location matches is the one the client sent.
+        merge_slashes off;
+
+        # interactsh's own document root, so a file staged once with `dast oob stage` is reachable
+        # both the way that command printed it and through the locations below.
+        root {{ oob_relay_install_dir }}/www;
+
+        # ---- one hop, a chosen status, a chosen destination ----------------------------------
+        # /r/<code>/<destination>  — the destination is the rest of the request line, its query
+        # string included. This is the protocol-upgrade primitive: a fetcher that refuses
+        # `gopher://` directly will often follow one it was redirected to.
+        #
+        # PREFIX locations, not regex ones: the prefix is plain ASCII and matches the decoded URI
+        # whatever the payload contains, while the destination comes from the raw one above. A
+        # regex location here would have to match the decoded payload, including encoded line breaks.
+        # The empty guard is `return` inside `if`, the one use of `if` in a location that is safe.
+        location /r/301/ { if ($oob_r301 = "") { return 404 "oob-responder: no destination\n"; } return 301 $oob_r301; }
+        location /r/302/ { if ($oob_r302 = "") { return 404 "oob-responder: no destination\n"; } return 302 $oob_r302; }
+        location /r/303/ { if ($oob_r303 = "") { return 404 "oob-responder: no destination\n"; } return 303 $oob_r303; }
+        location /r/307/ { if ($oob_r307 = "") { return 404 "oob-responder: no destination\n"; } return 307 $oob_r307; }
+        location /r/308/ { if ($oob_r308 = "") { return 404 "oob-responder: no destination\n"; } return 308 $oob_r308; }
+
+        # ---- the ladder ----------------------------------------------------------------------
+        # /chain/<n>/<destination> — the number IS THE HOP COUNT, and it counts DOWN: /chain/20/x is
+        # twenty redirects ending at x, /chain/5/x is five. So a caller asks for the length it wants
+        # instead of deriving it from where it enters, which is what the hop-count probe needs.
+        #
+        # The exact length is the measurement: a client's redirect limit identifies the library —
+        # Go `http.Client` 10, libcurl 20, Java `HttpURLConnection` 20, Node `undici` 20, Python
+        # `requests` 30 — so a ladder must reach past 30 to tell the longest of them from a client
+        # with no limit at all. The status VARIES per hop as well, cycling 301/302/303/307/308,
+        # because method rewriting on 301-303 against preservation on 307-308 exercises different
+        # branches of that client's redirect logic.
+        #
+        # `$http_host` rather than `$host` so each hop returns to the address and port the caller used.
+{% for n in range(oob_relay_responder_chain_hops, 1, -1) %}
+        location /chain/{{ n }}/ { return {{ [301, 302, 303, 307, 308][n % 5] }} "$scheme://$http_host/chain/{{ n - 1 }}/$oob_chain"; }
+{% endfor %}
+        location /chain/1/ { if ($oob_chain = "") { return 404 "oob-responder: no destination\n"; } return 308 $oob_chain; }
+
+        # The degenerate case: a redirect to itself. What it measures is the client's own hop limit
+        # and whether exhausting it is reported or swallowed.
+        location = /loop { return 302 "$scheme://$http_host/loop"; }
+
+        # ---- a staged file, delivered normally or slowly --------------------------------------
+        # /f/<path> is the same file interactsh serves under its own prefix, offered here so a payload
+        # can take its content type from the extension and its status from this server.
+        location /f/ { alias {{ oob_relay_install_dir }}/www/; }
+
+        # /slow/<path>[?rate=N] is that file drained at N bytes per second, default 64. This is the
+        # timing primitive: a handler that debounces, a race between two loads, an image decode that
+        # must still be pending when a second request lands.
+        #
+        # Use a sufficiently large file when measuring pacing; tiny responses are affected by
+        # nginx accounting granularity. Disable sendfile for this location so body transfer
+        # remains subject to the configured rate. Deployment probes verify the paced response.
+        location /slow/ {
+            # Reserve connection slots for callbacks and redirects, without a per-target quota.
+            limit_conn oob_slow_total {{ oob_relay_responder_slow_connections }};
+            alias {{ oob_relay_install_dir }}/www/;
+            sendfile off;
+            limit_rate $oob_rate;
+            limit_rate_after 0;
+        }
+
+        # The identity page. A probe reads this to confirm the responder — rather than interactsh, a
+        # proxy, or a captive portal — is what answered, before reading any status above as meaning
+        # what this file says it means.
+        location = / { return 200 "oob-responder\n"; }
+
+        # Anything else is a path this file does not define, said plainly rather than with a status
+        # some check might read as a result.
+        location / { return 404 "oob-responder: no such route\n"; }
+    }
+}

@@ -1,0 +1,7 @@
+[PARSER]
+    Name        dast_json
+    Format      json
+    # The record's own timestamp, so Loki stamps the event rather than the moment it was ingested.
+    Time_Key    timestamp
+    Time_Format %Y-%m-%dT%H:%M:%S.%LZ
+    Time_Keep   On

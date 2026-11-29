@@ -1,0 +1,47 @@
+---
+# The off branch. Scoped to what this role installed — the drop-in is what says the shipper on this
+# host is ours, so a Fluent Bit some other mechanism owns is left alone.
+
+- name: Look for a shipper this deployment configured
+  ansible.builtin.stat:
+    path: "{{ dast_log_shipper_unit_dropin }}"
+  register: dast_log_shipper_dropin
+
+- name: Stop the log shipper
+  ansible.builtin.systemd_service:
+    name: fluent-bit
+    state: stopped
+    enabled: false
+  when: dast_log_shipper_dropin.stat.exists
+
+# Ungated, unlike the stop above: removing an absent file is a no-op, and an install interrupted
+# between the token and the drop-in would otherwise leave the token with no marker to remove it by.
+# The state directory carries the journal cursor and the disk buffer — left behind, re-enabling ships
+# the whole off-window from the stored cursor, and flushes queued chunks to whatever endpoint is
+# configured by then.
+- name: Remove the shipping configuration, its ingest token and its stored state
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ dast_log_shipper_unit_dropin }}"
+    - "{{ dast_log_shipper_config }}"
+    - "{{ dast_log_shipper_parsers }}"
+    - "{{ dast_log_shipper_environment_file }}"
+    - "{{ dast_log_shipper_state_directory }}"
+
+# Where an earlier revision of this role kept its state directly under the vendor's root. Gated,
+# because there the marker is the only thing that says those two paths were ours.
+- name: Remove the state an earlier layout left under the vendor's root
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /var/lib/fluent-bit/storage
+    - /var/lib/fluent-bit/dast-cursor.db
+  when: dast_log_shipper_dropin.stat.exists
+
+- name: Reload systemd so the removed drop-in stops applying
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: dast_log_shipper_dropin.stat.exists

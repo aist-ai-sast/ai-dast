@@ -1,0 +1,322 @@
+"""Target-spec loading, validation and target capability services."""
+
+from __future__ import annotations
+
+import functools
+import os
+from dataclasses import replace
+
+from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain import host_scope as host_scope_mod
+from dastlib.domain.resolved_target_models import ResolvedTarget
+from dastlib.registry import (
+    authority as _authority_mod,
+    spec_models as _spec_models_mod,
+    target_catalog as _catalog_mod,
+    target_validation as _validation_mod,
+)
+from dastlib.registry.target_bundles import MANIFEST_FILE, BundleReference, read_bundle
+from dastlib.registry.target_spec import (
+    _ENVIRONMENT_METADATA_KEYS,
+    ResolvedEnvironment,
+    SpecDeclarationInvalid,
+    TargetSpec,
+)
+
+try:
+    import yaml
+except Exception:
+    yaml = None
+
+ResolvedEnvironment.__module__ = __name__
+TargetSpec.__module__ = __name__
+
+load_target_schema = _validation_mod.load_target_schema
+_target_model_problems = _validation_mod._target_model_problems
+_organisation_schema_problems = _validation_mod._organisation_schema_problems
+_skill_reference_problems = _validation_mod._skill_reference_problems
+_duplicate_check_problems = _validation_mod._duplicate_check_problems
+_aws_profile_problems = _validation_mod._aws_profile_problems
+_retired_spec_key_problems = _validation_mod._retired_spec_key_problems
+_account_tier_problems = _validation_mod._account_tier_problems
+
+
+def production_environment(spec):
+    """Return the unambiguous controlled-write production ``(tier, host)``."""
+    target_spec = spec if isinstance(spec, TargetSpec) else TargetSpec.from_mapping(spec)
+    if target_spec is None:
+        return "", ""
+    controlled_tiers = target_spec.controlled_write_tiers()
+    if "prod" in controlled_tiers:
+        tier = "prod"
+    elif len(controlled_tiers) == 1:
+        tier = controlled_tiers[0]
+    else:
+        return "", ""
+    environment = target_spec.resolve_environment("", tier_override=tier)
+    if environment.rules != "controlled-write":
+        return "", ""
+    return tier, environment.host
+
+
+def production_asset(spec):
+    """Return the concrete controlled-write asset used for production validation."""
+    return production_environment(spec)[1]
+
+
+class ArmedSpecUnreadable(ValueError):
+    """The run's armed target spec is present and torn, so its production standing is unknown."""
+
+
+def production_asset_for_run(runs_dir, run_id):
+    """The controlled-write production asset the run was armed with.
+
+    One owner for the whole question, because every caller publishes the answer as a measured fact: a
+    torn spec read as "this run declared no production asset" turns a file nobody could read into a
+    statement that nobody owed production a verdict.
+    """
+    try:
+        armed = run_folder.armed_target_spec_or_refuse(runs_dir, run_id)
+    except ValueError as error:
+        raise ArmedSpecUnreadable(f"production standing is unknown: {error}") from error
+    return production_asset(armed)
+
+
+def projected_production_asset(runs_dir, run_id):
+    """The same answer where a torn spec must not be what stops it, and `""` where the spec is torn.
+
+    The tolerant half, for the projections that answer what a run still OWES: a run interrupted
+    mid-write has to stay readable, and the dispatcher refuses such a run before it drives any phase.
+    Anything that writes or attests the answer takes `production_asset_for_run` instead. Named here
+    beside it so the two tolerances are one decision in one place rather than a composition each
+    caller makes for itself.
+    """
+    return production_asset(run_folder.armed_target_spec(runs_dir, run_id) or {})
+
+
+def resolved_target_from_spec(
+    spec,
+    *,
+    run_id,
+    stand,
+    generated_at,
+    scenario_type,
+    run_type="",
+    tier="",
+    target_scope="",
+    env_rules="",
+):
+    """Project a validated spec and required scenario type into the run artifact."""
+    target, _environment = resolved_target_and_environment_from_spec(
+        spec,
+        run_id=run_id,
+        stand=stand,
+        generated_at=generated_at,
+        scenario_type=scenario_type,
+        run_type=run_type,
+        tier=tier,
+        target_scope=target_scope,
+        env_rules=env_rules,
+    )
+    return target
+
+
+def resolved_target_and_environment_from_spec(
+    spec,
+    *,
+    run_id,
+    stand,
+    generated_at,
+    scenario_type,
+    run_type="",
+    tier="",
+    target_scope="",
+    env_rules="",
+):
+    """Resolve one environment and project its canonical declared target together.
+
+    `target_scope` is the scope the operator confined the run to, which decides the host the run is
+    about: `host_scope.run_host` reads it against the host resolved under it.
+    """
+    resolved_environment = spec.resolve_environment(
+        stand,
+        tier_override=tier,
+        host_override=host_scope_mod.environment_host(target_scope),
+        rules_override=env_rules,
+    )
+    target = ResolvedTarget(
+        version=1,
+        run_id=run_id,
+        target_name=spec.name,
+        generated_at=generated_at,
+        run_type=run_type or "",
+        stand=stand,
+        product_family=spec.product_family,
+        tier=resolved_environment.tier,
+        target_host=host_scope_mod.run_host(target_scope, resolved_environment.host),
+        env_rules=resolved_environment.rules,
+        component_type=spec.component_type,
+        description=spec.description,
+        auth_methods=spec.sanitized_auth_methods(),
+        account_refs=spec.account_keys(stand=stand, tier=resolved_environment.tier),
+        account_privileges=spec.account_privileges(stand=stand, tier=resolved_environment.tier),
+        sources=spec.sources,
+        repository_keys=list(spec.integration_repository_keys()),
+        # The field's own type validates it and `ResolvedTarget._serialize_source_pin` writes it with
+        # the same options, so validating and dumping here would state that twice.
+        source_pin=spec.primary_source_pin_payload(),
+        depends_on=spec.sanitized_dependencies(),
+        resolved_dep_artifacts={},
+        capabilities=spec.capabilities(resolved_environment.tier, scenario_type=scenario_type),
+        notes=spec.notes,
+    )
+    return target, resolved_environment
+
+
+TargetCapabilityError = _catalog_mod.TargetCapabilityError
+DastTargetCapability = _catalog_mod.DastTargetCapability
+_canonical_digest = _catalog_mod._canonical_digest
+_integration_parameters = _catalog_mod._integration_parameters
+
+
+target_capability = _catalog_mod.target_capability
+build_target_catalog = _catalog_mod.build_target_catalog
+target_catalog_etag = _catalog_mod.target_catalog_etag
+
+
+enters_stand_selection = _catalog_mod.enters_stand_selection
+integration_inventory_mode = _catalog_mod.integration_inventory_mode
+#: Re-exported beside the function that answers in it, so a caller comparing a mode has the vocabulary.
+StandInventorySource = _spec_models_mod.StandInventorySource
+IntegrationDynamicConfig = _catalog_mod.IntegrationDynamicConfig
+integration_dynamic_config = _catalog_mod.integration_dynamic_config
+integration_stand_candidates = _catalog_mod.integration_stand_candidates
+integration_eligibility_policy = _catalog_mod.integration_eligibility_policy
+
+
+@functools.lru_cache(maxsize=256)
+def _parse_target_spec(target_file, _stat_key):
+    # Resolved bundle identity and nanosecond metadata invalidate both activations and local edits.
+    with open(target_file, encoding="utf-8") as spec_file:
+        payload = yaml.safe_load(spec_file.read())
+    return TargetSpec.from_mapping(payload)
+
+
+class TargetSpecInvalid(ValueError):
+    """A target spec that cannot drive a run, with its ordered problems."""
+
+    def __init__(self, name, problems):
+        super().__init__(f"target {name!r} is not valid: " + "; ".join(problems))
+        self.name = name
+        self.problems = list(problems)
+
+
+def load_target_spec(targets_dir, name):
+    """Load a spec without enforcing validity for read-only history consumers."""
+    target_file = os.path.realpath(os.path.join(targets_dir, name, "target.yaml"))
+    if not os.path.exists(target_file) or yaml is None:
+        return None
+    stat = os.stat(target_file)
+    directory = os.path.dirname(target_file)
+    bundle = None
+    if os.path.lexists(os.path.join(directory, MANIFEST_FILE)):
+        manifest = read_bundle(directory, expected_revision=os.path.basename(directory))
+        bundle = BundleReference(directory=directory, target=manifest.target, revision=manifest.revision)
+    spec = _parse_target_spec(target_file, (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size))
+    return replace(spec, directory=directory, bundle=bundle) if spec is not None else None
+
+
+def product_family_for_target(target_name, *, load_spec, default="misc"):
+    """Return a target's report-tree program folder or the supplied default."""
+    name = str(target_name or "").strip()
+    if not name:
+        return default
+    spec = load_spec(name)
+    family = str(spec.product_family if spec else "").strip()
+    return family or default
+
+
+@functools.lru_cache(maxsize=256)
+def _frozen_program_by_mtime(path, _mtime):
+    resolved = kernel_mod.jload(path, {})
+    if not isinstance(resolved, dict):
+        return "", ""
+    return (
+        str(resolved.get("product_family") or "").strip(),
+        str(resolved.get("target_name") or "").strip(),
+    )
+
+
+def _frozen_program(runs_dir, run_id):
+    """Return the run's frozen program and target, cached by snapshot mtime."""
+    path = run_folder.resolved_target_file(runs_dir, run_id)
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return "", ""
+    return _frozen_program_by_mtime(path, mtime)
+
+
+def program_for_run(run_id, *, load_spec=None, runs_dir="", target_names=(), default="misc"):
+    """Resolve a run's report program from its frozen snapshot, then known target names."""
+    frozen, snapshot_name = _frozen_program(runs_dir, run_id) if runs_dir else ("", "")
+    if frozen:
+        return frozen
+    if load_spec is None:
+        return default
+    for name in (snapshot_name, *target_names):
+        family = product_family_for_target(name, load_spec=load_spec, default="")
+        if family:
+            return family
+    return default
+
+
+def hosts_claimed_by_autonomous_targets(targets_dir, *, exclude=""):
+    """Declared hosts owned by other autonomous targets, preserving spec spelling.
+
+    A scan of every spec in the tree, loaded without validation, so a sibling whose block its own
+    model refuses is skipped rather than raised: one half-written spec must not cost the caller the
+    whole attribution.
+    """
+    claimed = {}
+    for name in list_target_names(targets_dir):
+        if name == exclude:
+            continue
+        spec = load_target_spec(targets_dir, name)
+        if spec is None or not spec.allows_integration_scenario("autonomous"):
+            continue
+        try:
+            autonomous = spec.autonomous_block()
+        except SpecDeclarationInvalid:
+            continue
+        if autonomous is None or not autonomous.enabled:
+            continue
+        for tier, block in (spec.environments or {}).items():
+            if tier in _ENVIRONMENT_METADATA_KEYS or not isinstance(block, dict):
+                continue
+            for stand in spec.scannable_stand_ids(tier):
+                host = spec.resolve_environment(stand, tier_override=tier).host
+                if host:
+                    claimed.setdefault(host, name)
+    return claimed
+
+
+def list_target_names(targets_dir):
+    if not os.path.isdir(targets_dir):
+        return []
+    return sorted(
+        name for name in os.listdir(targets_dir) if os.path.exists(os.path.join(targets_dir, name, "target.yaml"))
+    )
+
+
+_integration_capability_problems = _validation_mod._integration_capability_problems
+validate_target_spec = _validation_mod.validate_target_spec
+validate_target_spec.__module__ = __name__
+
+
+# Compatibility facade: authority comparison has a dedicated owner, while existing imports remain stable.
+AUTHORIZATION_SPEC_PATHS = _authority_mod.AUTHORIZATION_SPEC_PATHS
+RUN_WRITABLE_SPEC_PATHS = _authority_mod.RUN_WRITABLE_SPEC_PATHS
+LIST_ITEM = _authority_mod.LIST_ITEM
+authorization_paths = _authority_mod.authorization_paths
+authorization_facts_changed = _authority_mod.authorization_facts_changed

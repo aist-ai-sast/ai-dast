@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="762" viewBox="0 0 1160 762" role="img" aria-labelledby="title desc">
+ <title id="title">How the integration gateway admits a run</title>
+ <desc id="desc">An external service reaches a TLS edge, the only published port. The gateway then applies five checks, failing closed at each: the bearer token compared in constant time, the source address allowlist for that caller, the target name allowlist, a strict request shape rejecting unknown fields, and a rate limit. The token is checked before the address because it is what identifies whose allowlist applies. Any failure refuses the request and records the refusal. Only an admitted run crosses to the trusted side, and only as two facts written to a file hand-off — a run identity and a target name. A host runner picks those up and builds the command itself before starting the run session. Status, logs, results and a cooperative stop are read back from the run record through the same edge and the same checks.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <marker id="r" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#b86161"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.x{stroke:#b86161;stroke-width:1.8;fill:none;marker-end:url(#r)}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
+  <symbol id="ico-plug" viewBox="0 0 24 24"><path d="M8 3v5M16 3v5M6 8h12v3a6 6 0 0 1-6 6v4M9 21h6" fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="ico-lock" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 11V7a6 6 0 0 1 12 0v4M5 11h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="ico-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="#b86161" stroke-width="1.8"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" fill="none" stroke="#b86161" stroke-width="1.8"/></symbol>
+  <symbol id="ico-key" viewBox="0 0 24 24"><circle cx="8" cy="12" r="5" fill="none" stroke="#b86161" stroke-width="2"/><path d="M13 12h9M18 12v3M21 12v3" stroke="#b86161" stroke-width="2" fill="none"/></symbol>
+  <symbol id="ico-clipboard" viewBox="0 0 24 24"><path d="M8 5H5v16h14V5h-3M9 3h6v4H9V3zM8 12h8M8 16h6" fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="ico-tag" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M2 4h8l12 12-8 8L2 12V4z"/><circle cx="7" cy="9" r="1.4" fill="#b86161" stroke="none"/></symbol>
+  <symbol id="ico-clock" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 6.5v6l4 2"/></symbol>
+  <symbol id="ico-x-circle" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM15 9l-6 6M9 9l6 6"/></symbol>
+  <symbol id="ico-queue" viewBox="0 0 24 24"><rect x="2" y="4" width="15" height="4" rx="1" fill="none" stroke="#9e751d" stroke-width="1.8"/><rect x="2" y="10" width="15" height="4" rx="1" fill="none" stroke="#9e751d" stroke-width="1.8"/><rect x="2" y="16" width="15" height="4" rx="1" fill="none" stroke="#9e751d" stroke-width="1.8"/><path d="M20 5v14" stroke="#9e751d" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="ico-terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2" fill="none" stroke="#4d9874" stroke-width="1.8"/><path d="M6 9l4 3-4 3M12 15h6" fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="ico-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="#4d9874" stroke-width="1.8"/><circle cx="12" cy="12" r="4" fill="none" stroke="#4d9874" stroke-width="1.8"/><path d="M12 12l6-6" stroke="#4d9874" stroke-width="2"/><circle cx="12" cy="12" r="1.5" fill="#4d9874"/></symbol>
+  <symbol id="ico-check-circle" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM7.5 12l3 3 6-6.5"/></symbol>
+  <symbol id="ico-folder" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7z"/></symbol>
+  <symbol id="ico-send" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+ </defs>
+
+ <rect width="1160" height="762" fill="#fbfcfd"/>
+ <text x="50" y="48" class="h">Five checks, and then two facts the caller named — never a command</text>
+
+ <rect x="50" y="76" width="1060" height="106" class="lane"/>
+ <text x="78" y="106" class="h">Reaching the gateway</text>
+ <rect x="78" y="118" width="250" height="52" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="100" y="150" class="t">External service</text>
+ <circle cx="312" cy="131" r="11" class="chip"/><use href="#ico-plug" x="304" y="123" width="16" height="16" aria-hidden="true"/>
+ <path d="M328 144L376 144" class="l"/>
+ <rect x="376" y="118" width="330" height="52" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="398" y="142" class="t">TLS edge</text><text x="398" y="162" class="s">pinned certificate, the only published port</text>
+ <circle cx="690" cy="131" r="11" class="chip"/><use href="#ico-lock" x="682" y="123" width="16" height="16" aria-hidden="true"/>
+ <text x="740" y="149" class="s">Nothing else on the host is bound to a public port.</text>
+
+ <rect x="50" y="202" width="1060" height="198" class="lane"/>
+ <text x="78" y="232" class="h">Admission — every check fails closed; the token names whose allowlist applies</text>
+ <rect x="78" y="248" width="180" height="64" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="96" y="274" class="t">Bearer token</text><text x="96" y="296" class="s">constant-time compare</text>
+ <circle cx="242" cy="261" r="11" class="chip"/><use href="#ico-key" x="234" y="253" width="16" height="16" aria-hidden="true"/>
+ <path d="M258 280L280 280" class="l"/>
+ <rect x="280" y="248" width="180" height="64" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="298" y="274" class="t">Source address</text><text x="298" y="296" class="s">that caller's allowlist</text>
+ <circle cx="444" cy="261" r="11" class="chip"/><use href="#ico-globe" x="436" y="253" width="16" height="16" aria-hidden="true"/>
+ <path d="M460 280L482 280" class="l"/>
+ <rect x="482" y="248" width="180" height="64" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="500" y="274" class="t">Target name</text><text x="500" y="296" class="s">on the allowlist?</text>
+ <circle cx="646" cy="261" r="11" class="chip"/><use href="#ico-tag" x="638" y="253" width="16" height="16" aria-hidden="true"/>
+ <path d="M662 280L684 280" class="l"/>
+ <rect x="684" y="248" width="180" height="64" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="702" y="274" class="t">Request shape</text><text x="702" y="296" class="s">unknown fields rejected</text>
+ <circle cx="848" cy="261" r="11" class="chip"/><use href="#ico-clipboard" x="840" y="253" width="16" height="16" aria-hidden="true"/>
+ <path d="M864 280L886 280" class="l"/>
+ <rect x="886" y="248" width="180" height="64" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="904" y="274" class="t">Rate limit</text><text x="904" y="296" class="s">not this many, this fast</text>
+ <circle cx="1050" cy="261" r="11" class="chip"/><use href="#ico-clock" x="1042" y="253" width="16" height="16" aria-hidden="true"/>
+ <path d="M168 312L168 336" class="x"/><path d="M370 312L370 336" class="x"/><path d="M572 312L572 336" class="x"/><path d="M774 312L774 336" class="x"/><path d="M976 312L976 336" class="x"/>
+ <rect x="78" y="336" width="988" height="40" class="b" fill="#f8ecec" stroke="#b86161"/>
+ <circle cx="110" cy="356" r="11" class="chip"/><use href="#ico-x-circle" x="102" y="348" width="16" height="16" aria-hidden="true"/>
+ <text x="136" y="361" class="t">Refused — and the refusal is counted and recorded, not silently dropped</text>
+ <text x="78" y="392" class="s">One readiness probe is excused the address check and still needs a token; it starts nothing and reveals nothing about a run.</text>
+
+ <rect x="50" y="420" width="1060" height="178" class="lane"/>
+ <text x="78" y="450" class="h">What actually crosses into the trusted side</text>
+ <rect x="78" y="466" width="196" height="60" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="98" y="502" class="t">Admitted run</text>
+ <circle cx="258" cy="479" r="11" class="chip"/><use href="#ico-check-circle" x="250" y="471" width="16" height="16" aria-hidden="true"/>
+ <path d="M274 496L314 496" class="l"/>
+ <rect x="314" y="466" width="250" height="60" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="334" y="492" class="t">Launch request</text><text x="334" y="514" class="s">a run identity, a target name</text>
+ <circle cx="548" cy="479" r="11" class="chip"/><use href="#ico-queue" x="540" y="471" width="16" height="16" aria-hidden="true"/>
+ <path d="M564 496L604 496" class="l"/>
+ <rect x="604" y="466" width="250" height="60" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="624" y="492" class="t">Host runner</text><text x="624" y="514" class="s">builds the command itself</text>
+ <circle cx="838" cy="479" r="11" class="chip"/><use href="#ico-terminal" x="830" y="471" width="16" height="16" aria-hidden="true"/>
+ <path d="M854 496L894 496" class="l"/>
+ <rect x="894" y="466" width="192" height="60" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="914" y="502" class="t">Run session</text>
+ <circle cx="1070" cy="479" r="11" class="chip"/><use href="#ico-radar" x="1062" y="471" width="16" height="16" aria-hidden="true"/>
+ <text x="78" y="562" class="s">The caller never names a command, a tool, a flag or a path, so a gateway under an attacker's control cannot choose what runs here.</text>
+ <text x="78" y="584" class="s">It can still reach the evidence tree it mounts for writing, and shape the context of the run it caused — the boundary is narrow, not absolute.</text>
+
+ <rect x="50" y="618" width="1060" height="112" class="lane"/>
+ <text x="78" y="648" class="h">Reading a run back out</text>
+ <rect x="78" y="662" width="240" height="52" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="98" y="694" class="t">The run's own record</text>
+ <circle cx="302" cy="675" r="11" class="chip"/><use href="#ico-folder" x="294" y="667" width="16" height="16" aria-hidden="true"/>
+ <path d="M318 688L358 688" class="l"/>
+ <rect x="358" y="662" width="490" height="52" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="378" y="694" class="t">Typed status, bounded logs, results, cooperative stop</text>
+ <circle cx="832" cy="675" r="11" class="chip"/><use href="#ico-send" x="824" y="667" width="16" height="16" aria-hidden="true"/>
+ <text x="874" y="693" class="s">answered through the same edge,</text>
+ <text x="874" y="712" class="s">under the same five checks</text>
+</svg>

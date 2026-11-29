@@ -1,0 +1,76 @@
+---
+# Python tools installed at explicit versions via pipx in isolated virtual environments.
+pipx_tools_pipx_tools:
+  - "arjun==2.2.7"
+  - "bandit==1.9.4"
+  - "dirsearch==0.4.3.post1"
+  - "git-dumper==1.0.8"
+  - "h8mail==2.5.6"
+  - "holehe==1.61"
+  - "maigret==0.6.1"
+  - "onionsearch==1.3"
+  - "semgrep==1.163.0"
+  # `source-review` audits a requirements file with it. Its predecessor `safety` needs an account for
+  # current advisory data; pip-audit reads the PyPI advisory database with no credential, so a host
+  # without one still gets a real answer instead of an empty report that reads as clean.
+  - "pip-audit==2.10.1"
+  - "sherlock-project==0.16.0"
+  # `crypto-tls` and `signature-abuse` crack a Flask session cookie with this; without it they can only
+  # report that the cookie is signed, not that the key is guessable.
+  - "flask-unsign==1.2.1"
+  # `clickjacking` drives a ZAP active scan through this CLI. The `zaproxy` package is the daemon; the
+  # binary this installs is `zap-cli`.
+  - "zapcli==0.10.0"
+  # `dependency-confusion` publishes the claim package with it.
+  - "twine==7.0.0"
+  # Published CORS scanner; credential-model checks remain separate.
+  - "corscanner==0.9.7"
+  # `mobile-app` needs both for a device-attached session; static review needs neither.
+  - "frida-tools==14.10.4"
+  - "objection==1.12.5"
+  # URL deduplication, the step that keeps the `sqli` candidate list from being mostly the same page.
+  - "uro==1.0.2"
+  # Scored prompt-injection corpora over garak's REST target.
+  - "garak==0.17.0"
+  # Optional cloud enumeration; ScoutSuite exposes the ``scout`` command.
+  - "pacu==1.7.0"
+  - "scoutsuite==5.14.0"
+  # Python/static ReDoS analyzer; JavaScript patterns use the npm redos-detector.
+  - "regexploit==1.0.0"
+  # 40x and path-confusion bypass sweep; exposes ``bup`` and ``bypass-url-parser``.
+  - "bypass-url-parser==0.4.4"
+  # Multi-source archived URL collection.
+  - "waymore==8.9"
+  # `xpath-injection` automates blind-XPath boolean/binary-search extraction with xcat; without it that
+  # check has only hand-sent boolean payloads and no automated character-by-character leak.
+  - "xcat==1.1.0"
+
+# Tools with no usable published distribution, installed from their repository. Named separately because
+# the list above is `name==version` and the install task derives the app name from that shape.
+pipx_tools_from_source:
+  # `graphql-advanced` dumps a schema with it; the published distribution lags the repository. Pinned to
+  # a commit for the same reason every other entry here carries a version: an unpinned branch makes two
+  # releases install different code and a broken tip fail a release that changed nothing.
+  - name: "graphqlmap"
+    source: "git+https://github.com/swisskyrepo/GraphQLmap.git@{{ graphqlmap_ref }}"
+  # `insecure-randomness` uses this repository-only UUIDv1 inspection tool.
+  - name: "guidtool"
+    source: "git+https://github.com/intruder-io/guidtool@{{ guidtool_ref }}"
+
+# Extra dependencies injected into one tool's own venv. `dirsearch` imports `pkg_resources`, which
+# setuptools 81 removed — so with a current setuptools it dies on import while `pipx list` still reports
+# it installed.
+pipx_tools_injections:
+  - { tool: "dirsearch", packages: ["setuptools<81"] }
+  # GraphQLmap imports `requests` and declares no dependencies, so it installs cleanly and then dies on
+  # `ModuleNotFoundError: No module named 'requests'` at every invocation.
+  - { tool: "graphqlmap", packages: ["requests"] }
+  # zapcli 0.10.0 reaches `urllib3.packages.six`, removed in urllib3 2.x, so with a current urllib3 it
+  # installs and then dies on import. It warns about the pinned pair and works.
+  - { tool: "zapcli", packages: ["urllib3<2"] }
+  # frida is strict about client==server. mobile-app pushes frida-server pinned to `frida_version`
+  # (android_sdk role), so both frida clients must be that exact version — pin it into each venv rather than
+  # let a future frida float past the deployed server. Both allow it: frida-tools 14.10.4 wants 17.10–17.x,
+  # objection 1.12.5 wants >=16.
+  - { tool: "frida-tools", packages: ["frida=={{ frida_version }}"] }
+  - { tool: "objection", packages: ["frida=={{ frida_version }}"] }

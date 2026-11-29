@@ -1,0 +1,25 @@
+[Unit]
+Description=DAST target onboarding worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ dast_runner_user }}
+UMask=0007
+EnvironmentFile={{ dast_gateway_deployment_root }}/runner.env
+ExecStart=/usr/bin/python3 {{ dast_runner_project_root }}/dast/engine/dast_engine.py onboarding work
+ExecStartPre=/usr/bin/install -d -m 0700 -o {{ dast_runner_user }} {{ dast_runner_home }}/.dast-scan-tmp
+Restart=on-failure
+RestartSec={{ dast_runner_restart_seconds }}
+# Onboarding checkpoints its turn and stops owned research processes on interruption.
+# Scan sessions belong to the separate runner unit and are unaffected by this restart.
+KillSignal=SIGINT
+KillMode=control-group
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=full
+ReadWritePaths={{ dast_gateway_runtime_root }} {{ dast_runner_home }} {{ dast_runner_instance_root }}
+
+[Install]
+WantedBy=multi-user.target

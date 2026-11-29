@@ -1,0 +1,3 @@
+[submodule ".claude/commands/checks"]
+	path = .claude/commands/checks
+	url = https://github.com/aist-ai-sast/pentest-skills.git

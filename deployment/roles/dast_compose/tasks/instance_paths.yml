@@ -1,0 +1,23 @@
+---
+- name: Resolve instance mounts through the engine's layout owner
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ dast_source_root }}/deployment/gateway/deployment_admin.py"
+      - instance-paths
+      - --project-root
+      - "{{ dast_runner_project_root }}"
+      - --instance-root
+      - "{{ dast_runner_instance_root | default(dast_runner_project_root) }}"
+      - --history-root
+      - "{{ dast_compose_history_root }}"
+      - --container-history
+      - "{{ dast_compose_container_history_root }}"
+  delegate_to: localhost
+  become: false
+  register: dast_compose_instance_paths_result
+  changed_when: false
+
+- name: Retain the resolved mount projection
+  ansible.builtin.set_fact:
+    dast_compose_instance_paths: "{{ dast_compose_instance_paths_result.stdout | from_json }}"

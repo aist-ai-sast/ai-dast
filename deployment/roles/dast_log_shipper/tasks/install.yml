@@ -1,0 +1,214 @@
+---
+# The shipping half: vendor source, pinned agent, token, configuration, and the two post-conditions.
+
+- name: Require a Debian-family target
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family == 'Debian'
+    fail_msg: dast_log_shipper installs an apt package; the target must be Debian-family
+    quiet: true
+
+- name: Install the vendor signing key
+  ansible.builtin.get_url:
+    url: "{{ dast_log_shipper_apt_key_url }}"
+    dest: /etc/apt/keyrings/fluent-bit.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Point apt at the vendor repository
+  ansible.builtin.apt_repository:
+    repo: >-
+      deb [signed-by=/etc/apt/keyrings/fluent-bit.asc]
+      https://packages.fluentbit.io/debian/{{ dast_log_shipper_apt_codename }}
+      {{ dast_log_shipper_apt_codename }} main
+    filename: fluent-bit
+    state: present
+    update_cache: true
+
+- name: Install the log-shipping agent
+  ansible.builtin.apt:
+    name: "fluent-bit{{ ('=' ~ dast_log_shipper_version) if dast_log_shipper_pin_version | bool else '' }}"
+    state: present
+    install_recommends: false
+    allow_downgrade: true
+
+# ── the ingest token ──────────────────────────────────────────────────────────────────────────
+# Read from the credentials store the engine already keeps on this host, so shipping adds no second
+# secret channel and a rebuilt machine needs nothing an existing one did not.
+
+- name: Read the engine's org config from the target
+  ansible.builtin.slurp:
+    src: "{{ dast_log_shipper_org_config }}"
+  register: dast_log_shipper_org_raw
+
+- name: Resolve the credentials store the engine itself uses
+  ansible.builtin.set_fact:
+    dast_log_shipper_creds_path: >-
+      {{ ((dast_log_shipper_org_raw.content | b64decode | from_yaml).creds_path | default(''))
+         | regex_replace('^~', dast_log_shipper_owner_home) }}
+
+- name: Require a declared credentials store
+  ansible.builtin.assert:
+    that:
+      - dast_log_shipper_creds_path | length > 0
+    fail_msg: >-
+      No `creds_path` in {{ dast_log_shipper_org_config }}. The ingest token is read from that store;
+      without one there is nowhere on this host for it to live.
+    quiet: true
+
+- name: Read the ingest token from the credentials store
+  ansible.builtin.slurp:
+    src: "{{ dast_log_shipper_creds_path }}"
+  register: dast_log_shipper_creds_raw
+  no_log: true
+
+- name: Resolve the ingest token
+  ansible.builtin.set_fact:
+    dast_log_shipper_token: >-
+      {{ (dast_log_shipper_creds_raw.content | b64decode | from_json)[dast_log_shipper_token_ref].secret
+         | default('') }}
+  no_log: true
+
+- name: Require the ingest token
+  ansible.builtin.assert:
+    that:
+      - dast_log_shipper_token | length > 0
+    fail_msg: >-
+      No `{{ dast_log_shipper_token_ref }}` secret in {{ dast_log_shipper_creds_path }}. The log
+      platform issues that token; store it under that ref before setting the endpoint.
+    quiet: true
+
+- name: Install the ingest token
+  ansible.builtin.template:
+    src: dast-log-shipping.env.j2
+    dest: "{{ dast_log_shipper_environment_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Restart the log shipper
+
+# ── the agent ─────────────────────────────────────────────────────────────────────────────────
+
+- name: Create the buffer and cursor directory
+  ansible.builtin.file:
+    path: "{{ dast_log_shipper_state_directory }}/storage"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install the parser for this deployment's records
+  ansible.builtin.template:
+    src: dast-parsers.conf.j2
+    dest: "{{ dast_log_shipper_parsers }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart the log shipper
+
+- name: Install the shipping configuration
+  ansible.builtin.template:
+    src: dast-log-shipping.conf.j2
+    dest: "{{ dast_log_shipper_config }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart the log shipper
+
+- name: Create the unit's drop-in directory
+  ansible.builtin.file:
+    path: "{{ dast_log_shipper_unit_dropin | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Point the unit at that configuration and its token
+  ansible.builtin.template:
+    src: dast-log-shipping-unit.conf.j2
+    dest: "{{ dast_log_shipper_unit_dropin }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart the log shipper
+
+- name: Enable the log shipper
+  ansible.builtin.systemd_service:
+    name: fluent-bit
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Apply pending restarts before the shipper is checked
+  ansible.builtin.meta: flush_handlers
+
+# ── what the deploy proves ────────────────────────────────────────────────────────────────────
+
+# Uptime rather than the shipper's own health endpoint: `Health_Check On` makes that one report on
+# recent delivery failures, so a host staged before its network path is open can fail it while the
+# shipper is running exactly as intended. Uptime answers for the process alone.
+- name: Check the shipper is alive
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ dast_log_shipper_monitor_port }}/api/v1/uptime"
+    status_code: [200]
+  register: dast_log_shipper_uptime
+  retries: 6
+  delay: 5
+  until: dast_log_shipper_uptime is success
+
+# The counters are cumulative over the shipper's whole lifetime, so the check is a delivery that
+# happens now, measured against what they read before it: a host that delivered yesterday and cannot
+# reach the ingest today otherwise passes on yesterday's total.
+- name: Read the delivery counters before the check
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ dast_log_shipper_monitor_port }}/api/v1/metrics"
+  register: dast_log_shipper_before
+  # The monitoring API answers before the pipeline it reports on is registered, so a read right after
+  # a restart returns 404.
+  retries: 6
+  delay: 5
+  until: dast_log_shipper_before is success
+  when: dast_log_shipper_require_delivery | bool
+
+- name: Write a record for the delivery check to carry
+  ansible.builtin.command:
+    argv: [systemd-cat, -t, "{{ dast_log_shipper_probe_identifier }}"]
+    stdin: >-
+      {"event": "log_shipping.verified", "service": "{{ dast_log_shipper_probe_identifier }}",
+      "environment": "{{ dast_log_shipper_environment }}", "level": "info"}
+  # Part of the check, not a change to the host: a re-run reports changed only where something differs.
+  changed_when: false
+  when: dast_log_shipper_require_delivery | bool
+
+- name: Wait for that record to reach the endpoint
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ dast_log_shipper_monitor_port }}/api/v1/metrics"
+  register: dast_log_shipper_after
+  retries: 6
+  delay: 5
+  until:
+    - dast_log_shipper_after is success
+    - (dast_log_shipper_after.json.output['dast-loki'] | default({})).proc_records | default(0) | int
+      > (dast_log_shipper_before.json.output['dast-loki'] | default({})).proc_records | default(0) | int
+  # The verdict is the assert below, which names what the counters say; exhausting the wait is one of
+  # its inputs rather than a failure of its own.
+  failed_when: false
+  when: dast_log_shipper_require_delivery | bool
+
+- name: Require delivery to the endpoint
+  ansible.builtin.assert:
+    # Movement alone: the other counters aggregate every identifier this shipper carries, so a
+    # neighbour's failed chunk would fail a deploy whose own record arrived. They ride in the message.
+    that:
+      - dast_log_shipper_shipped.proc_records | default(0) | int > dast_log_shipper_started.proc_records | default(0) | int
+    fail_msg: >-
+      A record written during this deploy did not reach {{ dast_log_shipper_endpoint }}
+      (before {{ dast_log_shipper_started | default({}) }}, after {{ dast_log_shipper_shipped | default({}) }}).
+      Read `journalctl -u fluent-bit`.
+    quiet: true
+  vars:
+    dast_log_shipper_started: "{{ dast_log_shipper_before.json.output['dast-loki'] | default({}) }}"
+    dast_log_shipper_shipped: "{{ dast_log_shipper_after.json.output['dast-loki'] | default({}) }}"
+  when: dast_log_shipper_require_delivery | bool

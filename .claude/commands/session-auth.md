@@ -1,0 +1,1 @@
+checks/.support/session-auth.md

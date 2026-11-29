@@ -1,0 +1,376 @@
+{#
+  One compose file for both stacks, selected by profile.
+
+  Two rules this file exists to keep, both of which a second compose file would break:
+    - caddy volumes have stable external names, so changing the project name cannot orphan
+      the TLS material they hold;
+    - the gateway's CA and the triage stack's CA are two different authorities and stay two services
+      — one service under both profiles would replace one root with the other.
+
+  A profile absent from `dast_compose_profiles` has its whole block omitted, so a gateway-only host
+  never has to define the triage variables.
+#}
+name: {{ dast_compose_project }}
+
+services:
+{% if 'gateway' in dast_compose_profiles %}
+  dast-gateway:
+    profiles: ["gateway"]
+    image: {{ dast_gateway_image }}
+    build:
+      context: {{ dast_gateway_app_root }}
+      dockerfile: deployment/gateway/Dockerfile.gateway
+      # The image bakes these two paths in; this file mounts at them. One definition, passed in.
+      args:
+        DAST_APP_ROOT: {{ dast_gateway_container_app_root }}
+        DAST_SERVICE_HOME: {{ dast_gateway_container_service_home }}
+    user: "{{ dast_gateway_service_uid }}:{{ dast_gateway_service_uid }}"
+    # The runtime tree can be the operator's working tree, group-shared through `dast-spool` at 2770.
+    # Without this the process has only gid == uid and cannot traverse it, so the database it is
+    # pointed at is unreadable — the failure looks like a corrupt database rather than a missing group.
+    #
+    # Not guarded on `is defined`: the guard turned a missing fact into a compose file that parses,
+    # passes `docker compose config`, starts healthy and then reports a corrupt database. Unguarded,
+    # StrictUndefined fails the render, and the fixture that forgets the value fails the test.
+    group_add:
+      - "{{ dast_gateway_spool_gid }}"
+    environment:
+      HOME: {{ dast_gateway_container_service_home }}
+      # DAST_PROJ is the read-only code tree. Every path the gateway writes to must be pinned
+      # explicitly at the writable volume: left unset, the engine derives its history and report
+      # directories from DAST_PROJ and lands on the read-only mount, where taking the run lock
+      # fails with EROFS before any run can start.
+      DAST_PROJ: {{ dast_gateway_container_app_root }}
+      DAST_INSTANCE_ROOT: {{ dast_runner_instance_root | to_json }}
+      DAST_ORG_CONFIG: {{ dast_gateway_container_org_config | to_json }}
+      DAST_TARGETS_ROOT: {{ dast_gateway_instance_paths.targets | to_json }}
+      DAST_HIST: {{ dast_gateway_container_runtime_root }}
+      DAST_DB: {{ dast_gateway_container_database }}
+      DAST_REPORTS: {{ dast_gateway_container_reports }}
+      # Provider-wide concurrent-run cap (H7/D3) — shared SQLite history, git mirrors, and the
+      # AWS SSO session mean this can be raised but never removed entirely.
+      DAST_MAX_CONCURRENT_RUNS: "{{ dast_gateway_max_concurrent_runs }}"
+      # `stream`, not `journal`: this container mounts no /dev/log. The stream is what the journald
+      # log driver below collects, so the records still land in the host's journal.
+      DAST_LOG_TARGET: stream
+      DAST_LOG_LEVEL: "{{ dast_log_level }}"
+      DAST_ENVIRONMENT: "{{ dast_environment }}"
+      DAST_METRICS_PORT: "{{ dast_metrics_listener_port }}"
+      DAST_CREDENTIAL_STATE_DIR: {{ dast_gateway_container_credential_state_root }}
+    # 002, not the default 022: the runtime tree is shared with the engine and the board through
+    # `dast-spool`, and a file born 644 is readable by the group and writable by nobody but its
+    # creator — a store that is shared for reading and single-owner for writing, which fails on the
+    # first cross-writer update rather than at deploy time.
+    command:
+      - sh
+      - -c
+      - "umask 007 && exec \"$@\""
+      - --
+      - gunicorn
+      - --bind
+      - "0.0.0.0:{{ dast_gateway_port }}"
+      - --workers
+      - "1"
+      - --threads
+      - "8"
+      - --timeout
+      - "60"
+      - --graceful-timeout
+      - "30"
+      - integration_gateway:app
+    expose:
+      - "{{ dast_gateway_port }}"
+      - "{{ dast_metrics_listener_port }}"
+    # The journald driver, so this container's records reach the same journal every host process logs
+    # to and the one ceiling in journald.conf bounds them. It takes no size or file-count options —
+    # those belong to the json-file and local drivers, and naming one here fails the compose parse.
+    #
+    # `tag` is what sets the journal's identifier. Without it the driver's default is the container id,
+    # so the records are in the journal and `journalctl -t dast-gateway` finds none of them.
+    logging:
+      driver: journald
+      options:
+        tag: dast-gateway
+    volumes:
+      - {{ dast_gateway_app_root }}:{{ dast_gateway_container_app_root }}:ro
+      - {{ dast_gateway_runtime_root }}:{{ dast_gateway_container_runtime_root }}
+{% for mount in dast_gateway_instance_paths.target_mounts %}
+      - {{ mount | to_json }}
+{% endfor %}
+      - {{ dast_gateway_backup_root }}:{{ dast_gateway_container_backup_root }}
+      - {{ dast_gateway_service_home }}:{{ dast_gateway_container_service_home }}
+      - {{ dast_gateway_install_root }}/config:{{ dast_gateway_container_config_root }}:ro
+      - {{ dast_gateway_org_config }}:{{ dast_gateway_container_org_config }}:ro
+      # Read-only: the credential process on the host writes these, the metrics listener only reads them.
+      - {{ dast_gateway_credential_state_root }}:{{ dast_gateway_container_credential_state_root }}:ro
+{% if dast_gateway_tls_mode == 'internal_ca' %}
+      - ./step-ca-data/certs:{{ dast_gateway_container_ca_root }}:ro
+{% elif dast_gateway_ca_bundle_path is defined %}
+      - {{ dast_gateway_secret_root }}/ca-bundle.crt:{{ dast_gateway_container_ca_bundle }}:ro
+{% endif %}
+    networks:
+      - dast-gateway-tls
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', {{ dast_gateway_port }}), 3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+{% if dast_gateway_tls_mode == 'internal_ca' %}
+  # Keep the service name stable during upgrades: a renamed service can start alongside its
+  # predecessor against the same CA state. Service names are scoped to their Compose project.
+  step-ca:
+    profiles: ["gateway"]
+    image: {{ dast_gateway_step_ca_image }}
+    user: "{{ dast_gateway_service_uid }}:{{ dast_gateway_service_uid }}"
+    environment:
+      DOCKER_STEPCA_INIT_NAME: DAST Integration Internal CA
+      DOCKER_STEPCA_INIT_DNS_NAMES: step-ca,localhost,127.0.0.1
+      DOCKER_STEPCA_INIT_PROVISIONER_NAME: admin
+      DOCKER_STEPCA_INIT_ACME: "true"
+      DOCKER_STEPCA_INIT_REMOTE_MANAGEMENT: "false"
+      DOCKER_STEPCA_INIT_PASSWORD_FILE: /run/secrets/ca_password
+    secrets:
+      - ca_password
+    volumes:
+      - ./step-ca-data:/home/step
+    networks:
+      - dast-gateway-tls
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+{% endif %}
+
+  caddy-gateway:
+    profiles: ["gateway"]
+    image: {{ dast_gateway_caddy_image }}
+    depends_on:
+      dast-gateway:
+        condition: service_healthy
+{% if dast_gateway_tls_mode == 'internal_ca' %}
+      step-ca:
+        condition: service_started
+{% endif %}
+    ports:
+{% if ':' in (dast_gateway_bind_address | string) %}
+      - "[{{ dast_gateway_bind_address }}]:{{ dast_gateway_edge_port | default(443) }}:443"
+{% else %}
+      - "{{ dast_gateway_bind_address }}:{{ dast_gateway_edge_port | default(443) }}:443"
+{% endif %}
+{% if dast_metrics_scraper_cidr %}
+{% if ':' in (dast_gateway_bind_address | string) %}
+      - "[{{ dast_gateway_bind_address }}]:{{ dast_gateway_metrics_edge_port }}:{{ dast_gateway_metrics_edge_port }}"
+{% else %}
+      - "{{ dast_gateway_bind_address }}:{{ dast_gateway_metrics_edge_port }}:{{ dast_gateway_metrics_edge_port }}"
+{% endif %}
+{% endif %}
+    volumes:
+      - ./Caddyfile:{{ dast_edge_container_config }}:ro
+{% if dast_metrics_scraper_cidr %}
+      - {{ dast_metrics_scraper_certificate }}:{{ dast_edge_container_metrics_certificate }}:ro
+{% endif %}
+{% if dast_gateway_tls_mode == 'internal_ca' %}
+      - ./step-ca-data/certs/root_ca.crt:{{ dast_edge_container_ca_certificate }}:ro
+{% else %}
+      - {{ dast_gateway_secret_root }}/gateway.crt:{{ dast_gateway_container_certificate }}:ro
+      - {{ dast_gateway_secret_root }}/gateway.key:{{ dast_gateway_container_private_key }}:ro
+{% endif %}
+      - caddy-gateway-data:/data
+      - caddy-gateway-config:/config
+    networks:
+      dast-gateway-tls:
+        aliases:
+          - {{ dast_gateway_fqdn }}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+{% endif %}
+
+{% if 'triage' in dast_compose_profiles %}
+  step-ca-triage:
+    profiles: ["triage"]
+    image: {{ dast_triage_step_ca_image }}
+    user: "{{ dast_triage_uid }}:{{ dast_triage_gid }}"
+    environment:
+      DOCKER_STEPCA_INIT_NAME: "{{ dast_triage_ca_name }}"
+      DOCKER_STEPCA_INIT_DNS_NAMES: "step-ca-triage,step-ca,localhost,127.0.0.1"
+      DOCKER_STEPCA_INIT_PROVISIONER_NAME: "admin"
+      DOCKER_STEPCA_INIT_ACME: "true"
+      DOCKER_STEPCA_INIT_REMOTE_MANAGEMENT: "false"
+      DOCKER_STEPCA_INIT_PASSWORD_FILE: /run/secrets/triage_ca_password
+    secrets:
+      - triage_ca_password
+    volumes:
+      # The live CA state: config, keys, db and root_ca.crt. A bind mount rather than a named
+      # volume, because that is where the operator's already-trusted root lives.
+      - {{ dast_triage_ca_data }}:/home/step
+    networks:
+      dast-triage-tls:
+        # This CA answers to `step-ca` as well as to its own service name, because `step-ca` is what its
+        # client dials — `dast_triage/templates/Caddyfile.j2` sets `acme_ca https://step-ca:9000/...` —
+        # and because this CA's `:9000` leaf covers that name and not `step-ca-triage`. Both halves have
+        # to hold: without the alias the name does not resolve, and pointing the client at the service's
+        # own name instead fails the leaf's name check. Then ACME renewal stops and the board serves its
+        # certificate until it expires, which no check in this tree catches quickly.
+        #
+        # Safe alongside the gateway's `step-ca`: the two are separate compose projects on separate
+        # networks, and no container joins both.
+        aliases:
+          - step-ca
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  triage:
+    profiles: ["triage"]
+    image: {{ dast_triage_image }}
+    build:
+      context: {{ dast_triage_app_root }}
+      dockerfile: deployment/triage/Dockerfile
+    user: "{{ dast_triage_uid }}:{{ dast_triage_gid }}"
+{% if dast_triage_shared_gid is defined %}
+    # The board and the gateway write into one tree. Without the shared group the board cannot update
+    # what the gateway created, and the umask on both sides does not help — group write is only
+    # useful to a process that is in the group.
+    group_add:
+      - "{{ dast_triage_shared_gid }}"
+{% endif %}
+    expose:
+      - "{{ dast_triage_port }}"
+      - "{{ dast_metrics_listener_port }}"
+    logging:
+      driver: journald
+      options:
+        tag: dast-triage
+    volumes:
+      - {{ dast_triage_runtime_root }}:/data/runtime
+{% for mount in dast_triage_instance_paths.target_mounts %}
+      - {{ mount | to_json }}
+{% endfor %}
+      # Read-only, and outside the runtime tree: that tree is group-shared so the gateway and the
+      # engine can reach one database, and a secret in a group-writable directory can be replaced
+      # through the parent regardless of its own mode.
+      - {{ dast_triage_deployment_root }}/triage-session-key:/run/triage/session-key:ro
+    environment:
+      SECRET_FILE: /run/triage/session-key
+      DAST_INSTANCE_ROOT: {{ dast_runner_instance_root | default(dast_runner_project_root) | to_json }}
+      DAST_TARGETS_ROOT: {{ dast_triage_instance_paths.targets | to_json }}
+      TRIAGE_PORT: "{{ dast_triage_port }}"
+      # HTTPS terminates at the edge in front of this, so the app sets Secure cookies.
+      TRIAGE_TLS: "1"
+      DAST_LOG_TARGET: stream
+      DAST_LOG_LEVEL: "{{ dast_log_level }}"
+      DAST_ENVIRONMENT: "{{ dast_environment }}"
+      DAST_METRICS_PORT: "{{ dast_metrics_listener_port }}"
+    networks:
+      - dast-triage-tls
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  caddy-triage:
+    profiles: ["triage"]
+    image: {{ dast_triage_caddy_image }}
+    depends_on:
+      - step-ca-triage
+      - triage
+    ports:
+{% if ':' in (dast_triage_bind_address | string) %}
+      - "[{{ dast_triage_bind_address }}]:{{ dast_triage_edge_port }}:443"
+{% else %}
+      - "{{ dast_triage_bind_address }}:{{ dast_triage_edge_port }}:443"
+{% endif %}
+{% if dast_metrics_scraper_cidr %}
+{% if ':' in (dast_triage_bind_address | string) %}
+      - "[{{ dast_triage_bind_address }}]:{{ dast_triage_metrics_edge_port }}:{{ dast_triage_metrics_edge_port }}"
+{% else %}
+      - "{{ dast_triage_bind_address }}:{{ dast_triage_metrics_edge_port }}:{{ dast_triage_metrics_edge_port }}"
+{% endif %}
+{% endif %}
+    environment:
+      TRIAGE_DOMAIN: "{{ dast_triage_domain }}"
+      ACME_EMAIL: "{{ dast_triage_acme_email }}"
+    volumes:
+      - {{ dast_triage_deployment_root }}/Caddyfile:{{ dast_edge_container_config }}:ro
+      - {{ dast_triage_ca_data }}/certs/root_ca.crt:{{ dast_edge_container_ca_certificate }}:ro
+{% if dast_metrics_scraper_cidr %}
+      - {{ dast_metrics_scraper_certificate }}:{{ dast_edge_container_metrics_certificate }}:ro
+{% endif %}
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      dast-triage-tls:
+        aliases:
+          - "{{ dast_triage_domain }}"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+{% endif %}
+
+networks:
+{% if 'gateway' in dast_compose_profiles %}
+  dast-gateway-tls:
+    driver: bridge
+{% endif %}
+{% if 'triage' in dast_compose_profiles %}
+  dast-triage-tls:
+    driver: bridge
+{% endif %}
+
+{#
+  Stable external names preserve TLS material across Compose project changes. The shared
+  deployment role creates missing volumes for a new installation and preserves existing ones.
+#}
+volumes:
+{% if 'gateway' in dast_compose_profiles %}
+  caddy-gateway-data:
+    external: true
+    name: dast-integration-gateway_caddy-gateway-data
+  caddy-gateway-config:
+    external: true
+    name: dast-integration-gateway_caddy-gateway-config
+{% endif %}
+{% if 'triage' in dast_compose_profiles %}
+  caddy-data:
+    external: true
+    name: dast-triage-tls_caddy-data
+  caddy-config:
+    external: true
+    name: dast-triage-tls_caddy-config
+{% endif %}
+
+{#
+  Guarded as a whole: a gateway-only render with provided TLS contributes no secret, and an empty
+  `secrets:` key is `null`, which compose rejects outright.
+#}
+{% set wants_gateway_secret = 'gateway' in dast_compose_profiles and dast_gateway_tls_mode == 'internal_ca' %}
+{% set wants_triage_secret = 'triage' in dast_compose_profiles %}
+{% if wants_gateway_secret or wants_triage_secret %}
+secrets:
+{% if wants_gateway_secret %}
+  ca_password:
+    file: ./ca-password
+{% endif %}
+{% if wants_triage_secret %}
+  # A file rather than an env var: an env var is readable from the host through `docker inspect` and
+  # from inside the container, and this value unlocks the CA.
+  triage_ca_password:
+    file: {{ dast_triage_deployment_root }}/ca-password
+{% endif %}
+{% endif %}

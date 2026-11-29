@@ -1,0 +1,108 @@
+---
+# plormber's pinned scientific stack requires CPython 3.12, provisioned here through checksum-pinned uv.
+
+- name: Check the installed uv version
+  ansible.builtin.command: /usr/local/bin/uv --version
+  register: plormber_uv_ver
+  changed_when: false
+  failed_when: false
+
+# Staged under a root-owned /opt directory, never world-writable /tmp: a predictable name in /tmp lets a
+# local account pre-plant a symlink that the root get_url/unarchive then writes through. This mirrors how
+# binary_tools stages CodeQL and the DS_Store tool.
+- name: Create the root-owned uv staging directory
+  ansible.builtin.file:
+    path: "/opt/uv-{{ uv_version }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: uv_version not in (plormber_uv_ver.stdout | default(''))
+
+- name: Download the pinned uv release tarball
+  ansible.builtin.get_url:
+    url: "https://github.com/astral-sh/uv/releases/download/{{ uv_version }}/uv-x86_64-unknown-linux-gnu.tar.gz"
+    dest: "/opt/uv-{{ uv_version }}/uv.tar.gz"
+    checksum: "sha256:{{ uv_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: uv_version not in (plormber_uv_ver.stdout | default(''))
+
+- name: Extract the uv tarball
+  ansible.builtin.unarchive:
+    src: "/opt/uv-{{ uv_version }}/uv.tar.gz"
+    dest: "/opt/uv-{{ uv_version }}"
+    remote_src: true
+    owner: root
+    group: root
+  when: uv_version not in (plormber_uv_ver.stdout | default(''))
+
+- name: Install the pinned uv binary
+  ansible.builtin.copy:
+    src: "/opt/uv-{{ uv_version }}/uv-x86_64-unknown-linux-gnu/uv"
+    dest: /usr/local/bin/uv
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  when: uv_version not in (plormber_uv_ver.stdout | default(''))
+
+- name: Verify the uv version
+  ansible.builtin.command: /usr/local/bin/uv --version
+  register: plormber_uv_after
+  changed_when: false
+
+- name: Assert uv is the pinned version
+  ansible.builtin.assert:
+    that: "uv_version in plormber_uv_after.stdout"
+    fail_msg: "uv is '{{ plormber_uv_after.stdout }}', expected {{ uv_version }}"
+
+- name: Clone plormber at the pinned ref
+  ansible.builtin.git:
+    repo: "{{ plormber_repo }}"
+    dest: /opt/plormber
+    version: "{{ plormber_ref }}"
+  register: plormber_clone
+
+- name: Check whether the plormber entrypoint is present
+  ansible.builtin.stat:
+    path: "{{ tools_home }}/.local/bin/plormber"
+  register: plormber_entry
+
+# The build runs as tools_user and the backend writes `plormber.egg-info` in the source tree, so the
+# root-owned clone must be handed to that user first — otherwise `uv tool install` dies with
+# "could not create 'plormber.egg-info': Permission denied" and the entrypoint is never created.
+- name: Own the plormber source by the build user
+  ansible.builtin.file:
+    path: /opt/plormber
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    recurse: true
+  when: plormber_clone.changed or not plormber_entry.stat.exists
+
+# `--reinstall` so a ref bump (a changed clone) actually rebuilds the isolated env rather than being
+# skipped. uv downloads the managed python3.12 on first use, into the tools user's own uv dir.
+- name: Install plormber into an isolated uv tool env on python3.12
+  ansible.builtin.command:
+    cmd: >-
+      /usr/local/bin/uv tool install --reinstall --python 3.12
+      --from /opt/plormber plormber
+  environment:
+    HOME: "{{ tools_home }}"
+    UV_PYTHON_DOWNLOADS: automatic
+    UV_PYTHON_INSTALL_DIR: "{{ tools_home }}/.local/share/uv/python"
+    UV_TOOL_DIR: "{{ tools_home }}/.local/share/uv/tools"
+    UV_TOOL_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  when: plormber_clone.changed or not plormber_entry.stat.exists
+  changed_when: true
+
+- name: Assert plormber starts (a broken tool env can still leave a shim)
+  ansible.builtin.command: "{{ tools_home }}/.local/bin/plormber --help"
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false

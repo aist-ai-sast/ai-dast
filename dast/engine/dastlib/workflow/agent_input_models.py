@@ -1,0 +1,222 @@
+"""Typed intermediate values for agent input projection."""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+from dastlib.domain import runbook_artifact_models, target_context_models
+
+
+class AgentInputBuildError(ValueError):
+    """A claimed job cannot be represented by its declared execution contract."""
+
+
+@dataclass(frozen=True)
+class BuiltAgentInvocation:
+    agent_input: str
+    agent_profile: str
+    result_schema: dict[str, JsonValue]
+    snapshot_path: str
+
+
+class AgentContextModel(BaseModel):
+    #: A context is dumped into the agent packet as-is, so every field name here is a name the
+    #: contract reads. No field carries an alias, in this model or in the rows it nests, so the
+    #: packet's keys are the field names and there is no second spelling to configure.
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class AuthProjection(AgentContextModel):
+    methods: tuple[dict[str, JsonValue], ...]
+    credentials_store: str
+    missing_account_refs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ProjectionData:
+    context: AgentContextModel
+    #: Methodology text for a contract whose skill takes no arguments.
+    methodology: dict[str, str] = dataclasses.field(default_factory=dict)
+    #: Skill invocations with their declared arguments substituted.
+    invocation: tuple[str, ...] = ()
+    #: Requested target fields; `None` selects the contract's full allowed set.
+    context_fields: tuple[str, ...] | None = None
+
+
+class RunbookInstructions(AgentContextModel):
+    records: dict[str, JsonValue]
+    documents: tuple[str, ...]
+
+
+class PreparedResources(AgentContextModel):
+    """Job-relative rows read from the one canonical ``RunbookArtifact`` owner."""
+
+    accounts: tuple[runbook_artifact_models.RunbookRecord, ...] = ()
+    fixtures: tuple[runbook_artifact_models.RunbookRecord, ...] = ()
+    dependencies: tuple[runbook_artifact_models.RunbookDependencyRecord, ...] = ()
+    resources: tuple[runbook_artifact_models.RunbookCreatedResource, ...] = ()
+
+
+class RecoveryActivity(AgentContextModel):
+    seq: int
+    command: str
+    description: str
+    exit_code: JsonValue
+    evidence_file: str
+
+
+class RecoveryContext(AgentContextModel):
+    previous_attempt: int
+    refusal: JsonValue
+    reconcile_external_state: bool
+    activity: tuple[RecoveryActivity, ...]
+    #: Distinct refusal constraints in durable order.
+    refusals: tuple[dict[str, JsonValue], ...] = ()
+
+
+class LaunchPolicyProjection(AgentContextModel):
+    mode: str
+    contract: str
+    autonomous_policy: dict[str, JsonValue]
+
+
+class ReconContext(AgentContextModel):
+    recon_collection: dict[str, JsonValue]
+    auth_refs: AuthProjection
+
+
+class AccountContext(AgentContextModel):
+    missing_account_refs: tuple[str, ...]
+    provisioning_instructions: RunbookInstructions
+    prepared_resources: PreparedResources
+
+
+class EnvironmentContext(AgentContextModel):
+    #: Rows the run declares and has not prepared.
+    unmet_dependencies: tuple[target_context_models.DependencyReference, ...]
+    setup_fixture_instructions: RunbookInstructions
+    prepared_resources: PreparedResources
+    auth_refs: AuthProjection
+    recon: dict[str, JsonValue]
+
+
+class SourceResearchContext(AgentContextModel):
+    source_checkouts: dict[str, str] = Field(default_factory=dict)
+
+
+class ChangeContext(SourceResearchContext):
+    source_pin: dict[str, JsonValue]
+    change_intelligence: dict[str, JsonValue]
+    bounded_diff: JsonValue
+    recon: dict[str, JsonValue]
+
+
+class CheckOverlap(AgentContextModel):
+    """Bounded hints about results already recorded and checks already open on this job's assets.
+
+    A hint, not a duplicate filter: a shared account, file, skill or label does not make two
+    investigations the same question, and an absent hint does not prove absence.
+    """
+
+    recorded: tuple[dict[str, JsonValue], ...] = ()
+    recorded_total: int = 0
+    in_flight: tuple[dict[str, JsonValue], ...] = ()
+    in_flight_total: int = 0
+    recorded_artifact: str = "check_results.json"
+    queue_artifact: str = "work/jobs.json"
+
+
+class CheckContext(AgentContextModel):
+    prepared_resources: PreparedResources
+    exact_assignment: dict[str, JsonValue]
+    #: Job-owned callback state distinguishes no interaction from no listener.
+    callback: dict[str, JsonValue]
+    recon: dict[str, JsonValue]
+    change: dict[str, JsonValue]
+    discovery: dict[str, JsonValue]
+    #: What this run already recorded or has open on the same assets.
+    overlap: CheckOverlap = Field(default_factory=CheckOverlap)
+
+
+class DiscoveryContext(SourceResearchContext):
+    prepared_resources: PreparedResources
+    worklist: tuple[dict[str, JsonValue], ...]
+    skill_catalog: tuple[dict[str, JsonValue], ...]
+    recon: dict[str, JsonValue]
+    change: dict[str, JsonValue]
+    recorded_results: tuple[dict[str, JsonValue], ...]
+    #: Open check jobs prevent a lead already in progress from being proposed again.
+    in_flight: tuple[dict[str, JsonValue], ...]
+
+
+class VerifyContext(AgentContextModel):
+    prepared_resources: PreparedResources
+    candidate: dict[str, JsonValue]
+    decision_evidence: dict[str, JsonValue]
+    tracker: dict[str, JsonValue]
+    discovery_origin: dict[str, JsonValue]
+
+
+class ProdvalContext(AgentContextModel):
+    prepared_resources: PreparedResources
+    source_verdict_evidence: dict[str, JsonValue]
+    prod_access: dict[str, JsonValue]
+    validation_asset: str
+
+
+class ReportContext(AgentContextModel):
+    report_kind: str
+    verdict: dict[str, JsonValue]
+    verification: dict[str, JsonValue] | None
+    decision_trace: dict[str, JsonValue] | None
+    cited_evidence: JsonValue
+    tracker: dict[str, JsonValue]
+
+
+class DiscoveryToolGrowth(AgentContextModel):
+    discovery: dict[str, JsonValue]
+    tool_growth: tuple[dict[str, JsonValue], ...]
+
+
+class CloseContext(AgentContextModel):
+    created_resources: tuple[dict[str, JsonValue], ...]
+    cleanup_instructions: tuple[str, ...]
+    discovery_tool_growth: DiscoveryToolGrowth
+    current_findings: tuple[dict[str, JsonValue], ...]
+    skill_proposals: tuple[dict[str, JsonValue], ...]
+
+
+class SkillAuditContext(AgentContextModel):
+    """A replacement proposal, its current body, and the ruling carried into this audit."""
+
+    proposed_path: str
+    proposed_body: str
+    current_body: str
+    source_verdict: list[dict[str, JsonValue]]
+    previous_ruling: dict[str, JsonValue]
+
+
+class SkillRevisionContext(AgentContextModel):
+    """The rejected body, the ruling that rejected it, and the file it still proposes to replace."""
+
+    proposed_path: str
+    proposed_body: str
+    current_body: str
+    ruling: dict[str, JsonValue]
+    source_verdict: list[dict[str, JsonValue]]
+
+
+class RepairContext(AgentContextModel):
+    validation_failures: tuple[str, ...]
+    authoritative_source: dict[str, JsonValue]
+    authorized_staged_destinations: tuple[str, ...]
+    existing_evidence: tuple[dict[str, JsonValue], ...]
+
+
+class ResearchContext(SourceResearchContext):
+    recon: dict[str, JsonValue]
+    change: dict[str, JsonValue]
+    prepared_resources: PreparedResources

@@ -1,0 +1,4 @@
+[Service]
+EnvironmentFile={{ dast_log_shipper_environment_file }}
+ExecStart=
+ExecStart=/opt/fluent-bit/bin/fluent-bit -c {{ dast_log_shipper_config }}

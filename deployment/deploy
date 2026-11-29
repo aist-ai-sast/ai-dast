@@ -1,0 +1,674 @@
+#!/usr/bin/env bash
+#
+# deploy — the one file that deploys this system. There is no second script, and nothing here is
+# meant to be called by hand at a lower level: the refusals a release needs live in this file, so a
+# second entry point would be a way to skip them.
+#
+#   deploy init-config --output CONFIG    author a config interactively, optionally probing the host
+#   deploy setup-ssh --bind-address ADDR  prepare SSH-to-self, for when the target IS this box
+#   deploy check --config CONFIG          validate the config and the playbook, touching no host
+#   deploy provision --config CONFIG      first install, or a change to the machine itself
+#   deploy release --config CONFIG        ship the current working tree to an installed host
+#   deploy status --config CONFIG         what revision the host runs, and how the tree differs
+#
+# The playbook runs in a pinned controller container, so the only things needed on the machine you
+# run this from are docker, git, python3 with PyYAML, and (for the two host-state questions a
+# release asks) ansible. `deployment/README.md` states that list once.
+#
+set -euo pipefail
+
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+readonly EXECUTION_DOCKERFILE="${SCRIPT_DIR}/execution-environment.Dockerfile"
+# The playbook path as seen INSIDE the controller container, where the repository is mounted at
+# /workspace. Not a host path: the container is where ansible runs.
+readonly PLAYBOOK="/workspace/deployment/site.yml"
+# Reading the typed config is the only thing this file needs an interpreter for; everything else runs
+# in the pinned controller container. So: `python3` from PATH with PyYAML, and no project venv.
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import yaml' >/dev/null 2>&1; then
+    echo "deploy: needs python3 with PyYAML on PATH to read the config (apt install python3-yaml)." >&2
+    exit 2
+fi
+readonly PYTHON="$(command -v python3)"
+
+# The controller image's tag names the two versions inside it. READ from the files that pin them, not
+# restated here: a bump in `requirements.lock` with a literal in this file produces an image tagged
+# with a version it does not contain, so `docker images` misreports what the controller is and a
+# rollback by tag lands on the wrong build.
+ansible_core_version="$(sed -n 's/^ansible-core==//p' "${SCRIPT_DIR}/requirements.lock")"
+community_docker_version="$("${PYTHON}" -c '
+import sys, yaml
+spec = yaml.safe_load(open(sys.argv[1]))
+print(next(c["version"] for c in spec["collections"] if c["name"] == "community.docker"))
+' "${SCRIPT_DIR}/requirements.yml")"
+if [[ -z "${ansible_core_version}" || -z "${community_docker_version}" ]]; then
+    echo "deploy: could not read the controller's pins from requirements.lock/requirements.yml" >&2
+    exit 2
+fi
+readonly EXECUTION_IMAGE="dast-integration-ansible:${ansible_core_version}-community.docker-${community_docker_version}"
+
+usage() {
+    cat >&2 <<'USAGE'
+Usage:
+  deploy init-config --output CONFIG [--probe user@host] [--from existing.yml]
+      Author a deployment config by answering questions.
+
+      --probe  read interfaces, addresses, Docker/Compose versions, AWS SSO profiles and port
+               443 state from the target host over SSH, so answers can be offered and checked
+               instead of recalled. Without it the session validates shape only.
+      --from   reuse an existing config as the defaults.
+
+  deploy setup-ssh --bind-address ADDR [--user USER] [--key PATH]
+      Only needed when the host you are deploying TO is the box you are deploying FROM. The
+      playbook always connects over SSH, even then, because it runs in a container where
+      `localhost` is the container. Generates a deploy key, authorizes it for inbound SSH,
+      seeds known_hosts, writes the ~/.ssh/config entries and verifies the round trip. It
+      never overwrites a key and never removes anything; safe to re-run.
+
+  deploy check --config CONFIG
+      Validate the config and syntax-check the playbook. Contacts no host and needs no agent.
+
+  deploy provision --config CONFIG --bundle-output FILE --known-hosts FILE
+                 [--only os|gateway|triage|backup|logs|oob]
+      Stand the whole system up on the configured host: the OS security toolchain, the
+      gateway stack, the triage board, the backup tooling and the log shipper. Safe to
+      re-run. The triage stack is skipped when the config sets no dast_triage_domain. With no
+      dast_log_shipper_endpoint the log shipper is not installed — and on a host that was
+      shipping, it is stopped and its token removed.
+
+      Consult deployment/README.md for the deployment prerequisites and verification commands.
+
+  deploy release --config CONFIG --bundle-output FILE --known-hosts FILE [--allow-rollback]
+                 [--only os|gateway|triage|backup|logs|oob]
+      Ship the current working tree to a host already provisioned, without re-running the
+      OS toolchain roles. Refuses while a scan
+      is in flight on the target, refuses when the host cannot be asked, and refuses to
+      move the host to a revision that is not a descendant of what it already runs
+      (--allow-rollback to override, which is how you deploy a revert).
+
+  deploy status --config CONFIG
+      Print the deployed revision and how the working tree differs from it.
+
+Both provision and release need a live ssh-agent: the playbook runs in a pinned
+controller container that authenticates to the host with the agent socket.
+USAGE
+}
+
+# ---------------------------------------------------------------------------
+# Argument handling
+# ---------------------------------------------------------------------------
+[[ $# -ge 1 ]] || { usage; exit 2; }
+subcommand="$1"
+shift
+
+config_path=""
+bundle_output=""
+known_hosts=""
+allow_rollback=false
+only_stack=""
+output_path=""
+probe_target=""
+previous_config=""
+bind_address=""
+ssh_user="${USER:-$(id -un)}"
+ssh_key="${HOME}/.ssh/id_ed25519_dastdeploy"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config)        [[ $# -ge 2 ]] || { usage; exit 2; }; config_path="$2"; shift 2 ;;
+        --bundle-output) [[ $# -ge 2 ]] || { usage; exit 2; }; bundle_output="$2"; shift 2 ;;
+        --known-hosts)   [[ $# -ge 2 ]] || { usage; exit 2; }; known_hosts="$2"; shift 2 ;;
+        --allow-rollback) allow_rollback=true; shift ;;
+        --output)        [[ $# -ge 2 ]] || { usage; exit 2; }; output_path="$2"; shift 2 ;;
+        --probe)         [[ $# -ge 2 ]] || { usage; exit 2; }; probe_target="$2"; shift 2 ;;
+        --from)          [[ $# -ge 2 ]] || { usage; exit 2; }; previous_config="$2"; shift 2 ;;
+        --bind-address)  [[ $# -ge 2 ]] || { usage; exit 2; }; bind_address="$2"; shift 2 ;;
+        --user)          [[ $# -ge 2 ]] || { usage; exit 2; }; ssh_user="$2"; shift 2 ;;
+        --key)           [[ $# -ge 2 ]] || { usage; exit 2; }; ssh_key="$2"; shift 2 ;;
+        --only)
+            [[ $# -ge 2 ]] || { usage; exit 2; }
+            only_stack="$2"
+            shift 2
+            ;;
+        -h|--help)       usage; exit 0 ;;
+        *)               echo "deploy: unknown option '$1'" >&2; usage; exit 2 ;;
+    esac
+done
+
+case "${subcommand}" in
+    init-config|setup-ssh|check|provision|release|status) ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "deploy: unknown subcommand '${subcommand}'" >&2; usage; exit 2 ;;
+esac
+
+# ---------------------------------------------------------------------------
+# init-config — author a config. Reached before any config validation, since producing the
+# config is the point.
+# ---------------------------------------------------------------------------
+if [[ "${subcommand}" == "init-config" ]]; then
+    [[ -n "${output_path}" ]] || { echo "deploy: init-config needs --output FILE" >&2; exit 2; }
+
+    facts_argument=()
+    if [[ -n "${probe_target}" ]]; then
+        facts_file="$(mktemp)"
+        # shellcheck disable=SC2064  # expand the path now: it must be removed even on failure.
+        trap "rm -f '${facts_file}'" EXIT
+        echo "==> Reading target facts from ${probe_target} (read-only)"
+        if ssh -o BatchMode=yes -o ConnectTimeout=10 "${probe_target}" 'bash -s' \
+                < "${SCRIPT_DIR}/collect_target_facts.sh" > "${facts_file}"; then
+            facts_argument=(--facts "${facts_file}")
+        else
+            echo "WARNING: could not read facts from ${probe_target}; continuing without them." >&2
+            echo "         Answers will be validated for shape only, not against the host." >&2
+        fi
+    else
+        echo "==> No --probe given: answers are validated for shape only, not against the host."
+    fi
+
+    previous_argument=()
+    if [[ -n "${previous_config}" ]]; then
+        [[ -f "${previous_config}" && -r "${previous_config}" ]] || {
+            echo "deploy: --from must name a readable regular file" >&2
+            exit 2
+        }
+        previous_argument=(--previous "${previous_config}")
+    fi
+
+    exec "${PYTHON}" "${SCRIPT_DIR}/deployment_config.py" init \
+        --output "${output_path}" \
+        --repository-root "${REPOSITORY_ROOT}" \
+        "${facts_argument[@]}" "${previous_argument[@]}"
+fi
+
+# ---------------------------------------------------------------------------
+# setup-ssh — the SSH-to-self plumbing a same-box deploy needs. Also reached before config
+# validation: it exists to make a deploy possible, so it cannot require one.
+# ---------------------------------------------------------------------------
+if [[ "${subcommand}" == "setup-ssh" ]]; then
+    [[ -n "${bind_address}" ]] || {
+        echo "deploy: setup-ssh needs --bind-address (the config's dast_gateway_bind_address)" >&2
+        exit 2
+    }
+    command -v ssh-keygen >/dev/null || { echo "deploy: openssh client is not installed" >&2; exit 1; }
+    mkdir -p "${HOME}/.ssh"
+    chmod 700 "${HOME}/.ssh"
+
+    if [[ ! -f "${ssh_key}" ]]; then
+        echo "==> generating deploy key: ${ssh_key}"
+        ssh-keygen -t ed25519 -N "" -C "dast-deploy-localhost" -f "${ssh_key}" >/dev/null
+    else
+        echo "==> deploy key already present: ${ssh_key}"
+    fi
+
+    authorized_keys="${HOME}/.ssh/authorized_keys"
+    touch "${authorized_keys}"
+    chmod 600 "${authorized_keys}"
+    public_key="$(cat "${ssh_key}.pub")"
+    if ! grep -qxF "${public_key}" "${authorized_keys}"; then
+        echo "${public_key}" >> "${authorized_keys}"
+        echo "==> authorized the deploy key for inbound SSH"
+    fi
+
+    # World-readable: the controller container bind-mounts this file.
+    seeded_known_hosts="${HOME}/.ssh/known_hosts"
+    touch "${seeded_known_hosts}"
+    for host in localhost 127.0.0.1 "${bind_address}"; do
+        ssh-keyscan -t rsa,ecdsa,ed25519 "${host}" 2>/dev/null >> "${seeded_known_hosts}" || true
+    done
+    sort -u -o "${seeded_known_hosts}" "${seeded_known_hosts}"
+    chmod 644 "${seeded_known_hosts}"
+
+    ssh_config="${HOME}/.ssh/config"
+    touch "${ssh_config}"
+    chmod 600 "${ssh_config}"
+    for host in localhost "${bind_address}"; do
+        if ! awk -v h="${host}" '$1=="Host" && $2==h {found=1} END{exit !found}' "${ssh_config}"; then
+            {
+                echo ""
+                echo "Host ${host}"
+                echo "    HostName ${host}"
+                echo "    User ${ssh_user}"
+                echo "    IdentityFile ${ssh_key}"
+                echo "    IdentitiesOnly yes"
+            } >> "${ssh_config}"
+            echo "==> added ~/.ssh/config entry for ${host}"
+        fi
+    done
+
+    echo "==> verifying ssh ${ssh_user}@${bind_address} ..."
+    if ssh -o BatchMode=yes -o ConnectTimeout=10 "${ssh_user}@${bind_address}" 'echo ok' | grep -qx ok; then
+        echo "==> OK: SSH-to-self works. Load the agent, then provision:"
+        echo "      eval \"\$(ssh-agent -s)\"; ssh-add ${ssh_key}"
+        echo "      deployment/deploy provision --config <cfg> --known-hosts ${seeded_known_hosts} \\"
+        echo "        --bundle-output <bundle.json>"
+        exit 0
+    fi
+    echo "deploy: ssh ${ssh_user}@${bind_address} failed. Is sshd running, and is ${bind_address}" >&2
+    echo "an address local to this box?" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Everything below needs a config
+# ---------------------------------------------------------------------------
+if [[ -z "${config_path}" ]]; then
+    echo "deploy: --config is required" >&2
+    usage
+    exit 2
+fi
+if [[ ! -f "${config_path}" || ! -r "${config_path}" ]]; then
+    echo "deploy: config '${config_path}' does not exist or is not readable" >&2
+    exit 2
+fi
+case "${only_stack}" in
+    ""|os|gateway|triage|backup|logs|oob) ;;
+    *)
+        echo "deploy: --only takes one of: os, gateway, triage, backup, logs, oob" >&2
+        exit 2
+        ;;
+esac
+
+if [[ "${subcommand}" == "provision" || "${subcommand}" == "release" ]]; then
+    if [[ -z "${bundle_output}" ]]; then
+        echo "deploy: --bundle-output is required for ${subcommand}" >&2
+        exit 2
+    fi
+    if [[ -z "${known_hosts}" || ! -r "${known_hosts}" ]]; then
+        echo "deploy: --known-hosts must name a readable file for ${subcommand}" >&2
+        exit 2
+    fi
+    if [[ -z "${SSH_AUTH_SOCK:-}" || ! -S "${SSH_AUTH_SOCK}" ]]; then
+        echo "deploy: ${subcommand} needs a live ssh-agent (SSH_AUTH_SOCK)" >&2
+        exit 2
+    fi
+    command -v docker >/dev/null 2>&1 || { echo "deploy: docker is required" >&2; exit 2; }
+fi
+if [[ "${subcommand}" == "check" ]]; then
+    command -v docker >/dev/null 2>&1 || { echo "deploy: docker is required" >&2; exit 2; }
+fi
+
+# ---------------------------------------------------------------------------
+# Facts about what we are shipping
+# ---------------------------------------------------------------------------
+working_revision="$(git -C "${REPOSITORY_ROOT}" rev-parse HEAD)"
+working_tree_dirty=false
+if [[ -n "$(git -C "${REPOSITORY_ROOT}" status --porcelain)" ]]; then
+    working_tree_dirty=true
+fi
+
+# Where the host keeps its trees. Asked of the ROLE, by having ansible apply it: the role's
+# `resolve_paths.yml` reports its own resolved paths, so every precedence tier applies — group_vars,
+# host_vars, a play's `vars:`, the role's defaults and vars, and the config as extra-vars.
+#
+# Reading `defaults/main.yml` and passing it as `--extra-vars` was the earlier form and was wrong in a
+# way that only shows on a host that uses the tiers in between: extra-vars is the highest tier, so
+# promoting the defaults into it inverts group_vars, host_vars and play vars. A root set in any of them
+# is what the role uses and what this would have ignored, pointing the in-flight check at a directory
+# that never exists — whose absence the guard reads as "not this machine", letting every release
+# through while a scan runs.
+#
+# `-c local` because nothing is run ON the host: this resolves variables on the controller, so it still
+# answers for a host that is unreachable, which `status` has to do.
+#
+# Called by `status` and `release` only — the two that ask the host something. `check` and `provision`
+# do not, so requiring a resolvable install root from them would refuse a config on this file's
+# judgement before the playbook, which owns config validation, has looked at it.
+app_root=""
+runs_root=""
+runner_project_root=""
+revision_marker=""
+resolve_host_roots() {
+    if ! command -v ansible >/dev/null 2>&1; then
+        echo "deploy: ansible is not on PATH, so the host's paths cannot be resolved." >&2
+        exit 1
+    fi
+    local output resolved
+    set +e
+    output="$(
+        ANSIBLE_CONFIG="${SCRIPT_DIR}/ansible.cfg" ansible dast_gateway -c local \
+            -m include_role -a "name=dast_gateway tasks_from=resolve_paths.yml" \
+            --extra-vars "@${config_path}" 2>&1
+    )"
+    if [[ $? -ne 0 ]]; then
+        set -e
+        echo "deploy: cannot resolve the host's paths from '${config_path}':" >&2
+        printf '%s\n' "${output}" >&2
+        exit 1
+    fi
+    set -e
+
+    # `ansible_result` rather than a second parser here: it exists because a misparse of an ad-hoc
+    # reply is shaped exactly like "the host has no marker", which is the branch that skips the drift
+    # check. Applying the role emits one block per task, so the one carrying `msg` is the report.
+    resolved="$("${PYTHON}" -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from ansible_result import parse_adhoc_output
+for host_result in parse_adhoc_output(sys.stdin.read()):
+    if "msg" in host_result.result:
+        paths = json.loads(host_result.result["msg"])
+        print(paths["app"]); print(paths["runs"]); print(paths["runner_project"]); print(paths["marker"])
+        break
+else:
+    raise SystemExit("no task in the reply reported the resolved paths")
+' "${SCRIPT_DIR}" <<<"${output}")" || {
+        echo "deploy: could not read the resolved paths from ansible:" >&2
+        printf '%s\n' "${output}" >&2
+        exit 1
+    }
+    app_root="$(printf '%s' "${resolved}" | sed -n '1p')"
+    runs_root="$(printf '%s' "${resolved}" | sed -n '2p')"
+    runner_project_root="$(printf '%s' "${resolved}" | sed -n '3p')"
+    revision_marker="$(printf '%s' "${resolved}" | sed -n '4p')"
+
+    # Each has to be an absolute path. A blank or relative one is not a failure the refusals below
+    # report: the in-flight probe finds no runner at it and answers "idle", and the marker is absent
+    # and reads as "first release", so both pass by succeeding vacuously on a host that was never
+    # asked. A config setting `dast_gateway_app_root: ""` is enough to reach that.
+    local name value
+    for name in app_root runs_root runner_project_root revision_marker; do
+        value="${!name}"
+        case "${value}" in
+            /?*) ;;
+            *)
+                echo "deploy: the host's ${name} resolved to '${value}', which is not an absolute" >&2
+                echo "path. Check the roots in '${config_path}'; the refusals cannot run against it." >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+# The ad-hoc calls below reach the host over the same SSH as the playbook, and `ansible.cfg` has
+# `host_key_checking = True`. Without the caller's known_hosts they fail on an unverified key — so
+# both refusals report "could not ask" and stop the release, which is fail-closed but useless: the
+# entry point could never run its own guards on a host whose key is not in the user's default file.
+ansible_ssh_args=""
+if [[ -n "${known_hosts}" ]]; then
+    ansible_ssh_args="-o UserKnownHostsFile=${known_hosts} -o ControlMaster=auto -o ControlPersist=60s"
+fi
+
+# Reading the marker goes over the same inventory, connection and config as the playbook, so a host
+# reachable for a release is reachable for the check that gates it.
+#
+# Three outcomes, kept apart by exit status rather than by whether the output was empty. Collapsing
+# them is what makes the drift refusal fail open: "cannot reach the host" and "host has no marker"
+# both produce no revision, and the second is a legitimate first release, so a release would proceed
+# on a host whose actual state was never read.
+readonly MARKER_READ=0        # printed the host's revision
+readonly MARKER_ABSENT=1      # reached the host; it carries no marker
+readonly MARKER_UNREADABLE=2  # could not ask
+deployed_revision() {
+    if ! command -v ansible >/dev/null 2>&1; then
+        echo "deploy: ansible is not on PATH, so the host's revision cannot be read." >&2
+        return "${MARKER_UNREADABLE}"
+    fi
+    local output status encoded
+    set +e
+    output="$(
+        ANSIBLE_SSH_ARGS="${ansible_ssh_args}" ANSIBLE_CONFIG="${SCRIPT_DIR}/ansible.cfg" ansible dast_gateway \
+            --extra-vars "@${config_path}" \
+            -m ansible.builtin.slurp -a "src=${revision_marker}" 2>&1
+    )"
+    status=$?
+    set -e
+
+    if [[ ${status} -ne 0 ]]; then
+        # ansible fails the task both when the host is unreachable and when the file simply is not
+        # there. Only the second is a first release.
+        if grep -qiE 'file not found|does not exist|Could not find or access' <<<"${output}"; then
+            return "${MARKER_ABSENT}"
+        fi
+        echo "deploy: could not read the revision marker from the host:" >&2
+        printf '%s\n' "${output}" >&2
+        return "${MARKER_UNREADABLE}"
+    fi
+
+    encoded="$("${PYTHON}" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from ansible_result import slurped_content
+content = slurped_content(sys.stdin.read())
+print(content if content else "")
+' "${SCRIPT_DIR}" <<<"${output}")" || {
+        echo "deploy: could not read the reply from the host:" >&2
+        printf '%s\n' "${output}" >&2
+        return "${MARKER_UNREADABLE}"
+    }
+    if [[ -z "${encoded}" ]]; then
+        return "${MARKER_ABSENT}"
+    fi
+    printf '%s' "${encoded}" | base64 -d | tr -d '[:space:]'
+    return "${MARKER_READ}"
+}
+
+# ---------------------------------------------------------------------------
+# The two refusals a release owns
+# ---------------------------------------------------------------------------
+refuse_if_a_scan_is_in_flight() {
+    # Asked of the TARGET, not of this machine. The spool lives on the gateway; testing its path
+    # locally answers "no scan" on every host that is not the deploy box. The refusal has to run
+    # where the scan does.
+    #
+    # Two reasons hold this refusal, and only one of them can ever expire. The permanent one is `A16`
+    # fact 2's: a release SYNCS THE TREE, so running one under a live scan changes that scan's code
+    # mid-run — no restart behaviour retires that. The provisional one is that re-adoption after a
+    # restart (`A176`) has not been observed on a real host. `KillMode=process` means the restart itself
+    # no longer destroys the session, so this refusal is no longer what stands between a release and a
+    # dead scan — but the mid-run code swap is reason enough on its own.
+    #
+    # The predicate is the runner's own: a claim marker, no exit status, and a pid whose process
+    # still identifies itself as that run's session. `check-in-flight` exits 1 naming each live
+    # run, so ansible reports the task as failed and this function sees a non-zero status.
+    # No runner present means nothing can be in flight. That is
+    # genuinely idle, and distinct from "the host did not answer", which still refuses.
+    #
+    # The runner answering is the DEPLOYED one, which can be older than the tree being shipped and
+    # spell the question as a flag rather than a subcommand. Both spellings are asked and only a zero
+    # from one of them is idle: a live run, an unreadable spool and an unreachable host all leave
+    # both non-zero, so asking twice widens which hosts can answer, not what counts as idle.
+    local runner_probe runner_locations output status
+    runner_locations="--runs-root ${runs_root} --project-root ${runner_project_root}"
+    runner_probe="p=${app_root}/deployment/gateway/dast_runner.py;"
+    runner_probe+=" [ -f \"\$p\" ] || exit 0;"
+    runner_probe+=" /usr/bin/python3 \"\$p\" check-in-flight ${runner_locations} && exit 0;"
+    runner_probe+=" exec /usr/bin/python3 \"\$p\" --check-in-flight ${runner_locations}"
+
+    set +e
+    output="$(
+        ANSIBLE_SSH_ARGS="${ansible_ssh_args}" ANSIBLE_CONFIG="${SCRIPT_DIR}/ansible.cfg" ansible dast_gateway \
+            --extra-vars "@${config_path}" \
+            -m ansible.builtin.shell -a "${runner_probe}" 2>&1
+    )"
+    status=$?
+    set -e
+
+    if [[ ${status} -eq 0 ]]; then
+        return 0
+    fi
+
+    # Otherwise fail closed. "A scan is running" and "the host could not answer" both end the
+    # release: the cost of stopping is a retry, the cost of proceeding is a killed scan.
+    echo "deploy: refusing to release — could not establish that the host is idle." >&2
+    printf '%s\n' "${output}" >&2
+    exit 1
+}
+
+refuse_if_this_would_move_the_host_backwards() {
+    local deployed="$1"
+    if [[ -z "${deployed}" ]]; then
+        echo "deploy: no deployed revision recorded; treating this as the first release."
+        return 0
+    fi
+    if [[ "${deployed}" == "${working_revision}" ]]; then
+        echo "deploy: host already runs ${working_revision:0:12}; re-releasing the same revision."
+        return 0
+    fi
+    if ! git -C "${REPOSITORY_ROOT}" cat-file -e "${deployed}^{commit}" 2>/dev/null; then
+        echo "deploy: the host runs revision ${deployed}, which this repository does not contain." >&2
+        echo "Fetch it before releasing, so you can see what you are replacing." >&2
+        exit 1
+    fi
+    if git -C "${REPOSITORY_ROOT}" merge-base --is-ancestor "${deployed}" "${working_revision}"; then
+        return 0
+    fi
+    if [[ "${allow_rollback}" == true ]]; then
+        echo "deploy: ${working_revision:0:12} is not a descendant of the deployed ${deployed:0:12};" \
+             "proceeding because --allow-rollback was given."
+        return 0
+    fi
+    echo "deploy: refusing to release — the host runs ${deployed:0:12}, which is not an ancestor" >&2
+    echo "of ${working_revision:0:12}. Releasing would drop whatever is only on the host's side." >&2
+    echo "Rebase onto it, or pass --allow-rollback if replacing it is what you mean." >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# The controller container
+#
+# Every path the playbook touches is a mount named here, and the container is read-only otherwise.
+# ---------------------------------------------------------------------------
+run_playbook() {
+    # $1 is the tag selection, or empty for a syntax check.
+    local tags="$1"
+    local config_dir config_absolute bundle_dir bundle_name
+    config_dir="$(cd "$(dirname "${config_path}")" && pwd -P)"
+    config_absolute="${config_dir}/$(basename "${config_path}")"
+
+    docker build \
+        --platform linux/amd64 \
+        --file "${EXECUTION_DOCKERFILE}" \
+        --tag "${EXECUTION_IMAGE}" \
+        "${REPOSITORY_ROOT}"
+
+    local -a ansible_args=(ansible-playbook)
+    if [[ -z "${tags}" ]]; then
+        ansible_args+=(--syntax-check)
+    else
+        # The one playbook holds every stack; the tags say which. A tag naming nothing would run zero
+        # tasks and report success, so `test_every_tag_the_entry_point_passes_selects_real_work`
+        # asserts each of these selects a non-empty task list.
+        ansible_args+=(--tags "${tags}")
+    fi
+    ansible_args+=(
+        "${PLAYBOOK}"
+        --extra-vars @/run/dast-deployment/config.yml
+    )
+
+    local -a docker_run_args=(
+        run --rm --read-only
+        # The one ansible.cfg names the one inventory, and the one inventory is what declares
+        # `dast_gateway`. Ansible looks for `./ansible.cfg` relative to its cwd, which is /workspace —
+        # one level above the file. Unset, the gateway play matches no hosts and the playbook exits 0
+        # having deployed nothing, which is indistinguishable from success.
+        --env ANSIBLE_CONFIG=/workspace/deployment/ansible.cfg
+        --platform linux/amd64
+        # Run the ephemeral controller as the invoking user so it can reach that user's
+        # ssh-agent socket and read the bind-mounted config/known_hosts (all owned by them);
+        # the baked-in unprivileged "ansible" uid cannot open a 0600 agent socket owned by
+        # a different uid, which fails key auth with "Permission denied (publickey)".
+        --user "$(id -u):$(id -g)"
+        # openssh calls getpwuid() for the current uid and refuses to run without a passwd
+        # entry ("No user exists for uid N"); expose the host's read-only passwd/group so the
+        # invoking uid resolves to a real name inside the container.
+        --mount "type=bind,source=/etc/passwd,target=/etc/passwd,readonly"
+        --mount "type=bind,source=/etc/group,target=/etc/group,readonly"
+        --tmpfs /tmp:rw,noexec,nosuid,size=128m
+        --mount "type=bind,source=${REPOSITORY_ROOT},target=/workspace,readonly"
+        --mount "type=bind,source=${config_absolute},target=/run/dast-deployment/config.yml,readonly"
+    )
+
+    if [[ -n "${bundle_output}" ]]; then
+        bundle_dir="$(mkdir -p "$(dirname "${bundle_output}")" && cd "$(dirname "${bundle_output}")" && pwd -P)"
+        bundle_name="$(basename "${bundle_output}")"
+        ansible_args+=(--extra-vars "dast_gateway_controller_bundle_output=/run/dast-deployment/output/${bundle_name}")
+        docker_run_args+=(
+            --mount "type=bind,source=${bundle_dir},target=/run/dast-deployment/output"
+            --mount "type=bind,source=$(cd "$(dirname "${known_hosts}")" && pwd -P)/$(basename "${known_hosts}"),target=/etc/ssh/ssh_known_hosts,readonly"
+            --mount "type=bind,source=${SSH_AUTH_SOCK},target=/run/ssh-agent.sock"
+            --env SSH_AUTH_SOCK=/run/ssh-agent.sock
+        )
+    fi
+
+    # The revision the host will record as deployed. Computed here because a role cannot see the
+    # controller's git tree, and read back by `status` and by the next release's drift refusal.
+    if [[ -n "${tags}" ]]; then
+        ansible_args+=(--extra-vars "dast_deployed_revision=${working_revision}")
+    fi
+
+    docker_run_args+=("${EXECUTION_IMAGE}" "${ansible_args[@]}")
+    docker "${docker_run_args[@]}"
+
+    # The onboarding bundle is a gateway artifact: a full run and `--only gateway` write it, while
+    # `--only os|triage|backup|logs|oob` do not. Chmod it only when it was actually produced — guarding
+    # on its presence covers every bundle-less selection. A gateway run that OWES a bundle but lacks one
+    # has already failed the play before reaching here, so this never masks a real miss.
+    if [[ -n "${bundle_output}" && -e "${bundle_dir}/${bundle_name}" ]]; then
+        chmod 600 "${bundle_dir}/${bundle_name}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+case "${subcommand}" in
+    check)
+        # The playbook half of `check` is `--syntax-check`, which executes no task — so the first play's
+        # config validation would not run, and `check` would pass a config the release then refuses
+        # mid-play. Validate here, before the syntax check, so the refusal reaches the operator whole.
+        if ! python3 "${REPOSITORY_ROOT}/deployment/deployment_config.py" --config "${config_path}"; then
+            echo "deploy: '${config_path}' is not a valid deployment config" >&2
+            exit 1
+        fi
+        run_playbook ""
+        ;;
+    status)
+        resolve_host_roots
+        set +e; deployed="$(deployed_revision)"; marker_status=$?; set -e
+        echo "working tree: ${working_revision}$( [[ "${working_tree_dirty}" == true ]] && echo ' (dirty)')"
+        if [[ ${marker_status} -eq ${MARKER_UNREADABLE} ]]; then
+            echo "deployed:     unknown — the host could not be asked (see above)"
+            exit 1
+        fi
+        if [[ ${marker_status} -eq ${MARKER_ABSENT} ]]; then
+            echo "deployed:     nothing recorded at ${revision_marker}"
+            exit 0
+        fi
+        echo "deployed:     ${deployed}"
+        if [[ "${deployed}" == "${working_revision}" ]]; then
+            echo "difference:   none"
+        else
+            echo "difference:"
+            git -C "${REPOSITORY_ROOT}" --no-pager log --oneline "${deployed}..${working_revision}" 2>/dev/null \
+                || echo "  (the deployed revision is not in this repository)"
+        fi
+        ;;
+    provision)
+        # `--only` narrows the selected stack while retaining this entrypoint's deployment guards.
+        run_playbook "${only_stack:-os,gateway,triage,backup,logs}"
+        ;;
+    release)
+        if [[ "${working_tree_dirty}" == true ]]; then
+            echo "deploy: the working tree has uncommitted changes; the revision marker would name a" >&2
+            echo "commit that is not what ships. Commit or stash first." >&2
+            exit 1
+        fi
+        resolve_host_roots
+        refuse_if_a_scan_is_in_flight
+        set +e; deployed="$(deployed_revision)"; marker_status=$?; set -e
+        if [[ ${marker_status} -eq ${MARKER_UNREADABLE} ]]; then
+            echo "deploy: refusing to release — the host's current revision could not be read, so" >&2
+            echo "there is no way to tell whether this release moves it backwards." >&2
+            exit 1
+        fi
+        refuse_if_this_would_move_the_host_backwards "${deployed}"
+        # No `os`: a release ships code to a machine already provisioned, and re-running the whole OS
+        # toolchain against a pinned apt snapshot is minutes of work that changes nothing. The
+        # exception is deliberate and lives with the tasks: what a RELEASE depends on — the engine's apt
+        # import graph, the journal ceiling for the records it writes, the credential-minting helper —
+        # carries these stack tags too. `site.yml`'s `roles:` block states the rule and what each of
+        # those three would fail at.
+        # Every product component IS here — a release that updated the gateway and left the triage
+        # board on the previous revision would be a half-deployed system.
+        run_playbook "${only_stack:-gateway,triage,backup,logs}"
+        ;;
+esac

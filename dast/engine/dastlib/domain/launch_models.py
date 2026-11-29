@@ -1,0 +1,110 @@
+"""Typed durable values used while a workflow launch is prepared."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from dastlib.domain.domain_base import ArtifactModel, Count, Flag, Loose, Mapping, Rows, Text, Texts
+
+
+class LaunchFloor(ArtifactModel):
+    count: Count | None = None
+    ids: Texts = []
+
+
+class LaunchExploration(ArtifactModel):
+    count: Count = 0
+    skills: Texts = []
+
+
+class LaunchAuthentication(ArtifactModel):
+    methods: Loose = []
+    credentials_store: Text = ""
+    credential_redaction: Mapping = {}
+    missing_account_refs: Texts = []
+    unprovisionable_account_refs: Texts = []
+
+
+class OperatorGate(ArtifactModel):
+    gate: Text = ""
+    why: Text = ""
+    policy_path: Text = ""
+
+
+class RunPreparation(ArtifactModel):
+    """Mechanical facts resolved before Phase 0 performs external work."""
+
+    target: Text = ""
+    scenario_type: Text = ""
+    capabilities: Mapping = {}
+    tier: Text = ""
+    env_rules: Text = ""
+    target_host: Text = ""
+    aws_profile: Text = ""
+    stands: Texts = []
+    stand: Text = ""
+    run_type: Text = ""
+    run_type_basis: Text = ""
+    floor: LaunchFloor = LaunchFloor()
+    explore: LaunchExploration = LaunchExploration()
+    auth: LaunchAuthentication = LaunchAuthentication()
+    operator_gates: Rows[OperatorGate] = []
+    stand_options: Loose = []
+
+
+class LaunchInvocation(ArtifactModel):
+    """Invocation values that become immutable once a run is created."""
+
+    scope: Text = ""
+    scope_is_file: Flag = False
+    limit: Count = 0
+    hosts: Text = ""
+    env_rules: Text = ""
+    note: Text = ""
+
+
+class WorkflowLaunch(ArtifactModel):
+    """Tolerant wire model for ``work/launch.json``.
+
+    Tolerant per field, not per document: every field coerces or falls back to its own default, so a
+    value this engine cannot read costs that value and nothing else. One writer still builds the file
+    by hand (`workflow/application.initialise_run`), and the seal hashes whatever Phase 0 wrote — so a
+    document written wrong seals and validates cleanly, and a reader that discarded the whole record
+    over one field would lose the credential refs a run was told it lacks.
+    """
+
+    version: Count = 1
+    run_id: Text = ""
+    target: Text = ""
+    scenario_type: Text = ""
+    mode: Text = ""
+    prepared: RunPreparation = RunPreparation()
+    connection: Text = ""
+    invocation: LaunchInvocation = LaunchInvocation()
+    host_resolution: Any = {}
+    note: Text = ""
+    hosts: Texts = []
+    scoped_assets_path: Text = ""
+    engagement_assets: Texts = []
+    phase_0_prepared: Flag = False
+    phase_0_prepared_at: Text = ""
+    created_at: Text = ""
+    scenario_inputs: Mapping = {}
+    stand_options: Loose = []
+    operator_objectives: Loose = []
+    operator_validation_requirements: Loose = []
+
+
+def normalised_resolution(resolution):
+    """A host resolution with "nothing resolved" reduced to its one spelling, `{}`.
+
+    Applied to what a run computes AND to what its launch document already records, because the two are
+    compared and the document may have been written by an engine that spelled nothing-resolved as a
+    mapping of empty values. Comparing the spellings directly reads an unchanged resolution as drift.
+
+    A value that is not a mapping is returned unchanged, so it stays unequal to nothing-resolved: no
+    producer writes one, and reducing it here would spend the only signal that the field was corrupted.
+    """
+    if isinstance(resolution, dict) and not any(resolution.values()):
+        return {}
+    return resolution

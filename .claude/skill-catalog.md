@@ -1,0 +1,1 @@
+commands/checks/.support/skill-catalog.md

@@ -1,0 +1,93 @@
+---
+dast_gateway_app_root: "{{ dast_gateway_install_root }}/current"
+# Deliberately a sibling of the application tree, not a directory inside it. The gateway mounts
+# the tree read-only; a runtime nested under it would be visible at two container paths, one of
+# them read-only, and the engine would resolve its history directory to the read-only view.
+dast_gateway_runtime_root: "{{ dast_gateway_install_root }}/runtime"
+dast_gateway_deployment_root: "{{ dast_gateway_install_root }}/deployment"
+dast_gateway_secret_root: "{{ dast_gateway_install_root }}/secrets"
+dast_gateway_backup_root: "{{ dast_gateway_install_root }}/backups"
+dast_gateway_service_home: "{{ dast_gateway_install_root }}/service-home"
+dast_gateway_database: "{{ dast_gateway_runtime_root }}/history.db"
+dast_gateway_bundle: "{{ dast_gateway_install_root }}/onboarding/dast-onboarding-v2.json"
+dast_gateway_credential_result: "{{ dast_gateway_runtime_root }}/.deployment/integrator-result.json"
+dast_gateway_probe_result: "{{ dast_gateway_runtime_root }}/.deployment/probe-result.json"
+dast_gateway_policy_file: "{{ dast_gateway_install_root }}/config/autonomous-policy.yml"
+dast_gateway_compose_project: dast-integration-gateway
+dast_gateway_image: dast-integration-gateway:local
+dast_gateway_service_uid: 10001
+dast_gateway_caddy_image: caddy:2.8.4-alpine
+dast_gateway_step_ca_image: smallstep/step-ca:0.28.3
+dast_gateway_minimum_docker_version: "24.0"
+dast_gateway_minimum_compose_version: "2.20"
+# The host-published TCP port for the HTTPS edge (Caddy). 443 is the conventional default; set a
+# different port when 443 on the bind address is already taken by another TLS front end on the same
+# host (for example a co-located triage server). The container-internal port stays 443 regardless,
+# so the in-network health/ping probes are unaffected.
+dast_gateway_edge_port: 443
+# The host-published TCP port a Prometheus scrape reaches this stack's metrics on. Its own port per
+# stack, and its own variable: a host carrying both stacks runs two edges, and the second cannot bind
+# a port the first already holds. Published only while dast_metrics_scraper_cidr names an address.
+dast_gateway_metrics_edge_port: 9443
+# Queue capabilities granted to the integrator. None by default: a caller that may start a scan
+# is not thereby allowed to steer its queue.
+dast_gateway_capabilities: []
+dast_gateway_rotate_token: false
+dast_gateway_aws_sso_profiles: []
+# The engine's own config file on the target, read for the AWS profile declarations rather than
+# restating them here — the engine and this role consume one definition.
+dast_runner_instance_root: "{{ dast_runner_project_root }}"  # noqa: var-naming[no-role-prefix]
+dast_gateway_org_config: "{{ dast_runner_instance_root }}/dast/config/org.yaml"
+# Where dast-aws-creds records each profile's last refresh. The writer runs on the host; the container
+# path the metrics listener reads it at is in `vars/`, with the rest of the container paths.
+dast_gateway_credential_state_root: "{{ dast_gateway_install_root }}/credential-state"
+# Absolute path to the AWS CLI on the TARGET host, used as the keepalive unit's ExecStart. systemd
+# resolves no PATH, so this has to be absolute, and the location differs per install method (the
+# CLI v2 bundle installs /usr/local/bin/aws; a distro package installs /usr/bin/aws). Left empty
+# the role discovers it on the host and fails the deploy when no AWS CLI is present; set it only to
+# pin a specific interpreter.
+dast_gateway_aws_cli_path: ""
+# Absolute path to the scan CLI the host-side runner launches. systemd resolves no PATH, and the
+# install method decides the location (a per-user install under the runner's home, a system-wide
+# one under /usr/local/bin). Left empty the role discovers it on the host and fails the deploy when
+# none is present; set it only to pin a specific one.
+dast_runner_scan_cli_path: ""  # noqa: var-naming[no-role-prefix]
+# PATH for the host-side runner unit, and therefore for every scan session it launches. A scan
+# resolves its tools through PATH at run time, so the directories the toolchain roles install into
+# have to be on it: without them a per-user install (a Go tool under go/bin, a pipx one under
+# .local/bin) is missing from an autonomous run while an interactive operator running the same
+# scenario has it.
+#
+# Derived from this role's own option rather than from `group_vars`' `tools_home`, so the role stays
+# usable by a play that does not carry those vars. The two are the same directory only while
+# `dast_runner_home` is the runner account's real home — `tools_home` is `/home/{{ tools_user }}` and
+# the toolchain roles install into it — so the play asserts that before it renders this unit rather
+# than leaving the unit to name bin directories nothing installed into.
+#
+# The nvm directory is here for the same reason the rest is: `npm` and `npx` exist only under it on this
+# host, and eleven checks shell out to them (dependency-confusion publishes a probe package, prototype
+# pollution runs a Node gadget, the GraphQL and Electron checks use npx tooling). Left out, they are
+# absent from this unit's PATH while present in an interactive shell — exactly the attended/unattended
+# divergence the paragraph above exists to prevent.
+dast_runner_path: >-  # noqa: var-naming[no-role-prefix]
+  {{ dast_runner_home }}/go/bin:{{ dast_runner_home }}/.local/bin:{{ dast_runner_node_bin }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Composed from `node_version`, which `group_vars/all.yml` declares and `roles/base` installs and aliases —
+# so the directory named here is the one the deployment created. Deriving it instead from nvm's
+# `alias/default` was rejected: that file lives in the scanning account's home, it may hold a range
+# (`22`, `lts/*`) rather than a directory name, and its bytes would reach a root-owned unit file.
+dast_runner_node_bin: >-  # noqa: var-naming[no-role-prefix]
+  {{ dast_runner_home }}/.config/nvm/versions/node/{{ node_version }}/bin
+# The unit's restart interval, and what the release waits before judging it. `Type=simple` reports
+# `active` the moment it execs, so a unit that dies on every attempt is only distinguishable from a
+# healthy one after it has had time to respawn at least once.
+dast_runner_restart_seconds: 5  # noqa: var-naming[no-role-prefix]
+# Maximum number of independent agent sessions one run may keep live. The workflow engine persists the
+# same value in execution_policy, so the pool and dispatcher cannot disagree. Investigating work stays
+# serial whatever this is: the research reservation admits one session that works a target at a time,
+# and the contracts exempt from it are named in `domain/workflow_models.NON_INVESTIGATING_CONTRACTS`
+# rather than listed here. What this bound buys is those — reports, repairs and the two skill-review
+# contracts — running beside that one session and beside each other.
+dast_runner_session_capacity: 5  # noqa: var-naming[no-role-prefix]
+# Shared SQLite history, git mirrors, and the AWS SSO session are all engine-wide, so this can
+# be raised but never removed entirely (H7/D3).
+dast_gateway_max_concurrent_runs: 1

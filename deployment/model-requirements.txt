@@ -1,0 +1,3 @@
+# The same official provider client on Kali hosts and in containers.
+ollama==0.6.3
+httpx==0.28.1

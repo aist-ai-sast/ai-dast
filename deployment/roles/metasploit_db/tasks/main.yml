@@ -1,0 +1,46 @@
+---
+# Metasploit DB + searchsploit init.
+# This role brings the DB up so msfconsole has a working backend, and
+# refreshes the searchsploit index (exploitdb ships the CSV via apt).
+
+- name: Ensure postgresql is installed
+  ansible.builtin.apt:
+    name: postgresql
+    state: present
+    update_cache: false
+
+- name: Enable and start postgresql
+  ansible.builtin.service:
+    name: postgresql
+    state: started
+    enabled: true
+
+- name: Check msf database.yml (msfdb init writes this global config, not a per-user one)
+  ansible.builtin.stat:
+    path: /usr/share/metasploit-framework/config/database.yml
+  register: metasploit_db_msfdb_yml
+
+- name: Initialize Metasploit DB (msfdb requires root; it manages postgres via `su - postgres`)
+  ansible.builtin.command: msfdb init
+  become: true
+  when: not metasploit_db_msfdb_yml.stat.exists
+  register: metasploit_db_msfdb_init
+  changed_when: "'Creating database' in metasploit_db_msfdb_init.stdout or 'initial' in metasploit_db_msfdb_init.stdout | lower"
+
+# searchsploit: exploitdb pkg ships files_exploits.csv; ensure the searchsploit
+# rc points at it. -u would pull newer entries (breaks the pin) so we DON'T run
+# it — the pinned apt pkg (20260516-0kali1) is the source of truth.
+- name: Verify searchsploit DB is queryable
+  ansible.builtin.command: searchsploit apache
+  register: metasploit_db_ss_check
+  changed_when: false
+  failed_when: metasploit_db_ss_check.rc != 0
+
+- name: Confirm exploitdb pinned version
+  ansible.builtin.shell: "dpkg-query -W -f='${Version}' exploitdb"
+  register: metasploit_db_edb_ver
+  changed_when: false
+
+- name: Show exploitdb version
+  ansible.builtin.debug:
+    msg: "exploitdb pinned at {{ metasploit_db_edb_ver.stdout }} (expected 20260516-0kali1)"

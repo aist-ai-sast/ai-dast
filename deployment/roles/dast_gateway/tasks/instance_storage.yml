@@ -1,0 +1,23 @@
+---
+- name: Prepare the target mount sources without changing their existing contents
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ dast_runner_user }}"
+    group: "{{ dast_gateway_spool_gid }}"
+    mode: "02750"
+  loop:
+    - "{{ dast_gateway_instance_paths.targets }}"
+    - "{{ dast_gateway_instance_paths.bundles }}"
+    - "{{ dast_gateway_instance_paths.schema }}"
+
+- name: Prepare runner-private sources and onboarding storage
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ dast_runner_user }}"
+    group: "{{ dast_runner_user }}"
+    mode: "0700"
+  loop:
+    - "{{ dast_gateway_instance_paths.sources }}"
+    - "{{ dast_gateway_instance_paths.private }}"

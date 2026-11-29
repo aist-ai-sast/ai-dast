@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly reload of the identity provider's listener for certificate renewals
+
+[Timer]
+# Weekly, because the issuer renews a 90-day certificate with 30 days left: any cadence under that
+# window serves the new file long before the old one expires.
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

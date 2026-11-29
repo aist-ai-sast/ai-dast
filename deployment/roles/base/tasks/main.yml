@@ -1,0 +1,279 @@
+---
+# Base: APT snapshot pin, repo key, language toolchains, ulimits.
+
+- name: Ensure Kali archive keyring is present
+  ansible.builtin.apt:
+    name: kali-archive-keyring
+    state: present
+    update_cache: false
+  # On a stock Kali image this is already installed; kept for idempotence.
+
+- name: Pin APT to fixed Kali snapshot (reproducible package slice)
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible — pinned snapshot for reproducible CI builds.
+      # Snapshot date: {{ apt_snapshot_date }}.
+      deb {{ apt_snapshot_url }} {{ target_distro_codename }} {{ apt_components }}
+  when: use_apt_snapshot | bool
+  register: base_apt_sources_snapshot
+
+- name: Use live rolling mirror (only when snapshot pinning disabled)
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible — LIVE rolling mirror (NOT reproducible).
+      deb {{ apt_live_url }} {{ target_distro_codename }} {{ apt_components }}
+  when: not (use_apt_snapshot | bool)
+  register: base_apt_sources_live
+
+- name: Allow apt to fetch from snapshot host over time-skewed releases
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/99snapshot
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      Acquire::Check-Valid-Until "false";
+  when: use_apt_snapshot | bool
+
+# Retracted on the other branch, not merely skipped. A host that once pinned the snapshot and now
+# tracks the live rolling mirror would otherwise keep release-expiry checking disabled — so it would
+# accept stale but validly signed archive metadata, and two hosts with identical config would differ
+# by their history. The live mirror's metadata carries `Valid-Until`, which is exactly what this file
+# was written to ignore.
+- name: Re-enable release-expiry checking when not pinned to a snapshot
+  ansible.builtin.file:
+    path: /etc/apt/apt.conf.d/99snapshot
+    state: absent
+  when: not (use_apt_snapshot | bool)
+
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 0
+
+- name: Compose toolchain package list (version pins only on the strict snapshot)
+  ansible.builtin.set_fact:
+    base_toolchain_pkgs: >-
+      {{ (base_pinned_pkgs if (apt_pins_strict | bool and use_apt_snapshot | bool)
+          else base_pinned_pkgs | map('regex_replace', '=.*$', '') | list)
+         + base_unpinned_pkgs }}
+  vars:
+    base_pinned_pkgs:
+      - "golang-go={{ ver_golang_go }}"
+      - "ruby={{ ver_ruby }}"
+      - "default-jre={{ ver_default_jre }}"
+      - "php8.4-cli={{ ver_php_cli }}"
+      - "pipx={{ ver_pipx }}"
+    base_unpinned_pkgs:
+      - python3
+      - python3-pip
+      - python3-venv
+      # pipx installs badsecrets on python3.13 explicitly (yara-python has no wheel for a newer default),
+      # so the interpreter and its venv module are declared rather than left to whatever `python3` points
+      # at — otherwise convergence breaks when Kali advances its default python3.
+      - python3.13
+      - python3.13-venv
+      - git
+      - curl
+      - wget
+      - build-essential
+      - libpcap-dev # masscan / naabu raw capture build dep
+      - ca-certificates
+      - unzip
+
+- name: Install language toolchains + base utilities
+  ansible.builtin.apt:
+    name: "{{ base_toolchain_pkgs }}"
+    state: present
+    install_recommends: false
+
+# mmh3 (MurmurHash3) is not packaged for apt on this distro; `virtual-hosts` imports it to compute the
+# Shodan/FOFA favicon hash for co-hosted-IP pivoting. Every other host python library comes from apt
+# (python3-*), apart from the separately pinned model client below.
+- name: Install host python libraries that have no apt package
+  ansible.builtin.pip:
+    name: "mmh3=={{ ver_mmh3 }}"
+    state: present
+    extra_args: --break-system-packages
+
+- name: Verify the host python libraries import (a broken wheel installs but fails on import)
+  ansible.builtin.command: /usr/bin/python3 -c 'import mmh3'
+  changed_when: false
+
+# The pinned Kali snapshot predates the SDK's effective-context field. Keep this dependency
+# aligned with the container runtime without moving the installation's entire apt snapshot.
+- name: Install model metadata support for provisioning and stack releases
+  tags: [os, base, apt, gateway, triage, backup, logs]
+  block:
+    - name: Install the host package installer for provider clients
+      ansible.builtin.apt:
+        name: python3-pip
+        state: present
+        install_recommends: false
+
+    - name: Stage the provider client requirements shared with the container runtime
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/model-requirements.txt"
+        dest: /opt/dast-model-requirements.txt
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the pinned model metadata client
+      ansible.builtin.pip:
+        requirements: /opt/dast-model-requirements.txt
+        state: present
+        extra_args: --break-system-packages
+
+- name: Install the session-boundary prerequisite
+  ansible.builtin.apt:
+    name: bubblewrap
+    state: present
+    install_recommends: false
+  tags: [os, base, apt, gateway, triage, backup, logs]
+
+- name: Grant the scanning account only normalized package installation
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/dast-apt-install
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+    content: |
+      # Agent-selected packages from already configured signed repositories; no hooks or other apt actions.
+      #
+      # Spawned through systemd-run, and that is load-bearing rather than decoration: the runner unit sets
+      # ProtectSystem=full, which keeps /usr read-only for every process in the unit INCLUDING root, and
+      # ReadWritePaths cannot reopen /usr. A transient unit is started by PID 1 instead, so it does
+      # not inherit the caller's namespace and apt can write. Every word before the package list is fixed, so
+      # this grants one command and not systemd-run itself.
+      {{ tools_user }} ALL=(root) NOPASSWD: /usr/bin/systemd-run ^--pipe --wait --collect --quiet \
+      /usr/bin/apt-get -o DPkg\:\:Lock\:\:Timeout=-1 install -y -- \
+      [a-z0-9][a-z0-9+.-]*( [a-z0-9][a-z0-9+.-]*)*$
+  tags: [os, base, apt, gateway, triage, backup, logs]
+
+- name: Ensure user toolchain dirs exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0755"
+  loop:
+    - "{{ gopath }}"
+    - "{{ gopath }}/bin"
+    - "{{ tools_home }}/.local/bin"
+
+# ---- Install the pinned Node version through nvm --------------------------
+- name: Check for nvm
+  ansible.builtin.stat:
+    path: "{{ tools_home }}/.config/nvm/nvm.sh"
+  register: base_nvm_present
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Ensure NVM_DIR exists before install (nvm's installer refuses to run if it's pre-set to a missing dir)
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.config/nvm"
+    state: directory
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0755"
+  when: not base_nvm_present.stat.exists
+
+- name: Install nvm (pinned)
+  ansible.builtin.shell:
+    cmd: >
+      set -o pipefail;
+      curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/{{ nvm_version }}/install.sh | bash
+  args:
+    creates: "{{ tools_home }}/.config/nvm/nvm.sh"
+  environment:
+    NVM_DIR: "{{ tools_home }}/.config/nvm"
+  become: true
+  become_user: "{{ tools_user }}"
+  when: not base_nvm_present.stat.exists
+
+- name: Install pinned node via nvm
+  ansible.builtin.shell:
+    cmd: >
+      set -o pipefail;
+      . {{ tools_home }}/.config/nvm/nvm.sh &&
+      nvm install {{ node_version }} &&
+      nvm alias default {{ node_version }}
+    creates: "{{ tools_home }}/.config/nvm/versions/node/{{ node_version }}/bin/node"
+  environment:
+    NVM_DIR: "{{ tools_home }}/.config/nvm"
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ tools_user }}"
+
+# ---- Open-files limit for concurrent scanner connections -----------------
+- name: Configure scanner open-files limit
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/90-pentest-nofile.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible — high nofile for masscan/ffuf/nuclei throughput.
+      *               soft    nofile          524288
+      *               hard    nofile          524288
+      root            soft    nofile          524288
+      root            hard    nofile          524288
+
+# Every process logs to journald, including the two containers, whose streams Docker's journald driver
+# collects. So one disk ceiling here bounds the lot and nothing rotates a log of its own.
+# Tagged for the product stacks as well as for `os`: this ceiling is the whole retention policy for the
+# records the shipped code writes. `site.yml`'s `roles:` block states the rule.
+#
+# Unlike the signing helper, this and the apt list above are not restricted to the deployment host: they
+# are the host policy and the interpreter set an operator's own `tools_vm` box needs to run the engine at
+# all, so a release applying them there is the intent rather than a side effect.
+- name: Ensure the journald drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: ["gateway", "triage", "backup"]
+
+- name: Cap the journal's disk use
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/90-dast-retention.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible — the one disk ceiling for every process's logs.
+      [Journal]
+      SystemMaxUse={{ journal_system_max_use }}
+  notify: Restart journald
+  tags: ["gateway", "triage", "backup"]
+
+- name: Ensure PATH carries go/bin and .local/bin for login shells
+  ansible.builtin.copy:
+    dest: /etc/profile.d/pentest-toolpath.sh
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible — expose user-scoped tool dirs.
+      export GOPATH="$HOME/go"
+      case ":$PATH:" in
+        *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH";;
+      esac
+      case ":$PATH:" in
+        *":$HOME/go/bin:"*) ;; *) PATH="$HOME/go/bin:$PATH";;
+      esac
+      export PATH

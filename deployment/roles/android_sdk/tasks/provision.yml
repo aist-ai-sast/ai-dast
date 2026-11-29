@@ -1,0 +1,281 @@
+---
+# The actual android_sdk provisioning steps. main.yml includes this inside a block/rescue so a transient
+# Google/GitHub/apt fetch failure (or an sdkmanager/avdmanager error) degrades the DYNAMIC mobile half with
+# a loud warning instead of aborting the whole os provision — symmetric with the KVM-less degrade below.
+
+- name: Install the JDK sdkmanager and avdmanager run on
+  ansible.builtin.apt:
+    name: "{{ android_jdk_package }}"
+    state: present
+    install_recommends: false
+  become: true
+
+- name: Create the SDK root
+  ansible.builtin.file:
+    path: "{{ android_sdk_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Check for the command-line tools
+  ansible.builtin.stat:
+    path: "{{ android_sdk_root }}/cmdline-tools/latest/bin/sdkmanager"
+  register: android_sdk_cmdline
+
+# Staged under the (root-owned) SDK root, not /tmp: a predictable name in a world-writable directory lets
+# a local account pre-create it as a symlink and have root's get_url write the archive through it to a
+# path of its choosing — the same rule the binary_tools CodeQL block states. The digest is Google's own
+# published SHA1 for this build; a substituted download fails the release rather than running sdkmanager.
+- name: Download the command-line tools
+  ansible.builtin.get_url:
+    url: >-
+      https://dl.google.com/android/repository/commandlinetools-linux-{{ android_cmdline_tools_build }}_latest.zip
+    dest: "{{ android_sdk_root }}/cmdline-tools-{{ android_cmdline_tools_build }}.zip"
+    checksum: "sha1:{{ android_cmdline_tools_sha1 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: not android_sdk_cmdline.stat.exists
+
+# The zip's own root is `cmdline-tools/`; sdkmanager requires that tree at `cmdline-tools/latest/`.
+# Unarchive lands it at `cmdline-tools/{bin,lib,...}`; move each entry into `latest/`.
+- name: Unpack the command-line tools
+  ansible.builtin.unarchive:
+    src: "{{ android_sdk_root }}/cmdline-tools-{{ android_cmdline_tools_build }}.zip"
+    dest: "{{ android_sdk_root }}"
+    remote_src: true
+    owner: root
+    group: root
+  become: true
+  when: not android_sdk_cmdline.stat.exists
+
+- name: Place the command-line tools under the `latest` dir sdkmanager expects
+  ansible.builtin.shell: |
+    set -e
+    mkdir -p "{{ android_sdk_root }}/cmdline-tools/latest"
+    shopt -s dotglob
+    for e in "{{ android_sdk_root }}"/cmdline-tools/*; do
+      case "$e" in */latest) continue;; esac
+      mv "$e" "{{ android_sdk_root }}/cmdline-tools/latest/"
+    done
+  # noqa: command-instead-of-shell  the glob + move loop is the operation.
+  args:
+    creates: "{{ android_sdk_root }}/cmdline-tools/latest/bin/sdkmanager"
+    executable: /bin/bash
+  become: true
+  when: not android_sdk_cmdline.stat.exists
+
+- name: Remove the command-line tools download
+  ansible.builtin.file:
+    path: "{{ android_sdk_root }}/cmdline-tools-{{ android_cmdline_tools_build }}.zip"
+    state: absent
+  become: true
+
+# `yes |` answers each license prompt. Guarded on the license marker sdkmanager writes, so a provisioned
+# host skips it.
+- name: Accept the SDK licenses
+  ansible.builtin.shell: >
+    yes | {{ android_sdk_root }}/cmdline-tools/latest/bin/sdkmanager
+    --sdk_root={{ android_sdk_root }} --licenses
+  # noqa: command-instead-of-shell risky-shell-pipe  the `yes` pipe feeds the prompt; pipefail would fail
+  # the task on `yes`'s SIGPIPE exit when sdkmanager closes stdin, exactly on the success path.
+  args:
+    creates: "{{ android_sdk_root }}/licenses/android-sdk-license"
+    executable: /bin/bash
+  environment:
+    JAVA_HOME: "{{ android_java_home }}"
+  become: true
+  changed_when: true
+
+- name: Install platform-tools, emulator, the platform and the system image
+  ansible.builtin.command: >
+    {{ android_sdk_root }}/cmdline-tools/latest/bin/sdkmanager --sdk_root={{ android_sdk_root }}
+    platform-tools emulator platforms;android-{{ android_api_level }} {{ android_system_image }}
+  args:
+    creates: "{{ android_sdk_root }}/system-images/android-{{ android_api_level }}/google_apis/x86_64/system.img"
+  environment:
+    JAVA_HOME: "{{ android_java_home }}"
+  become: true
+  changed_when: true
+
+# Expose the SDK tools on PATH as wrappers, so a check calls bare `emulator`/`avdmanager`/`sdkmanager` and
+# never carries the SDK's install path — the same stable interface binary_tools gives codeql/gcloud. The
+# `{{ android_sdk_root }}` literal lives ONLY here; move the SDK and this role moves with it, checks do not.
+# Wrappers (not symlinks) because emulator/avdmanager need JAVA_HOME and the SDK root in the environment,
+# which a symlink cannot carry. adb and aapt come from Kali's own packages and need neither.
+- name: Expose the SDK tools on PATH
+  ansible.builtin.copy:
+    dest: "/usr/local/bin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      export ANDROID_SDK_ROOT={{ android_sdk_root }}
+      export ANDROID_HOME={{ android_sdk_root }}
+      export JAVA_HOME={{ android_java_home }}
+      exec {{ android_sdk_root }}/{{ item_path }} "$@"
+  vars:
+    item_path: "{{ 'emulator/emulator' if item == 'emulator' else 'cmdline-tools/latest/bin/' + item }}"
+  become: true
+  loop: [emulator, avdmanager, sdkmanager]
+
+# adb's server is per-user and the emulator opens /dev/kvm (root:kvm, 0660), so the account that RUNS the
+# emulator — the tools user, in a check — must be in the kvm group. Each Ansible task is a fresh `sudo -u`,
+# which re-reads the group database, so the accel-check below (a later task) sees this membership.
+- name: Give the tools user access to /dev/kvm
+  ansible.builtin.user:
+    name: "{{ tools_user }}"
+    groups: kvm
+    append: true
+  become: true
+
+# Whether this host can actually accelerate the emulator. A KVM-less x86_64 host (nested cloud/CI) still gets
+# the SDK; the accel-check below hard-fails only when KVM is present but broken, and warns when it is absent.
+- name: Check for KVM
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: android_sdk_kvm
+
+# For interactive shells only. The check does NOT rely on this — its dynamic blocks call bare tool names
+# resolved through the /usr/local/bin wrappers — but a human debugging on the box gets adb/emulator on PATH.
+- name: Export the SDK location for interactive shells
+  ansible.builtin.copy:
+    dest: /etc/profile.d/android-sdk.sh
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      export ANDROID_SDK_ROOT={{ android_sdk_root }}
+      export ANDROID_HOME={{ android_sdk_root }}
+      export PATH="$PATH:{{ android_sdk_root }}/platform-tools:{{ android_sdk_root }}/emulator:{{ android_sdk_root }}/cmdline-tools/latest/bin"
+  become: true
+
+- name: Create the AVD home for the tools user
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.android/avd"
+    state: directory
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0755"
+  become: true
+
+# avdmanager requires this file to exist even when it is empty.
+- name: Give avdmanager the repositories.cfg it dereferences
+  ansible.builtin.copy:
+    dest: "{{ tools_home }}/.android/repositories.cfg"
+    content: ""
+    force: false
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0644"
+  become: true
+
+# Create under the tools user's AVD home; ``echo no`` declines the custom-hardware prompt.
+- name: Create the AVD as the tools user
+  ansible.builtin.shell: >
+    echo no | {{ android_sdk_root }}/cmdline-tools/latest/bin/avdmanager create avd
+    -n {{ android_avd_name }} -k "{{ android_system_image }}" -d {{ android_avd_device }}
+  # noqa: command-instead-of-shell risky-shell-pipe  the `echo no` pipe answers avdmanager's prompt;
+  # pipefail would fail the task on `echo`'s SIGPIPE exit when avdmanager closes stdin.
+  args:
+    creates: "{{ tools_home }}/.android/avd/{{ android_avd_name }}.ini"
+    executable: /bin/bash
+  environment:
+    JAVA_HOME: "{{ android_java_home }}"
+    ANDROID_SDK_ROOT: "{{ android_sdk_root }}"
+    ANDROID_HOME: "{{ android_sdk_root }}"
+    ANDROID_USER_HOME: "{{ tools_home }}/.android"
+    ANDROID_AVD_HOME: "{{ tools_home }}/.android/avd"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: true
+
+# Frida requires matching client/server versions; the archive is digest-pinned and staged under /opt.
+- name: Fetch the frida-server archive
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/frida/frida/releases/download/{{ frida_version }}/frida-server-{{ frida_version }}-android-x86_64.xz
+    dest: "/opt/frida-server-{{ frida_version }}-android-x86_64.xz"
+    checksum: "sha256:{{ frida_server_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: Decompress frida-server to its versioned path
+  ansible.builtin.shell: >-
+    xz -dc /opt/frida-server-{{ frida_version }}-android-x86_64.xz > /opt/frida-server-{{ frida_version }}
+  # noqa: command-instead-of-shell  single-file xz decompress through a redirect
+  args:
+    creates: "/opt/frida-server-{{ frida_version }}"
+  become: true
+
+- name: Make frida-server executable
+  ansible.builtin.file:
+    path: "/opt/frida-server-{{ frida_version }}"
+    mode: "0755"
+    owner: root
+    group: root
+  become: true
+
+# A version-independent path mobile-app pushes by name, so a frida bump does not edit the check.
+- name: Expose frida-server at a stable path
+  ansible.builtin.file:
+    src: "/opt/frida-server-{{ frida_version }}"
+    dest: /opt/frida-server
+    state: link
+    force: true
+  become: true
+
+# Read the tools back from PATH — the interface the check uses, so it is what the release must prove works.
+# `emulator` is a /usr/local/bin wrapper this role wrote; `adb` is Kali's own packaged binary (apt_tools),
+# already on PATH — neither the check nor this task carries the SDK install path.
+- name: Read back the SDK tools from PATH
+  ansible.builtin.command: "{{ item }}"
+  changed_when: false
+  register: android_sdk_versions
+  loop:
+    - "adb --version"
+    - "emulator -version"
+
+- name: Assert adb and the emulator run from PATH
+  ansible.builtin.assert:
+    that:
+      - "'Android Debug Bridge' in android_sdk_versions.results[0].stdout"
+      - "'Android emulator version' in android_sdk_versions.results[1].stdout"
+    fail_msg: >-
+      adb or emulator did not run from PATH:
+      adb={{ android_sdk_versions.results[0].stdout_lines | default([]) | first | default('') }};
+      emulator={{ android_sdk_versions.results[1].stdout_lines | default([]) | first | default('') }}
+
+# The emulator's own readiness self-test, run AS the tools user: it returns 0 and "installed and usable"
+# only when that user can open /dev/kvm — the kvm-group grant above is what makes that so (rc 11 is the
+# missing group; a fresh `sudo -u` picks it up). Gated on KVM being present: a KVM-less x86_64 host still
+# provisions the SDK and only loses the dynamic mobile half, instead of aborting the whole os provision.
+- name: Assert KVM acceleration is usable for the tools user
+  ansible.builtin.command: emulator -accel-check
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+  register: android_sdk_accel
+  failed_when: android_sdk_accel.rc != 0
+  when: android_sdk_kvm.stat.exists
+
+- name: Warn that this host has no KVM, so the dynamic mobile half is unavailable
+  ansible.builtin.debug:
+    msg: >-
+      /dev/kvm is absent on {{ inventory_hostname }} — the Android SDK is installed but the emulator cannot
+      be accelerated, so mobile-app's dynamic blocks will not run here. The static mobile passes are unaffected.
+  when: not android_sdk_kvm.stat.exists
+
+- name: Assert the AVD exists for the tools user
+  ansible.builtin.command: avdmanager list avd
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+  register: android_sdk_avd_list
+  failed_when: "android_avd_name not in android_sdk_avd_list.stdout"

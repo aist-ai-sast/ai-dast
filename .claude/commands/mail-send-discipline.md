@@ -1,0 +1,1 @@
+checks/.support/mail-send-discipline.md

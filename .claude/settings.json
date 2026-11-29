@@ -1,0 +1,98 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(*)",
+      "Read(*)",
+      "Write(*)",
+      "Edit(*)",
+      "WebFetch(*)",
+      "WebSearch(*)",
+      "Artifact",
+      "mcp__claude_ai_Atlassian__getAccessibleAtlassianResources",
+      "mcp__claude_ai_Atlassian__addCommentToJiraIssue"
+    ],
+    "deny": [
+      "mcp__claude_ai_Atlassian__searchJiraIssuesUsingJql",
+      "mcp__claude_ai_Atlassian__getJiraIssue",
+      "mcp__claude_ai_Atlassian__fetch",
+      "mcp__claude_ai_Atlassian__getVisibleJiraProjects",
+      "mcp__claude_ai_Atlassian__atlassianUserInfo",
+      "mcp__claude_ai_Atlassian__getConfluencePage",
+      "mcp__claude_ai_Atlassian__search",
+      "mcp__claude_ai_Atlassian_Rovo__searchJiraIssuesUsingJql",
+      "mcp__claude_ai_Atlassian_Rovo__getJiraIssue",
+      "mcp__claude_ai_Atlassian_Rovo__getVisibleJiraProjects",
+      "mcp__claude_ai_Atlassian_Rovo__getConfluencePage",
+      "mcp__claude_ai_Atlassian_Rovo__searchConfluenceUsingCql",
+      "mcp__claude_ai_Atlassian_Rovo__getPagesInConfluenceSpace",
+      "mcp__claude_ai_Atlassian_Rovo__search",
+      "mcp__claude_ai_Atlassian_Rovo__fetch",
+      "Bash(rm -rf /)",
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~/)",
+      "Bash(rm -rf ~/*)",
+      "Bash(rm -rf /home/*)",
+      "Bash(rm -rf /etc*)",
+      "Bash(rm -rf /usr*)",
+      "Bash(rm -rf /var*)",
+      "Bash(rm -rf /root*)",
+      "Bash(mkfs*)",
+      "Bash(dd if=/dev/zero*)",
+      "Bash(dd if=/dev/null of=/dev/*)",
+      "Bash(dd * of=/dev/sd*)",
+      "Bash(dd * of=/dev/hd*)",
+      "Bash(dd * of=/dev/nvme*)",
+      "Bash(dd * of=/dev/vd*)",
+      "Bash(fdisk /dev/*)",
+      "Bash(parted /dev/*)",
+      "Bash(wipefs*)",
+      "Bash(shred /dev/*)",
+      "Bash(shutdown*)",
+      "Bash(reboot*)",
+      "Bash(halt*)",
+      "Bash(poweroff*)",
+      "Bash(init 0*)",
+      "Bash(init 6*)",
+      "Bash(systemctl reboot*)",
+      "Bash(systemctl poweroff*)",
+      "Bash(systemctl halt*)",
+      "Bash(chmod -R 000 /*)",
+      "Bash(truncate -s 0 /etc/*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "P=\"$CLAUDE_PROJECT_DIR/.sdlc/contract-edit-guard.py\"; if [ -f \"$P\" ]; then python3 \"$P\"; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/dast/engine/activity_logger.py\""
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/dast/engine/activity_logger_subagent.py\""
+          }
+        ]
+      }
+    ]
+  }
+}

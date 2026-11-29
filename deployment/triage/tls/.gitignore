@@ -1,0 +1,3 @@
+# Secrets and CA material — NEVER commit these.
+.env
+step-ca-data/

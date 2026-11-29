@@ -1,0 +1,55 @@
+---
+dast_gateway_host: kali-dast.example.internal
+dast_gateway_ssh_user: deployer
+dast_gateway_fqdn: dast-gateway.example.internal
+dast_gateway_bind_interface: tun0
+dast_gateway_bind_address: 10.42.0.15
+dast_gateway_tls_mode: internal_ca
+dast_gateway_install_root: /opt/dast-integration
+dast_gateway_service_user: dast-gateway
+dast_runner_user: operator
+dast_runner_home: /home/operator
+# Host engine checkout. Secret values remain in the external creds_path store.
+dast_runner_project_root: /home/operator/dast-workspace
+# Optional: keep this instance's targets, sources and configuration outside the engine checkout.
+# dast_runner_instance_root: /home/operator/dast-instance
+# Independent jobs may overlap up to this bound; matching target concurrency keys remain serialized.
+# Investigating work is serial below this bound anyway — the research reservation admits one session
+# that works a target at a time — so what the bound buys is the contracts exempt from it (reports,
+# repairs and the two skill reviews) running beside that one.
+dast_runner_session_capacity: 5
+dast_gateway_port: 8771
+dast_gateway_integrator_name: aist-staging
+dast_gateway_allowed_cidrs:
+  - 10.50.0.0/24
+dast_gateway_allowed_targets:
+  - example-staging-target
+# Queue control granted to this integrator. Absent means none: being allowed to start a scan says
+# nothing about being allowed to pause, cancel or defer its work.
+# dast_gateway_capabilities: [queue:read, queue:control, run:annotate, targets:onboard]
+dast_gateway_rotate_token: false
+dast_gateway_aws_sso_profiles: []
+dast_gateway_max_concurrent_runs: 1
+# Log shipping. Absent, like the triage keys, so a copied config ships nothing until asked. The ingest
+# token is never here — it is read from the credentials store on the target, under the
+# `log-shipping-token` ref, which has to hold it before the endpoint is set.
+# dast_log_shipper_endpoint: https://logs.example.internal
+# dast_log_shipper_tenant: example-tenant
+# dast_log_shipper_require_delivery: false
+# Metrics scrape. Absent, same as above: no scraper CIDR means no metrics port published and no
+# scraper certificate issued. Set it to the monitoring team's scraper source once they name it —
+# space-separated if there is more than one (e.g. their range plus this host's own, for local checks).
+# dast_metrics_scraper_cidr: 10.60.0.0/24
+# Absent (or true): the pinned client certificate is enforced. false drops it, leaving the CIDR above
+# as the ONLY guard — a meant-to-be-temporary bridge for a scraper that has not wired the certificate
+# in yet. Flip back once it has; every deploy announces it out loud while it is off.
+# dast_metrics_require_client_cert: false
+dast_gateway_autonomous_policy:
+  connection: {mode: direct, on_failure: abort}
+  stand_confirmation: {mode: authorized}
+  source_remote_auth: {on_failure: abort}
+  source_pin: {on_failure: abort}
+  aws_session: {on_unavailable: fail}
+  aws_asset_source: {on_unavailable: skip-source}
+  prod_validation: {on_unavailable: abort}
+  sqlmap: {allow: false, profile: non-destructive}

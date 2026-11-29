@@ -1,0 +1,47 @@
+{# The inconclusive finding report: source-confirmed, not live-verified. #}
+{# The header carries an UNCONFIRMED badge and a dashed severity ESTIMATE, so it can never be #}
+{# mistaken for a confirmed CVSS at a glance; reproduction is split into an environment-setup #}
+{# tier and a vulnerability-repro tier; source citations are highlighted statically. #}
+{% macro step_li(step, logged) %}<li><div class=act>{{ step.action|hilite }}</div>{% if step.request %}<pre class=cmd>{{ step.request }}</pre>{% endif %}{% if step.expect %}<div class=expect><b>Expected:</b> {{ step.expect|hilite }}</div>{% endif %}{% for row in logged %}<details class=trace><summary>▸ logged command &amp; response (seq {{ row.seq }})</summary><pre class=cmd>{{ row.command }}</pre>{% if row.response %}<pre class=resp>{{ row.response }}</pre>{% endif %}</details>{% endfor %}</li>{% endmacro %}
+<meta charset=utf-8><title>{{ finding.title or 'Finding' }}</title><style>{% include 'finding.css.j2' %}{% include 'inconclusive-extra.css.j2' %}</style>
+<h1>{{ finding.title or 'Finding' }}</h1>
+<div class=bar><span class=unconf>UNCONFIRMED{% if finding.confidence %} — {{ finding.confidence }}{% endif %}</span>{% if finding.severity_estimate %}<span class='sev-est {{ severity_class }}'>Est. severity: {{ finding.severity_estimate }}</span>{% endif %}{% if finding.prod_status %}<span class=prodpill>Prod: {{ finding.prod_status }}</span>{% endif %}<span class=asset>{{ finding.asset }}</span></div>
+{% if finding.pinned_commit or finding.severity_estimate %}
+<p class=sub>{% if finding.pinned_commit %}Pinned commit <code>{{ finding.pinned_commit }}</code> — the commit this run tested against; not independently re-validated live.{% endif %}{% if finding.pinned_commit and finding.severity_estimate %} {% endif %}{% if finding.severity_estimate %}The severity above is a qualitative estimate, not a CVSS score — assigning a number to an unconfirmed source-review finding would overstate certainty.{% endif %}</p>
+{% endif %}
+{% if finding.summary %}
+<h2>Summary</h2><p>{{ finding.summary|hilite }}</p>
+{% endif %}
+{% if finding.business_impact %}
+<h2>Business impact <span class=pill style='font-weight:400;color:#5b6b7d'>(if this reproduces live)</span></h2><ul>{% for line in finding.business_impact %}<li>{{ line|hilite }}</li>{% endfor %}</ul>
+{% endif %}
+{% if finding.why_not_confirmed %}
+<h2>Why this was not confirmed live</h2><div class=callout>{% for paragraph in why_paragraphs %}{% if not loop.first %}<br><br>{% endif %}{{ paragraph|hilite }}{% endfor %}</div>
+{% endif %}
+{% if finding.blocking_precondition %}
+<h2>Blocking precondition — what's needed to close this out</h2><ul>{% for line in finding.blocking_precondition %}<li>{{ line|hilite }}</li>{% endfor %}</ul>
+{% endif %}
+{% if finding.setup_steps or finding.repro_steps %}
+<h2>What would confirm this</h2>
+{% if finding.setup_steps %}
+<div class=tierlabel>Part A — environment setup (skip if this precondition already holds)</div><ol class=steps>{% for step, logged in setup_steps %}{{ step_li(step, logged) }}{% endfor %}</ol>
+{% endif %}
+{% if finding.repro_steps %}
+<div class=tierlabel>Part B — reproduce the vulnerability (fully concrete — from this run's confirmed source path)</div><ol class=steps>{% for step, logged in repro_steps %}{{ step_li(step, logged) }}{% endfor %}</ol>
+{% endif %}
+{% endif %}
+{% if finding.citations %}
+<h2>Source citations</h2>
+{% for citation in finding.citations %}
+<div class=cite-block><div class=cite-loc>{% include 'file-icon.svg.j2' %} {{ citation.file }}{% if citation.line %}:{{ citation.line }}{% endif %}{% if citation.function %} — {{ citation.function }}{% endif %}</div><pre class='cite-snip hl'>{{ citation.snippet|highlight(citation.language) }}</pre>{% if citation.why %}<p class=cite-why>{{ citation.why|hilite }}</p>{% endif %}</div>
+{% endfor %}
+{% endif %}
+{% if finding.evidence_trail %}
+<h2>Evidence trail</h2><p class=sub>Full commands/responses: <code>activity.jsonl</code>, run <code>{{ run_id }}</code>, by sequence number:</p><table><tr><th>seq</th><th>what was checked</th></tr>{% for row in finding.evidence_trail %}<tr><td>{{ row.seq }}</td><td>{{ row.note }}</td></tr>{% endfor %}</table>
+{% endif %}
+{% if finding.related_finding_ids or finding.related_note %}
+<h2>Related findings</h2><p>{% if finding.related_finding_ids %}Tracked internally as {% for related_id in finding.related_finding_ids %}<b>{{ related_id }}</b>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}{% if finding.related_note %}{% if finding.related_finding_ids %} — {% endif %}{{ finding.related_note|hilite }}{% endif %}</p>
+{% endif %}
+<p class=sub>Generated from an inconclusive verdict + logged evidence — source-confirmed, not independently live-verified. Full command log: <a href='{{ run_report_href }}#log'>Command log →</a></p>
+
+{% include 'icon-notice.html.j2' %}

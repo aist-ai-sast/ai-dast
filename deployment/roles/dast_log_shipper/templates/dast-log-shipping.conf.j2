@@ -1,0 +1,55 @@
+[SERVICE]
+    Flush            1
+    Log_Level        info
+    Parsers_File     {{ dast_log_shipper_parsers }}
+    HTTP_Server      On
+    HTTP_Listen      127.0.0.1
+    HTTP_Port        {{ dast_log_shipper_monitor_port }}
+    Health_Check     On
+    # A blip at the endpoint then buffers to disk rather than dropping records or growing memory.
+    storage.type     filesystem
+    storage.path     {{ dast_log_shipper_state_directory }}/storage
+
+[INPUT]
+    Name             systemd
+    Tag              dast.*
+    Read_From_Tail   On
+    # The cursor, which is what makes a restart lossless and duplicate-free.
+    DB               {{ dast_log_shipper_state_directory }}/dast-cursor.db
+{% for unit in (dast_log_shipper_units + [dast_log_shipper_probe_identifier]) | unique %}
+    Systemd_Filter   SYSLOG_IDENTIFIER={{ unit }}
+{% endfor %}
+
+[FILTER]
+    Name             parser
+    Match            dast.*
+    Key_Name         MESSAGE
+    Parser           dast_json
+    Reserve_Data     On
+
+# SYSLOG_RAW repeats the line journald already carries, and _CMDLINE is journald's own copy of the
+# process arguments, which the record's redaction never touched.
+[FILTER]
+    Name             record_modifier
+    Match            dast.*
+    Remove_key       SYSLOG_RAW
+    Remove_key       _CMDLINE
+
+[OUTPUT]
+    Name             loki
+    Alias            dast-loki
+    Match            dast.*
+    Host             {{ dast_log_shipper_endpoint | urlsplit('hostname') }}
+    Port             {{ dast_log_shipper_endpoint | urlsplit('port') | default(443, true) }}
+    Uri              {{ dast_log_shipper_push_path }}
+    TLS              On
+    tls.verify       On
+    Header           Authorization Bearer ${DAST_LOG_SHIPPING_TOKEN}
+{% if dast_log_shipper_tenant | length > 0 %}
+    Tenant_ID        {{ dast_log_shipper_tenant }}
+{% endif %}
+    Line_Format      json
+    # Labels become Loki streams, so only bounded values belong here.
+    Labels           host={{ dast_log_shipper_host_label }}, service={{ dast_log_shipper_service_label }}, component=$SYSLOG_IDENTIFIER
+    Structured_Metadata run_id=$run_id
+    Retry_Limit      3

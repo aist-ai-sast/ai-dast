@@ -1,0 +1,107 @@
+---
+# Headless browser automation: Chromium and chromedriver MUST be the same
+# version or selenium/eyewitness/katana headless break. Both pinned to
+# 148.0.7778.178-1 from the apt snapshot. geckodriver (0.33.0) is provided by
+# the eyewitness package (installed in apt_tools).
+
+- name: Install matching Chromium + chromedriver (equal versions)
+  ansible.builtin.apt:
+    name: >-
+      {{ ['chromium=' ~ chromium_version, 'chromium-driver=' ~ chromedriver_version]
+         if (apt_pins_strict | bool and use_apt_snapshot | bool)
+         else ['chromium', 'chromium-driver'] }}
+    state: present
+    install_recommends: false
+    update_cache: false
+    allow_downgrade: true
+
+- name: Read chromium version
+  ansible.builtin.command: chromium --version
+  register: browser_chrome_v
+  changed_when: false
+
+- name: Read chromedriver version
+  ansible.builtin.command: chromedriver --version
+  register: browser_driver_v
+  changed_when: false
+
+- name: Assert Chromium and chromedriver versions match
+  ansible.builtin.assert:
+    that:
+      - "browser_chrome_v.stdout.split(' ')[1].split('.')[0] == browser_driver_v.stdout.split(' ')[1].split('.')[0]"
+    fail_msg: >-
+      Version mismatch: '{{ browser_chrome_v.stdout }}' vs '{{ browser_driver_v.stdout }}'.
+      Headless automation requires matching major versions.
+    success_msg: "Chromium/chromedriver matched: {{ browser_chrome_v.stdout }} / {{ browser_driver_v.stdout }}"
+
+- name: Create the Playwright venv the DOM checks drive the browser from
+  ansible.builtin.command:
+    cmd: "/usr/bin/python3 -m venv {{ browser_playwright_venv }}"
+    creates: "{{ browser_playwright_venv }}/bin/python"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Install the pinned Playwright wheel into it
+  ansible.builtin.pip:
+    name: "playwright=={{ browser_playwright_version }}"
+    virtualenv: "{{ browser_playwright_venv }}"
+  become: true
+  become_user: "{{ tools_user }}"
+
+# Installing the wheel does not verify browser startup. Drive a headless launch against apt Chromium and read the
+# page title back — the same call a DOM check makes.
+#
+# Sandboxed, deliberately, and asserted that way: this browser renders the pages under test, so a renderer
+# exploit would land in the account that holds the credentials store, the findings and the APT sudo grant.
+# `checks/headless-browser.md` rates that Critical when a TARGET does it. Chromium's namespace sandbox needs
+# no setuid helper where unprivileged user namespaces are enabled, which the task below requires — so if
+# this launch ever fails, the cause is that setting and not the flag.
+#
+# `chromium_sandbox=True` is the part that keeps it on, and leaving it out is not neutral: Playwright's
+# driver appends `--no-sandbox` unless the option is exactly true
+# (`chromium.js`: `if (options.chromiumSandbox !== true) chromeArguments.push("--no-sandbox")`).
+- name: Read whether unprivileged user namespaces are available
+  ansible.builtin.slurp:
+    src: /proc/sys/user/max_user_namespaces
+  register: browser_user_namespaces
+
+- name: Assert the sandbox can be entered without a setuid helper
+  ansible.builtin.assert:
+    that: (browser_user_namespaces.content | b64decode | trim | int) > 0
+    fail_msg: >-
+      Unprivileged user namespaces are disabled, so Chromium cannot enter its sandbox. Enable them, or
+      install the setuid `chrome-sandbox` helper. Do not answer this by disabling the sandbox: the pages
+      this browser renders are the targets under test.
+
+# `DEBUG=pw:browser` makes the driver print the argv it composed, which is where `--no-sandbox` would
+# appear. So this reads the browser's real command line rather than trusting the option that was passed.
+- name: Launch the apt-managed Chromium from the venv, headless and sandboxed
+  ansible.builtin.command:
+    argv:
+      - "{{ browser_playwright_venv }}/bin/python"
+      - "-c"
+      - >-
+        from playwright.sync_api import sync_playwright;
+        p = sync_playwright().start();
+        b = p.chromium.launch(headless=True, executable_path="{{ browser_chromium_path }}",
+        chromium_sandbox=True);
+        page = b.new_page();
+        page.set_content("<title>launch-ok</title>");
+        print(page.title());
+        b.close(); p.stop()
+  environment:
+    DEBUG: "pw:browser"
+  register: browser_launch
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Assert the launch rendered a page and the sandbox stayed on
+  ansible.builtin.assert:
+    that:
+      - "'launch-ok' in browser_launch.stdout"
+      - "'--no-sandbox' not in browser_launch.stderr"
+    fail_msg: >-
+      The browser either did not render ({{ browser_launch.stdout | trim }}) or was launched with
+      --no-sandbox. Playwright adds that flag unless chromium_sandbox=True is passed, and this browser
+      renders the pages under test.

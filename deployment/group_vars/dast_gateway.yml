@@ -1,0 +1,6 @@
+---
+# The connection for the statically-named `gateway` host, taken from the typed config rather than
+# from a second inventory. `deployment_config.py` is what refuses a malformed value before anything
+# is contacted or mutated; these two lines are only where the validated value is bound.
+ansible_host: "{{ dast_gateway_host }}"
+ansible_user: "{{ dast_gateway_ssh_user }}"

@@ -1,0 +1,63 @@
+name: dast-live-tests
+
+x-test-runtime: &test-runtime
+  image: dast-tests:live-model
+  build:
+    context: ../..
+    dockerfile: tests/containers/Dockerfile
+    target: live-model
+  init: true
+  cap_drop: [ALL]
+  volumes:
+    - ../..:/workspace:ro
+    - results:/artifacts
+  environment: &model-environment
+    PYTHONPATH: /workspace/dast/engine
+    ANTHROPIC_BASE_URL: http://ollama:11434
+    DAST_LIVE_MODEL: ${DAST_LIVE_MODEL:?Supply --env-file tests/containers/model.env}
+    DAST_LIVE_MODEL_DIGEST: ${DAST_LIVE_MODEL_DIGEST:?Supply a pinned model digest}
+
+services:
+  ollama:
+    image: ${DAST_OLLAMA_IMAGE:?Supply the pinned Ollama image}
+    volumes:
+      - models:/root/.ollama
+    healthcheck:
+      test: [CMD, ollama, list]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  model-init:
+    <<: *test-runtime
+    depends_on:
+      ollama:
+        condition: service_healthy
+    command: [python, tests/containers/prepare_model.py]
+
+  tests:
+    <<: *test-runtime
+    security_opt:
+      - seccomp=unconfined
+      - systempaths=unconfined
+    depends_on:
+      model-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *model-environment
+      TMPDIR: /artifacts
+    command:
+      - pytest
+      - -q
+      - -n
+      - "0"
+      - -o
+      - cache_dir=/artifacts/pytest-cache
+      - --junitxml=/artifacts/results.xml
+      - -m
+      - live_model
+      - tests/integration
+
+volumes:
+  models:
+  results:

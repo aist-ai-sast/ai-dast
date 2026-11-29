@@ -1,0 +1,411 @@
+version: 1
+criticality_vocabulary:
+- run-critical
+- sensitive
+- build-and-deploy
+- support
+rules:
+- part: enterprise-dependency
+  criticality:
+  - run-critical
+  - sensitive
+  - build-and-deploy
+  reviewers:
+  - contract
+  - security
+  - regression
+  - deploy
+  paths:
+  - .claude/commands/checks
+- part: review-output
+  criticality:
+  - support
+  reviewers: []
+  paths:
+  - .sdlc/work/**
+- part: decision-notes
+  criticality:
+  - support
+  reviewers: []
+  paths:
+  - .sdlc/decisions/**
+- part: portability-pointers
+  criticality:
+  - support
+  reviewers:
+  - contract
+  paths:
+  - AGENTS.md
+  - .agents/**
+  - .codex/**
+- part: vendored-upstream
+  criticality:
+  - support
+  reviewers: []
+  paths:
+  - .sdlc/reviewers/base/**
+  note: Vendored upstream files; excluded from the reuse read set.
+- part: sdlc-code
+  criticality:
+  - support
+  reviewers:
+  - code
+  - test-value
+  - reuse
+  - structure
+  - comment
+  - security
+  paths:
+  - .sdlc/*.py
+- part: authoring-doctrine
+  criticality:
+  - run-critical
+  reviewers:
+  - contract
+  - security
+  - regression
+  paths:
+  - .sdlc/authoring-rules.md
+- part: sdlc-contracts
+  criticality:
+  - support
+  reviewers:
+  - contract
+  paths:
+  - .sdlc/**
+- part: host-session
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/engine/dastlib/scan_launch.py
+  - dast/engine/dastlib/host_run_spool.py
+  - dast/engine/dastlib/stand_resolution.py
+  - dast/engine/dastlib/run/runner_*.py
+  - deployment/gateway/dast_runner.py
+- part: reader-documentation-security
+  criticality:
+  - sensitive
+  reviewers:
+  - contract
+  - security
+  paths:
+  - docs/security/**
+- part: reader-documentation-autonomy
+  criticality:
+  - sensitive
+  reviewers:
+  - contract
+  - security
+  paths:
+  - docs/architecture/targets-and-scenarios.md
+- part: reader-documentation
+  criticality:
+  - support
+  reviewers:
+  - contract
+  paths:
+  - docs/**
+  - README.md
+  - LICENSE
+  - NOTICE*
+- part: gateway-stack
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/engine/integration_gateway.py
+  - dast/engine/dastlib/gateway/**
+  - dast/engine/dastlib/integration_contract.py
+  - dast/engine/dastlib/aist_export.py
+  - contracts/**
+  - scripts/**
+- part: triage-stack
+  criticality:
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - security
+  paths:
+  - dast/engine/triage_server.py
+  - dast/engine/dastlib/triage/**
+  - dast/engine/dastlib/domain/triage_models.py
+- part: activity-logging
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - security
+  - regression
+  paths:
+  - dast/engine/activity_logger.py
+  - dast/engine/activity_logger_subagent.py
+- part: findings-and-audit
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/engine/dastlib/findings/**
+  - dast/engine/dastlib/domain/finding_models.py
+  - dast/engine/dastlib/change_intelligence.py
+  - dast/engine/dastlib/secret_scrub.py
+  - dast/engine/dastlib/contract_diff.py
+- part: reporting
+  criticality:
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - security
+  paths:
+  - dast/engine/dastlib/reporting/**
+  - dast/engine/dastlib/report_tree.py
+  - dast/engine/dastlib/templating.py
+  - dast/engine/dastlib/domain/report_models.py
+  - dast/engine/dastlib/store/indexing.py
+  - dast/report-templates/**
+- part: persistence
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/engine/dastlib/store/db_schema.py
+  - dast/engine/dastlib/store/sync_runtime.py
+  - dast/engine/dastlib/store/history_runtime.py
+  - sql/**
+- part: target-and-org-data
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - invocation
+  - code
+  - reuse
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/targets/*/target.yaml
+  - dast/config/*.yaml
+  - dast/config/backup-excludes.txt
+- part: target-runbooks
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - contract
+  - security
+  - regression
+  paths:
+  - dast/targets/*/*.md
+  - dast/targets/*/*.yaml
+  - dast/targets/*/*.sh
+  - dast/targets/*/*.py
+- part: targets-and-config
+  criticality:
+  - run-critical
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - regression
+  paths:
+  - dast/engine/dastlib/registry/**
+  - dast/engine/dastlib/scenarios/*/spec_models.py
+  - dast/engine/dastlib/domain/resolved_target_models.py
+  - dast/engine/dastlib/org_config.py
+  - dast/engine/dastlib/layout.py
+  - dast/engine/dastlib/scaffold.py
+  - dast/targets/**
+  - dast/config/**
+- part: engine-cli
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - invocation
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/engine/dastlib/cli/registry.py
+  - dast/engine/dastlib/cli/commands.py
+  - dast/engine/dastlib/cli/audit_commands.py
+  - dast/engine/dastlib/cli/finding_commands.py
+  - dast/engine/dastlib/cli/job_query.py
+  - dast/engine/dastlib/cli/oob_commands.py
+  - dast/engine/dastlib/cli/query_commands.py
+  - dast/engine/dastlib/cli/stage_callables.py
+  - dast/engine/dastlib/cli/tracker_commands.py
+  - dast/engine/dastlib/cli/workflow_job_commands.py
+  - dast/engine/dastlib/cli/workflow_lifecycle_commands.py
+  - dast/engine/dastlib/cli/workflow_next.py
+  - dast/engine/dastlib/scenarios/*/commands.py
+  - dast/engine/dastlib/domain/plan_models.py
+  - dast/engine/dastlib/domain/schemas.py
+  - dast/engine/dastlib/run/operator_actions.py
+  - dast/engine/dastlib/workflow/gates.py
+  - dast/engine/dastlib/workflow/skill_arguments.py
+- part: engine
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/engine/dast_engine.py
+  - dast/engine/dastlib/**
+  - dast/bin/dast
+  - dast/bin/dast-aws-creds
+- part: deployment
+  criticality:
+  - build-and-deploy
+  reviewers:
+  - deploy
+  - architecture
+  - security
+  paths:
+  - deployment/**
+- part: check-library
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - contract
+  - security
+  - regression
+  paths:
+  - .claude/commands/checks/**
+- part: check-dictionaries
+  criticality:
+  - support
+  reviewers: []
+  paths:
+  - .claude/dictionaries
+  - .claude/dictionaries/**
+- part: agent-contracts-invocation
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - invocation
+  - contract
+  - security
+  - regression
+  paths:
+  - .claude/commands/monthly-dast.md
+  - .claude/commands/monthly-dast-phases/**
+  - .claude/commands/scenario-*.md
+  - .claude/commands/dast-job.md
+  - .claude/commands/perimeter-pentest.md
+  - .claude/commands/onboard-target.md
+  - .claude/agents/dast-*.md
+- part: agent-contracts
+  criticality:
+  - run-critical
+  reviewers:
+  - contract
+  - security
+  - regression
+  paths:
+  - CLAUDE.md
+  - .claude/agents/**
+  - .claude/skill-catalog.md
+  - .claude/commands/*.md
+- part: tests
+  criticality:
+  - support
+  reviewers:
+  - code
+  - test-value
+  - reuse
+  - comment
+  paths:
+  - tests/**
+  - pytest.ini
+  - .coveragerc
+- part: toolchain
+  criticality:
+  - build-and-deploy
+  reviewers:
+  - deploy
+  paths:
+  - .gitlab-ci.yml
+  - run-dast-unit-tests.sh
+  - ruff.toml
+  - requirements-dev.txt
+  - .claude/settings.json
+  - .gitignore
+  - dast/.gitignore
+  - .github/**
+  - .gitmodules
+- part: product-data
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - contract
+  - security
+  - regression
+  paths:
+  - dast/runbooks/**
+- part: retiring
+  criticality:
+  - support
+  reviewers: []
+  paths:
+  - DAST-Internals.html

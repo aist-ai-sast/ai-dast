@@ -1,0 +1,87 @@
+/* Unified DAST design tokens — shared by hub, run report, and the triage board (keep in sync). */
+:root{--bg:#f4f6f9;--card:#fff;--line:#e2e6ec;--ink:#1b2330;--sub:#67727f;--blue:#3554d1;
+  --vuln:#c1121f;--safe:#1f9d55;--nt:#8a94a6;--inc:#c79100;--unv:#9100c7;--accent:#3554d1}
+*{box-sizing:border-box}
+body{font:15px/1.6 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,system-ui,sans-serif;color:var(--ink);background:var(--bg);margin:0;padding:0 16px 70px;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1040px;margin:0 auto}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+/* Inline icon layout; icon copyright and permission notices accompany the geometry. */
+.ic{display:inline-block;vertical-align:-.125em;flex:none}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:5px}
+/* app header (hub) */
+.apphead{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;padding:1.4rem 0 .1rem}
+.apphead .brand{display:flex;align-items:center;gap:.55rem;font-size:1.5rem;font-weight:800;margin:0}
+.apphead .brand .ic{color:var(--accent)}
+.apphead .spacer{flex:1}
+/* icon button / link (open · download affordances, shared by hub + run) */
+.iconbtn{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;
+  background:var(--card);color:var(--ink);font-size:12.5px;font-weight:600;text-decoration:none;cursor:pointer;white-space:nowrap}
+.iconbtn:hover{background:#f4f6fa;border-color:#c4ccd6;text-decoration:none}
+.iconbtn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+.iconbtn.pri:hover{filter:brightness(1.07);background:var(--accent)}
+.iconbtn.sq{padding:7px}
+.rowact{display:inline-flex;align-items:center;gap:4px}
+h1{font-size:1.5rem;margin:1.2rem 0 .2rem}
+.sub{color:var(--sub);font-size:13px}
+code,pre{font-family:ui-monospace,Menlo,Consolas,monospace}
+/* status banner */
+.banner{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;margin:.6rem 0;display:flex;flex-wrap:wrap;gap:1.2rem;align-items:center}
+.stat{display:flex;flex-direction:column}.stat .n{font-size:1.5rem;font-weight:800;line-height:1}.stat .l{font-size:12px;color:var(--sub)}
+.pill{display:inline-block;color:#fff;padding:1px 9px;border-radius:11px;font-size:12px;font-weight:700}
+.b-vuln{background:var(--vuln)}.b-safe{background:var(--safe)}.b-not-tested{background:var(--nt)}.b-inconclusive{background:var(--inc)}.b-UNVERIFIED{background:var(--unv)}
+.sev-Critical{background:#c1121f}.sev-High{background:#e07a00}.sev-Medium{background:#c79100}.sev-Low{background:#6b7a8f}
+/* a11y: amber/orange need dark text for WCAG-AA contrast (white on amber ≈ 2.7:1) */
+.b-inconclusive,.sev-Medium,.sev-High{color:#241a00}
+/* tabs */
+.tabs{display:flex;gap:2px;flex-wrap:wrap;border-bottom:2px solid var(--line);margin-top:1.1rem}
+.tab{padding:.5rem .9rem;cursor:pointer;border:1px solid transparent;border-bottom:none;border-radius:8px 8px 0 0;font-weight:600;color:var(--sub)}
+.tab.on{background:var(--card);border-color:var(--line);color:var(--accent)}
+.tab .c{font-size:11px;color:#fff;background:var(--sub);border-radius:9px;padding:0 6px;margin-left:5px}
+.panel{background:var(--card);border:1px solid var(--line);border-top:none;border-radius:0 0 10px 10px;padding:1rem}
+/* controls */
+.controls{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center;margin-bottom:.6rem}
+.controls input{padding:.35rem .6rem;border:1px solid var(--line);border-radius:7px;font:13px system-ui;min-width:200px}
+.fbtn{cursor:pointer;border:1px solid var(--line);border-radius:14px;padding:2px 11px;font-size:12px;font-weight:700;background:#fff;color:var(--sub)}
+.fbtn.on{color:#fff}
+/* verdict cards */
+.vcard{border:1px solid var(--line);border-left-width:5px;border-radius:8px;margin:.5rem 0;background:#fff}
+.vhead{display:flex;gap:.6rem;align-items:center;padding:.6rem .85rem;cursor:pointer}
+.vhead .t{font-weight:700;flex:1}
+.vbody{padding:0 .85rem .7rem;border-top:1px solid #eef1f5}
+.kv{margin:.6rem 0}.kv>b{display:block;color:var(--accent);font-size:12.5px;text-transform:uppercase;letter-spacing:.03em;margin-bottom:.15rem}
+.prose{line-height:1.7;color:#28323f}
+ul.rlist{margin:.3rem 0;padding-left:1.2rem}ul.rlist li{margin:.4rem 0;line-height:1.6;color:#28323f}
+.prose code,.kv code,td code,li code,.note code{background:#eef3fb;color:#0b3d66;padding:.03rem .35rem;border-radius:4px;font:.86em ui-monospace,Menlo,Consolas,monospace;word-break:break-word}
+.step{border:1px solid #e2e8f0;border-radius:7px;margin:.45rem 0;background:#fafbfc}
+.shead{display:flex;gap:.5rem;align-items:center;padding:.4rem .6rem;cursor:pointer;font-size:12.5px}
+.shead .seq{font-weight:700;color:#fff;background:#334;border-radius:6px;padding:0 7px}
+.cmd{background:#0f1622;color:#cdd9e5;padding:.55rem;border-radius:6px;white-space:pre-wrap;word-break:break-all;font-size:12px;margin:.3rem .6rem}
+.resp{background:#f5f7fa;border:1px solid #e2e8f0;border-radius:6px;padding:.55rem;white-space:pre-wrap;word-break:break-word;font-size:12px;margin:.3rem .6rem;max-height:360px;overflow:auto}
+.muted{color:var(--sub)}
+table.t{border-collapse:collapse;width:100%;table-layout:auto;font-size:13px;margin:.4rem 0}
+table.t td,table.t th{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}
+table.t th{background:#eef1f5}
+table.t code{white-space:pre-wrap;word-break:break-word}
+.panel{max-width:100%}.panel pre{white-space:pre-wrap;word-break:break-word}
+.add{color:var(--safe);font-weight:700}.rem{color:var(--vuln);font-weight:700}.chg{color:var(--inc);font-weight:700}
+.note{background:#fff7e8;border:1px solid #e9cf95;border-radius:7px;padding:.5rem .8rem;font-size:13.5px}
+.toprow{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:.5rem}
+/* decision threadFlow (SARIF): ordered seq→why chain */
+ol.tflow{margin:.3rem 0 .2rem;padding-left:1.5rem}
+ol.tflow li{margin:.4rem 0;line-height:1.55}
+.seqref{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:700;background:#eef3fb;color:#0b3d66;padding:0 6px;border-radius:4px;text-decoration:none;margin-right:.45rem}
+.seqref:hover{background:#dbe7fb}
+.seqref.none{background:#f0f1f4;color:#8a94a6;cursor:default}
+.tflow .why{color:#28323f}
+.tflow .observed{display:block;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;color:#4a5563;background:#f5f7fa;border:1px solid var(--line);border-radius:5px;padding:2px 7px;margin:.25rem 0 0}
+.concl{margin:.5rem 0 .2rem;color:var(--ink)}
+.ruled{margin:.5rem 0 .2rem;background:#f0fbf4;border:1px solid #bfe6cd;border-radius:7px;padding:.45rem .7rem;font-size:13px}
+.ruled b{color:var(--safe)}
+/* provenance + prod chips on decision traces */
+.chip{display:inline-block;font-size:10px;font-weight:800;letter-spacing:.02em;padding:1px 7px;border-radius:11px;vertical-align:middle;margin-left:.3rem}
+.chip.authored{background:#e7edfd;color:#2540b8}
+.chip.auto{background:#f3f4f6;color:#6b7480;border:1px dashed #b9c0c9}
+.chip.prod{margin-left:.35rem}
+.chip.prod.pv{background:#fbe6ea;color:var(--vuln);border:1px solid var(--vuln)}
+.chip.prod.ps{background:#e8f6ee;color:var(--safe)}
+.chip.prod.pn{background:#fbf3d9;color:#8a6d00}

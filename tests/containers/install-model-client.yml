@@ -1,0 +1,13 @@
+---
+- name: Install the deployment's model client in the integration image
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - /opt/requirements/deployment/group_vars/all.yml
+  tasks:
+    - name: Install the existing Claude Code role
+      ansible.builtin.include_role:
+        name: /opt/requirements/deployment/roles/claude_code
+      vars:
+        tools_user: root
+        tools_home: /root

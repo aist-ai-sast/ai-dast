@@ -1,0 +1,13 @@
+---
+collections:
+  - name: community.docker
+    version: "4.4.0"
+    source: https://galaxy.ansible.com
+  # Required by pipx/capabilities modules and delete-sync deployment.
+  # Version 10.7.0 supports the pinned ansible-core 2.17.14.
+  - name: ansible.posix
+    version: "1.6.2"
+    source: https://galaxy.ansible.com
+  - name: community.general
+    version: "10.7.0"
+    source: https://galaxy.ansible.com

@@ -1,0 +1,62 @@
+{% if dast_gateway_tls_mode == 'internal_ca' %}
+{
+	acme_ca https://step-ca:9000/acme/acme/directory
+	acme_ca_root {{ dast_edge_container_ca_certificate }}
+}
+{% endif %}
+
+{{ dast_gateway_fqdn }} {
+	encode zstd gzip
+	reverse_proxy dast-gateway:{{ dast_gateway_port }}
+{% if dast_gateway_tls_mode == 'provided_certificate' %}
+	tls {{ dast_gateway_container_certificate }} {{ dast_gateway_container_private_key }}
+{% endif %}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'none'"
+		-Server
+	}
+}
+
+{% if dast_metrics_scraper_cidr %}
+# The scrape and probe site. Its port is named explicitly: the block above carries no port and so
+# listens on 443, and this site written the same way would collide with the API.
+#
+# These paths carry no credential of their own. What guards them is the client certificate pinned
+# below, the address restriction, and a host port compose publishes only while a scraper is configured.
+#
+# dast_metrics_require_client_cert: false drops the client_auth block below (and, with it, the whole
+# `tls { }` wrapper — Caddy refuses an empty one, so this is never rendered half-open), leaving the
+# address restriction as the ONLY guard. A deliberate, meant-to-be-temporary bridge for a scraper that
+# has not wired the cert in yet — the certificate is still issued and pinned-ready, just not enforced.
+# Flip back (or unset — the default is true) once the scraper presents it.
+{{ dast_gateway_fqdn }}:{{ dast_gateway_metrics_edge_port }} {
+{% if dast_metrics_require_client_cert | default(true) %}
+	tls {% if dast_gateway_tls_mode == 'provided_certificate' %}{{ dast_gateway_container_certificate }} {{ dast_gateway_container_private_key }} {% endif %}{
+		client_auth {
+			# require, not require_and_verify: Caddy's VerifyPeerCertificate (which is what actually
+			# checks the presented cert against trusted_leaf_cert_file) only runs after Go's normal
+			# CA-chain verification succeeds, and require_and_verify demands that chain check up
+			# front — which a deliberately self-signed, CA-less pinned leaf can never pass, so no
+			# certificate (including the correct one) authenticates. require alone still means a
+			# client certificate is mandatory; trusted_leaf_cert_file is what does the actual pinning.
+			# https://github.com/caddyserver/caddy/issues/4518
+			mode require
+			trusted_leaf_cert_file {{ dast_edge_container_metrics_certificate }}
+		}
+	}
+{% elif dast_gateway_tls_mode == 'provided_certificate' %}
+	tls {{ dast_gateway_container_certificate }} {{ dast_gateway_container_private_key }}
+{% endif %}
+	@scraper remote_ip {{ dast_metrics_scraper_cidr }}
+	handle @scraper {
+		reverse_proxy dast-gateway:{{ dast_metrics_listener_port }}
+	}
+	handle {
+		respond 403
+	}
+}
+{% endif %}

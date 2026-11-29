@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Runs dast_engine.py, so every skill/agent file can write `dast <subcommand>`.
+#
+# Runtime dependencies come from the Kali packages installed by deployment; the gateway role imports
+# the complete CLI registry before publishing this shim.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ENGINE="$SCRIPT_DIR/../engine/dast_engine.py"
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "dast: no python3 on PATH" >&2
+    exit 1
+fi
+
+# Skills and agents reach the engine through this wrapper, and the platform only ever runs on a host
+# with journald. CI and the tests invoke dast_engine.py directly and keep the discarding default.
+# A default, not an override: org.yaml documents this variable as settable per process, and a wrapper
+# that overwrote it would make that untrue for every agent-driven invocation.
+: "${DAST_LOG_TARGET:=journal}"
+export DAST_LOG_TARGET
+
+exec python3 "$ENGINE" "$@"

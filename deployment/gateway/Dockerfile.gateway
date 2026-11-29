@@ -1,0 +1,31 @@
+# Minimal HTTP gateway; scan execution and tooling remain on the host runner.
+FROM python:3.13-slim-bookworm@sha256:9d7f287598e1a5a978c015ee176d8216435aaf335ed69ac3c38dd1bbb10e8d64
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/dast/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+# Paths are required build arguments shared with the compose deployment.
+ARG DAST_APP_ROOT
+ARG DAST_SERVICE_HOME
+
+# The gateway image intentionally contains no scanner or cloud toolchain.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/dast/venv \
+    && useradd --uid 10001 --create-home --home-dir "${DAST_SERVICE_HOME}" --shell /usr/sbin/nologin dast
+
+COPY deployment/requirements.txt /tmp/dast-gateway-requirements.txt
+COPY deployment/model-requirements.txt /tmp/model-requirements.txt
+RUN /opt/dast/venv/bin/pip install --requirement /tmp/dast-gateway-requirements.txt \
+    && rm /tmp/dast-gateway-requirements.txt /tmp/model-requirements.txt
+
+USER 10001:10001
+WORKDIR ${DAST_APP_ROOT}/dast/engine
+
+EXPOSE 8771
+CMD ["gunicorn", "--bind", "0.0.0.0:8771", "--workers", "1", "--threads", "8", "--timeout", "60", "--graceful-timeout", "30", "integration_gateway:app"]

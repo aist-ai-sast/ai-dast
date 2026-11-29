@@ -1,0 +1,325 @@
+---
+# Everything here is guarded by `saml_idp_enabled`, so a relay that carries no identity provider is
+# untouched by this role and the last block stops what an earlier run started.
+
+- name: Require the public name when the identity provider is enabled
+  ansible.builtin.assert:
+    that:
+      - saml_idp_hostname | length > 0
+      - saml_idp_hostname.split('.', 1)[1] | default('') == saml_idp_certificate_zone
+    fail_msg: >-
+      saml_idp_hostname must be one level under {{ saml_idp_certificate_zone }}, the zone whose wildcard
+      certificate this listener presents (got {{ saml_idp_hostname | default('an empty value') }}).
+      A CA issues a wildcard one level deep, so a deeper or foreign name fails the handshake.
+  when: saml_idp_enabled
+
+# The packaged unit is masked BEFORE the package arrives, for the reason `oob_relay` states where it
+# does the same: the distribution's default site binds 80, which interactsh owns on this host, and
+# dpkg's own post-install starts that unit. `oob_relay` performs this too, but only while its own
+# responder is enabled — and it UNMASKS when the responder is off, which is a combination an operator
+# can configure. So this role owns the mask for its own flag rather than inheriting one.
+- name: Mask the packaged web server so it can never take the relay's port
+  ansible.builtin.file:
+    src: /dev/null
+    dest: /etc/systemd/system/nginx.service
+    state: link
+    force: true
+  when: saml_idp_enabled
+
+- name: Make the mask visible to the package's own post-install start
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: saml_idp_enabled
+
+- name: Install the runtime and the tools this role needs
+  ansible.builtin.apt:
+    name: ["{{ saml_idp_java_package }}", nginx, ufw, curl, ca-certificates]
+    state: present
+  when: saml_idp_enabled
+
+- name: Read the packaged nginx mask back
+  ansible.builtin.stat:
+    path: /etc/systemd/system/nginx.service
+    follow: false
+  register: saml_idp_nginx_mask
+  failed_when: saml_idp_nginx_mask.stat.lnk_source | default('') != '/dev/null'
+  when: saml_idp_enabled
+
+- name: Create the service account
+  ansible.builtin.user:
+    name: "{{ saml_idp_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ saml_idp_install_dir }}"
+    create_home: false
+  when: saml_idp_enabled
+
+- name: Create the service directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ saml_idp_install_dir }}", owner: root, mode: "0755"}
+    - {path: "{{ saml_idp_conf_dir }}", owner: root, mode: "0750"}
+    - {path: "{{ saml_idp_log_dir }}", owner: root, group: adm, mode: "0750"}
+    - {path: /var/cache/saml-idp, owner: root, mode: "0700"}
+  when: saml_idp_enabled
+
+- name: Fetch the pinned Keycloak release
+  ansible.builtin.get_url:
+    url: "https://github.com/keycloak/keycloak/releases/download/{{ saml_idp_version }}/keycloak-{{ saml_idp_version }}.tar.gz"
+    dest: "/var/cache/saml-idp/keycloak-{{ saml_idp_version }}.tar.gz"
+    checksum: "{{ saml_idp_checksum | default('', true) | ternary(saml_idp_checksum, omit) }}"
+    mode: "0600"
+  when: saml_idp_enabled
+
+# The marker carries the VERSION, so raising `saml_idp_version` unpacks the new tree instead of
+# skipping: a guard on `bin/kc.sh` is satisfied by any version already installed, which would leave a
+# CVE bump downloading a tarball, building the old tree and reporting `ok`. It still keeps an ordinary
+# re-run from unpacking over a tree whose realm data is live beside it.
+- name: Unpack it
+  ansible.builtin.unarchive:
+    src: "/var/cache/saml-idp/keycloak-{{ saml_idp_version }}.tar.gz"
+    dest: "{{ saml_idp_install_dir }}"
+    remote_src: true
+    extra_opts: ["--strip-components=1"]
+    creates: "{{ saml_idp_install_dir }}/.installed-{{ saml_idp_version }}"
+    owner: "{{ saml_idp_user }}"
+    group: "{{ saml_idp_user }}"
+  register: saml_idp_unpacked
+  when: saml_idp_enabled
+  notify: Restart the identity provider
+
+- name: Record which version the tree holds
+  ansible.builtin.file:
+    path: "{{ saml_idp_install_dir }}/.installed-{{ saml_idp_version }}"
+    state: touch
+    owner: "{{ saml_idp_user }}"
+    group: "{{ saml_idp_user }}"
+    mode: "0644"
+  when: saml_idp_enabled and saml_idp_unpacked is changed
+
+# Keycloak keeps its dev-file database, its realm keys and the augmented runtime its build produces
+# inside the install tree, so the service account owns the tree rather than two directories under it.
+- name: Let the service account own its installation
+  ansible.builtin.file:
+    path: "{{ saml_idp_install_dir }}"
+    state: directory
+    owner: "{{ saml_idp_user }}"
+    group: "{{ saml_idp_user }}"
+    recurse: true
+  when: saml_idp_enabled
+
+- name: Generate the bootstrap administrator password if this host has none
+  ansible.builtin.shell:
+    cmd: "umask 077 && openssl rand -base64 24 > {{ saml_idp_admin_password_file }}"
+    creates: "{{ saml_idp_admin_password_file }}"
+  when: saml_idp_enabled
+
+# `no_log` on both tasks that hold the cleartext, the same pair `oob_relay` marks for its own shared
+# token: an unredacted module invocation carries the password into ansible's own output under -vvv,
+# --diff or ANSIBLE_LOG_PATH, and this one is minted during the run, so the credentials store does not
+# hold it yet and the activity log's redactor cannot mask it.
+- name: Read it back so it can be rendered into the unit's environment file
+  ansible.builtin.slurp:
+    src: "{{ saml_idp_admin_password_file }}"
+  register: saml_idp_admin_password
+  no_log: true
+  when: saml_idp_enabled
+
+- name: Write the unit's environment file
+  ansible.builtin.template:
+    src: keycloak.env.j2
+    dest: "{{ saml_idp_conf_dir }}/keycloak.env"
+    owner: root
+    group: "{{ saml_idp_user }}"
+    mode: "0640"
+  no_log: true
+  when: saml_idp_enabled
+  notify: Restart the identity provider
+
+# The build options the unit then starts `--optimized` against. Running it here rather than on every
+# start is what keeps a restart seconds rather than a minute, and `kc.sh start --optimized` refuses
+# outright when a build option changed, so the two can never drift apart silently.
+#
+# `runuser` rather than `become_user`: the build has to run as the account that owns the tree it
+# writes. Using runuser avoids requiring a world-readable Ansible temporary directory for that pivot.
+- name: Build the server for its runtime options
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u {{ saml_idp_user }} --
+      {{ saml_idp_install_dir }}/bin/kc.sh build
+      --db=dev-file --health-enabled=false --metrics-enabled=false
+  args:
+    chdir: "{{ saml_idp_install_dir }}"
+  register: saml_idp_build
+  changed_when: "'Server configuration updated' in saml_idp_build.stdout"
+  when: saml_idp_enabled
+  notify: Restart the identity provider
+
+- name: Render the service unit
+  ansible.builtin.template:
+    src: keycloak.service.j2
+    dest: /etc/systemd/system/saml-idp.service
+    mode: "0644"
+  when: saml_idp_enabled
+  notify: Restart the identity provider
+
+# The relay's real certificate belongs to interactsh's embedded ACME client, and `oob_relay` publishes
+# where it keeps it. It is used in place rather than copied — a copy would go stale on the next
+# renewal and present an expired certificate to the browser that is mid-login.
+- name: Resolve the certificate paths when they are left to the zone's wildcard
+  ansible.builtin.set_fact:
+    saml_idp_certificate_path: >-
+      {{ saml_idp_tls_certificate if saml_idp_tls_certificate | length > 0
+         else saml_idp_certificate_dir ~ '/wildcard_.' ~ saml_idp_certificate_zone
+              ~ '/wildcard_.' ~ saml_idp_certificate_zone ~ '.crt' }}
+    saml_idp_key_path: >-
+      {{ saml_idp_tls_key if saml_idp_tls_key | length > 0
+         else saml_idp_certificate_dir ~ '/wildcard_.' ~ saml_idp_certificate_zone
+              ~ '/wildcard_.' ~ saml_idp_certificate_zone ~ '.key' }}
+  when: saml_idp_enabled
+
+# Retried, because on a relay provisioned for the first time interactsh's ACME client is still
+# obtaining the wildcard while this role runs; the message names the producer so a failure here is
+# diagnosable without reading two roles.
+- name: Wait for the certificate the listener presents
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: saml_idp_cert_files
+  until: saml_idp_cert_files.stat.exists
+  retries: 30
+  delay: 10
+  failed_when: not saml_idp_cert_files.stat.exists
+  loop:
+    - "{{ saml_idp_certificate_path }}"
+    - "{{ saml_idp_key_path }}"
+  when: saml_idp_enabled
+
+- name: Render the public listener's configuration
+  ansible.builtin.template:
+    src: saml-idp.conf.j2
+    dest: "{{ saml_idp_nginx_conf }}"
+    mode: "0644"
+    validate: "/usr/sbin/nginx -t -c %s"
+  when: saml_idp_enabled
+  notify: Restart the identity provider listener
+
+- name: Render the public listener's unit
+  ansible.builtin.template:
+    src: saml-idp-nginx.service.j2
+    dest: /etc/systemd/system/saml-idp-nginx.service
+    mode: "0644"
+  when: saml_idp_enabled
+  notify: Restart the identity provider listener
+
+- name: Install the listener's log retention
+  ansible.builtin.template:
+    src: saml-idp.logrotate.j2
+    dest: /etc/logrotate.d/saml-idp
+    mode: "0644"
+  when: saml_idp_enabled
+
+- name: Install the certificate-renewal reload
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop: [saml-idp-reload.service, saml-idp-reload.timer]
+  when: saml_idp_enabled
+
+- name: Enable the certificate-renewal reload
+  ansible.builtin.systemd_service:
+    name: saml-idp-reload.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: saml_idp_enabled
+
+- name: Open the public port
+  community.general.ufw:
+    rule: allow
+    port: "{{ saml_idp_public_port }}"
+    proto: tcp
+  when: saml_idp_enabled
+
+- name: Start both services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: [saml-idp.service, saml-idp-nginx.service]
+  when: saml_idp_enabled
+
+- name: Flush handlers so the assertions below read the configuration just rendered
+  ansible.builtin.meta: flush_handlers
+
+# The service's whole purpose, asserted the way a broker asks for it: the SAML descriptor of a realm,
+# fetched over the public name. A listening port proves only that something started.
+- name: Assert the identity provider answers its own metadata over the public name
+  ansible.builtin.uri:
+    url: "https://{{ saml_idp_hostname }}:{{ saml_idp_public_port }}/realms/master/protocol/saml/descriptor"
+    return_content: true
+  register: saml_idp_descriptor
+  until: saml_idp_descriptor.status == 200 and 'EntityDescriptor' in saml_idp_descriptor.content
+  retries: 30
+  delay: 5
+  when: saml_idp_enabled
+
+- name: Assert the administration console stays off the public listener
+  ansible.builtin.uri:
+    url: "https://{{ saml_idp_hostname }}:{{ saml_idp_public_port }}/admin/master/console/"
+    status_code: [403, 404]
+  when: saml_idp_enabled
+
+# ---- the disabled path: what an operator who sets the flag false gets back ----
+#
+# The timer is handled apart from the two services because `service_facts` enumerates systemd SERVICE
+# units and no timer ever appears in it — a membership test would be false forever, leaving an enabled
+# weekly job whose `reload-or-restart` starts the listener this branch just stopped.
+- name: Read the units on the host before stopping a disabled identity provider
+  ansible.builtin.service_facts:
+  when: not saml_idp_enabled
+
+- name: Stop the identity provider's services when it is disabled
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop: [saml-idp.service, saml-idp-nginx.service]
+  when: not saml_idp_enabled and (item in ansible_facts.services)
+
+- name: Read the renewal timer's unit file when the identity provider is disabled
+  ansible.builtin.stat:
+    path: /etc/systemd/system/saml-idp-reload.timer
+  register: saml_idp_reload_timer_unit
+  when: not saml_idp_enabled
+
+- name: Stop the renewal timer when the identity provider is disabled
+  ansible.builtin.systemd_service:
+    name: saml-idp-reload.timer
+    enabled: false
+    state: stopped
+  when: not saml_idp_enabled and saml_idp_reload_timer_unit.stat.exists | default(false)
+
+- name: Close the public port when the identity provider is disabled
+  community.general.ufw:
+    rule: allow
+    delete: true
+    port: "{{ saml_idp_public_port }}"
+    proto: tcp
+  when: not saml_idp_enabled
+
+# The mirror of the enabled path's two assertions: a teardown that reports success while the listener
+# is still answering is the state this branch exists to prevent.
+- name: Assert nothing answers on the public port once the identity provider is disabled
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ saml_idp_public_port }}"
+    state: stopped
+    timeout: 30
+  when: not saml_idp_enabled

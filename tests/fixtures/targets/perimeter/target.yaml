@@ -1,0 +1,23 @@
+name: perimeter
+description: Example external estate for isolated engine tests.
+component_type: network-perimeter
+product_family: example
+scenario_type: network
+environments:
+  default_tier: external
+  external: {rules: read-only}
+required_checks: []
+network_checks:
+  - {skill: network-services}
+integration:
+  enabled: true
+  scenarios: [autonomous]
+  autonomous: {enabled: true}
+  parameters:
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      type: object
+      additionalProperties: false
+      properties:
+        depth: {enum: [light, deep]}
+    defaults: {depth: light}

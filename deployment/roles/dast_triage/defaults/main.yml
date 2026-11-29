@@ -1,0 +1,36 @@
+---
+# Compose identity and host paths for the independently managed triage stack.
+dast_triage_compose_project: dast-triage-tls
+
+dast_triage_install_root: /opt/dast-triage
+dast_triage_app_root: "{{ dast_triage_install_root }}/current"
+dast_triage_deployment_root: "{{ dast_triage_install_root }}/deployment"
+dast_triage_runtime_root: "{{ dast_triage_install_root }}/runtime"
+# Persistent CA configuration, keys, database, and root certificate.
+dast_triage_ca_data: "{{ dast_triage_deployment_root }}/step-ca-data"
+
+dast_triage_port: 8770
+dast_triage_edge_port: 443
+# Distinct host port so gateway and triage metrics can coexist.
+dast_triage_metrics_edge_port: 9444
+dast_triage_bind_address: "0.0.0.0"
+
+# Creating a new authority requires explicit opt-in. For an existing installation,
+# retain its CA state and trust-store filename in instance configuration.
+dast_triage_initialise_new_ca: false
+
+dast_triage_ca_name: "DAST Internal CA"
+# update-ca-certificates keys on this filename; preserve it for an existing authority.
+dast_triage_ca_trust_filename: dast-internal-ca.crt
+
+dast_triage_image: dast-triage
+# Pinned for the same reason as the CA above: an edge whose image floats is an edge that can change
+# under a release that reports success.
+dast_triage_caddy_image: caddy:2.11.4-alpine
+# A release must not change the CA binary independently of its reviewed image pin.
+dast_triage_step_ca_image: smallstep/step-ca:0.30.2
+
+# The account the containers run as. The runtime tree is bind-mounted and written by them, so this
+# has to be an account that already owns it rather than a fresh service identity.
+dast_triage_uid: 1000
+dast_triage_gid: 1000

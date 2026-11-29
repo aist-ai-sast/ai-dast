@@ -1,0 +1,19 @@
+---
+- name: Check for a project-owned supplemental target schema
+  ansible.builtin.stat:
+    path: "{{ dast_source_root }}/dast/schema"
+  delegate_to: localhost
+  become: false
+  register: dast_gateway_supplemental_schema
+
+- name: Remove the previous supplemental or retired engine schema
+  ansible.builtin.file:
+    path: "{{ dast_gateway_app_root }}/dast/schema"
+    state: absent
+
+- name: Install the current project-owned supplemental target schema
+  ansible.builtin.copy:
+    src: "{{ dast_source_root }}/dast/schema/"
+    dest: "{{ dast_gateway_app_root }}/dast/schema/"
+    mode: preserve
+  when: dast_gateway_supplemental_schema.stat.isdir | default(false)

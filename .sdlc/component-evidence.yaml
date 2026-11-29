@@ -1,0 +1,106 @@
+version: 1
+
+# This inventory is executable evidence, not a coverage target. A component may be called working only
+# when every selector below passes. A component with a gap stays unverified even when the whole pytest
+# suite and Ruff are green.
+components:
+  host-session:
+    state: working
+    outcome: An admitted run executes one-shot jobs, settles lost claims by side-effect policy, can be stopped, and releases owned resources.
+    evidence:
+      - tests/unit/test_dast_runner_workflow.py::test_real_one_shot_boundary_applies_the_result_and_settles_the_held_claim
+      - tests/unit/test_dast_runner_workflow.py::test_recovered_one_shot_loss_settles_the_real_claim_by_its_side_effect_policy
+      - tests/unit/test_run_supervisor.py::test_cmd_request_stop_cli_writes_sentinel_for_a_fresh_process
+      - tests/unit/test_dast_runner_workflow.py::test_a_stop_arriving_mid_run_stops_the_dispatch_at_the_next_pass
+
+  gateway-stack:
+    state: working
+    outcome: Authorised starts are addressable; refused admissions launch nothing; API schema matches admission.
+    evidence:
+      - tests/unit/test_integration_gateway.py::test_v2_start_is_persistently_idempotent_and_correlation_is_in_status_and_logs
+      - tests/unit/test_integration_gateway.py::test_ping_requires_auth_and_launches_nothing
+      - tests/unit/test_integration_gateway.py::test_disallowed_target_is_403
+      - tests/unit/test_integration_gateway.py::test_v2_contract_paths_operation_ids_and_bearer_security_are_generated
+
+  triage-stack:
+    state: working
+    outcome: A reviewer can persist and reread a disposition, while removed users lose board access.
+    evidence:
+      - tests/integration/test_triage_reads_the_curated_finding.py::test_a_humans_triage_decision_survives_the_board_reading_the_curated_title
+      - tests/unit/test_triage_commands.py::test_userdel_ends_an_accounts_access_to_the_board_and_userlist_shows_that_it_did
+
+  activity-logging:
+    state: working
+    outcome: Main and subagent commands reach the armed run, are redacted, and dead logging is detected.
+    evidence:
+      - tests/unit/test_agent_ingest.py::test_the_hook_and_the_engine_agree_on_where_a_runs_commands_are_logged
+      - tests/unit/test_agent_ingest.py::test_a_subagents_commands_reach_the_run_they_were_issued_for
+      - tests/unit/test_secret_scrub.py::test_a_credentials_store_value_is_removed_outright_and_names_its_ref
+      - tests/unit/test_audit_runtime.py::test_canary_selfcheck_fails_when_logging_is_dead
+
+  findings-and-audit:
+    state: working
+    outcome: Supported verdicts survive; unsupported ones are downgraded; production decisions and redaction gate publication.
+    evidence:
+      - tests/unit/test_audit_runtime.py::test_audit_backfills_agent_attributed_evidence_and_passes
+      - tests/unit/test_audit_runtime.py::test_audit_downgrades_unbacked_verdicts_and_fails
+      - tests/unit/test_audit_runtime.py::test_prod_validation_gate_fails_when_confirmed_vuln_has_no_prodval
+      - tests/unit/test_workflow_dispatcher.py::test_audit_output_is_redacted_durable_and_never_leaks_to_protocol_stdout
+
+  reporting:
+    state: working
+    outcome: Verdict identity and evidence render into addressable reports without upgrading inconclusive findings.
+    evidence:
+      - tests/integration/test_reindex_report_and_triage.py::test_reindex_and_report_build_bundle_from_armed_runs
+      - tests/integration/test_report_html_rendering.py::test_an_inconclusive_report_can_never_be_read_as_a_confirmed_severity
+      - tests/unit/test_report_runtime.py::test_publish_creates_the_run_bundle_and_relinks_the_indexes
+
+  persistence:
+    state: working
+    outcome: Sync is durable; restore preserves newer work; reset leaves the durable repository intact.
+    evidence:
+      - tests/integration/test_sync_restore_reset.py::test_sync_snapshots_the_tree_tags_the_run_and_confirms_it_landed
+      - tests/integration/test_sync_restore_reset.py::test_restore_uses_stored_path_and_never_clobbers_newer_local
+      - tests/integration/test_sync_restore_reset.py::test_reset_never_touches_the_durable_repository
+
+  targets-and-config:
+    state: working
+    outcome: Valid targets resolve deterministically and invalid or cross-scenario declarations fail before arming.
+    evidence:
+      - tests/unit/test_targets_cli.py::test_targets_show_returns_target_payload
+      - tests/unit/test_target_models.py::test_unknown_scenario_is_refused_before_a_run_can_choose_the_wrong_contract
+      - tests/unit/test_target_models.py::test_the_artifact_snapshot_writes_carries_the_auth_methods_and_pin_a_check_runner_reads
+
+  engine:
+    state: working
+    outcome: Public execution completes declared obligations once, blocks on failures, and supports a standalone target.
+    evidence:
+      - tests/integration/test_portability_smoke.py::test_engine_runs_a_standalone_target_end_to_end
+      - tests/unit/test_workflow_dispatcher.py::test_each_product_scenario_reaches_complete_through_one_phase_zero_to_nine_engine
+      - tests/unit/test_workflow_dispatcher.py::test_a_second_call_repeats_no_stage_that_already_completed
+      - tests/unit/test_workflow_dispatcher.py::test_a_failed_required_job_keeps_the_run_from_reading_as_finished
+
+  deployment:
+    state: unverified
+    outcome: A clean supported Kali host installs and upgrades while services start and durable state survives.
+    gap: Gateway install, upgrade, rollback and restart passed in the isolated Kali fixture; full OS toolchain and triage installation are not covered by that acceptance.
+
+  agent-contracts:
+    state: unverified
+    outcome: A scenario contract drives a recorded agent lifecycle using engine-owned mechanics and consumed artifacts.
+    gap: A recorded stream proves lifecycle parsing, but no agent eval proves the contract caused the lifecycle.
+
+  check-library:
+    state: unverified
+    outcome: Every methodology family detects a vulnerable fixture, rejects its safe pair, respects scope and cites evidence.
+    gap: No agent eval runner and vulnerable/safe family corpus are wired together.
+
+  target-runbooks:
+    state: unverified
+    outcome: A runbook establishes its target precondition and emits the completion artifact its consumer reads.
+    gap: Artifact shape is tested, but no target precondition is established end to end.
+
+  product-data:
+    state: unverified
+    outcome: Shared provisioning creates an account, keeps the secret in the credential store and returns a consumable result.
+    gap: No collected shared-account provisioning scenario exists.

@@ -1,0 +1,146 @@
+---
+# Install every Kali-packaged security tool, at its pinned version where `vars/main.yml` states one.
+# Pinning to exact pkg=version requires the matching apt snapshot (see base role).
+# On a foreign arch or live rolling mirror the '=version' part is stripped so
+# the same package set installs from the configured repository without stale snapshot pins.
+
+# No `ignore_errors`: absence of any of these is a broken deployment, not a mirror gap.
+#
+# Tagged for the product stacks as well as for `os` because this list is the engine's own import graph and
+# a release ships that graph — the gateway role asserts those imports. `site.yml`'s `roles:` block states
+# the rule. The scanning-tool list below stays `os`, but a requested tools build is incomplete if any
+# declared scanner cannot be installed.
+# A host whose package database has unmet dependencies refuses EVERY install below, and the run-time
+# consequence is larger than a missing tool: the job's own signed-APT self-repair path
+# (`host_toolchain.normalized_apt_command`) is the one privileged install a run may cause, and it fails
+# the same way — an interrupted python transition leaves half-configured packages and no install is
+# possible until dpkg is clean again. Asserted first so the release names that state instead of
+# reporting a tool as absent.
+- name: Assert the package database can resolve dependencies at all
+  ansible.builtin.command: apt-get check
+  # noqa: command-instead-of-module  the apt module installs and removes; it exposes no dependency-check
+  # operation, and this task deliberately performs none of those.
+  changed_when: false
+  become: true
+  # Retried like the batch install below: a concurrent unattended-upgrade holds the lock and reports as a
+  # failure, and this task now gates every release rather than only a toolchain build.
+  register: apt_tools_database_state
+  retries: 2
+  delay: 5
+  until: apt_tools_database_state is succeeded
+  tags: ["gateway", "triage", "backup"]
+
+- name: Install the packages the product cannot run without
+  ansible.builtin.apt:
+    name: "{{ apt_tools_required }}"
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 3600
+  tags: ["gateway", "triage", "backup"]
+
+- name: Build effective apt tool list (version pins only on the strict snapshot)
+  ansible.builtin.set_fact:
+    apt_tools_effective: >-
+      {{ apt_tools_apt_security_tools if (apt_pins_strict | bool and use_apt_snapshot | bool)
+         else (apt_tools_apt_security_tools | map('regex_replace', '=.*$', '') | list) }}
+
+- name: Install apt security tools (batch; fails atomically if any pkg is missing)
+  ansible.builtin.apt:
+    name: "{{ apt_tools_effective }}"
+    state: present
+    install_recommends: false
+    update_cache: false
+    allow_downgrade: true
+  register: apt_tools_batch
+  retries: 2
+  delay: 5
+  until: apt_tools_batch is succeeded
+
+# `httpx` is what every check skill and every public playbook calls the ProjectDiscovery prober. On this
+# distro that name belongs to `python3-httpx`, a Python HTTP client CLI that several installed tools depend
+# on and which answers `Error: No such option: -u`. The prober itself installs as `httpx-toolkit`. Eight
+# checks name `httpx`, so without this symlink they run the wrong binary and read its usage error as a
+# result.
+- name: Resolve `httpx` to the ProjectDiscovery prober rather than the Python client
+  ansible.builtin.file:
+    src: /usr/bin/httpx-toolkit
+    dest: "{{ tools_home }}/.local/bin/httpx"
+    state: link
+    force: true
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+  become: true
+
+# Two packages install their binary under a name no public playbook uses, and a check that calls the
+# public name gets "command not found" with the package present — the same defect the `httpx` link
+# above exists for. Linked in /usr/local/bin because neither name collides with anything.
+- name: Resolve the public tool names to the binaries their packages install
+  ansible.builtin.file:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    state: link
+    force: true
+  become: true
+  loop:
+    - { src: /usr/bin/certipy-ad, dest: /usr/local/bin/certipy }
+    - { src: /usr/bin/xfreerdp3, dest: /usr/local/bin/xfreerdp }
+
+# The package ships it compressed; every skill that names it names the uncompressed path, and
+# hashcat/john/hydra read it directly.
+- name: Provide rockyou.txt uncompressed, as the checks reference it
+  ansible.builtin.shell: "gunzip -k /usr/share/wordlists/rockyou.txt.gz"
+  # noqa: command-instead-of-shell  `gunzip -k` needs no shell, but `creates` below is what makes this
+  # idempotent and the module form reads worse for a one-liner guarded that way.
+  args:
+    creates: /usr/share/wordlists/rockyou.txt
+  become: true
+
+- name: Verify a representative sample resolves on PATH
+  ansible.builtin.shell: "command -v {{ item }}"
+  # noqa: command-instead-of-shell  `command -v` is a shell builtin; the command module runs no
+  # shell, so it looks for an executable named `command` and reports the tool as absent.
+  changed_when: false
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:{{ ansible_env.PATH }}"
+  loop:
+    - dig
+    - nmap
+    - nuclei
+    - sqlmap
+    - ffuf
+    - nxc
+    - msfconsole
+    - searchsploit
+    - testssl
+    - redis-cli
+    - swaks
+    - pdftotext
+    - apktool
+
+# These checks validate behavior or required data, not only PATH presence.
+- name: Verify the tools whose failure mode is producing nothing rather than being absent
+  ansible.builtin.shell: "{{ item }}"
+  # noqa: command-instead-of-shell  each line is a guarded test expression, not a bare argv.
+  changed_when: false
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:{{ ansible_env.PATH }}"
+  loop:
+    - "amass -version 2>&1 | grep -qE '^v[0-9]'"
+    # A non-interactive shell proves that rg is a binary rather than a session function.
+    - "rg --version 2>&1 | grep -q '^ripgrep '"
+    # Confirm this is ProjectDiscovery httpx, not the same-named Python client.
+    - "httpx -version 2>&1 | grep -qi projectdiscovery"
+    - "test -s /usr/share/wordlists/rockyou.txt"
+    - "test -d /usr/share/seclists/Discovery/Web-Content"
+    # hashcat 7.x supplies best66.rule; the distro's best64.rule belongs to john.
+    - "test -s /usr/share/hashcat/rules/best66.rule"
+    # Execute public-name symlinks because link creation also permits dangling targets.
+    - "certipy --version 2>&1 | grep -qi certipy"
+    - "xfreerdp --version 2>&1 | grep -qi freerdp"
+    # httrack is required for the offline-mirror technique.
+    - "httrack --version 2>&1 | grep -qi httrack"
+    # Verify the JSON and archive writers as well as the readers: jq builds scanner configuration
+    # and decodes results; zip creates document fixtures. unzip alone does not provide archive creation.
+    - "jq --version 2>&1 | grep -qi jq"
+    - "zip -v 2>&1 | grep -qi zip"

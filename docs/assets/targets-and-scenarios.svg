@@ -1,0 +1,97 @@
+<!-- Feather icon geometry; license follows.
+The MIT License (MIT)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="626" viewBox="0 0 1160 626" role="img" aria-labelledby="title desc">
+ <title id="title">A target specification and the scenario it selects</title>
+ <desc id="desc">Each target has one specification declaring its identity, environment tiers and stands, authentication methods and account references, source and build to pin, the audited floor of required checks, and an exploration menu of candidate surfaces. The declared kind of target selects one of three scenarios: source-driven, black box, or network perimeter — each adding its own steps to the shared run, and the network perimeter scenario additionally hiding the directory that holds target source from its own sessions. The specification holds facts and never secrets; accounts are named and resolved from the credentials store on the machine.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
+  <symbol id="ico-tag" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M2 4h8l12 12-8 8L2 12V4z"/><circle cx="7" cy="9" r="1.4" fill="#3f7d92" stroke="none"/></symbol>
+  <symbol id="ico-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 16l9 5 9-5" fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="ico-key" viewBox="0 0 24 24"><circle cx="8" cy="12" r="5" fill="none" stroke="#3f7d92" stroke-width="2"/><path d="M13 12h9M18 12v3M21 12v3" stroke="#3f7d92" stroke-width="2" fill="none"/></symbol>
+  <symbol id="ico-git-branch" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 3v8M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9v1a5 5 0 0 1-5 5H9"/></symbol>
+  <symbol id="ico-shield" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 2 4 5.5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11v-6z"/></symbol>
+  <symbol id="ico-search" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20.5 20.5l-4.3-4.3"/></symbol>
+  <symbol id="ico-filter" viewBox="0 0 24 24"><path fill="none" stroke="#9e751d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 4h18l-7 8v6l-4 2v-8z"/></symbol>
+  <symbol id="ico-branch-src" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 3v8M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9v1a5 5 0 0 1-5 5H9"/></symbol>
+  <symbol id="ico-eye" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="none" stroke="#4d9874" stroke-width="1.8"/></symbol>
+  <symbol id="ico-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="#4d9874" stroke-width="1.8"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" fill="none" stroke="#4d9874" stroke-width="1.8"/></symbol>
+  <symbol id="ico-lock" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 11V7a6 6 0 0 1 12 0v4M5 11h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/></symbol>
+ </defs>
+
+ <rect width="1160" height="626" fill="#fbfcfd"/>
+ <text x="50" y="48" class="h">One specification per target, and the scenario it selects</text>
+
+ <rect x="50" y="76" width="380" height="430" class="lane"/>
+ <text x="74" y="106" class="h">The target specification</text>
+ <rect x="74" y="120" width="332" height="52" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="96" y="144" class="t">Identity</text><text x="96" y="162" class="s">name, kind of target, product family</text>
+ <circle cx="390" cy="133" r="11" class="chip"/><use href="#ico-tag" x="382" y="125" width="16" height="16" aria-hidden="true"/>
+ <rect x="74" y="180" width="332" height="52" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="96" y="204" class="t">Environments</text><text x="96" y="222" class="s">tiers and stands, and what may be written</text>
+ <circle cx="390" cy="193" r="11" class="chip"/><use href="#ico-layers" x="382" y="185" width="16" height="16" aria-hidden="true"/>
+ <rect x="74" y="240" width="332" height="52" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="96" y="264" class="t">Authentication</text><text x="96" y="282" class="s">methods, and accounts named by reference</text>
+ <circle cx="390" cy="253" r="11" class="chip"/><use href="#ico-key" x="382" y="245" width="16" height="16" aria-hidden="true"/>
+ <rect x="74" y="300" width="332" height="52" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="96" y="324" class="t">Source and build</text><text x="96" y="342" class="s">which repository, and which revision to pin</text>
+ <circle cx="390" cy="313" r="11" class="chip"/><use href="#ico-git-branch" x="382" y="305" width="16" height="16" aria-hidden="true"/>
+ <rect x="74" y="360" width="332" height="52" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="96" y="384" class="t">Required checks</text><text x="96" y="402" class="s">the floor the audit enforces</text>
+ <circle cx="390" cy="373" r="11" class="chip"/><use href="#ico-shield" x="382" y="365" width="16" height="16" aria-hidden="true"/>
+ <rect x="74" y="420" width="332" height="52" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="96" y="444" class="t">Exploration menu</text><text x="96" y="462" class="s">candidate surfaces worth working</text>
+ <circle cx="390" cy="433" r="11" class="chip"/><use href="#ico-search" x="382" y="425" width="16" height="16" aria-hidden="true"/>
+
+ <rect x="470" y="270" width="150" height="68" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="492" y="298" class="t">Which kind</text><text x="492" y="320" class="t">of target?</text>
+ <circle cx="604" cy="283" r="11" class="chip"/><use href="#ico-filter" x="596" y="275" width="16" height="16" aria-hidden="true"/>
+ <path d="M430 304L470 304" class="l"/>
+
+ <rect x="660" y="150" width="426" height="100" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="684" y="182" class="t">Source-driven</text>
+ <text x="684" y="204" class="s">a known product, with source and a deployed build</text>
+ <text x="684" y="226" class="s">adds: pin the build, read its diff, cross-check production</text>
+ <circle cx="1062" cy="163" r="11" class="chip"/><use href="#ico-branch-src" x="1054" y="155" width="16" height="16" aria-hidden="true"/>
+ <rect x="660" y="270" width="426" height="100" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="684" y="302" class="t">Black box</text>
+ <text x="684" y="324" class="s">a deployed target described by facts alone</text>
+ <text x="684" y="346" class="s">adds: fingerprint the version, feed depth from recon</text>
+ <circle cx="1062" cy="283" r="11" class="chip"/><use href="#ico-eye" x="1054" y="275" width="16" height="16" aria-hidden="true"/>
+ <rect x="660" y="390" width="426" height="118" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="684" y="422" class="t">Network perimeter</text>
+ <text x="684" y="444" class="s">the organisation's internet-facing estate, not one host</text>
+ <text x="684" y="466" class="s">adds: discover assets, measure from outside, slice by coverage</text>
+ <text x="684" y="488" class="s">and: hides the target source directory from its sessions</text>
+ <circle cx="1062" cy="403" r="11" class="chip"/><use href="#ico-globe" x="1054" y="395" width="16" height="16" aria-hidden="true"/>
+ <path d="M620 304L640 304L640 200L660 200" class="l"/>
+ <path d="M620 304L660 304" class="l"/>
+ <path d="M620 304L640 304L640 440L660 440" class="l"/>
+
+ <rect x="50" y="530" width="1060" height="72" class="lane"/>
+ <circle cx="88" cy="566" r="14" class="chip"/><use href="#ico-lock" x="78" y="556" width="20" height="20" aria-hidden="true"/>
+ <text x="120" y="560" class="t">A specification holds facts, never secrets.</text>
+ <text x="120" y="584" class="s">Accounts are named in it; their values live only in the credentials store on the machine. A run may not edit the specification to get past a problem it hit.</text>
+</svg>

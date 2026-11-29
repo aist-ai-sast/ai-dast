@@ -1,0 +1,27 @@
+# Subprocesses collect separate data files because the product surface is primarily a CLI.
+
+[run]
+parallel = true
+# Repo-relative paths keep coverage portable across checkouts.
+source =
+    dast/engine
+    deployment/gateway
+    # The command-line entry points, which carry no `.py` suffix — so a directory named above would not
+    # discover them and a diff touching one would be measured as if it held no code.
+    dast/bin
+omit =
+    */.venv/*
+    */site-packages/*
+    */__pycache__/*
+
+[paths]
+# Map subprocess paths onto one source prefix for coverage combine.
+source =
+    dast/
+    */dast/
+
+[report]
+exclude_also =
+    if TYPE_CHECKING:
+    raise NotImplementedError
+    if __name__ == .__main__.:

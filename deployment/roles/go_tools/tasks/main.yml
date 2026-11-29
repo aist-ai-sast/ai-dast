@@ -1,0 +1,45 @@
+---
+# Build pinned Go tools into {{ gopath }}/bin as the tools user.
+# Idempotent: `creates:` skips the build when the binary already exists.
+# To force a rebuild, delete the binary first.
+
+- name: Install pinned Go tools
+  ansible.builtin.command:
+    cmd: "/usr/bin/go install {{ item.pkg }}"
+    creates: "{{ gopath }}/bin/{{ item.name }}"
+  environment:
+    GOPATH: "{{ gopath }}"
+    GOBIN: "{{ gopath }}/bin"
+    GOFLAGS: "-mod=mod"
+    GOPROXY: "https://proxy.golang.org,direct"
+    PATH: "/usr/lib/go-1.26/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  loop: "{{ go_tools_go_tools }}"
+  loop_control:
+    label: "{{ item.name }} ({{ item.pkg }})"
+
+- name: Verify Go binaries are present
+  ansible.builtin.stat:
+    path: "{{ gopath }}/bin/{{ item.name }}"
+  loop: "{{ go_tools_go_tools }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: go_tools_go_bin_stat
+
+- name: Fail if any Go binary missing
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: "Go tool {{ item.item.name }} did not build"
+  loop: "{{ go_tools_go_bin_stat.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+# No interactsh client config is written here, and no registration is probed.
+#
+# The engine passes `-server` on the argv from `oob.interactsh_server` in dast/config/org.yaml and the
+# token from the credentials store, so a dotfile in this account's home decides nothing. Writing one
+# would be a second place to state the same site fact, and a probe here would have to carry the shared
+# token to reach our own server — a secret this role has no business holding. The relay's own role
+# (`oob_relay`) asserts the channel end to end, from a public resolver, which is the only vantage that
+# can see whether a target could reach it.

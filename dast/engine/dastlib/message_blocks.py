@@ -1,0 +1,165 @@
+"""The shapes a platform session emits: the frames of its stream and the blocks inside a message.
+
+One owner for reading them, because the engine reads them from two places — a session transcript on
+disk and the live stream-json feed — and a reader that answers differently in one of them makes the
+two disagree about what a session did.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+logger = logging.getLogger("dast-runner")
+
+
+class BlockType(StrEnum):
+    """The content-block kinds this engine reads. The platform owns the vocabulary; naming it here,
+    in the module that reads the blocks, is what stops two readers spelling one kind differently."""
+
+    TEXT = "text"
+    TOOL_USE = "tool_use"
+    TOOL_RESULT = "tool_result"
+
+
+class EventType(StrEnum):
+    """The stream frames this engine decides on. A frame outside this set is one it reads nothing from."""
+
+    SYSTEM = "system"
+    RATE_LIMIT = "rate_limit_event"
+    RESULT = "result"
+    USER = "user"
+    ASSISTANT = "assistant"
+
+
+class SystemSubtype(StrEnum):
+    """The `system` frames this engine answers: each one costs or starts work an operator acts on."""
+
+    INIT = "init"
+    PERMISSION_DENIED = "permission_denied"
+    TASK_STARTED = "task_started"
+    TASK_NOTIFICATION = "task_notification"
+
+
+class ResultSubtype(StrEnum):
+    """The one `result` subtype that settles a turn as done; every other value names how it failed."""
+
+    SUCCESS = "success"
+
+
+class ToolName(StrEnum):
+    """The platform tool names this engine decides on. Only the ones a decision keys on are named:
+    whether a block is a Bash call settles whether it enters the activity trail at all, which is the
+    count the audit reconciles against the hook's log."""
+
+    BASH = "Bash"
+
+
+def _as_number(name, value, kind):
+    """A platform figure as `kind`, or zero and a published warning.
+
+    Zero rather than a refusal, because the platform owns the figure and the frame around it carries
+    the session's result; the warning is there because the figure reaches the session registry's
+    durable spend, where a silent zero reads as a session that took no turns and cost nothing.
+    """
+    try:
+        return kind(value or 0)
+    except (TypeError, ValueError):
+        logger.warning("platform sent %s as %r, which is not a number; recording zero", name, value)
+        return kind(0)
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalEvent:
+    """The `result` frame that ends a session's turn, with the facts this engine reads named once.
+
+    Holds the frame rather than a copy of its values: the session registry keeps the frame whole as
+    transport evidence, and a second place to hold one of its facts is a second place for the two to
+    disagree. A dataclass rather than a validated model, because the platform owns this shape and
+    refusing a frame over one unexpected value costs the run a result it has already paid for.
+    """
+
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_frame(cls, frame) -> TerminalEvent:
+        """One `result` frame; anything that is not a mapping carries no facts, so it becomes empty."""
+        return cls(frame if isinstance(frame, dict) else {})
+
+    @property
+    def subtype(self) -> str:
+        """How the turn ended, against `ResultSubtype`."""
+        return str(self.payload.get("subtype") or "")
+
+    @property
+    def is_error(self) -> bool:
+        return bool(self.payload.get("is_error"))
+
+    @property
+    def result(self) -> Any:
+        """The session's own closing text."""
+        return self.payload.get("result")
+
+    @property
+    def structured_output(self) -> Any:
+        """What the job's result schema asked for, left unread here for that schema to validate."""
+        return self.payload.get("structured_output")
+
+    @property
+    def usage(self) -> dict[str, Any]:
+        """The platform's closing spend figures, read by `SessionUsage.from_platform_response`."""
+        usage = self.payload.get("usage")
+        return usage if isinstance(usage, dict) else {}
+
+    @property
+    def num_turns(self) -> int:
+        return _as_number("num_turns", self.payload.get("num_turns"), int)
+
+    @property
+    def total_cost_usd(self) -> float:
+        return _as_number("total_cost_usd", self.payload.get("total_cost_usd"), float)
+
+    @property
+    def session_id(self) -> str:
+        """The platform's own id for the session, which the registry maps back to a job."""
+        return str(self.payload.get("session_id") or "")
+
+
+def content_blocks(row):
+    """The dict-shaped content blocks one message row carries; empty when it carries no block list.
+
+    Accepts the row whole: the message may be the row itself or sit under its `message` key, and a
+    caller should not have to know which.
+    """
+    message = row.get("message", row) if isinstance(row, dict) else None
+    blocks = message.get("content") if isinstance(message, dict) else None
+    return [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
+
+
+def result_text(block):
+    """A tool result's payload as text, whichever of the shapes the platform sent it in."""
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            # A part that carries text and declares no type still carries text: dropping that shape
+            # costs an operator the reason a step failed, which is the whole content of the line
+            # `_failure_reason` publishes.
+            if isinstance(part, dict) and part.get("type", BlockType.TEXT) == BlockType.TEXT:
+                parts.append(str(part.get("text", "")))
+            elif isinstance(part, str):
+                parts.append(part)
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return str(content.get("text", "") or content.get("content", "") or "")
+    return ""
+
+
+def command_text(block):
+    """The shell command a tool-use block asked for, or empty when it carries no usable input."""
+    block_input = block.get("input")
+    return str(block_input.get("command", "") or "") if isinstance(block_input, dict) else ""

@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="626" viewBox="0 0 1160 626" role="img" aria-labelledby="title desc">
+ <title id="title">How an operator steers a running scan</title>
+ <desc id="desc">A scan keeps a queue of everything it still owes, and an operator can pause it, withdraw work or defer it. Every command carries its own identifier, so the same command sent twice is applied once and the first answer is returned again. Every command also names the version of the queue it was decided against, so one decided from a screen that has gone stale is refused rather than applied to a queue that has moved. What withdrawing or deferring does depends on who holds the work: work nobody has started leaves the scan at once, while work an agent is already doing is only marked and settles after the host confirms the process has exited. Either way it counts as work not done, never as covered. Deferred work is not launched: it waits and is offered to the next scan of the same target with the same owner, environment and permissions. The question moves to that scan; the permissions do not, and the receiving scan grants its own.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.m{font-family:"SFMono-Regular",Consolas,monospace;font-size:13px;fill:#17212b}.b{stroke-width:1.5;rx:10}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.run{fill:#ffffff;stroke:#8b98a4;stroke-width:1.5;stroke-dasharray:7 5;rx:14}.who{font-size:12px;font-weight:700;fill:#52616b;letter-spacing:.5px}</style>
+ </defs>
+
+ <rect width="1160" height="626" fill="#fbfcfd"/>
+ <text x="50" y="40" class="h">An operator can pause a scan, withdraw work, or defer it to the next one.</text>
+
+ <rect x="50" y="58" width="1060" height="184" class="lane"/>
+ <text x="74" y="86" class="h">Two things every command is checked against</text>
+
+ <text x="74" y="112" class="who">SENT TWICE</text>
+ <rect x="74" y="122" width="216" height="40" fill="#ffffff" stroke="#8b98a4" class="b"/>
+ <text x="90" y="147" class="m">cancel AUTH-7  #a91f</text>
+ <rect x="74" y="172" width="216" height="40" fill="#ffffff" stroke="#8b98a4" class="b"/>
+ <text x="90" y="197" class="m">cancel AUTH-7  #a91f</text>
+ <path d="M290 142H352V162H370" class="l"/>
+ <path d="M290 192H352V172" class="l" marker-end=""/>
+ <rect x="378" y="146" width="166" height="44" fill="#eef7f1" stroke="#4d9874" class="b"/>
+ <text x="396" y="173" class="t">applied once</text>
+
+ <text x="620" y="112" class="who">DECIDED FROM A STALE SCREEN</text>
+ <rect x="620" y="122" width="216" height="62" fill="#ffffff" stroke="#8b98a4" class="b"/>
+ <text x="636" y="147" class="m">cancel AUTH-7  #b4c2</text>
+ <text x="636" y="170" class="s">decided at version 4</text>
+ <rect x="876" y="122" width="120" height="62" fill="#fff8e8" stroke="#9e751d" class="b"/>
+ <text x="894" y="147" class="s">the queue</text>
+ <text x="894" y="170" class="t">is at 6</text>
+ <path d="M836 153H872" class="l"/>
+ <circle cx="1052" cy="153" r="16" fill="#b86161"/>
+ <path d="M1046 147l12 12M1058 147l-12 12" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+ <path d="M996 153H1030" class="l"/>
+ <text x="378" y="212" class="s">the first answer is returned again</text>
+ <text x="856" y="212" class="s">refused — look again, decide again</text>
+
+ <rect x="50" y="258" width="1060" height="152" class="lane"/>
+ <text x="74" y="286" class="h">Withdrawing or deferring: it depends who holds the work</text>
+
+ <rect x="74" y="302" width="290" height="62" fill="#ffffff" stroke="#52616b" class="b"/>
+ <text x="92" y="328" class="t">Nobody started it</text>
+ <text x="92" y="350" class="s">it leaves at once</text>
+
+ <rect x="434" y="302" width="290" height="62" fill="#fff8e8" stroke="#9e751d" class="b"/>
+ <text x="452" y="328" class="t">An agent is in it</text>
+ <text x="452" y="350" class="s">marked — it keeps running</text>
+
+ <rect x="794" y="302" width="292" height="62" fill="#eef7f1" stroke="#4d9874" class="b"/>
+ <text x="812" y="328" class="t">The process has exited</text>
+ <text x="812" y="350" class="s">only now does it settle</text>
+
+ <path d="M724 333H790" class="l"/>
+ <text x="74" y="390" class="s">Either way it counts as work <tspan font-weight="bold">not done</tspan> — never as covered.</text>
+
+ <rect x="50" y="426" width="1060" height="176" class="lane"/>
+ <text x="74" y="454" class="h">Deferred work is not launched. It waits for the next scan.</text>
+
+ <rect x="74" y="470" width="420" height="100" class="run"/>
+ <text x="94" y="494" class="who">THIS SCAN</text>
+ <rect x="94" y="506" width="380" height="44" fill="#fff8e8" stroke="#9e751d" class="b"/>
+ <text x="112" y="534" class="t">IDOR-3 — deferred</text>
+
+ <rect x="666" y="470" width="420" height="100" class="run"/>
+ <text x="686" y="494" class="who">THE NEXT SCAN OF THAT TARGET</text>
+ <rect x="686" y="506" width="380" height="44" fill="#eef7f1" stroke="#4d9874" class="b"/>
+ <text x="704" y="534" class="t">IDOR-3 — picked up</text>
+
+ <path d="M494 528H662" class="l"/>
+ <text x="542" y="518" class="s">if it matches</text>
+ <text x="74" y="590" class="s">The question moves across. The permissions do not — the receiving scan grants its own.</text>
+</svg>

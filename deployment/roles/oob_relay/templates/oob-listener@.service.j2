@@ -1,0 +1,27 @@
+[Unit]
+Description=socat TCP peer on port %i, for payloads that prove themselves by connecting
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+SyslogIdentifier={{ oob_relay_listener_tag }}
+# `-d -d` makes socat log every accepted connection, with the peer's address, to stderr — which
+# systemd files in the journal. That address is the attribution: a run knows its target's address, so
+# its own callback is separable from the traffic any open port on a public host attracts, which is the
+# property interactsh's own SMB listener lacks.
+#
+# No child process and no redirect: `-u` reads the connection one way into /dev/null, so nothing the
+# peer sends is executed, written back, or stored. A shell that connects here proves the egress and the
+# execution; driving it is a person's job, on a host that holds no credentials.
+ExecStart=/usr/bin/socat -d -d -u TCP-LISTEN:%i,fork,reuseaddr OPEN:/dev/null
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target

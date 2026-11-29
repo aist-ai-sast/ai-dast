@@ -1,0 +1,984 @@
+---
+# Tools installed from pinned git revisions and exposed through PATH wrappers.
+
+# ---------------- jwt_tool ----------------
+- name: Clone jwt_tool
+  ansible.builtin.git:
+    repo: "{{ jwt_tool_repo }}"
+    dest: /opt/jwt_tool
+    version: "{{ jwt_tool_ref }}"
+    depth: 1
+  register: git_tools_jwt_clone
+
+- name: Install jwt_tool python deps
+  ansible.builtin.pip:
+    requirements: /opt/jwt_tool/requirements.txt
+    state: present
+    extra_args: "--break-system-packages"
+  # A handler would fire once at the end of the play; this must run BEFORE the wrapper below
+  # exposes jwt_tool on PATH, or the first invocation hits missing dependencies.
+  when: git_tools_jwt_clone is changed  # noqa: no-handler
+
+- name: Expose jwt_tool on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/jwt_tool
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/jwt_tool/jwt_tool.py "$@"
+
+# ---------------- PRET ----------------
+# PRET has no requirements file; install its output and SNMP dependencies explicitly.
+- name: Clone PRET
+  ansible.builtin.git:
+    repo: "{{ pret_repo }}"
+    dest: /opt/PRET
+    version: "{{ pret_ref }}"
+    depth: 1
+  register: git_tools_pret_clone
+
+- name: Install PRET python deps
+  ansible.builtin.pip:
+    name: ["colorama==0.4.6", "pysnmp==7.1.22"]
+    state: present
+    extra_args: "--break-system-packages"
+  when: git_tools_pret_clone is changed  # noqa: no-handler
+
+- name: Expose PRET on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/pret
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/PRET/pret.py "$@"
+
+# ``--help`` imports every PRET mode without contacting a printer.
+- name: Verify PRET loads on python3
+  ansible.builtin.command: /usr/local/bin/pret --help
+  changed_when: false
+
+# ---------------- corsy ----------------
+# Install declared dependencies before exposing corsy on PATH.
+- name: Clone corsy
+  ansible.builtin.git:
+    repo: "{{ corsy_repo }}"
+    dest: /opt/corsy
+    version: "{{ corsy_ref }}"
+    depth: 1
+  register: git_tools_corsy_clone
+
+- name: Install corsy python deps
+  ansible.builtin.pip:
+    requirements: /opt/corsy/requirements.txt
+    state: present
+    extra_args: "--break-system-packages"
+  # Must run BEFORE the wrapper below exposes corsy on PATH, so a handler is wrong here.
+  when: git_tools_corsy_clone is changed  # noqa: no-handler
+
+- name: Expose corsy on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/corsy
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/corsy/corsy.py "$@"
+
+- name: Verify corsy answers
+  ansible.builtin.shell: corsy --help
+  # noqa: command-instead-of-shell  the wrapper is found through PATH, which the command module skips
+  changed_when: false
+
+# ---------------- smuggler / h2csmuggler / openredirex ----------------
+# Three bare script repos the batch-6 checks name. Same shape as corsy: pinned clone plus a PATH
+# wrapper, because none of them ships an installable package. Their Python imports are already on the
+# image, so there is no pip step to drift.
+- name: Clone the script-repo scanners
+  ansible.builtin.git:
+    repo: "{{ item.repo }}"
+    dest: "/opt/{{ item.name }}"
+    version: "{{ item.ref }}"
+    depth: 1
+    # h2csmuggler is patched in place below for Python 3.12+, which leaves a local modification. Without
+    # force the NEXT provision's clone refuses ("Local modifications exist … force=no") and aborts the whole
+    # role before the tools after it install. force re-checks out the pinned ref clean; the idempotent
+    # `replace` patch below re-applies. smuggler/openredirex are unpatched, so force is a no-op for them.
+    force: true
+  loop:
+    - { name: smuggler, repo: "{{ smuggler_repo }}", ref: "{{ smuggler_ref }}", entry: smuggler.py }
+    - { name: h2csmuggler, repo: "{{ h2csmuggler_repo }}", ref: "{{ h2csmuggler_ref }}", entry: h2csmuggler.py }
+    - { name: openredirex, repo: "{{ openredirex_repo }}", ref: "{{ openredirex_ref }}", entry: openredirex.py }
+  loop_control:
+    label: "{{ item.name }}"
+
+# Replace removed ``ssl.wrap_socket`` on Python 3.12+ while preserving CERT_NONE and adding SNI.
+- name: Make h2csmuggler work on Python 3.12+
+  ansible.builtin.replace:
+    path: /opt/h2csmuggler/h2csmuggler.py
+    regexp: '^(\s*)retSock = ssl\.wrap_socket\(sock, ssl_version=ssl\.PROTOCOL_TLS\)$'
+    replace: |-
+      \1ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+      \1ctx.check_hostname = False
+      \1ctx.verify_mode = ssl.CERT_NONE
+      \1retSock = ctx.wrap_socket(sock, server_hostname=proxy_url.hostname)
+
+- name: Expose the script-repo scanners on PATH
+  ansible.builtin.copy:
+    dest: "/usr/local/bin/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/{{ item.name }}/{{ item.entry }} "$@"
+  loop:
+    - { name: smuggler, entry: smuggler.py }
+    - { name: h2csmuggler, entry: h2csmuggler.py }
+    - { name: openredirex, entry: openredirex.py }
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Verify the script-repo scanners answer
+  ansible.builtin.shell: "{{ item }} --help"
+  # noqa: command-instead-of-shell  the wrappers are found through PATH, which the command module skips
+  changed_when: false
+  loop: [smuggler, h2csmuggler, openredirex]
+
+# `--help` does not exercise connection setup. Assert the removed API is gone and the module imports
+# under the interpreter the wrapper actually uses.
+- name: Verify h2csmuggler can build a TLS connection on this interpreter
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import importlib.util, inspect, sys
+        spec = importlib.util.spec_from_file_location("h2cs", "/opt/h2csmuggler/h2csmuggler.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        src = inspect.getsource(m.establish_tcp_connection)
+        # Ignore comments that explain the removed API when examining executable calls.
+        code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+        assert "ssl.wrap_socket(" not in code, "still calls the API removed in Python 3.12"
+        assert "SSLContext" in code and "server_hostname" in code, "TLS path was not patched"
+        print("h2csmuggler TLS path OK on", sys.version.split()[0])
+  changed_when: false
+
+# reverse_mt_rand's obsolete shebang is bypassed by the explicit Python 3 wrapper below.
+- name: Clone mt_rand-reverse
+  ansible.builtin.git:
+    repo: "{{ mt_rand_reverse_repo }}"
+    dest: /opt/mt_rand-reverse
+    version: "{{ mt_rand_reverse_ref }}"
+
+- name: Expose mt_rand-reverse scripts on PATH (py under python3, php under php-cli)
+  ansible.builtin.copy:
+    dest: "/usr/local/bin/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec {{ item.interp }} /opt/mt_rand-reverse/{{ item.script }} "$@"
+  loop:
+    - { name: reverse_mt_rand, interp: /usr/bin/python3, script: reverse_mt_rand.py }
+    - { name: display_mt_rand, interp: /usr/bin/php, script: display_mt_rand.php }
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Verify mt_rand-reverse actually recovers a known PHP mt_rand() seed
+  # Full round-trip validates recovery and both interpreter bindings.
+  ansible.builtin.shell: |
+    set -eu
+    pair=$(php -r 'mt_srand(1337); $a=mt_rand(); for($i=0;$i<226;$i++) mt_rand(); echo $a," ",mt_rand();')
+    reverse_mt_rand $pair 0 4294967295 | grep -q '^1337$'
+    php -l /opt/mt_rand-reverse/display_mt_rand.php >/dev/null
+  # noqa: risky-shell-pipe  dash (ansible's /bin/sh) lacks pipefail; under `set -e` the `grep -q` on empty
+  # input already fails a broken reverser, so it is the assertion.
+  changed_when: false
+
+# Dedicated venv for Python and V8 PRNG state-recovery libraries without native CLIs.
+- name: Create the dast-prng venv
+  ansible.builtin.command:
+    cmd: python3 -m venv /opt/dast-prng
+    creates: /opt/dast-prng/bin/python
+
+- name: Install the PRNG-recovery libraries into the venv (pinned)
+  ansible.builtin.pip:
+    name:
+      - "randcrack==0.3.0"
+      - "z3-solver==5.1.0.0"
+    virtualenv: /opt/dast-prng
+
+- name: Install the V8 Math.random predictor script
+  ansible.builtin.copy:
+    src: v8_random_predict.py
+    dest: /opt/dast-prng/v8_random_predict.py
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Expose the PRNG helpers on PATH
+  ansible.builtin.copy:
+    dest: "/usr/local/bin/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/dast-prng/bin/python {{ item.args }} "$@"
+  loop:
+    - { name: prng-python, args: "" }
+    - { name: v8-random-predict, args: "/opt/dast-prng/v8_random_predict.py" }
+  loop_control:
+    label: "{{ item.name }}"
+
+# Real round-trips, not --help: randcrack must recover a seeded MT19937's next output, and the V8
+# predictor must reproduce PwnFunction's published test vector. A broken venv or a z3/randcrack version
+# that changed behaviour fails the release here rather than a run recording a false negative.
+- name: Verify randcrack recovers a Python random() state
+  ansible.builtin.command:
+    argv:
+      - prng-python
+      - -c
+      - |
+        import random
+        from randcrack import RandCrack
+        r = random.Random(); r.seed(0xC0FFEE)
+        rc = RandCrack()
+        for _ in range(624):
+            rc.submit(r.getrandbits(32))
+        assert rc.predict_getrandbits(32) == r.getrandbits(32), "randcrack did not recover the state"
+        print("randcrack OK")
+  changed_when: false
+
+- name: Verify the V8 Math.random predictor reproduces the known vector
+  ansible.builtin.shell: >
+    test "$(v8-random-predict 0.9311600617849973 0.3551442693830502 0.7923158995678377
+    0.787777942408997 0.376372264303491)" = "0.23137147109312428"
+  changed_when: false
+
+# ---------------- torghostng ----------------
+- name: Check torghostng presence
+  ansible.builtin.stat:
+    path: /usr/bin/torghostng
+  register: git_tools_tgn
+
+- name: Clone torghostng
+  ansible.builtin.git:
+    repo: "{{ torghostng_repo }}"
+    dest: /opt/torghostng
+    version: "{{ torghostng_ref }}"
+    depth: 1
+  when: not git_tools_tgn.stat.exists
+  register: git_tools_tgn_clone
+
+# torghostng's install.py shells out to a bare `apt install <pkg>` for its deps
+# with no DEBIAN_FRONTEND set. If any of these aren't already present, that
+# raw apt-get inherits no tty and hangs forever on the first debconf prompt
+# (e.g. macchanger's "change MAC automatically?" question). Pre-installing
+# them the Ansible way (which forces DEBIAN_FRONTEND=noninteractive) means
+# install.py finds them already on-disk and skips its own install step.
+- name: Pre-install torghostng's apt dependencies (avoids its installer hanging on debconf prompts)
+  ansible.builtin.apt:
+    name:
+      - tor
+      - macchanger
+      - privoxy
+      - curl
+    state: present
+    install_recommends: false
+  when: not git_tools_tgn.stat.exists
+
+- name: Install torghostng (vendor installer)
+  ansible.builtin.command:
+    cmd: /usr/bin/python3 install.py
+    chdir: /opt/torghostng
+    creates: /usr/bin/torghostng
+  when: not git_tools_tgn.stat.exists
+
+- name: Verify torghostng on PATH
+  ansible.builtin.shell: command -v torghostng
+  # noqa: command-instead-of-shell  `command -v` is a shell builtin; the command module runs no
+  # shell, so it looks for an executable named `command` and reports the tool as absent.
+  changed_when: false
+
+# ---------------- gopherus (SSRF gopher payload generator) ----------------
+# `ssrf` and `redis` generate their gopher payloads with it. The upstream tarunkant/Gopherus is
+# Python 2 and this host has no python2 interpreter, so it cannot run at all; Gopherus3 is the
+# maintained Python 3 refactor and keeps the same `--exploit <service>` interface.
+# No `depth:` here or on the other commit-pinned clones below: the module uses it only for `HEAD`, a
+# remote branch or a tag, and warns once per release that it is ignoring it for a commit.
+- name: Clone gopherus (Python 3 refactor)
+  ansible.builtin.git:
+    repo: "{{ gopherus_repo }}"
+    dest: /opt/gopherus3
+    version: "{{ gopherus_ref }}"
+
+- name: Expose gopherus on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/gopherus
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # `-m` is required: the package uses relative imports, so running the script by path fails on
+      # `attempted relative import with no known parent package`. `-P` is what keeps the invoking
+      # working directory off sys.path, where a file named like one of its modules would otherwise
+      # shadow it. PYTHONPATH is set because this is a clone rather than an installed distribution.
+      PYTHONPATH=/opt/gopherus3 exec /usr/bin/python3 -P -m gopherus3.gopherus "$@"
+
+# ---------------- hash_extender (Merkle-Damgard length extension) ----------------
+# `signature-abuse` and `crypto-tls` prove a length-extension flaw with it. No packaged release exists;
+# it builds against the OpenSSL headers `apt_tools` installs.
+- name: Clone hash_extender
+  ansible.builtin.git:
+    repo: "{{ hash_extender_repo }}"
+    dest: /opt/hash_extender
+    version: "{{ hash_extender_ref }}"
+  register: git_tools_he_clone
+
+- name: Check whether hash_extender is already built
+  ansible.builtin.stat:
+    path: /opt/hash_extender/hash_extender
+  register: git_tools_he_binary
+
+- name: Build hash_extender
+  # Both conditions are needed. The artifact covers a run that died between clone and build, which would
+  # otherwise skip the build for ever and fail at the install below with a missing source. The clone
+  # covers a bumped `hash_extender_ref`, which leaves the previously compiled binary in place — and
+  # `--help` below cannot tell one commit's binary from another's.
+  community.general.make:
+    chdir: /opt/hash_extender
+  when: git_tools_he_clone is changed or not git_tools_he_binary.stat.exists  # noqa: no-handler
+
+- name: Install hash_extender on PATH
+  ansible.builtin.copy:
+    src: /opt/hash_extender/hash_extender
+    dest: /usr/local/bin/hash_extender
+    remote_src: true
+    mode: "0755"
+
+# ---------------- MJET (JMX exploitation toolkit) ----------------
+# `java-rmi` drives the MLet attack through it. It is a jython program that loads its jars and payload
+# templates by relative path, so the wrapper enters its directory first.
+- name: Clone mjet
+  ansible.builtin.git:
+    repo: "{{ mjet_repo }}"
+    dest: /opt/mjet
+    version: "{{ mjet_ref }}"
+
+- name: Expose mjet on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/mjet
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      cd /opt/mjet && exec /usr/bin/jython /opt/mjet/mjet.py "$@"
+
+# ---------------- asar (Electron archive unpacker) ----------------
+# `electron` reads an app's source out of app.asar; no apt package provides the tool. A published
+# release into a versioned prefix, the same shape as mongosh and the Cloud SDK — `all.yml` carries why
+# it is a release rather than a clone, and why this version rather than the newest.
+- name: Create the versioned asar directory
+  ansible.builtin.file:
+    path: "/opt/asar-{{ asar_version }}"
+    state: directory
+    mode: "0755"
+  become: true
+
+# `community.general.npm` runs as root here, and root's secure_path is
+# /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin. A developer's npm installed under a
+# per-user nvm prefix is invisible to it, so the task fails with npm "not found" on a host where the
+# interactive user has npm on PATH — which reads as a broken role rather than a missing package.
+# The signed apt package puts it at /usr/bin/npm, where root looks.
+- name: Install npm from apt, so the asar task below has it on root's PATH
+  ansible.builtin.apt:
+    name: npm
+    state: present
+    install_recommends: false
+  become: true
+
+- name: Install the pinned asar
+  community.general.npm:
+    name: "@electron/asar"
+    version: "{{ asar_version }}"
+    path: "/opt/asar-{{ asar_version }}"
+    state: present
+  become: true
+
+- name: Expose asar on PATH
+  ansible.builtin.file:
+    src: "/opt/asar-{{ asar_version }}/node_modules/.bin/asar"
+    dest: /usr/local/bin/asar
+    state: link
+    force: true
+  become: true
+
+# ---------------- electronegativity (Electron misconfiguration scanner) ----------------
+# `electron`'s automated pass over the unpacked app. Same shape as asar: a pinned npm release into a
+# versioned prefix, then a symlink onto PATH. npm is already on root's PATH from the asar block above.
+- name: Create the versioned electronegativity directory
+  ansible.builtin.file:
+    path: "/opt/electronegativity-{{ electronegativity_version }}"
+    state: directory
+    mode: "0755"
+  become: true
+
+- name: Install the pinned electronegativity
+  community.general.npm:
+    name: "@doyensec/electronegativity"
+    version: "{{ electronegativity_version }}"
+    path: "/opt/electronegativity-{{ electronegativity_version }}"
+    state: present
+  become: true
+
+- name: Expose electronegativity on PATH
+  ansible.builtin.file:
+    src: "/opt/electronegativity-{{ electronegativity_version }}/node_modules/.bin/electronegativity"
+    dest: /usr/local/bin/electronegativity
+    state: link
+    force: true
+  become: true
+
+# ---------------- redos-detector (ReDoS safety prover) ----------------
+# `regex-dos` proves a JS/other regex safe-or-unsafe with it. Same asar shape: a pinned npm release into a
+# versioned prefix, then a symlink onto PATH.
+- name: Create the versioned redos-detector directory
+  ansible.builtin.file:
+    path: "/opt/redos-detector-{{ redos_detector_version }}"
+    state: directory
+    mode: "0755"
+  become: true
+
+- name: Install the pinned redos-detector
+  community.general.npm:
+    name: redos-detector
+    version: "{{ redos_detector_version }}"
+    path: "/opt/redos-detector-{{ redos_detector_version }}"
+    state: present
+  become: true
+
+- name: Expose redos-detector on PATH
+  ansible.builtin.file:
+    src: "/opt/redos-detector-{{ redos_detector_version }}/node_modules/.bin/redos-detector"
+    dest: /usr/local/bin/redos-detector
+    state: link
+    force: true
+  become: true
+
+# ---------------- SSRFmap ----------------
+# `ssrf` drives its port-scan and file-read modules from a saved raw request. Its modules are loaded by
+# relative path, so the wrapper enters the clone before running it.
+- name: Clone SSRFmap
+  ansible.builtin.git:
+    repo: "{{ ssrfmap_repo }}"
+    dest: /opt/ssrfmap
+    version: "{{ ssrfmap_ref }}"
+  register: git_tools_ssrfmap_clone
+
+# Its own virtualenv, not the system interpreter: SSRFmap pins `requests==2.31.0` while this host runs
+# 2.32.5, and installing its pins system-wide would downgrade a library most other tools here import.
+# There is no `requirements.txt` — the pins live in `pyproject.toml` and are named here.
+- name: Create the SSRFmap virtualenv
+  ansible.builtin.pip:
+    name:
+      - dnslib==0.9.24
+      - dnspython==2.6.1
+      - flask==3.0.3
+      - requests==2.31.0
+      - tldextract==5.1.2
+    virtualenv: /opt/ssrfmap-venv
+    virtualenv_command: /usr/bin/python3 -m venv
+  become: true
+
+- name: Expose ssrfmap on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/ssrfmap
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # `cd` first: the tool loads `core/` and `data/` by relative path and finds neither from
+      # elsewhere. The venv interpreter is what keeps its pinned `requests` off the system.
+      cd /opt/ssrfmap && exec /opt/ssrfmap-venv/bin/python ssrfmap.py "$@"
+
+# Each of these resolves on PATH — a clone plus a wrapper, or an npm release plus a symlink — and still
+# fails when the interpreter, the working directory or a dependency is wrong. Running them from an
+# unrelated directory is the only check that sees that.
+- name: Verify the PATH-exposed tools run from an unrelated working directory
+  ansible.builtin.shell: "{{ item }}"
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    chdir: /tmp
+  changed_when: false
+  loop:
+    - "gopherus --help 2>&1 | grep -qi exploit"
+    - "hash_extender --help 2>&1 | grep -qi 'hash extender'"
+    - "mjet 2>&1 | grep -q targetHost"
+    # `asar --version` prints a leading `v`, and 4.x prints "CANNOT RUN WITH NODE" instead of a version
+    # on this host's Node — so the version shape is what separates a working install from a refusal.
+    - "asar --version 2>&1 | grep -qE '^v?[0-9]+\\.[0-9]+'"
+    # `electronegativity -h` prints "Usage:"; grep only that. A crash or a Node refusal echoes the package
+    # name and its /opt path (which carries the version), so matching the name or "input" passes a broken
+    # install — the same trap the asar line above avoids by requiring a version shape a refusal cannot fake.
+    - "electronegativity -h 2>&1 | grep -qi 'usage'"
+    - "ssrfmap --help 2>&1 | grep -qi 'reqfile\\|usage\\|SSRFmap'"
+    # redos-detector is an npm/Node tool like asar; a `check` that returns the safe/unsafe verdict proves
+    # it actually runs, where a Node refusal (the CANNOT-RUN-WITH-NODE mode) would print neither word.
+    - "redos-detector check '^(a+)+$' 2>&1 | grep -qiE 'safe|backtrack'"
+
+# ---------------- SubDomainizer ----------------
+# `secrets` points it at the bundle directory the check itself fetched, to pull subdomains and
+# credential strings out of compiled JavaScript in one pass.
+- name: Clone SubDomainizer
+  ansible.builtin.git:
+    repo: "{{ subdomainizer_repo }}"
+    dest: /opt/SubDomainizer
+    version: "{{ subdomainizer_ref }}"
+  register: git_tools_subdomainizer_clone
+
+- name: Give SubDomainizer its own venv
+  ansible.builtin.command: /usr/bin/python3 -m venv /opt/SubDomainizer-venv
+  args:
+    creates: /opt/SubDomainizer-venv/bin/python
+
+# Its own venv, not the system interpreter: it pins requests/bs4/colorama and a `--break-system-packages`
+# install of those would reach every other tool on this host.
+- name: Install SubDomainizer dependencies into that venv
+  ansible.builtin.pip:
+    requirements: /opt/SubDomainizer/requirements.txt
+    virtualenv: /opt/SubDomainizer-venv
+    state: present
+  when: git_tools_subdomainizer_clone is changed  # noqa: no-handler
+
+- name: Expose SubDomainizer on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/SubDomainizer.py
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/SubDomainizer-venv/bin/python /opt/SubDomainizer/SubDomainizer.py "$@"
+
+# ---------------- svn-extractor ----------------
+# The `.svn` half of the VCS-metadata sweep. `.git` is well covered by git-dumper; this is the tool that
+# turns an exposed `.svn/wc.db` into the file list it names.
+- name: Clone svn-extractor
+  ansible.builtin.git:
+    repo: "{{ svn_extractor_repo }}"
+    dest: /opt/svn-extractor
+    version: "{{ svn_extractor_ref }}"
+  register: git_tools_svn_extractor_clone
+
+- name: Give svn-extractor its own venv
+  ansible.builtin.command: /usr/bin/python3 -m venv /opt/svn-extractor-venv
+  args:
+    creates: /opt/svn-extractor-venv/bin/python
+
+# Pinned for the same reason the repository ref is pinned three lines above: a credential-hunting check
+# should not change behaviour because an upstream pushed overnight. The repository ships no
+# requirements file, so the two imports its source makes are named and pinned here.
+- name: Install svn-extractor dependencies into that venv
+  ansible.builtin.pip:
+    name: ["{{ svn_extractor_requests }}", "{{ svn_extractor_beautifulsoup }}"]
+    virtualenv: /opt/svn-extractor-venv
+    state: present
+  when: git_tools_svn_extractor_clone is changed  # noqa: no-handler
+
+- name: Expose svn-extractor on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/svn-extractor
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/svn-extractor-venv/bin/python /opt/svn-extractor/svn_extractor.py "$@"
+
+# The same rule as the block above: a wrapper that resolves on PATH still fails on its interpreter, its
+# working directory or a missing dependency, and only running it sees that.
+- name: Verify the two secrets-check clones run from an unrelated working directory
+  ansible.builtin.shell: "{{ item }}"
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    chdir: /tmp
+  changed_when: false
+  loop:
+    - "SubDomainizer.py -h 2>&1 | grep -qi 'usage\\|subdomain'"
+    - "svn-extractor -h 2>&1 | grep -qi 'usage\\|url'"
+
+# ---------------- file-inclusion LFI tooling: php_filter_chain_generator / evilarc / lfito_rce --------
+# `file-inclusion` names all three. None is on PyPI or in apt, so each is a commit-pinned clone plus a
+# PATH wrapper — the same shape as the script-repo scanners above.
+- name: Clone php_filter_chain_generator
+  ansible.builtin.git:
+    repo: "{{ php_filter_chain_generator_repo }}"
+    dest: /opt/php_filter_chain_generator
+    version: "{{ php_filter_chain_generator_ref }}"
+
+- name: Expose php_filter_chain_generator on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/php_filter_chain_generator
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/php_filter_chain_generator/php_filter_chain_generator.py "$@"
+
+- name: Clone evilarc
+  ansible.builtin.git:
+    repo: "{{ evilarc_repo }}"
+    dest: /opt/evilarc
+    version: "{{ evilarc_ref }}"
+    # Patched in place below (python2 print → python3), so the next provision's clone would refuse over the
+    # local modification without force and abort the role. force re-checks out the pinned ref clean; the
+    # idempotent `replace` re-applies. Same fix as the script-repo clone above.
+    force: true
+
+# evilarc ships one python2 `print` statement and nothing else python2. 2to3 was removed in python3.13, so
+# the single line is rewritten here rather than by a converter — the same targeted-fix shape h2csmuggler
+# uses for its removed-API call. Without it every invocation dies on a SyntaxError at import.
+- name: Convert evilarc's one python2 print statement to python3
+  ansible.builtin.replace:
+    path: /opt/evilarc/evilarc.py
+    regexp: 'print "Creating " \+ options\.out \+ " containing " \+ zpath;'
+    replace: 'print("Creating " + options.out + " containing " + zpath)'
+
+- name: Expose evilarc on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/evilarc
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/evilarc/evilarc.py "$@"
+
+- name: Clone lfito_rce
+  ansible.builtin.git:
+    repo: "{{ lfito_rce_repo }}"
+    dest: /opt/lfito_rce
+    version: "{{ lfito_rce_ref }}"
+
+- name: Give lfito_rce its own venv
+  ansible.builtin.command: /usr/bin/python3 -m venv /opt/lfito_rce-venv
+  args:
+    creates: /opt/lfito_rce-venv/bin/python
+
+# The upstream repository has no requirements file; keep its dependencies pinned in its own venv.
+- name: Install lfito_rce dependencies into that venv
+  ansible.builtin.pip:
+    name: ["requests==2.34.2", "termcolor==3.3.0", "pyfiglet==1.0.4"]
+    virtualenv: /opt/lfito_rce-venv
+    state: present
+
+- name: Expose lfito_rce on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/lfito_rce
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/lfito_rce-venv/bin/python /opt/lfito_rce/lfito_rce.py "$@"
+
+# Running each is the only check that catches a wrong interpreter, the evilarc print conversion not landing,
+# or a missing venv dependency — none of which `--help` resolving on PATH alone would show.
+- name: Verify the LFI clones run from an unrelated working directory
+  ansible.builtin.shell: "{{ item }}"
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    chdir: /tmp
+  changed_when: false
+  loop:
+    - "php_filter_chain_generator --help 2>&1 | grep -qi 'chain\\|usage'"
+    - "evilarc -h 2>&1 | grep -qi 'usage\\|traversal'"
+    - "lfito_rce -h 2>&1 | grep -qi 'usage\\|phpinfo\\|logfile'"
+
+# ---------------- graphql-advanced GraphQL tooling: graphql-cop / clairvoyance / shapeshifter ----------
+# `graphql-advanced` names all three. None is on PyPI or in apt; each is a commit-pinned clone in its own
+# venv (their pins differ and they must not drift), exposed by a PATH wrapper.
+- name: Clone graphql-cop
+  ansible.builtin.git:
+    repo: "{{ graphql_cop_repo }}"
+    dest: /opt/graphql-cop
+    version: "{{ graphql_cop_ref }}"
+
+- name: Give graphql-cop its own venv
+  ansible.builtin.command: /usr/bin/python3 -m venv /opt/graphql-cop-venv
+  args:
+    creates: /opt/graphql-cop-venv/bin/python
+
+# `state: present` with the repo's own requirements is idempotent, so it re-runs cheaply and self-heals a
+# venv that lost its deps — no `when: clone is changed` guard, which would skip repair on an unchanged clone.
+- name: Install graphql-cop dependencies into that venv
+  ansible.builtin.pip:
+    requirements: /opt/graphql-cop/requirements.txt
+    virtualenv: /opt/graphql-cop-venv
+    state: present
+
+- name: Expose graphql-cop on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/graphql-cop
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # `cd` first: it loads `lib/`, `config` and `version` by relative path and finds neither elsewhere.
+      cd /opt/graphql-cop && exec /opt/graphql-cop-venv/bin/python graphql-cop.py "$@"
+
+- name: Clone clairvoyance
+  ansible.builtin.git:
+    repo: "{{ clairvoyance_repo }}"
+    dest: /opt/clairvoyance
+    version: "{{ clairvoyance_ref }}"
+  register: git_tools_clairvoyance_clone
+
+- name: Give clairvoyance its own venv
+  ansible.builtin.command: /usr/bin/python3 -m venv /opt/clairvoyance-venv
+  args:
+    creates: /opt/clairvoyance-venv/bin/python
+
+# A poetry package: installing the clone pulls its own pinned aiohttp. Gated on the clone changing because
+# a re-install of a source tree is not a cheap no-op the way a named-package `state: present` is.
+- name: Install clairvoyance from the clone into that venv
+  ansible.builtin.pip:
+    name: /opt/clairvoyance
+    virtualenv: /opt/clairvoyance-venv
+    state: present
+  when: git_tools_clairvoyance_clone is changed  # noqa: no-handler
+
+- name: Expose clairvoyance on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/clairvoyance
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/clairvoyance-venv/bin/python -m clairvoyance "$@"
+
+- name: Clone shapeshifter
+  ansible.builtin.git:
+    repo: "{{ shapeshifter_repo }}"
+    dest: /opt/shapeshifter
+    version: "{{ shapeshifter_ref }}"
+  register: git_tools_shapeshifter_clone
+
+- name: Give shapeshifter its own venv
+  ansible.builtin.command: /usr/bin/python3 -m venv /opt/shapeshifter-venv
+  args:
+    creates: /opt/shapeshifter-venv/bin/python
+
+# The installable package is the `shapeshifter/` subdirectory (its `setup.py`), and its console entry is
+# `shifter`. Gated on the clone changing, like the other source-tree install above.
+- name: Install shapeshifter from the clone into that venv
+  ansible.builtin.pip:
+    name: /opt/shapeshifter/shapeshifter
+    virtualenv: /opt/shapeshifter-venv
+    state: present
+  when: git_tools_shapeshifter_clone is changed  # noqa: no-handler
+
+- name: Expose shapeshifter on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/shapeshifter
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # `cd` into the clone: `shifter scan` opens its probe payloads (requests/probe/*.txt) by relative
+      # path, which the setuptools `py_modules` install does not carry into the venv.
+      cd /opt/shapeshifter/shapeshifter && exec /opt/shapeshifter-venv/bin/shifter "$@"
+
+# Running each catches a wrong interpreter, a missing venv dependency or a broken console entry — none of
+# which a PATH resolution alone would show.
+- name: Verify the GraphQL clones run from an unrelated working directory
+  ansible.builtin.shell: "{{ item }}"
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    chdir: /tmp
+  changed_when: false
+  # grep only the success-only token `usage` — NOT the tool's own name, which an import-error traceback
+  # prints inside its /opt path and would false-pass on a broken venv (the whole point of running it).
+  loop:
+    - "graphql-cop --help 2>&1 | grep -qi 'usage'"
+    - "clairvoyance --help 2>&1 | grep -qi 'usage'"
+    - "shapeshifter --help 2>&1 | grep -qi 'usage'"
+
+# ---------------- WhiteChocolateMacademiaNut (CDP cookie/page dumper) ----------------
+# `headless-browser` dumps a reachable Chromium debug port with it. A single main.go with two external deps
+# and no go.mod, so a module is initialised and `go mod tidy` fetches them (argparse, x/net/websocket)
+# before build.
+- name: Clone WhiteChocolateMacademiaNut
+  ansible.builtin.git:
+    repo: "{{ whitechocolate_repo }}"
+    dest: /opt/WhiteChocolateMacademiaNut
+    version: "{{ whitechocolate_ref }}"
+  register: git_tools_wcmn_clone
+
+- name: Check whether WhiteChocolateMacademiaNut is already built
+  ansible.builtin.stat:
+    path: /usr/local/bin/WhiteChocolateMacademiaNut
+  register: git_tools_wcmn_binary
+
+# Both conditions, for the same reason hash_extender needs them: the binary check rebuilds a run that died
+# between clone and build; the clone-changed check rebuilds a bumped ref that left the old binary in place.
+# No `set -o pipefail`: ansible `shell` runs under /bin/sh (dash), which lacks it, and there is no pipeline
+# to guard here. Deps are pinned with `go get <pkg>@<version>` (the upstream ships no go.mod/go.sum, so
+# `go mod tidy` alone would float them to latest).
+- name: Build WhiteChocolateMacademiaNut
+  ansible.builtin.shell:
+    cmd: |
+      [ -f go.mod ] || go mod init whitechocolatemacademianut
+      go get github.com/akamensky/argparse@v1.4.0
+      go get golang.org/x/net@v0.59.0
+      go build -o /usr/local/bin/WhiteChocolateMacademiaNut .
+    chdir: /opt/WhiteChocolateMacademiaNut
+  environment:
+    GOFLAGS: "-mod=mod"
+  # Reaching this task (via the when-guard) means a build happens, which writes the binary — that IS the change.
+  changed_when: true
+  when: git_tools_wcmn_clone is changed or not git_tools_wcmn_binary.stat.exists  # noqa: no-handler
+
+- name: Verify WhiteChocolateMacademiaNut runs
+  ansible.builtin.shell: WhiteChocolateMacademiaNut --help 2>&1 | grep -qi 'usage'
+  # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline (binary found through PATH); the
+  # `grep -qi` is the assertion, so pipefail on the tool's own exit would only fight it.
+  changed_when: false
+
+# ---------------- SALSA (salesforce Aura scanner) ----------------
+# `salesforce` drives Aura enumeration, record-ID brute-force, record dump and Apex-source recovery with
+# SALSA. It has no release jar, so it is built from source with mvn. Its pinned Lombok 1.18.28 only works
+# on JDK 17; the host has JDK 25 (breaks) and JDK 21. The build runs under JDK 21's javac with Lombok
+# overridden to a JDK-21-compatible version; the produced jar then runs on the default JRE.
+- name: Clone salsa
+  ansible.builtin.git:
+    repo: "{{ salsa_repo }}"
+    dest: /opt/salsa-src
+    version: "{{ salsa_ref }}"
+  register: git_tools_salsa_clone
+
+- name: Check whether the salsa jar is already built
+  ansible.builtin.stat:
+    path: /opt/salsa-src/target/salsa-jar-with-dependencies.jar
+  register: git_tools_salsa_jar
+
+- name: Build salsa (JDK 21 javac + Lombok override; the pinned Lombok 1.18.28 breaks on JDK 21/25)
+  ansible.builtin.command:
+    cmd: "mvn -q -B clean package -DskipTests -Dlombok.version={{ salsa_lombok_version }}"
+    chdir: /opt/salsa-src
+  environment:
+    JAVA_HOME: "{{ salsa_build_java_home }}"
+  # Reaching this task (via the when-guard) means a build happens, which writes the jar — that IS the change.
+  changed_when: true
+  when: git_tools_salsa_clone is changed or not git_tools_salsa_jar.stat.exists  # noqa: no-handler
+
+- name: Expose salsa on PATH (runs on the host default JRE)
+  ansible.builtin.copy:
+    dest: /usr/local/bin/salsa
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec java -jar /opt/salsa-src/target/salsa-jar-with-dependencies.jar "$@"
+
+- name: Verify salsa runs
+  # `salsa -h` prints its banner but exits non-zero (argparse variant), so grep the banner rather than
+  # trust the exit code; a broken/absent jar prints neither the banner nor exits through this line.
+  ansible.builtin.shell: salsa -h 2>&1 | grep -qi 'SALesforce Scanner for Aura'
+  # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline (binary found through PATH); the
+  # `grep -qi` is the assertion.
+  changed_when: false
+
+# ---------------- aura-dump (salesforce object/Apex dumper) ----------------
+# `salesforce` dumps objects, custom fields and Apex source with Project Black's aura-dump. Pure stdlib
+# python3 (argparse/json/os/ssl/sys/urllib) — no pip deps, so clone + a PATH wrapper is the whole install.
+- name: Clone aura-dump
+  ansible.builtin.git:
+    repo: "{{ aura_dump_repo }}"
+    dest: /opt/aura-dump
+    # No depth:1 — the pin is a full SHA, which a shallow fetch cannot request directly (GitHub serves
+    # only tip SHAs shallow), matching the salsa sibling above rather than relying on the unshallow fallback.
+    version: "{{ aura_dump_ref }}"
+
+- name: Expose aura-dump on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/aura-dump
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/aura-dump/aura_dump.py "$@"
+
+- name: Verify aura-dump runs
+  # Grep the -h description line, not "aura": the tool's name is a substring of its own /opt path, so a
+  # broken-clone traceback printing that path would false-pass `grep aura`. The description prints only
+  # on a real argparse start.
+  ansible.builtin.shell: aura-dump -h 2>&1 | grep -qi 'exploit salesforce'
+  # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline (binary found through PATH); the
+  # `grep -qi` is the assertion.
+  changed_when: false
+
+# ---------------- STEWS (WebSocket security suite) ----------------
+# `websocket` runs CSWSH / known-vuln detection (STEWS-vuln-detect.py -1..-4) and server fingerprinting
+# (STEWS-fingerprint.py) with STEWS (PalindromeLabs). No requirements.txt — its deps are named below; its
+# own venv keeps cprint/websocket-client off the system interpreter (like SubDomainizer above).
+- name: Clone STEWS
+  ansible.builtin.git:
+    repo: "{{ stews_repo }}"
+    dest: /opt/STEWS
+    version: "{{ stews_ref }}"
+  register: git_tools_stews_clone
+
+- name: Install STEWS dependencies into its own venv (pip creates the venv with python3 -m venv)
+  ansible.builtin.pip:
+    name:
+      - "cprint=={{ stews_cprint_version }}"
+      - "websocket-client=={{ stews_websocket_client_version }}"
+      - "requests=={{ stews_requests_version }}"
+    virtualenv: /opt/STEWS-venv
+    virtualenv_command: /usr/bin/python3 -m venv
+    state: present
+  when: git_tools_stews_clone is changed  # noqa: no-handler
+
+- name: Expose STEWS tools on PATH
+  ansible.builtin.copy:
+    dest: "/usr/local/bin/{{ item.bin }}"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/STEWS-venv/bin/python {{ item.script }} "$@"
+  loop:
+    - { bin: stews-vuln-detect, script: /opt/STEWS/vuln-detect/STEWS-vuln-detect.py }
+    - { bin: stews-fingerprint, script: /opt/STEWS/fingerprint/STEWS-fingerprint.py }
+  loop_control:
+    label: "{{ item.bin }}"
+
+- name: Verify each STEWS tool runs
+  # One success-only token per binary from its argparse -h (a working start prints it; a broken venv/clone
+  # traceback prints path frames, not these). vuln-detect: the `-1` option help line. fingerprint: the
+  # "Fingerprinting" description word — the path frame is STEWS-fingerprint.py (no -ing), so it cannot match.
+  ansible.builtin.shell: "{{ item }}"
+  # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline; the `grep -qi` is the assertion.
+  loop:
+    - "stews-vuln-detect -h 2>&1 | grep -qi 'Cross-site WebSocket Hijacking'"
+    - "stews-fingerprint -h 2>&1 | grep -qi 'fingerprinting'"
+  changed_when: false

@@ -1,0 +1,119 @@
+---
+# The single render of the single compose file. Both stacks depend on this role rather than each
+# writing their own file, because two files is how the four `external` volume names come to disagree.
+
+- name: Require at least one stack profile
+  ansible.builtin.assert:
+    that:
+      - dast_compose_profiles | length > 0
+    fail_msg: >-
+      dast_compose_profiles is empty, so the render would produce a compose file with no services.
+      Set it to any of: gateway, triage.
+
+- name: Reject a profile this template has no block for
+  ansible.builtin.assert:
+    that:
+      - dast_compose_profiles | difference(['gateway', 'triage']) | length == 0
+    fail_msg: >-
+      dast_compose_profiles names {{ dast_compose_profiles | difference(['gateway', 'triage']) }},
+      which the template silently omits — a stack that never starts and reports success.
+
+# The scraper's certificate is provisioned here because this is where the mount that carries it is
+# declared, and both stacks run this role — a host with only the board still gets the file its edge
+# mounts.
+#
+# Self-signed, and that is not a shortcut: each edge pins THIS leaf (`trusted_leaf_cert_file`), so no
+# issuer is consulted and a chain would add nothing. A year, so the operator hands the key over once.
+- name: Ensure the scraper credential directory exists
+  ansible.builtin.file:
+    path: "{{ dast_metrics_scraper_certificate | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: dast_metrics_scraper_cidr | length > 0
+
+# Renewal is the same task as issuance, driven by this check: a certificate outlives one deploy, so
+# without it the scrape would start failing at a moment nobody chose.
+- name: Check whether the scraper's certificate is missing or nearly expired
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - x509
+      - -checkend
+      - "2592000"
+      - -noout
+      - -in
+      - "{{ dast_metrics_scraper_certificate }}"
+  register: dast_compose_scraper_certificate_life
+  changed_when: false
+  failed_when: false
+  when: dast_metrics_scraper_cidr | length > 0
+
+- name: Issue the scraper's client certificate
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -x509
+      - -newkey
+      - rsa:3072
+      - -nodes
+      - -days
+      - "365"
+      - -subj
+      - /CN=dast-metrics-scraper
+      - -addext
+      - extendedKeyUsage=clientAuth
+      - -keyout
+      - "{{ dast_metrics_scraper_private_key }}"
+      - -out
+      - "{{ dast_metrics_scraper_certificate }}"
+  # Reaching this task is the change: the check above is what decides whether it runs.
+  changed_when: true
+  when:
+    - dast_metrics_scraper_cidr | length > 0
+    - dast_compose_scraper_certificate_life.rc != 0
+
+# The certificate is mounted into both edges and is public; the key is the scraper's alone. World
+# readability on the certificate is what lets the capability-dropped edge read a file it does not own.
+- name: Fix the scraper credential's permissions
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ dast_metrics_scraper_certificate }}", mode: "0644"}
+    - {path: "{{ dast_metrics_scraper_private_key }}", mode: "0600"}
+  when: dast_metrics_scraper_cidr | length > 0
+
+- name: Render the one compose file
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ dast_compose_dest }}"
+    owner: root
+    group: root
+    mode: "0640"
+
+# Validated after it lands, not with the template module's `validate:`. That runs the parser against
+# Ansible's temporary copy, and compose resolves `./Caddyfile`, `./step-ca-data` and the secret's
+# `file:` against the file's OWN directory — so it would check a document whose every relative path
+# points into a temp directory. The check has to run where the file will actually be read.
+- name: Verify the rendered compose file parses where it lands
+  ansible.builtin.command:
+    argv: [docker, compose, --file, "{{ dast_compose_dest }}", --profile, "*", config, --format, json]
+  args:
+    chdir: "{{ dast_compose_dest | dirname }}"
+  changed_when: false
+  register: dast_compose_configuration
+
+- name: Ensure the declared external volumes exist without replacing existing data
+  community.docker.docker_volume:
+    name: "{{ item.value.name }}"
+    state: present
+    recreate: never
+  loop: "{{ (dast_compose_configuration.stdout | from_json).volumes | default({}) | dict2items }}"
+  loop_control:
+    label: "{{ item.value.name }}"
+  when: item.value.external | default(false)

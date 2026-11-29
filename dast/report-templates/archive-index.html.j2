@@ -1,0 +1,9 @@
+{# The offline archive's own front page, written into the per-run zip. #}
+{# The zip mirrors the reports/ layout, so every link below resolves unmodified inside it. #}
+{# One line, because the page it replaces is one concatenated string and the conversion is #}
+{# checked by comparing bytes. The meta bits are looped rather than `join`ed: jinja's `join` #}
+{# escapes its items itself, with markupsafe, so a `Markup` bit would reach the page escaped #}
+{# by a function that is not the environment's `finalize`. #}
+<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>DAST offline archive — {{ run_id }}</title><style>{{ css }}</style><div class=wrap><h1><svg width=17 height=17 viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true style='vertical-align:-2px;margin-right:.35rem'><path d='M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z'/><path d='m9 12 2 2 4-4'/></svg>DAST — offline archive</h1><p class=sub>Run <b>{{ run_id }}</b>{% if meta_bits %}{% for bit in meta_bits %} · {{ bit }}{% endfor %}{% endif %}</p><p>Self-contained copy of this run — every link below works offline, no server required.</p><p><a class=pill style='background:var(--blue);font-size:14px;padding:.4rem 1rem' href='_runs/{{ run_id }}/index.html'>▸ Open full run report</a></p>{% if finding_targets %}<h2>Confirmed findings included ({{ finding_targets|length }})</h2><ul class=rlist>{% for rel_path, title in finding_targets %}<li><a href='{{ rel_path }}'>{{ title }}</a></li>{% endfor %}</ul>{% else %}<p class=sub>No confirmed findings on this run.</p>{% endif %}</div>
+
+{% include 'icon-notice.html.j2' %}

@@ -1,0 +1,59 @@
+[Unit]
+Description=DAST host-side scan runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ dast_runner_user }}
+# Scan and onboarding share the instance configuration and the runner's toolchain PATH.
+# TMPDIR/TMP/TEMP pin scratch outside the service's private /tmp, as explained beside KillMode.
+EnvironmentFile={{ dast_gateway_deployment_root }}/runner.env
+# --project-root selects the host engine checkout. DAST_INSTANCE_ROOT and DAST_HIST select
+# installation data independently; both roots coincide in a colocated installation.
+# 002 so run folders and their files stay writable by the gateway and the board, which read and
+# update the same tree through the `dast-spool` group.
+UMask=0007
+ExecStart=/usr/bin/python3 {{ dast_gateway_app_root }}/deployment/gateway/dast_runner.py serve --runs-root {{ dast_gateway_runs_root }} --project-root {{ dast_runner_project_root }} --scan-cli {{ dast_runner_scan_cli_path }}
+Restart=always
+RestartSec={{ dast_runner_restart_seconds }}
+# A scan session outlives the supervisor that started it, which is what lets a release restart this unit
+# without destroying hours of work. systemd's default (`control-group`) takes down every process in the
+# unit's cgroup, and the agent session is one of them — so a release, or any `Restart=always` respawn,
+# would kill a running scan. `process` stops only the runner itself.
+#
+# What makes the surviving session safe rather than orphaned is `OrphanRecovery` in
+# `deployment/gateway/dast_runner.py`: `serve` calls `sweep()` on every poll pass, and `_adopt` re-attaches
+# supervision over a pid-backed stand-in, then `_hand_back` bridges the report before an exit status is
+# written. Without that adoption the session finishes and its report is never delivered, which the gateway
+# turns into a completed scan reported as one that found nothing — so this directive may not be set while
+# that recovery is absent.
+KillMode=process
+ExecStartPre=/usr/bin/install -d -m 0700 -o {{ dast_runner_user }} {{ dast_runner_home }}/.dast-scan-tmp
+# `KillMode=process` alone is not enough: a restart tears down the
+# private /tmp this unit creates, so the surviving session keeps running with its scratch directory gone —
+# it cannot even write there. The process survives and its work does not, which is worse than being killed,
+# because the run continues and produces nothing usable.
+#
+# So the session's scratch is placed under the runner's own home, which is in ReadWritePaths and is not a
+# per-invocation mount. The runner's home rather than the runtime tree because the role may not assert
+# ownership there — on a host where it is the scan working tree it is the operator's history and reports,
+# and a test holds that rule. `PrivateTmp` stays: what it isolates is anything that hardcodes /tmp, and
+# nothing load-bearing may live there — this is what makes that true rather than hoped.
+#
+# systemd creates it: `StateDirectory` is for /var/lib, so the directory is declared here instead.
+# This service performs the run's one privilege transition itself: the separately installed,
+# argv-constrained APT sudoers rule, used to install a tool a job asked for. A confined session cannot
+# acquire privilege at all. NoNewPrivileges would make that reviewed path unreachable from here.
+PrivateTmp=true
+# ProtectHome=true would hide /home entirely and ProtectSystem=strict would make most of the
+# filesystem read-only — both silently break this service, which needs to read and refresh
+# files under the runner's own home directory (AWS SSO token cache, Claude Code credentials).
+# ProtectHome=read-only keeps every *other* home directory (and /root) inaccessible for
+# writing; ReadWritePaths punches the one exception this service actually needs back open.
+ProtectHome=read-only
+ProtectSystem=full
+ReadWritePaths={{ dast_gateway_runtime_root }} {{ dast_runner_home }} {{ dast_runner_project_root }} {{ dast_runner_instance_root }}
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+[Unit]
+Description=Refresh cached AWS SSO session for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User={{ dast_runner_user }}
+Environment=HOME={{ dast_runner_home }}
+# Exercise the SSO TOKEN, not the credentials already derived from it.
+#
+# `sts get-caller-identity` alone does not do that. Once the CLI has cached role credentials for a
+# profile (~/.aws/cli/cache/<hash>.json, ~12h lifetime) every later call is served from that cache and
+# never touches the SSO token — so the token silently expires (1h lifetime), its refresh token is
+# never exercised, and this unit keeps reporting success for half a day. When the cached role
+# credentials finally expire the CLI returns to SSO and only then finds a token that died hours ago
+# and can no longer be refreshed, requiring an interactive login.
+#
+# Invalidating the derived-credential cache first forces one GetRoleCredentials per tick, which uses
+# the SSO token, which makes the CLI refresh it through the refresh token and persist the new one.
+# That is what actually keeps the session alive — up to the SSO session duration the identity provider
+# allows, beyond which no local mechanism can avoid an interactive `aws sso login`.
+ExecStartPre=/usr/bin/find {{ dast_runner_home }}/.aws/cli/cache -maxdepth 1 -name '*.json' -delete
+ExecStart={{ dast_gateway_aws_cli_path }} sts get-caller-identity --profile %i
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+# ProtectHome=true would hide /home entirely, and the whole point of this unit is refreshing
+# the SSO token cache under the operator's own home directory (~/.aws/sso/cache). read-only
+# keeps every *other* home directory closed while ReadWritePaths reopens just this one path.
+ProtectHome=read-only
+ReadWritePaths={{ dast_runner_home }}/.aws

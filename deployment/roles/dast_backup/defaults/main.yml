@@ -1,0 +1,22 @@
+---
+# Pinned restic backup and rclone transport packages.
+dast_backup_restic_version: "0.19.1-1"
+dast_backup_rclone_version: "1.69.3+dfsg-3"
+# ``fusermount`` is required by ``restic mount``.
+dast_backup_fuse_version: "3.18.2-2"
+
+# Relax the exact pins when the target's mirror no longer carries them (foreign architecture, a
+# newer snapshot). The package SET stays identical; only the '=version' part is dropped.
+dast_backup_pin_versions: true
+
+# Backup settings come from the same org.yaml read by the engine.
+dast_backup_org_config: "{{ dast_backup_project_root }}/dast/config/org.yaml"
+
+# The account that runs DAST and therefore owns the password file (the gateway passes its runner
+# user). No default: guessing an owner would silently create an unreadable credential.
+# dast_backup_owner: <required>
+dast_backup_owner_home: "/home/{{ dast_backup_owner }}"
+
+# Optional password sources, in precedence order. Neither is stored anywhere but the target file.
+# dast_backup_password:     from an ansible-vault variable
+# dast_backup_password_src: path to a file on the CONTROLLER

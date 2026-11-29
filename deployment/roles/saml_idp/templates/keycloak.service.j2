@@ -1,0 +1,41 @@
+[Unit]
+Description=saml-idp — identity provider for authorized federation testing
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User={{ saml_idp_user }}
+Group={{ saml_idp_user }}
+EnvironmentFile={{ saml_idp_conf_dir }}/keycloak.env
+WorkingDirectory={{ saml_idp_install_dir }}
+# `--optimized` starts against the build the role already performed; a start that finds a changed
+# build option refuses instead of rebuilding silently, which is what keeps the unit and the role's
+# build task from drifting apart.
+#
+# The listener is the loopback address: the administration console shares this port with the
+# federation endpoints, so the port itself is never published and nginx exposes only `/realms/`.
+# `--hostname` is the PUBLIC URL all the same, because that is what the issuer, the descriptor and
+# every redirect in an assertion must carry.
+ExecStart={{ saml_idp_install_dir }}/bin/kc.sh start --optimized \
+    --http-enabled=true \
+    --http-host={{ saml_idp_http_host }} \
+    --http-port={{ saml_idp_http_port }} \
+    --hostname=https://{{ saml_idp_hostname }}:{{ saml_idp_public_port }} \
+    --proxy-headers=xforwarded
+Restart=always
+RestartSec=5
+# Keycloak exits 143 (128+SIGTERM) when systemd stops it, which systemd otherwise records as
+# `Result=exit-code` and leaves the unit `failed` — measured on this host. A teardown that reports
+# failure for a clean stop is indistinguishable from a crash to whoever reads the unit afterwards.
+SuccessExitStatus=143 SIGTERM
+# The install tree holds the realm database and the signing keys; nothing else on this host is the
+# identity provider's business.
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths={{ saml_idp_install_dir }}
+
+[Install]
+WantedBy=multi-user.target

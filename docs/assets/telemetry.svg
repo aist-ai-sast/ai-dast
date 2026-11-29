@@ -1,0 +1,96 @@
+<!-- Feather icon geometry; license follows.
+The MIT License (MIT)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="612" viewBox="0 0 1160 612" role="img" aria-labelledby="title desc">
+ <title id="title">Where records and metrics go</title>
+ <desc id="desc">The engine command line runs as the operator, so its records land in that user's own journal and plain journalctl reads them. The gateway, the board and the scan runner all log into the system journal, which needs elevated access or membership of the journal group to read — without it the query returns nothing, which looks like no records rather than no access. For metrics, each process serves its own listener on the container network only; a per-stack port publishes it to the outside, stays closed until a scraper address is configured, and is authenticated by a pinned client certificate.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
+  <symbol id="ico-terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2" fill="none" stroke="#4d9874" stroke-width="1.8"/><path d="M6 9l4 3-4 3M12 15h6" fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="ico-server" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 4h18a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm0 9h18a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z"/><circle cx="6" cy="8" r="1" fill="#3f7d92" stroke="none"/><circle cx="6" cy="17" r="1" fill="#3f7d92" stroke="none"/></symbol>
+  <symbol id="ico-eye" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="none" stroke="#3f7d92" stroke-width="1.8"/></symbol>
+  <symbol id="ico-play" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z"/><path fill="#3f7d92" stroke="none" d="M10 8l6 4-6 4z"/></symbol>
+  <symbol id="ico-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="none" stroke="#4d9874" stroke-width="1.8"/><path d="M4 21a8 8 0 0 1 16 0" fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="ico-shield" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 2 4 5.5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11v-6z"/></symbol>
+  <symbol id="ico-lock" viewBox="0 0 24 24"><path fill="none" stroke="#9e751d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 11V7a6 6 0 0 1 12 0v4M5 11h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="ico-chart" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
+ </defs>
+
+ <rect width="1160" height="612" fill="#fbfcfd"/>
+ <text x="50" y="48" class="h">Which journal a process writes to decides whether you can read it</text>
+
+ <rect x="50" y="76" width="1060" height="292" class="lane"/>
+ <text x="78" y="106" class="h">Records</text>
+ <rect x="78" y="120" width="290" height="48" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="98" y="150" class="t">the engine command line</text>
+ <circle cx="352" cy="133" r="11" class="chip"/><use href="#ico-terminal" x="344" y="125" width="16" height="16" aria-hidden="true"/>
+ <rect x="78" y="188" width="290" height="48" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="98" y="218" class="t">the gateway</text>
+ <circle cx="352" cy="201" r="11" class="chip"/><use href="#ico-server" x="344" y="193" width="16" height="16" aria-hidden="true"/>
+ <rect x="78" y="248" width="290" height="48" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="98" y="278" class="t">the board</text>
+ <circle cx="352" cy="261" r="11" class="chip"/><use href="#ico-eye" x="344" y="253" width="16" height="16" aria-hidden="true"/>
+ <rect x="78" y="308" width="290" height="48" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="98" y="338" class="t">the scan runner</text>
+ <circle cx="352" cy="321" r="11" class="chip"/><use href="#ico-play" x="344" y="313" width="16" height="16" aria-hidden="true"/>
+
+ <path d="M368 144L468 144" class="l"/>
+ <path d="M368 212L420 212L420 272L468 272" class="l"/>
+ <path d="M368 272L468 272" class="l"/>
+ <path d="M368 332L420 332L420 272L468 272" class="l"/>
+
+ <rect x="468" y="118" width="300" height="52" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="488" y="142" class="t">your own journal</text><text x="488" y="162" class="s">plain reads work</text>
+ <circle cx="752" cy="131" r="11" class="chip"/><use href="#ico-user" x="744" y="123" width="16" height="16" aria-hidden="true"/>
+ <rect x="468" y="246" width="300" height="52" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="488" y="270" class="t">the system journal</text><text x="488" y="290" class="s">elevated access, or the journal group</text>
+ <circle cx="752" cy="259" r="11" class="chip"/><use href="#ico-shield" x="744" y="251" width="16" height="16" aria-hidden="true"/>
+
+ <rect x="806" y="118" width="280" height="180" class="b" fill="#ffffff" stroke="#8b98a4"/>
+ <text x="826" y="146" class="t">Without that access</text>
+ <text x="826" y="172" class="s">the query returns nothing —</text>
+ <text x="826" y="192" class="s">which reads as "no records"</text>
+ <text x="826" y="212" class="s">rather than "no access".</text>
+ <text x="826" y="246" class="s">One retention ceiling covers</text>
+ <text x="826" y="266" class="s">all of it; nothing rotates a</text>
+ <text x="826" y="286" class="s">file of its own.</text>
+
+ <text x="78" y="392" class="s">Every record is structured, carries the identity of the run it belongs to, and states whether our own credentials were stripped from it.</text>
+
+ <rect x="50" y="420" width="1060" height="140" class="lane"/>
+ <text x="78" y="450" class="h">Metrics</text>
+ <rect x="78" y="464" width="290" height="64" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
+ <text x="98" y="490" class="t">each process's listener</text><text x="98" y="512" class="s">on the container network only</text>
+ <path d="M368 496L418 496" class="l"/>
+ <rect x="418" y="464" width="330" height="64" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="438" y="490" class="t">the stack's metrics port</text><text x="438" y="512" class="s">closed until a scraper address is set</text>
+ <circle cx="732" cy="477" r="11" class="chip"/><use href="#ico-lock" x="724" y="469" width="16" height="16" aria-hidden="true"/>
+ <path d="M748 496L798 496" class="l"/>
+ <rect x="798" y="464" width="288" height="64" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="818" y="490" class="t">your monitoring</text><text x="818" y="512" class="s">a pinned client certificate, no authority</text>
+ <circle cx="1070" cy="477" r="11" class="chip"/><use href="#ico-chart" x="1062" y="469" width="16" height="16" aria-hidden="true"/>
+
+ <text x="50" y="594" class="s">The signal this exists for is a subtraction: how long since a run last made progress. It answers even when there are no runs at all.</text>
+</svg>

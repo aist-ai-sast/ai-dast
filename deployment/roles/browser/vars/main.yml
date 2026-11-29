@@ -1,0 +1,16 @@
+---
+# Scripted-browser automation for the DOM-class checks.
+#
+# Playwright ships as two halves — a Python package and a Node driver — and Debian/Kali package them
+# separately, at versions that do not track each other: python3-playwright 1.55.0 against
+# node-playwright 1.38.0 raises `KeyError: 'deviceDescriptors'` on every launch, and a half-installed
+# node half leaves the driver missing altogether. Both
+# are the same failure for a check: the script dies, the agent falls back to curl, and a DOM-XSS or
+# postMessage claim settles from HTML text alone.
+#
+# So the interpreter the checks use is this venv, where one pinned wheel carries both halves — and it
+# drives the apt-managed Chromium rather than downloading its own, which keeps the browser on the same
+# version as chromedriver and needs no CDN fetch.
+browser_playwright_venv: "{{ tools_home }}/.dast-browser-venv"
+browser_playwright_version: "1.55.0"
+browser_chromium_path: /usr/bin/chromium

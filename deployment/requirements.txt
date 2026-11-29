@@ -1,0 +1,35 @@
+# Shared, exactly pinned runtime dependencies for both container images.
+
+# --- both stacks ---
+gunicorn==23.0.0
+Flask-Limiter==3.12
+PyYAML==6.0.3
+jsonschema==4.25.1
+
+pydantic==2.13.4
+# Read pinned Git trees and submodule identities without parsing Git's human output.
+GitPython==3.2.1
+# Provider capacity discovery uses the official client; inference remains in Claude CLI.
+-r model-requirements.txt
+# IDNA2008 hostname validation for discovered perimeter assets.
+idna==3.11
+# Structured logs and the metrics both servers expose. Pinned to the versions the host's own Kali
+# packages carry, so a container and the host CLI behave the same.
+structlog==25.5.0
+prometheus-client==0.21.1
+
+# --- the gateway's API surface ---
+apiflask==3.1.1
+
+# Direct engine imports are pinned even when another dependency also provides them transitively.
+jinja2==3.1.6
+markupsafe==3.0.3
+werkzeug==3.1.9
+# Parse legacy rendered reports through the HTML grammar, never regular expressions.
+beautifulsoup4==4.15.0
+
+# --- the triage board ---
+flask==3.1.2
+# Password-strength scoring for `triage useradd` (Dropbox's estimator; no hand-rolled blocklist).
+zxcvbn==4.5.0
+pygments==2.19.2

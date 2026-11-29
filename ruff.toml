@@ -1,0 +1,31 @@
+# Ruff configuration for the DAST engine and its test suite.
+# Scoped to engine tooling; target source trees and operator scratch are excluded.
+# Include deployment Python modules in lint because they are part of the installed toolchain.
+
+line-length = 120
+target-version = "py311"
+
+extend-exclude = [
+    "dast/operator-workspace",
+    "history",
+    "source-target",
+    "sql",
+]
+
+[lint]
+# A pragmatic baseline: pyflakes (F) + a slice of pycodestyle (E/W),
+# import sorting (I), bugbear (B), pyupgrade (UP), and a few flake8-simplify
+# rules (SIM) that catch the resource-handling issues found in review.
+select = ["E", "W", "F", "I", "B", "UP", "SIM"]
+ignore = [
+    "B008",  # function call in argument defaults — not used here in a harmful way
+    "SIM105", # contextlib.suppress over try/except/pass — noisier than the idiom it replaces
+]
+
+[lint.isort]
+# A module imported under an alias joins the sorted block for its package rather than taking a statement
+# of its own, so `from dastlib.store import (indexing as indexing_mod, ...)` stays one group.
+combine-as-imports = true
+
+[format]
+quote-style = "double"

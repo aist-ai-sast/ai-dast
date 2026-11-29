@@ -1,0 +1,137 @@
+"""A dialog survives retries and restarts without stale workers or approvals changing its outcome."""
+
+import pytest
+from dastlib.domain.onboarding_models import (
+    OnboardingInput,
+    OnboardingProposal,
+    OnboardingState,
+    ProposedTarget,
+)
+from dastlib.onboarding.store import OnboardingConflict, OnboardingNotFound, OnboardingStore
+from dastlib.secret_scrub import ProjectRedactor
+
+
+def _store(tmp_path, now=lambda: 100):
+    return OnboardingStore(
+        tmp_path / "control.sqlite", redactor=ProjectRedactor([("private-password", "example.password")], []), now=now,
+    )
+
+
+def _request():
+    return OnboardingInput(target_url="https://example.test", prompt="Explore authenticated roles")
+
+
+def _proposal():
+    return OnboardingProposal(summary="Review account checks", review={"floor": ["AUTHN"]},
+                              targets=(ProposedTarget(target="example", revision="a" * 64),))
+
+
+@pytest.mark.parametrize("target_kind", ["source-driven", "blackbox"])
+def test_artifact_target_without_hosted_address_survives_dialog_restart(tmp_path, target_kind):
+    store = _store(tmp_path)
+    request = OnboardingInput(target_kind=target_kind, prompt="Investigate the Android client; APK to follow")
+    task = store.create("a", "create", request)
+    store.add_message("a", task.id, "build-context", expected_revision=task.revision,
+                      body="Build requires Linux x86_64, the resulting APK targets arm64")
+    reopened = _store(tmp_path)
+    claimed = reopened.claim(lease_seconds=30)
+    waiting = reopened.finish(claimed, message="Please attach the source snapshot or APK")
+    assert waiting.id == task.id
+    assert waiting.request.target_url == ""
+    assert waiting.request.target_kind.value == target_kind
+    assert waiting.state == OnboardingState.WAITING
+    assert [message.body for message in waiting.messages] == [
+        request.prompt, "Build requires Linux x86_64, the resulting APK targets arm64",
+        "Please attach the source snapshot or APK",
+    ]
+
+
+def test_retries_restart_and_owner_isolation_preserve_one_conversation(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("integration-a", "create-1", _request())
+    assert store.create("integration-a", "create-1", _request()).id == task.id
+    with pytest.raises(OnboardingConflict):
+        store.create("integration-a", "create-1", _request().model_copy(update={"prompt": "different"}))
+    with pytest.raises(OnboardingNotFound):
+        store.get("integration-b", task.id)
+    updated = store.add_message("integration-a", task.id, "message-1", expected_revision=task.revision,
+                                body="The password private-password belongs in the credential channel")
+    reopened = _store(tmp_path)
+    repeated = reopened.add_message("integration-a", task.id, "message-1", expected_revision=task.revision,
+                                    body="The password private-password belongs in the credential channel")
+    assert repeated == updated
+    assert len(repeated.messages) == 2
+    assert "private-password" not in repeated.model_dump_json()
+    assert repeated.request.auto_register is True
+
+
+def test_new_input_during_research_is_processed_before_proposal_can_be_approved(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    store.add_message("a", task.id, "more", expected_revision=task.revision, body="Also test the viewer role")
+    stale = store.finish(claim, message="Investigated owner role", proposal=_proposal())
+    assert stale.state == OnboardingState.QUEUED
+    assert stale.proposal is None
+    next_claim = store.claim(lease_seconds=30)
+    proposed = store.finish(next_claim, message="Both roles investigated", proposal=_proposal())
+    assert proposed.state == OnboardingState.PROPOSED
+    revised = store.add_message("a", task.id, "more-again", expected_revision=task.revision,
+                                body="Please explain the floor checks")
+    assert revised.messages[-1].body == "Please explain the floor checks"
+    assert revised.proposal is None
+    with pytest.raises(OnboardingConflict):
+        store.add_message("a", task.id, "future", expected_revision=revised.revision + 1, body="Invalid future")
+    with pytest.raises(OnboardingConflict):
+        store.approve("a", task.id, "stale-approval", expected_revision=proposed.revision,
+                      proposal_digest=proposed.proposal_digest)
+    assert store.get("a", task.id) == revised
+
+
+def test_expired_worker_and_cancelled_worker_cannot_publish_a_response(tmp_path):
+    clock = [100]
+    store = _store(tmp_path, now=lambda: clock[0])
+    task = store.create("a", "create", _request())
+    expired = store.claim(lease_seconds=30)
+    clock[0] = 131
+    replacement = store.claim(lease_seconds=30)
+    with pytest.raises(OnboardingConflict):
+        store.finish(expired, message="A stale result", proposal=_proposal())
+    store.cancel("a", task.id, "cancel", expected_revision=task.revision)
+    with pytest.raises(OnboardingConflict):
+        store.finish(replacement, message="A cancelled result", proposal=_proposal())
+    assert store.claim(lease_seconds=30) is None
+
+
+def test_configuration_can_follow_research_progress_but_cannot_overwrite_new_operator_input(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    changed = store.configure(
+        "a", task.id, "configure", expected_input_revision=task.input_revision,
+        request=task.request.model_copy(update={"auto_register": False}),
+    )
+    assert changed.request.auto_register is False
+    assert changed.input_revision == task.input_revision + 1
+    stale = store.finish(claim, message="Earlier research", proposal=_proposal())
+    assert stale.state == OnboardingState.QUEUED
+    assert stale.proposal is None
+    with pytest.raises(OnboardingConflict, match="operator inputs changed"):
+        store.configure("a", task.id, "overwrite", expected_input_revision=task.input_revision,
+                        request=task.request)
+    assert store.get("a", task.id).request.auto_register is False
+
+
+def test_only_exact_proposal_can_enter_publication_and_retry_does_not_repeat_approval(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    proposed = store.finish(store.claim(lease_seconds=30), message="Ready for review", proposal=_proposal())
+    with pytest.raises(OnboardingConflict):
+        store.approve("a", task.id, "approve", expected_revision=proposed.revision, proposal_digest="wrong")
+    publishing = store.approve("a", task.id, "approve", expected_revision=proposed.revision,
+                               proposal_digest=proposed.proposal_digest)
+    assert publishing.state == OnboardingState.PUBLISHING
+    assert store.approve("a", task.id, "approve", expected_revision=proposed.revision,
+                         proposal_digest=proposed.proposal_digest) == publishing
+    with pytest.raises(OnboardingConflict):
+        store.add_message("a", task.id, "race", expected_revision=publishing.revision, body="Change scope")

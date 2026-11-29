@@ -1,0 +1,37 @@
+x-application-image: &application-image bkimminich/juice-shop:v20.4.0@sha256:9bbaecc41791f00b002bc65931cc5ff355fbdb941fa72b06558c18dace43197b
+
+services:
+  application-image:
+    image: *application-image
+    profiles: [images]
+
+  tests:
+    image: dast-tests:preparation
+    build:
+      target: preparation
+    user: "0:0"
+    # The controller accesses its daemon and the shared test directories. Recipes receive neither.
+    cap_add: [DAC_OVERRIDE, CHOWN, SETUID, SETGID]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: ${DAST_PREPARATION_WORKDIR:?Create an isolated temporary directory for OCI acceptance}
+        target: ${DAST_PREPARATION_WORKDIR}
+    environment:
+      TMPDIR: ${DAST_PREPARATION_WORKDIR}
+      DAST_PREPARATION_TEST_IMAGE: dast-tests:preparation
+      DAST_PREPARATION_TEST_BUILDER: ${DAST_PREPARATION_TEST_BUILDER:-default}
+      DAST_APPLICATION_TEST_IMAGE: *application-image
+    command:
+      - pytest
+      - -q
+      - -n
+      - "0"
+      - -o
+      - cache_dir=${DAST_PREPARATION_WORKDIR}/pytest-cache
+      - --basetemp=${DAST_PREPARATION_WORKDIR}/tests
+      - --junitxml=${DAST_PREPARATION_WORKDIR}/results.xml
+      - tests/integration/test_preparation_container.py
+      - tests/integration/test_preparation_application.py
+      - tests/integration/test_onboarding_permissions.py
+      - tests/integration/test_onboarding_mounts.py

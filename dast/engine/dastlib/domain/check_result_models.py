@@ -1,0 +1,397 @@
+"""Domain models for check results."""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import json
+import uuid
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from dastlib.domain.analysis_models import (
+    PROD_NOT_VALIDATED,
+    PROD_SAFE,
+    PROD_VULNERABLE,
+    DecisionTrace,
+)
+from dastlib.domain.domain_base import ArtifactModel, Text, comma_values
+
+
+class VerdictStatus(StrEnum):
+    """What one recorded result claims about its asset.
+
+    `NOT_TESTED` makes no claim, so nothing may read it as an answer: the audit holds it to no
+    evidence requirement, coverage does not count it as analysed, and the regression cooldown does
+    not let it rest a finding that was never actually re-tested.
+    """
+
+    SAFE = "safe"
+    VULN = "vuln"
+    INCONCLUSIVE = "inconclusive"
+    NOT_TESTED = "not-tested"
+
+
+#: The statuses that ARE a verdict — a row carrying one makes a claim about the asset.
+VERDICT_STATUSES = (VerdictStatus.SAFE, VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE)
+
+#: The statuses that legitimately are not.
+NON_VERDICT_STATUSES = (VerdictStatus.NOT_TESTED,)
+
+
+#: One verdict status projected into what a finding may say about production. Declared beside the statuses
+#: it reads so the engine answers this question once.
+PROD_STATUS_BY_VERDICT = {
+    VerdictStatus.VULN: PROD_VULNERABLE,
+    VerdictStatus.SAFE: PROD_SAFE,
+    VerdictStatus.INCONCLUSIVE: PROD_NOT_VALIDATED,
+    VerdictStatus.NOT_TESTED: PROD_NOT_VALIDATED,
+}
+
+
+def prod_status_by_verdict(status) -> str:
+    """Project one source or PRODVAL verdict into the finding's production vocabulary."""
+    return PROD_STATUS_BY_VERDICT.get(str(status or "").strip().lower(), "")
+
+
+def production_answer_address(source_check_id, item, production_asset):
+    """The `(check_id, item, target)` a production cross-validation of one check is recorded at.
+
+    Three readers ask it — `dast verdict`, the audit's PROD-VALIDATION gate and a prodval job's
+    required outputs — each holding the rows in a different shape, so the address is stated here and
+    they cannot disagree about which row answers.
+    """
+    return (production_validation_id(source_check_id), str(item or ""), str(production_asset or ""))
+
+
+def production_status_rows(rows, source, production_asset):
+    """The rows that answer for production about one finding: its cross-validations, then the source itself.
+
+    One rule for every consumer. `dast verdict` tells a report writer the answer and the store publishes it,
+    so a second reading of "which row speaks for production" lets the body and the tag disagree.
+    """
+    if not production_asset:
+        return ()
+    address = production_answer_address(source.check_id, source.item, production_asset)
+    validations = tuple(row for row in rows if (row.check_id, row.item, row.target) == address)
+    if validations:
+        return validations
+    return (source,) if source.target == production_asset else ()
+
+
+def production_rows_contradict(speaking) -> bool:
+    """Whether a selection from `production_status_rows` settles nothing because several rows answer.
+
+    Asked by name so the two consumers of this rule cannot spell it differently: the store wrote
+    `len(speaking) > 1` while `dast verdict` filtered the source row out first and counted the rest,
+    which reads as though the two could disagree about what contradicts. They cannot — a cross-validation
+    is addressed under `production_validation_id`, which prepends unconditionally, so the source row is
+    never among the validations — but one rule spelled twice is one rule that can drift.
+    """
+    return len(speaking) > 1
+
+
+def prod_status_of_rows(speaking) -> str:
+    """What a selection from `production_status_rows` settles about production, or nothing.
+
+    Several cross-validations naming one finding settle nothing: which of them holds is a question for
+    whoever reads this, and each caller refuses or says so in its own way. Takes the selection rather
+    than making it again, so a caller that also needs the rows evaluates the rule once.
+    """
+    return prod_status_by_verdict(speaking[0].status) if len(speaking) == 1 else ""
+
+
+#: Prefixes the engine gives a verdict derived from another verdict, so its id names its source.
+PRODVAL_PREFIX = "PRODVAL-"
+FIX_COMMIT_PREFIX = "FIX-COMMIT"
+
+
+def cited_evidence_seqs(evidence_seqs) -> tuple[int, ...]:
+    """The activity sequence numbers a verdict cites, in the order it cited them.
+
+    One reading of the field for every reader that asks it — the audit's evidence gate, the decision
+    trace, the run report's step list, the agent-input projection and the agent-RESULT evidence check.
+
+    `isdecimal` is the test, not `isdigit`: `'²'` passes the latter and then raises in `int`.
+    """
+    return tuple(int(token) for token in comma_values(evidence_seqs) if token.isdecimal())
+
+
+def is_derived_check_id(check_id) -> bool:
+    """Whether this id names a verdict derived from another rather than a source check's own.
+
+    A derived verdict answers a different question about the same finding — production applicability,
+    or whether a commit fixed it — so a reader asking about the check itself leaves them out.
+    """
+    return str(check_id or "").startswith((PRODVAL_PREFIX, FIX_COMMIT_PREFIX))
+
+
+def is_production_validation(check_id) -> bool:
+    """Whether this id names a verdict about the same check on the production asset."""
+    return str(check_id or "").startswith(PRODVAL_PREFIX)
+
+
+def production_validation_id(check_id) -> str:
+    """The id a production-validation verdict carries for this source check."""
+    return PRODVAL_PREFIX + str(check_id or "")
+
+
+def source_check_id(check_id) -> str:
+    """The source check an id names, which for a derived id is the check it was derived from."""
+    return str(check_id or "").removeprefix(PRODVAL_PREFIX)
+
+
+#: The same two rules expressed for the projection tables, so SQL and Python cannot select
+#: different rows. `item` carries the fix-commit prefix too, because a fix-commit row is named by it.
+_NOT_DERIVED_VERDICT_PREDICATES = (
+    f"check_id NOT LIKE '{PRODVAL_PREFIX}%'",
+    f"check_id NOT LIKE '{FIX_COMMIT_PREFIX}%'",
+    f"item NOT LIKE '{FIX_COMMIT_PREFIX}%'",
+)
+
+
+def not_derived_verdict_sql(alias: str = "") -> str:
+    """The derived-verdict exclusion, with `alias` on EVERY predicate rather than the first.
+
+    A joined query must qualify all three or none: prefixing the rendered clause qualifies only what
+    comes before its first `AND`, which reads correctly and is one column name away from ambiguous.
+    """
+    qualifier = f"{alias}." if alias else ""
+    return " AND ".join(qualifier + predicate for predicate in _NOT_DERIVED_VERDICT_PREDICATES)
+
+
+NOT_DERIVED_VERDICT_SQL = not_derived_verdict_sql()
+NOT_PRODUCTION_VALIDATION_SQL = f"check_id NOT LIKE '{PRODVAL_PREFIX}%'"
+IS_PRODUCTION_VALIDATION_SQL = f"check_id LIKE '{PRODVAL_PREFIX}%'"
+
+
+class CheckResultOwnershipConflict(ValueError):
+    """A proposed replacement would discard another registered check's result."""
+
+
+class CheckResultRevisionConflict(ValueError):
+    """A publication was prepared against a result revision that is no longer current."""
+
+
+def assigned_verdict_id(target: str, check_id: str) -> str:
+    """Address one registered result slot on its exact asset, independently of its label or inputs."""
+    if not check_id:
+        raise ValueError("a verdict assignment needs a registered check_id")
+    return _verdict_id("dast:verdict", target, check_id)
+
+
+def labelled_verdict_id(target: str, item: str) -> str:
+    """Address a row that names no registered work, by the label it does carry.
+
+    One row of `check_results.json` is one result wherever it came from, so every row needs an
+    address the index can hold. A row recorded before the engine registered its work has only its
+    label, and collapsing those rows together would drop results from the board and the export.
+    """
+    return _verdict_id("dast:verdict-label", target, item) if item else ""
+
+
+def _verdict_id(namespace: str, target: str, address: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([namespace, target, address], ensure_ascii=False)))
+
+
+class RecordedCheckResult(ArtifactModel):
+    #: `target`, `item` and `status` are what every reader identifies a verdict by, and they default to blank
+    #: rather than being required, because a required field makes `model_validate({})` raise and reading an artifact
+    #: Defaults permit tolerant reads; the CLI requires target, item, and a valid status on writes.
+    target: Text = Field(default="", description="The asset this verdict is about — the host, not the program.")
+    item: Text = Field(default="", description="Human-readable name of the check; not its identity or provenance.")
+    status: Text = Field(default="", description="One of `vuln`, `safe`, `inconclusive`, `not-tested`.")
+    hypothesis: Text = Field(default="", description="What the recorder expected to find, and why.")
+    reasoning: Text = Field(
+        default="",
+        description="What was seen and what it means — the text a finding's report is written "
+        "from. Passed through the credential redactor on the way in, which recognises "
+        "the credentials store and tokens this system minted — not a secret the run "
+        "obtained from the target.",
+    )
+    evidence_seqs: Text = Field(
+        default="",
+        description="Comma-separated activity sequence numbers whose commands and responses back this verdict.",
+    )
+    evidence_files: Text = Field(
+        default="", description="Run-relative paths to captured responses, where a seq does not carry them."
+    )
+    check_id: Text = Field(
+        default="",
+        description="The engine-assigned registered result slot, or `PRODVAL-<registered-id>` "
+        "for production validation. Copy the assignment exactly; inputs are provenance, not this identity.",
+    )
+
+    def matches_record_identity(self, other: RecordedCheckResult) -> bool:
+        return bool(self.check_id) and self.target == other.target and self.check_id == other.check_id
+
+    @property
+    def identity(self) -> str:
+        """This row's result slot, or ``""`` when it names no registered work.
+
+        Derived rather than stored, so a row written before the engine assigned identities resolves
+        to the same slot a new one would.
+        """
+        if self.check_id:
+            return assigned_verdict_id(self.target, self.check_id)
+        return labelled_verdict_id(self.target, self.item)
+
+
+class CheckResultRevision(BaseModel):
+    """An immutable verdict/trace pair retained when its owner publishes a new revision."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    revision: int = Field(ge=1)
+    verdict: RecordedCheckResult
+    decision: DecisionTrace | None = None
+    author: str = ""
+    attempt: int = Field(default=0, ge=0)
+
+
+class CheckResultPublication(BaseModel):
+    """Host-owned metadata, outside the agent-authored verdict schema."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    revision: int = Field(ge=1)
+    decision: DecisionTrace | None = None
+    author: str = ""
+    attempt: int = Field(default=0, ge=0)
+    history: tuple[CheckResultRevision, ...] = ()
+
+
+class PublishedCheckResult(RecordedCheckResult):
+    verdict_id: str = ""
+    finding_key: str = ""
+    publication: CheckResultPublication | None = None
+
+    @property
+    def identity(self) -> str:
+        return self.verdict_id or super().identity
+
+    @property
+    def revision(self) -> int:
+        return self.publication.revision if self.publication is not None else 0
+
+    @property
+    def decision(self) -> DecisionTrace | None:
+        """The white-box trace this result was published with, or nothing where it carries none.
+
+        Here rather than reached for through `publication`, which is optional and whose own `decision`
+        is optional: a reader spelling both arms itself reads a restructured field as "states nothing",
+        and a finding then stops inheriting the cross-validation its trace recorded.
+        """
+        return self.publication.decision if self.publication is not None else None
+
+    def verdict(self) -> RecordedCheckResult:
+        """Return only authored verdict data, never publication authority or revision history."""
+        return RecordedCheckResult.model_validate(
+            self.model_dump(mode="json", exclude_unset=True, exclude={"publication", "verdict_id", "finding_key"})
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class ResultAddress:
+    """How a record outside `check_results.json` names the result it belongs to.
+
+    `verdict_id` is the engine-assigned identity when the record carries one. `item` and `target`
+    are the legacy address a record written before assignment still holds.
+    """
+
+    verdict_id: str = ""
+    item: str = ""
+    target: str = ""
+
+
+class RecordedCheckResults:
+    """Every row in `check_results.json`, in file order.
+
+    Not an `ArtifactModel`: the artifact is a JSON array, not a mapping, so there is no field set for a
+    field-based model to declare. `RootModel[list[RecordedCheckResult]]` was considered and rejected for
+    `DecisionTraceSet`'s reason rather than a mechanical one: it would read `["junk"]` as one BLANK verdict row,
+    which `indexing` then inserts into `check_results` and every counter counts, where `from_list`'s own
+    `isinstance(row, dict)` drops it. Two secondary costs, neither of them the reason: a root model cannot be
+    re-based on `ArtifactModel`, so the layer would gain a second base for one holder, and `replace` as written
+    rebinds `self.rows`, which `frozen=True` refuses.
+    """
+
+    def __init__(self, rows=None):
+        self.rows = list(rows or [])
+
+    @classmethod
+    def from_list(cls, payload):
+        """The artifact's rows as this holder. A damaged payload reads as no verdicts; a holder is refused.
+
+        Tolerating a non-list is deliberate and matches every reader of this artifact: a torn file counts
+        as zero verdicts rather than stopping a run. An already-wrapped holder is the one input that must
+        NOT be tolerated, because wrapping it would produce an EMPTY holder, and callers ask this whether
+        a confirmed finding still owes a production verdict — so silence there reads as "owes nothing" and
+        delivers the finding with no verdict. Refused here, at the one conversion this artifact has, so no
+        reader needs its own guard.
+        """
+        if isinstance(payload, cls):
+            msg = f"{cls.__name__}.from_list takes the artifact's rows, not an already-wrapped holder"
+            raise ValueError(msg)
+        if not isinstance(payload, list):
+            return cls()
+        return cls(rows=[PublishedCheckResult.model_validate(row) for row in payload if isinstance(row, dict)])
+
+    def to_list(self):
+        return [row.model_dump(mode="json", by_alias=True, exclude_unset=True) for row in self.rows]
+
+    def counts_by_status(self):
+        """How many verdicts the run recorded under each status. A blank status counts as none."""
+        return dict(collections.Counter(row.status for row in self.rows if row.status))
+
+    def select(self, *, verdict_id="", target="", item=""):
+        """Resolve an exact identity, or an unambiguous legacy label; never choose by file order."""
+        matches = [
+            row
+            for row in self.rows
+            if (not target or row.target == target) and (row.identity == verdict_id if verdict_id else row.item == item)
+        ]
+        if len(matches) > 1:
+            raise ValueError("verdict label is ambiguous; select its engine-assigned verdict_id")
+        return matches[0] if matches else None
+
+    def source_verdicts(self) -> RecordedCheckResults:
+        """Only the checks' own verdicts, without the results derived from them."""
+        return RecordedCheckResults([row for row in self.rows if not is_derived_check_id(row.check_id)])
+
+    def identity_of(self, address: ResultAddress) -> str:
+        """The one result this address names, or ``""`` when it names none or several.
+
+        The single place that decides what a record outside this artifact belongs to. An
+        engine-assigned identity resolves once this run holds that row; a legacy label resolves only
+        while it names exactly one row, so an ambiguous label names nothing rather than a guess.
+        """
+        try:
+            source = self.select(verdict_id=address.verdict_id, target=address.target, item=address.item)
+        except ValueError:
+            return ""
+        return source.identity if source is not None else ""
+
+    def same_result(self, one: ResultAddress, other: ResultAddress) -> bool:
+        """Whether two addresses name one recorded result.
+
+        Two addresses that each carry an assigned identity answer from those alone, so a binding
+        survives rows this caller did not load. Otherwise the legacy address is resolved here, and an
+        address naming no row — or several — matches nothing.
+        """
+        if one.verdict_id and other.verdict_id:
+            return one.verdict_id == other.verdict_id
+        resolved = self.identity_of(one)
+        return bool(resolved) and resolved == self.identity_of(other)
+
+    def replace(self, new_row: RecordedCheckResult) -> list[RecordedCheckResult]:
+        """Replace only the owner's rows; refuse foreign ownership before any mutation."""
+        superseded_rows = [row for row in self.rows if new_row.matches_record_identity(row)]
+        if len(superseded_rows) > 1:
+            raise CheckResultOwnershipConflict(
+                f"registered verdict {new_row.check_id!r} on {new_row.target!r} names several rows; "
+                "reconcile their identities before replacing any result"
+            )
+        self.rows = [row for row in self.rows if not new_row.matches_record_identity(row)] + [new_row]
+        return superseded_rows

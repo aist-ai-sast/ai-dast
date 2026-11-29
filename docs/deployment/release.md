@@ -1,0 +1,76 @@
+# Ship a new revision
+
+Updating a host that is already running. Placeholders are resolved in
+[Configuration](configuration.md#placeholders-used-in-these-pages).
+
+```bash
+deployment/deploy release --config <config> \
+    --known-hosts <known-hosts> \
+    --bundle-output <bundle>
+```
+
+This ships the code as it stands in your working tree, rebuilds and restarts the stacks, and leaves
+the machine's own toolchain alone — that is a property of the machine, not of the revision.
+
+Add `--only gateway`, `--only triage`, `--only backup` or `--only logs` to touch one component. Narrowing does not
+weaken anything: every refusal below still applies.
+
+## What a release refuses to do
+
+Each of these stops the release rather than guessing.
+
+**A dirty working tree.** The host records which revision it is running. Shipping uncommitted
+changes would leave that marker naming a commit that is not what is actually deployed, and the
+record would be wrong from then on.
+
+**A scan running on the target.** The question is asked of the host, not of the controller, because
+the controller cannot know. A release restarts the service that launches scans; that restart stops
+the launcher alone and a scan already in flight keeps running, but the release still declines to
+proceed. The one session that does not survive it is a late-phase repair session, which ends with the
+runner by design — its work is a candidate the engine had yet to publish, not a verdict. If the host
+cannot be asked at all, that is also a refusal — not an assumption that nothing is running.
+
+**Moving the host backwards.** A release whose revision does not descend from the host's current one
+is refused, because that is far more often an accident than an intention. Deploying a revert is a
+real thing to want, so it has its own flag:
+
+```bash
+deployment/deploy release --config <config> --known-hosts <known-hosts> \
+    --bundle-output <bundle> --allow-rollback
+```
+
+## Checking before and after
+
+```bash
+deployment/deploy status --config <config>
+```
+
+Shows what revision the host is on and how the working tree differs from it. Run it before a release
+to see what you are about to change, and after to confirm the change landed.
+
+```bash
+deployment/deploy check --config <config>
+```
+
+Validates the configuration and the playbook without touching the host at all. Worth running after
+any configuration edit, and it is cheap.
+
+## Rotating the integration token
+
+Token rotation is opt-in and deliberate — it never happens as a side effect of a release. Turn the
+rotation setting on, release the gateway component, import the new bundle into the consuming system
+immediately, and turn the setting back off once that system reports itself connected.
+
+To withdraw a caller's access without discarding its history, revoke its identity on the host and
+disable the integration on the far side.
+
+## Rolling back
+
+Release the previous revision with `--allow-rollback`. Database migrations do not run backwards, so
+if the previous build cannot read the current schema, leave the stack down and restore the database
+from the backup taken before the migration — see
+[Backup and recovery](../operations/backup-and-recovery.md).
+
+The deployed code revision and an approved target bundle are separate identities. Releasing or
+rolling back the engine retains the runtime catalog, onboarding dialogue, grants and run data.
+Compatibility with those persisted contracts still needs checking when choosing an older engine.

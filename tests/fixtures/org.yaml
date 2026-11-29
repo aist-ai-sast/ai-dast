@@ -1,0 +1,50 @@
+# The organisation this suite runs as.
+#
+# `tests/conftest.py` pins `DAST_ORG_CONFIG` at this file for every workspace it builds, so the engine
+# — in process and in every command the suite spawns — resolves its organisation here rather than from
+# an operator's configuration. Test subprocesses must use isolated services and credentials.
+#
+# What a case needs beyond this file it states itself, by writing its own org.yaml and pinning
+# `DAST_ORG_CONFIG` at it — `test_perimeter_discover.py` and `test_observability.py` both do.
+#
+# This file holds only what the engine has no answer of its own for. A key whose value is the engine's
+# own default is left out: the engine resolves it, and a copy here would go on answering the old value
+# the day that default moves, with the suite green and nothing comparing the two. The generators under
+# `scripts/` pin the committed `dast/config/org.yaml` instead, and deliberately — what they render has
+# to be a function of the checkout.
+
+# No default repository mapping: a logical repo name resolves to the directory of the same name, which
+# is what the cases that build a repository rely on.
+repos: {}
+
+# No endpoint snapshot by default. Tests that need a schema declare their own isolated endpoint.
+schema_urls: {}
+
+# The budget a plan built in this suite is bounded by. Stated because the engine has no default of its
+# own — `check_budget_default` answers None when the key is absent — and a plan with no ceiling is not
+# the shape any run produces. It is this suite's number, not a reading of the operating organisation's.
+checks:
+  max_per_run: 50
+
+# The profiles this suite's own target fixtures name. A tier's `aws_profile` is checked against this
+# block, and a spec naming an undeclared one is invalid — so the names the fixtures use are declared
+# here. They are the suite's, not the operating organisation's: nothing resolves them to an account.
+aws:
+  profiles:
+    probe-test: {source: sso}
+    probe-prod: {source: sso}
+    probe-audit: {source: access-key}
+
+# Where a published finding's deep link points. `export-findings` refuses without it, so the suite needs
+# one — a name that resolves nowhere, since no case may reach the board this organisation runs.
+triage:
+  host: "triage.example.invalid"
+
+# Which mechanical issue-tracker transport a case drives. Its paging is the engine's own and is left to
+# it. A target owns its queries and asset aliases, so nothing here names a project, a filter or a site.
+tracker:
+  type: jira-cloud
+
+# The intentionally absent store makes the redactor report `unavailable`. Every test subprocess
+# inherits this isolated path instead of opening an installation's credential store.
+creds_path: "tests/fixtures/absent-credentials-store.json"

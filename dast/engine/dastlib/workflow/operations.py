@@ -1,0 +1,179 @@
+"""Interim experiment waits owned by the same job, claim and research reservation."""
+
+from __future__ import annotations
+
+import os
+import uuid
+
+from pydantic import TypeAdapter
+
+from dastlib import org_config, run_folder
+from dastlib.domain.operation_models import (
+    LIVE_OPERATION_STATES,
+    DelegatedOperationRequest,
+    OperationRequest,
+    OperationState,
+    OwnedOperation,
+)
+from dastlib.domain.queue_control_models import QueueAction
+from dastlib.domain.workflow_models import JobStatus, WorkflowOperation
+from dastlib.preparation.models import PreparationRequest
+from dastlib.workflow.engine_models import Decision, DecisionKind
+from dastlib.workflow.errors import JobConflict, JobInvalid
+from dastlib.workflow.store_core import _instant
+
+_REQUEST = TypeAdapter(DelegatedOperationRequest)
+
+
+def _existing(job, attempt, request):
+    operation = next((row for row in job.operations if row.attempt == attempt), None)
+    if operation is not None and operation.request != request:
+        raise JobConflict("this attempt already registered a different operation")
+    return operation
+
+
+def stop_requested(runs_dir, run_id, job):
+    from dastlib.workflow.agent_contracts import contract_for
+
+    return contract_for(job.agent_contract).watches_stop and os.path.exists(
+        run_folder.stop_sentinel_file(runs_dir, run_id)
+    )
+
+
+def next_action(store, run_id):
+    for job in store.ledger(run_id).jobs:
+        if job.status != JobStatus.WAITING or not job.operations:
+            continue
+        operation = job.operations[-1]
+        if stop_requested(store.runs_dir, run_id, job):
+            store.request_operation_stop(run_id, job.job_id, reason="run stop requested")
+            job = next(row for row in store.ledger(run_id).jobs if row.job_id == job.job_id)
+        if (job.disposition and operation.state is OperationState.QUEUED
+                and not isinstance(operation.request, PreparationRequest)):
+            store.acknowledge_stopped(run_id, job.job_id, job.claim_token)
+            continue
+        if operation.state is OperationState.QUEUED:
+            if store.start_operation(run_id, job.job_id, job.claim_token, attempt=job.attempt, dispatch=True) is None:
+                continue
+            return Decision(kind=DecisionKind.RUN_OPERATION, run_id=run_id, phase=job.phase, job_id=job.job_id,
+                            attempt=job.attempt, claim_token=job.claim_token, work_order=job)
+    return None
+
+
+class WorkflowOperationMixin:
+    def request_operation_stop(self, run_id, job_id, *, reason):
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            job = self._job(ledger, job_id)
+            if not job.disposition:
+                self._request_disposition(ledger, job, action=QueueAction.CANCEL, reason=reason)
+                self._write_ledger(run_id, ledger)
+
+    def wait_for_operation(self, run_id, job_id, claim_token, *, attempt, request):
+        from dastlib.workflow.agent_contracts import contract_for
+
+        request = _REQUEST.validate_python(request)
+        with self.held_claim(run_id, job_id, claim_token, attempt=attempt):
+            ledger = self._load_ledger(run_id)
+            job = self._job(ledger, job_id)
+            if not contract_for(job.agent_contract).delegates_operations(job.launch_mode):
+                raise JobInvalid("this job may not delegate an external operation")
+            existing = _existing(job, attempt, request)
+            if existing is not None:
+                return existing
+            if isinstance(request, OperationRequest):
+                now = _instant(self.now())
+                policy = org_config.operation_policy(org_config.load_org_config(self.project_root))
+                if request.deadline <= now:
+                    raise JobInvalid("operation deadline must be in the future")
+                if (request.deadline - now).total_seconds() > policy.maximum_seconds:
+                    raise JobInvalid(
+                        f"operation deadline exceeds the {policy.maximum_seconds}s ceiling on one experiment"
+                    )
+            if request.model_dump(mode="json") != self._redacted(request.model_dump(mode="json")):
+                raise JobInvalid("operation arguments must reference the credential store, not embed secrets")
+        if isinstance(request, PreparationRequest):
+            from dastlib.run.runner_preparation import RunPreparation
+
+            RunPreparation(self, run_id, job_id, claim_token, attempt=attempt).prepare(request)
+        with self.held_claim(run_id, job_id, claim_token, attempt=attempt):
+            ledger = self._load_ledger(run_id)
+            job = self._job(ledger, job_id)
+            existing = _existing(job, attempt, request)
+            if existing is not None:
+                return existing
+            operation = OwnedOperation(operation_id=uuid.uuid4().hex, attempt=attempt, request=request,
+                                       requested_at=self.now())
+            job.operations.append(operation)
+            job.status, job.updated_at = "waiting", self.now()
+            self._record_transition(ledger, WorkflowOperation.OPERATION_WAIT, job)
+            self._write_ledger(run_id, ledger)
+            return operation
+
+    def start_operation(self, run_id, job_id, claim_token, *, attempt, dispatch=False):
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            job = self._job(ledger, job_id)
+            self._claimed(job, claim_token)
+            if job.attempt != attempt:
+                raise JobConflict("operation attempt changed before dispatch")
+            if job.status != JobStatus.WAITING or not job.operations:
+                raise JobConflict("job has no registered operation")
+            operation = job.operations[-1]
+            if job.disposition and not isinstance(operation.request, PreparationRequest):
+                raise JobConflict("operator disposition fences operation dispatch")
+            if operation.state is not (OperationState.QUEUED if dispatch else OperationState.ISSUED):
+                return None
+            operation.state = OperationState.ISSUED if dispatch else OperationState.RUNNING
+            operation.started_at = self.now()
+            self._write_ledger(run_id, ledger)
+            return operation.model_copy(deep=True)
+
+    def finish_operation(self, run_id, job_id, claim_token, *, operation_id, exit_code,
+                         evidence_seq, detail, uncertain=False, preparation=None):
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            job = self._job(ledger, job_id)
+            self._claimed(job, claim_token)
+            if job.status != JobStatus.WAITING or not job.operations or job.operations[-1].operation_id != operation_id:
+                raise JobConflict("operation no longer belongs to the held job")
+            operation = job.operations[-1]
+            if operation.state not in LIVE_OPERATION_STATES:
+                raise JobConflict("operation completion was already consumed")
+            operation.state = (
+                OperationState.UNCERTAIN if uncertain
+                else OperationState.COMPLETED if exit_code == 0
+                else OperationState.FAILED
+            )
+            operation.exit_code, operation.evidence_seq = exit_code, evidence_seq
+            operation.detail, operation.finished_at = detail, self.now()
+            operation.preparation = preparation
+            if job.disposition:
+                self._write_ledger(run_id, ledger)
+                return self.acknowledge_stopped(run_id, job_id, claim_token)
+            job.status, job.updated_at = "pending", self.now()
+            job.claim_token = job.claimed_by = job.claimed_at = ""
+            self._record_transition(ledger, WorkflowOperation.OPERATION_COMPLETED, job)
+            self._write_ledger(run_id, ledger)
+            return True
+
+    def recover_operations(self, run_id):
+        """Only the newly acquired exclusive driver lease may declare its prior executor lost."""
+        for job in self.ledger(run_id).jobs:
+            if (job.status == JobStatus.WAITING and job.disposition and job.operations
+                    and job.operations[-1].finished_at):
+                self.acknowledge_stopped(run_id, job.job_id, job.claim_token)
+                continue
+            if job.status == JobStatus.WAITING and job.operations and job.operations[-1].state in LIVE_OPERATION_STATES:
+                if isinstance(job.operations[-1].request, PreparationRequest):
+                    with self._ledger_lock(run_id):
+                        ledger = self._load_ledger(run_id)
+                        held = self._job(ledger, job.job_id)
+                        self._claimed(held, job.claim_token)
+                        held.operations[-1].state = OperationState.QUEUED
+                        self._write_ledger(run_id, ledger)
+                    continue
+                self.finish_operation(run_id, job.job_id, job.claim_token,
+                                      operation_id=job.operations[-1].operation_id, exit_code=None,
+                                      evidence_seq=0, detail="executor lost; reconcile before continuing",
+                                      uncertain=True)

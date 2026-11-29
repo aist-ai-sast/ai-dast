@@ -1,0 +1,35 @@
+---
+# Android SDK command-line tools, platform-tools, emulator, an API-{{ android_api_level }} google_apis
+# x86_64 system image, a frida-server for the AVD, and an AVD for the tools user — the device the
+# `mobile-app` check's DYNAMIC blocks (adb / frida / objection, and MobSF's dynamic analyzer) run against.
+# The three mobile checks' static passes need none of this; only mobile-app's dynamic half does, and that
+# half boots the AVD itself (guarded and idempotent) — this role provisions, it does not keep one running.
+#
+# site.yml runs this role only on x86_64 (the system image's arch). The whole provision runs in a block whose
+# rescue DEGRADES the dynamic mobile half (a loud warning) instead of aborting the os play, so a transient
+# Google/GitHub/apt fetch failure — or a KVM-less host, handled inside — never takes down every OTHER tool.
+# The steps are idempotent, so a re-run resumes; the mobile-app check guards its own device precondition, so
+# a degraded provision reads as "dynamic half unavailable", not as a silently broken check.
+#
+# The check runs as {{ tools_user }} and adb's server is per-user, so the AVD is created under THAT user's
+# home and the emulator runs as that user, keeping the device and adb server in the same account.
+#
+# Only cmdline-tools is digest-pinned: it is a real download that then runs sdkmanager over everything
+# else, and Google publishes its checksum. sdkmanager installs the CURRENT revision for a package
+# COORDINATE and offers no per-revision pin, so the reproducibility unit for the rest is the coordinate
+# (api {{ android_api_level }} / google_apis / x86_64), not a revision.
+
+- name: Provision the Android SDK + AVD + frida-server (mobile dynamic toolchain)
+  block:
+    - name: Run the android_sdk provisioning steps
+      ansible.builtin.include_tasks: provision.yml
+  rescue:
+    - name: Degrade — android_sdk provisioning failed, dynamic mobile half unavailable
+      ansible.builtin.debug:
+        msg: >-
+          android_sdk provisioning FAILED on {{ inventory_hostname }} at task
+          '{{ ansible_failed_task.name | default('unknown') }}'
+          ({{ ansible_failed_result.msg | default('no message') }}).
+          A transient Google/GitHub/apt fetch or an sdkmanager/avdmanager error does NOT abort the rest of
+          the os provision — mobile-app's DYNAMIC half is unavailable here until a re-run succeeds (every
+          step is idempotent). The static mobile passes and all non-mobile tooling are unaffected.

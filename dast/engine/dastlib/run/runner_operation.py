@@ -1,0 +1,164 @@
+"""Execute a registered experiment through the existing sandbox and process-stop owner."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import tempfile
+import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from dastlib import kernel, run_folder, secret_scrub
+from dastlib.domain.operation_models import OperationExecution
+from dastlib.preparation.models import PreparationRequest
+from dastlib.run import activity_writer, runner_host, session_registry, session_sandbox
+from dastlib.workflow.operations import stop_requested
+
+OUTPUT_LIMIT = 64 * 1024 * 1024
+
+
+@dataclass
+class _StopWatch:
+    """Why this experiment should stop, asked repeatedly while it runs.
+
+    It carries the reason out of the supervising thread, because what ended the process is what the
+    operator reads afterwards — and each of these reasons leaves the experiment's own outcome unknown.
+    """
+
+    store: object
+    run_id: str
+    job_id: str
+    claim_token: str
+    deadline: datetime
+    output: object
+    detail: str = ""
+    uncertain: bool = False
+
+    def __call__(self):
+        if datetime.now(UTC) >= self.deadline:
+            return self._stop("experiment deadline reached")
+        if os.fstat(self.output.fileno()).st_size >= OUTPUT_LIMIT:
+            return self._stop("experiment output limit reached")
+        try:
+            held = next(row for row in self.store.ledger(self.run_id).jobs if row.job_id == self.job_id)
+        except (OSError, ValueError, StopIteration):
+            return self._stop("operation authority unreadable")
+        return bool(held.disposition or held.claim_token != self.claim_token
+                    or stop_requested(self.store.runs_dir, self.run_id, held))
+
+    def _stop(self, detail):
+        self.detail, self.uncertain = detail, True
+        return True
+
+
+def _read_boundary(layout, run_id):
+    """What this run's scenario hides from a process of its own, resolved from the run's own spec.
+
+    The same owner the session launcher reads, rather than the job's input packet: the packet sits in
+    a tree the session can write, and a boundary a process could widen for itself is not one. A
+    boundary that cannot be resolved raises, so the experiment does not run wide open.
+    """
+    from dastlib.scenarios import registry
+
+    spec = kernel.json_file_or_default(
+        run_folder.workflow_launch_spec_file(layout.runs_dir, run_id), None
+    )
+    if not isinstance(spec, dict) or not spec:
+        raise ValueError(f"run {run_id!r} has no immutable workflow target spec to resolve a read boundary from")
+    masked = (
+        *registry.resolve(registry.scenario_type_for(spec)).read_boundary(layout), layout.preparation_dir,
+    )
+    unusable = tuple(path for path in masked if not os.path.isabs(path))
+    if unusable:
+        raise ValueError("scenario declared a read boundary that is not absolute: " + ", ".join(unusable))
+    return masked
+
+
+def execute(store, run_id, job_id, claim_token, *, attempt, layout, popen=subprocess.Popen,
+            sandbox_builder=session_sandbox.build):
+    operation = store.start_operation(run_id, job_id, claim_token, attempt=attempt)
+    if operation is None:
+        return
+    job = next(row for row in store.ledger(run_id).jobs if row.job_id == job_id)
+    phase = job.phase
+    redactor = secret_scrub.project_redactor(layout.project_root, layout.database_path)
+    if isinstance(operation.request, PreparationRequest):
+        from dastlib.run.runner_preparation import RunPreparation
+
+        result = RunPreparation(store, run_id, job_id, claim_token, attempt=attempt).execute(operation)
+    else:
+        result = _execute_process(store, run_id, job_id, claim_token, attempt=attempt, layout=layout,
+                                  operation=operation, job=job, redactor=redactor,
+                                  popen=popen, sandbox_builder=sandbox_builder)
+    command = redactor(shlex.join(operation.request.argv))
+    record = activity_writer.ActivityRow(
+        ts=kernel.now_iso(), agent=operation.operation_id, agent_type="host-operation",
+        session=operation.operation_id, job_id=job_id, attempt=attempt, phase=phase,
+        command=command, output=result.output, description=redactor(operation.request.description),
+        redaction=redactor.status, exit_code=result.exit_code,
+        tool_use_id=operation.operation_id, source="host-operation",
+    )
+    receipt = activity_writer.append(layout.runs_dir, run_id, record,
+                                     evidence_text=f"$ {command}\n\n{result.output}\n{result.detail}")
+    if not receipt.appended:
+        raise RuntimeError("operation evidence was not durably recorded")
+    if stop_requested(layout.runs_dir, run_id, job):
+        store.request_operation_stop(run_id, job_id, reason="run stop requested")
+    store.finish_operation(run_id, job_id, claim_token, operation_id=operation.operation_id,
+                           exit_code=result.exit_code, evidence_seq=receipt.seq, detail=result.detail,
+                           uncertain=result.uncertain, preparation=result.preparation)
+
+
+def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, operation, job, redactor,
+                     popen, sandbox_builder):
+    phase = job.phase
+    run_dir = run_folder.run_dir(layout.runs_dir, run_id)
+    process = None
+    exit_code = 125
+    with tempfile.TemporaryFile() as output:
+        watch = _StopWatch(store, run_id, job_id, claim_token, operation.request.deadline, output)
+        try:
+            masked_paths = _read_boundary(layout, run_id)
+            if job.disposition:
+                raise ValueError("operation was cancelled before launch")
+            sandbox = sandbox_builder(operation.request.argv, project_root=layout.project_root,
+                                      note_dir=run_dir, masked_paths=masked_paths,
+                                      die_with_parent=True)
+            if operation.request.deadline <= datetime.now(UTC):
+                raise TimeoutError("operation deadline expired before launch")
+            process = popen(list(sandbox.command), stdin=subprocess.DEVNULL, stdout=output,
+                            stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
+                            cwd=layout.project_root)
+            session_registry.register(
+                layout.runs_dir, run_id, session_id=operation.operation_id,
+                facts=session_registry.SessionUpdate(
+                    job_id=job_id, attempt=attempt, phase=phase, agent_type="host-operation",
+                    process_id=process.pid, process_state=session_registry.ProcessState.RUNNING,
+                ),
+            )
+
+            watcher = threading.Thread(target=runner_host.watch_for_stop, kwargs={
+                "process": process, "sentinel_path": "",
+                "grace_seconds": 2, "poll_seconds": 1, "requested": watch,
+            }, daemon=True)
+            watcher.start()
+            exit_code = process.wait()
+            watcher.join()
+        except (OSError, ValueError, KeyError, TimeoutError, session_sandbox.SandboxUnavailable) as error:
+            watch.detail = f"operation executor refused: {type(error).__name__}"
+        finally:
+            if process is not None:
+                runner_host.stop_owned_process(process, grace_seconds=2, poll_seconds=0.1)
+                session_registry.register(
+                    layout.runs_dir, run_id, session_id=operation.operation_id,
+                    facts=session_registry.SessionUpdate(
+                        job_id=job_id, attempt=attempt, process_id=process.pid,
+                        process_state=session_registry.ProcessState.EXITED,
+                        terminal_event=session_registry.process_exit_event(process.poll()),
+                    ),
+                )
+        output.seek(0)
+        captured = redactor(output.read(OUTPUT_LIMIT).decode("utf-8", "replace"))
+    return OperationExecution(exit_code=exit_code, output=captured, detail=watch.detail, uncertain=watch.uncertain)

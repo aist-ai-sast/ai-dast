@@ -1,0 +1,226 @@
+"""Build host-session scan launch commands."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import uuid
+
+# Fixed launch grants for autonomous sessions. Project settings may add grants; only
+# `permissions.deny` is an absolute prohibition. Tenant readers are intentionally absent.
+ALLOWED_TOOLS = [
+    "Task", "Bash", "Read", "Grep", "Glob", "Write", "Edit", "WebFetch", "Monitor",
+]
+
+# Stream JSON requires verbose mode; prompts for this long-lived launcher travel over stdin.
+LAUNCH_FLAGS = [
+    "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    "--allowedTools", ",".join(ALLOWED_TOOLS),
+]
+
+AGENT_EXECUTION_PROMPT = ".claude/commands/dast-agent-execution.md"
+
+
+SCAN_CLI_NAME = "claude"
+SCAN_CLI_ENV = "DAST_SCAN_CLI"
+
+
+class ScanCliUnavailable(RuntimeError):
+    """No scan CLI to launch. Carries what was looked for, so the fix is obvious from the message."""
+
+
+def resolve_scan_cli(explicit: str = "") -> str:
+    """Absolute path to the CLI that runs an autonomous scan session.
+
+    Resolved rather than assumed, for the reason the AWS-CLI keepalive already learned the hard way:
+    a systemd unit resolves no PATH, and this CLI's location depends on the install method (a
+    per-user install under the operator's home, a system-wide one). A bare `claude` in the argv
+    therefore works when a human runs the command by hand and fails with `FileNotFoundError` under
+    the service — per run, after the gateway has already admitted it.
+
+    Precedence: an explicitly configured path (the deployment passes the one it discovered on the
+    host), then `DAST_SCAN_CLI`, then a PATH lookup. A configured path that is not executable is an
+    error rather than a silent fall-through to PATH: it means the deployment's assumption is stale,
+    and quietly running some other binary would hide that.
+    """
+    candidate = explicit or os.environ.get(SCAN_CLI_ENV, "")
+    if candidate:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+        raise ScanCliUnavailable(
+            f"configured scan CLI {candidate!r} is not an executable file "
+            f"(from {'--scan-cli' if explicit else SCAN_CLI_ENV})"
+        )
+    discovered = shutil.which(SCAN_CLI_NAME)
+    if discovered:
+        return discovered
+    raise ScanCliUnavailable(
+        f"no {SCAN_CLI_NAME!r} executable on PATH and no explicit path configured; "
+        f"set {SCAN_CLI_ENV} or pass --scan-cli with the absolute path"
+    )
+
+
+def session_id(run_id: str) -> str:
+    """The run's deterministic CLI session identity, for gateway and operator-created run ids alike.
+
+    Something on argv must name the run, and the instruction is not on argv.
+    `_process_is_the_session_for` reads this back out of `/proc` to tell this run's session from a
+    stranger that inherited its pid, and that decision arms a signal at a process group.
+
+    Claude requires a UUID, while an engine run id is the plain identifier accepted by bootstrap. The UUID
+    is therefore a deterministic transport identity derived from that one durable run id.
+    """
+    try:
+        return str(uuid.UUID(run_id))
+    except (ValueError, AttributeError, TypeError):
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"dast-run:{run_id}"))
+
+
+def job_session_id(run_id: str, job_id: str, attempt) -> str:
+    """The CLI session id for ONE unit of a run's work: this job, this attempt.
+
+    Derived in the run's OWN uuid namespace, so a session's identity still says which run it belongs to
+    while no two attempts share one. A single id per run cannot serve here: the runner launches a
+    session per job, and two live sessions carrying the same `--session-id` would make the runner's
+    identity check — which arms a signal at a process group — answer yes for either of them.
+    """
+    return str(uuid.uuid5(uuid.UUID(session_id(run_id)), f"{job_id}#{attempt}"))
+
+
+def build_job_launch_command(
+    run_id: str,
+    job_id: str,
+    attempt,
+    *,
+    scan_cli: str,
+    agent_profile: str,
+    result_schema,
+) -> list[str]:
+    """The one-shot argv for one prepared named-agent job.
+
+    `stream-json` rather than `json`: the runner publishes each complete event as the session produces it,
+    so an operator sees a multi-hour check's narration while it runs instead of at its exit. The CLI refuses
+    that format under `-p` without `--verbose`.
+    """
+    if not agent_profile or not isinstance(result_schema, dict) or not result_schema:
+        raise ValueError("a job launch needs its resolved agent profile and result schema")
+    return [
+        scan_cli,
+        "-p",
+        "--session-id",
+        job_session_id(run_id, job_id, attempt),
+        "--agent",
+        agent_profile,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--allowedTools",
+        ",".join(ALLOWED_TOOLS),
+        "--json-schema",
+        json.dumps(result_schema, sort_keys=True, separators=(",", ":")),
+        "--append-system-prompt-file",
+        AGENT_EXECUTION_PROMPT,
+    ]
+
+
+def build_job_input(agent_input: str) -> str:
+    """The sole ordinary-stdin message supplied to a one-shot job session.
+
+    A packet carrying `methodology_invocation` opens the message with those lines, one per skill. The
+    runtime expands a slash command only at the start of a message, and expansion is what substitutes
+    the skill's declared arguments — so the position is the mechanism, not formatting.
+    """
+    if not isinstance(agent_input, str) or not agent_input.strip():
+        raise ValueError("a job launch needs its prepared AGENT_INPUT")
+    packet = json.loads(agent_input)
+    declared = (packet.get("methodology_invocation") or []) if isinstance(packet, dict) else []
+    if not isinstance(declared, list):
+        # A scalar here would be iterated per character, producing a message opening of one character
+        # per line with the slash command destroyed — success-shaped and silent.
+        raise ValueError("methodology_invocation is one invocation line per skill, as a list")
+    lines = [str(line).strip() for line in declared if str(line).strip()]
+    opening = "\n".join(lines) + "\n\n" if lines else ""
+    return (
+        f"{opening}"
+        "Execute the assigned DAST job and return the required structured result.\n\n"
+        f"AGENT_INPUT:\n{agent_input}\n"
+    )
+
+
+def resume_job_launch_command(command: list[str]) -> list[str]:
+    """The same argv, continuing the session it opened rather than opening another.
+
+    Every other element is carried unchanged on purpose: the session's cached prompt prefix is keyed on
+    the system prompt these flags produce, and a correction that rewrites that prefix costs what a fresh
+    attempt costs. Measured on this CLI — identical flags read the prefix from cache, an added flag
+    rewrote it whole.
+    """
+    resumed = list(command)
+    if "--resume" in resumed:
+        # Already continuing its session, so this is the answer. Idempotent because two callers ask for
+        # it independently and one can follow the other: a handout that continues a session is launched
+        # through here, and a refused result from that same turn is repaired through here again.
+        return resumed
+    try:
+        index = resumed.index("--session-id")
+    except ValueError:
+        raise ValueError("only a launch carrying --session-id can be resumed") from None
+    resumed[index] = "--resume"
+    return resumed
+
+
+def build_correction_input(refusals) -> str:
+    """The sole message a resumed session is given: repair the result, do not repeat the work.
+
+    Without the second sentence the session re-reads its assignment and probes the target again, which is
+    the cost this path exists to avoid.
+    """
+    listed = [str(value).strip() for value in refusals if str(value).strip()]
+    if not listed:
+        raise ValueError("a correction needs the refusal it is repairing")
+    return (
+        "Your structured result was refused:\n"
+        + "\n".join(f"- {value}" for value in listed)
+        + "\n\nThe work is accepted and no new work is required. Do not run commands and do not revisit "
+        "your conclusions. Return the same result through StructuredOutput with only the refused parts "
+        "corrected.\n"
+    )
+
+
+def build_continuation_input(agent_input: str) -> str:
+    """The sole message a session is given when its own answer is asked for again.
+
+    Distinct from `build_correction_input`, which repairs a refused RESULT and forbids new work: here the
+    result stood and the material under it changed, so the session answers the same question again — and
+    that is work, bounded to what moved.
+
+    The packet is carried rather than assumed present, so the message stands on its own whether or not the
+    session is there to continue: a bare "look again" is an instruction about nothing to a session that
+    does not hold the assignment, and what a resume does with an id it cannot find is the CLI's answer
+    rather than one this engine has measured.
+
+    Refused for a packet that opens with skill invocations. `build_job_input` puts those first because the
+    runtime expands a slash command only at the start of a message, so prose before them would substitute
+    nothing and the session would read the line as text — success-shaped and silent.
+    """
+    if not str(agent_input or "").strip():
+        raise ValueError("a continuation needs the assignment it is continuing")
+    if json.loads(agent_input).get("methodology_invocation"):
+        raise ValueError(
+            "a job whose packet opens with skill invocations cannot be continued: prose before them "
+            "stops the runtime expanding them")
+    return (
+        "Your assignment is unchanged and so is the question put to you. What you examined has since "
+        "been revised, and your own last answer is what prompted the revision.\n\n"
+        "Re-read the material your assignment names, starting with what you faulted, and answer again "
+        "through StructuredOutput. Do not repeat the reading you have already done for the parts that "
+        "did not move.\n\n"
+        "The assignment follows, in case this session does not already hold it:\n\n"
+        + build_job_input(agent_input)
+    )
+
+
+def build_integration_launch_command(run_id: str, *, scan_cli: str) -> list[str]:
+    """Build argv for an autonomous run; its prompt is supplied over stdin."""
+    return [scan_cli, "-p", "--session-id", session_id(run_id), *LAUNCH_FLAGS]

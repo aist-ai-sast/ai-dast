@@ -1,0 +1,319 @@
+{# The triage board. A jinja template like every other page the engine renders: the board's #}
+{# data arrives as `payload`, already JSON and already `</`-escaped for a <script> body. #}
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>DAST Triage</title>
+<style>
+/* Design tokens mirror report.css (--bg/--card/--line/--ink/--sub/--blue/--safe). This board ships
+   as a standalone file (Drive copy), so it can't @import that sheet — keep the values in sync. */
+:root{--bg:#f4f6f9;--panel:#fff;--line:#e2e6ec;--ink:#1b2330;--mut:#67727f;--acc:#3554d1;--done:#1f9d55}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased}
+a{color:var(--acc)}
+.ic{display:inline-block;vertical-align:-.125em;flex:none}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:5px}
+header{display:flex;align-items:center;gap:14px;padding:9px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:7px;font-weight:700}.brand .ic{color:var(--acc)}
+.nav{display:flex;gap:2px;background:#eceff4;border-radius:9px;padding:3px}
+.nav .v{display:flex;align-items:center;font-size:13px;padding:5px 13px;border-radius:6px;cursor:pointer;color:var(--mut);font-weight:600}
+.nav .v.on{background:var(--panel);color:var(--ink);box-shadow:0 1px 2px rgba(16,24,40,.12)}
+.who{display:flex;align-items:center;gap:4px;font-size:12px;color:var(--mut);margin-left:14px;cursor:pointer}
+.hublink{display:inline-flex;align-items:center;gap:5px;margin-left:auto;font-size:12px;color:var(--acc);text-decoration:none;font-weight:600}
+.hublink:hover{text-decoration:underline}
+.ro{background:#eef4ff;color:#33518f;font-size:12px;text-align:center;padding:4px;border-bottom:1px solid #d8e3f7}
+.runbar{display:flex;gap:14px;align-items:center;padding:6px 16px;background:#fbfcfe;border-bottom:1px solid var(--line);font-size:12px;color:var(--mut);flex-wrap:wrap}
+.chip{background:#eef1f7;border-radius:5px;padding:1px 7px}.crumb{color:var(--mut)}.crumb b{color:var(--ink)}
+.layout{display:grid;grid-template-columns:minmax(330px,420px) 1fr;height:calc(100vh - 86px)}
+.list{border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.scope{display:flex;gap:6px;padding:8px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.scope select,.scope button{display:inline-flex;align-items:center;gap:5px;font:inherit;font-size:12px;padding:5px 9px;border:1px solid var(--line);border-radius:7px;background:#fff;cursor:pointer;color:var(--ink)}
+.scope select:hover,.scope button:hover{border-color:#c4ccd6}
+.tabs{display:flex;gap:5px;padding:7px 8px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.tab{font-size:12px;padding:3px 10px;border-radius:20px;border:1px solid var(--line);background:#fff;cursor:pointer;color:var(--mut);font-weight:600}
+.tab:hover{border-color:#c4ccd6}
+.tab.on{background:#eaf0ff;color:var(--acc);border-color:#bcccf5}.tab .c{opacity:.65;margin-left:4px;font-weight:700}.tab .sw{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;vertical-align:middle}
+.search{position:relative;padding:8px;border-bottom:1px solid var(--line)}.search .ic{position:absolute;left:20px;top:50%;transform:translateY(-50%);color:var(--mut);pointer-events:none}
+.search input{width:100%;padding:7px 10px 7px 33px;border:1px solid var(--line);border-radius:8px;font:inherit}.search input:focus{border-color:var(--acc);outline:none}
+.incrow{padding:2px 12px 8px;font-size:12px;color:var(--mut);border-bottom:1px solid var(--line)}.incrow label{display:flex;align-items:center;gap:6px;cursor:pointer}.incrow input{cursor:pointer}
+.rows{overflow:auto;flex:1}.row{display:flex;gap:9px;align-items:center;height:54px;padding:0 12px;border-bottom:1px solid #eef1f5;cursor:pointer;overflow:hidden}
+.row:hover{background:#f7f9fc}.row.sel{background:#eaf0ff;box-shadow:inset 3px 0 0 var(--acc)}.row.dup{opacity:.55}
+.sev{font-size:9px;font-weight:800;letter-spacing:.02em;color:#fff;padding:3px 5px;border-radius:5px;flex:none;min-width:38px;text-align:center}.ti{flex:1;min-width:0}.ti .t{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ti .m{font-size:11px;color:var(--mut);display:flex;gap:6px;flex-wrap:nowrap;overflow:hidden;min-width:0;align-items:center}.ti .m>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ti .m .ic{color:var(--mut)}.badge{font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px;color:#fff;white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:3px}
+.vb{font-size:9px;font-weight:700;padding:1px 5px;border-radius:4px;color:#fff;flex:none}.jchip{font-size:10px;font-family:ui-monospace,monospace;background:#eef1f7;color:var(--acc);padding:1px 5px;border-radius:4px;flex:none}
+.detail{display:flex;flex-direction:column;min-height:0;background:var(--bg)}.dhead{padding:13px 18px 9px;background:var(--panel);border-bottom:1px solid var(--line)}
+.dhead h2{margin:0 0 6px;font-size:16px;line-height:1.35}.sub{font-size:12px;color:var(--mut);display:flex;gap:8px;flex-wrap:wrap;align-items:center}.pill{padding:2px 9px;border-radius:20px;font-size:11px;font-weight:700;color:#fff}
+.actions{margin-left:auto;display:flex;gap:6px}
+.iconbtn{display:inline-flex;align-items:center;gap:5px;padding:5px 11px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink);font-size:12px;font-weight:600;text-decoration:none;cursor:pointer}
+.iconbtn:hover{background:#f4f6fa;border-color:#c4ccd6}.iconbtn.sq{padding:6px}
+.dtabs{display:flex;gap:2px;background:var(--panel);border-bottom:1px solid var(--line);padding:0 12px}.dtab{display:inline-flex;align-items:center;gap:5px;font-size:13px;padding:9px 14px;cursor:pointer;color:var(--mut);border-bottom:2px solid transparent}.dtab.on{color:var(--ink);font-weight:600;border-bottom-color:var(--acc)}
+.body{flex:1;overflow:auto;min-height:0}.body.wb{margin:12px 18px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:16px 20px;overflow:auto;box-shadow:0 1px 3px rgba(16,24,40,.04)}
+iframe.rpt{width:100%;height:100%;border:0;background:#fff}
+.kv{display:flex;gap:8px;font-size:13px;margin:3px 0}.kv .k{color:var(--mut);width:120px;flex:none}.wblinks a{display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px}
+.triage{background:var(--panel);border-top:1px solid var(--line);box-shadow:0 -1px 3px rgba(16,24,40,.04);padding:13px 18px 15px;display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;flex:none;max-height:46vh;overflow:auto}
+.fld{display:flex;flex-direction:column;gap:4px}.fld label{font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);font-weight:700}
+.fld select,.fld input,.fld textarea{border:1px solid var(--line);border-radius:7px;padding:7px 9px;font:inherit;font-size:13px}.fld select:focus,.fld input:focus,.fld textarea:focus{border-color:var(--acc);outline:none}.fld input{width:150px}.fld.note{flex:1 1 280px}.fld.note textarea{width:100%;min-width:240px;height:58px;resize:vertical;font-family:inherit}
+.addst{display:inline-flex;align-items:center;gap:4px;border:1px dashed #c4ccd6;background:#fff;border-radius:7px;padding:7px 10px;font-size:12px;cursor:pointer;color:var(--mut)}.addst:hover{border-color:var(--acc);color:var(--acc)}
+.savebtn{display:inline-flex;align-items:center;gap:5px;border:0;background:var(--acc);color:#fff;border-radius:8px;padding:9px 18px;font-size:13px;font-weight:700;cursor:pointer}.savebtn:hover{filter:brightness(1.07)}.savebtn.ok{background:var(--done)}
+.saved{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--done);font-weight:600}
+table.runs{width:calc(100% - 36px);margin:18px;border-collapse:collapse;font-size:13px;background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:0 1px 3px rgba(16,24,40,.04)}
+table.runs th,table.runs td{padding:9px 11px;border-bottom:1px solid #eef1f5;text-align:left;vertical-align:top}
+table.runs tr:last-child td{border-bottom:0}table.runs tbody tr:hover{background:#f9fafc}table.runs a{display:inline-flex;align-items:center;gap:4px}
+table.runs th{background:#f3f6fa;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
+.rpill{display:inline-flex;align-items:center;gap:4px;color:#fff;padding:1px 8px;border-radius:20px;font-size:11px;font-weight:700}
+kbd{background:#eef1f5;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 5px;font-size:11px;font-family:ui-monospace,monospace}
+.hint{font-size:11px;color:var(--mut);padding:7px 12px;border-top:1px solid var(--line);background:var(--panel)}
+.empty{display:flex;flex:1;align-items:center;justify-content:center;gap:7px;color:var(--mut)}
+@media(max-width:900px){header{flex-wrap:wrap;gap:8px 12px}.hublink{margin-left:auto}.who{margin-left:0}.layout{grid-template-columns:minmax(0,1fr);height:auto}.list,.detail{min-width:0}.list{max-height:46vh;border-right:0;border-bottom:1px solid var(--line)}.detail{height:72vh}}
+</style></head><body>
+<div id="ro"></div>
+<header><span class="brand"><svg class="ic" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>DAST &middot; Triage</span>
+  <span class="nav"><span class="v" data-v="findings" role="tab" tabindex="0">Findings</span><span class="v" data-v="runs" role="tab" tabindex="0">Runs</span></span>
+  <span class="crumb" id="crumb"></span>
+  <a href="index.html" class="hublink" title="the full reports hub (runs, finding reports, status matrix)">Reports hub <svg class="ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+  <span class="who" id="who"></span></header>
+<div id="runbar" class="runbar" style="display:none"></div>
+<div id="main"></div>
+<script>
+const T = {{ payload }};
+const ST = {}; (T.statuses||[]).forEach(s=>ST[s.key]=s);
+// Inline Lucide icon geometry; this template includes the vendor license notices.
+// ic(name,size) returns an SVG string.
+
+const IC={
+  link:'<path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/>',
+  download:'<path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/>',
+  ext:'<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  chevd:'<path d="m6 9 6 6 6-6"/>',chevr:'<path d="m9 18 6-6-6-6"/>',
+  bot:'<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+  plus:'<path d="M5 12h14"/><path d="M12 5v14"/>',
+  search:'<path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/>',
+  copy:'<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  note:'<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+  check:'<path d="M20 6 9 17l-5-5"/>',arrow:'<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>'
+};
+function ic(n,s){s=s||14;return `<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${IC[n]||''}</svg>`;}
+const SEVC = {Critical:'#c1121f',High:'#e07a00',Medium:'#c79100',Low:'#6b7a8f'};
+const SEVAB = {Critical:'CRIT',High:'HIGH',Medium:'MED',Low:'LOW'};
+const sevc = s => SEVC[s] || '#8a94a6';
+const sevab = s => SEVAB[s] || '?';
+const DARKT = new Set(['#c79100','#e07a00']);
+const txt = bg => DARKT.has((bg||'').toLowerCase()) ? '#241a00' : '#fff';
+// Lifecycle label for a finding's LATEST test verdict (distinct from its severity/title):
+// OPEN = latest run confirmed it vulnerable; CLEARED = re-tested and not present (fixed OR
+// false-positive); INCONCLUSIVE / UNVERIFIED = not settled. [label, color, tooltip].
+const VBC = {
+  vuln:['OPEN','#c1121f','Latest test: confirmed vulnerable (open).'],
+  safe:['CLEARED','#1f9d55','Latest test: not present — fixed or refuted as a false-positive. (The title still names the vulnerability class that was checked.)'],
+  inconclusive:['INCONCLUSIVE','#c79100','Latest test: could not be settled.'],
+  UNVERIFIED:['UNVERIFIED','#9100c7','Verdict recorded without reconciled evidence.']
+};
+function esc(s){return (s==null?'':''+s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+let view='findings',fT='all',fR='all',filter='outstanding',q='',sel=null,dtab='report',showInc=false;
+const F=T.findings||[], R=T.runs||[];
+function inScope(f){return (fT==='all'||f.program===fT)&&(fR==='all'||(f.runs||[]).includes(fR))&&(showInc||f.verdict!=='inconclusive');}
+function vis(){return F.filter(f=>{ if(!inScope(f))return false;
+  if(q && !((f.title+f.program+(f.jira||'')).toLowerCase().includes(q.toLowerCase())))return false;
+  const st=(f.status||'not_reviewed'); if(filter==='all')return true;
+  if(filter==='outstanding')return (ST[st]||{}).open; return st===filter;});}
+function cnt(k){return F.filter(f=>inScope(f)&&(k==='outstanding'?(ST[(f.status||'not_reviewed')]||{}).open:k==='all'?true:(f.status||'not_reviewed')===k)).length;}
+const progs=()=>['all',...[...new Set(F.map(f=>f.program))].sort()];
+const runIds=()=>['all',...[...new Set(F.flatMap(f=>f.runs||[]))].sort().reverse()];
+function buildQ(){const p=[];if(view!=='findings')p.push('view='+view);if(fT!=='all')p.push('target='+encodeURIComponent(fT));if(fR!=='all')p.push('run='+encodeURIComponent(fR));if(filter!=='outstanding')p.push('status='+filter);if(q)p.push('q='+encodeURIComponent(q));if(sel)p.push('sel='+sel);if(showInc)p.push('inc=1');return p.join('&');}
+function syncHash(){try{history.replaceState(null,'',buildQ()?('#'+buildQ()):location.pathname);}catch(e){}}
+function parseHash(){const h=new URLSearchParams(location.hash.slice(1));if(h.get('view'))view=h.get('view');if(h.get('target'))fT=h.get('target');if(h.get('run'))fR=h.get('run');if(h.get('status'))filter=h.get('status');if(h.get('q'))q=h.get('q');if(h.get('sel'))sel=h.get('sel');if(h.get('inc'))showInc=h.get('inc')==='1';}
+function toast(m){let t=document.getElementById('_t');if(!t){t=document.createElement('div');t.id='_t';t.style.cssText='position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#1b2330;color:#fff;padding:8px 14px;border-radius:8px;font-size:12px;z-index:9;transition:opacity .3s;max-width:84vw';document.body.appendChild(t);}t.textContent=m;t.style.opacity=1;clearTimeout(t._x);t._x=setTimeout(()=>t.style.opacity=0,2400);}
+
+document.getElementById('who').innerHTML = T.user ? (esc(T.user)+ic('chevd',13)) : '';
+document.getElementById('ro').className = T.edit ? '' : 'ro';
+document.getElementById('ro').innerHTML = T.edit ? '' : 'Read-only view (static / Google&nbsp;Drive copy). Open the triage app to edit.';
+document.querySelectorAll('.nav .v').forEach(v=>v.onclick=()=>{view=v.dataset.v;render();});
+
+function header(){
+  document.querySelectorAll('.nav .v').forEach(v=>v.classList.toggle('on',v.dataset.v===view));
+  document.getElementById('crumb').innerHTML = view==='findings'
+    ? `<b>${esc(fT==='all'?'All targets':fT)}</b> &#9656; <b>${esc(fR==='all'?'all runs':fR)}</b>` : `<span style="color:var(--mut)">${R.length} run(s)</span>`;
+  const rb=document.getElementById('runbar');
+  if(view==='findings'&&fR!=='all'){const r=R.find(x=>x.run_id===fR);
+    if(r){rb.style.display='flex';rb.innerHTML=`<span><span class="chip">vuln <b>${r.vuln}</b></span> <span class="chip">safe ${r.safe}</span> <span class="chip">not-tested ${r.nottested}</span>${r.unverified?` <span class="chip" style="color:#9100c7">UNVERIFIED ${r.unverified}</span>`:''}</span>`+
+      (r.report?`<a href="${esc(r.report)}">run report ${ic('ext',12)}</a>`:'')+(r.verdicts?` &middot; <a href="${esc(r.verdicts)}">VERDICT-EVIDENCE ${ic('ext',12)}</a>`:'')+(r.change?` &middot; <a href="${esc(r.change)}">diff/change ${ic('ext',12)}</a>`:'')+(r.archive?` &middot; <a href="${esc(r.archive)}" download title="Download this run as a self-contained zip">${ic('download',12)} download run</a>`:'');}
+    else rb.style.display='none';
+  } else rb.style.display='none';
+}
+function findingsView(){
+  const m=document.getElementById('main'); m.className='layout';
+  m.innerHTML=`<div class="list">
+    <div class="scope">
+      <select id="fT">${progs().map(p=>`<option value="${esc(p)}" ${p===fT?'selected':''}>${p==='all'?'Target: all':esc(p)}</option>`).join('')}</select>
+      <select id="fR">${runIds().map(r=>`<option value="${esc(r)}" ${r===fR?'selected':''}>${r==='all'?'Run: all':esc(r)}</option>`).join('')}</select>
+      ${T.edit?`<button id="cp" title="copy a shareable link to this view">${ic('link',13)} link</button>`:''}
+    </div>
+    <div class="tabs" id="tabs"></div>
+    <div class="search">${ic('search',15)}<input id="q" placeholder="Search findings…" value="${esc(q)}"></div>
+    <div class="incrow"><label title="Source-confirmed findings that couldn't be driven live — see each report for why"><input type="checkbox" id="showInc" ${showInc?'checked':''}> Show inconclusive</label></div>
+    <div class="rows" id="rows"></div>
+    <div class="hint"><kbd>j</kbd>/<kbd>k</kbd> move &middot; <kbd>/</kbd> find${T.edit?' &middot; <kbd>1</kbd>–<kbd>9</kbd> status':''}</div>
+  </div><div class="detail" id="detail"></div>`;
+  m.querySelector('#fT').onchange=e=>{fT=e.target.value;sel=null;render();};
+  m.querySelector('#fR').onchange=e=>{fR=e.target.value;sel=null;render();};
+  m.querySelector('#q').oninput=e=>{q=e.target.value;renderTabs();renderRows();syncHash();};
+  m.querySelector('#showInc').onchange=e=>{showInc=e.target.checked;sel=null;renderTabs();renderRows();renderDetail();syncHash();};
+  const cpb=m.querySelector('#cp'); if(cpb)cpb.onclick=()=>{const u=location.origin+location.pathname+(buildQ()?('#'+buildQ()):'');if(navigator.clipboard)navigator.clipboard.writeText(u).catch(()=>{});toast('link copied → '+u);};
+  renderTabs();renderRows();renderDetail();
+}
+function renderTabs(){
+  const tabs=document.getElementById('tabs'); if(!tabs)return;
+  let h=`<span class="tab ${filter==='outstanding'?'on':''}" data-k="outstanding" role="tab" tabindex="0" title="All findings in an open status (your queue)">Outstanding<span class="c">${cnt('outstanding')}</span></span>`;
+  h+=(T.statuses||[]).map(s=>`<span class="tab ${filter===s.key?'on':''}" data-k="${s.key}" role="tab" tabindex="0"><span class="sw" style="background:${s.color}"></span>${esc(s.label)}<span class="c">${cnt(s.key)}</span></span>`).join('');
+  h+=`<span class="tab ${filter==='all'?'on':''}" data-k="all" role="tab" tabindex="0">All<span class="c">${cnt('all')}</span></span>`;
+  tabs.innerHTML=h; tabs.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{filter=t.dataset.k;renderTabs();renderRows();renderDetail();syncHash();});
+}
+function renderRows(){
+  const box=document.getElementById('rows'); if(!box)return; const vv=vis();
+  if(vv.length && !vv.find(f=>f.fid===sel)) sel=vv[0].fid;
+  box.innerHTML = vv.map(f=>{const st=ST[f.status||'not_reviewed']||{label:f.status,color:'#888'};const vb=VBC[f.verdict];
+    return `<div class="row ${f.fid===sel?'sel':''} ${f.status==='duplicate'?'dup':''}" data-id="${f.fid}" role="button" tabindex="0" title="${esc(f.title)}">
+      <span class="sev" style="background:${sevc(f.severity)};color:${txt(sevc(f.severity))}">${sevab(f.severity)}</span>
+      <div class="ti"><div class="t">${esc(f.title)}</div><div class="m"><span>${esc(f.program)}</span>${vb?`<span class="vb" style="background:${vb[1]};color:${txt(vb[1])}" title="${esc(vb[2]||'')}">${vb[0]}</span>`:''}${f.jira?`<span class="jchip">${esc(f.jira)}</span>`:''}${f.note?ic('note',12):''}</div></div>
+      <span class="badge" style="background:${st.color};color:${txt(st.color)}">${f.status==='duplicate'?ic('copy',11)+'dup':esc(st.label)}</span></div>`;}).join('')
+    || `<div style="padding:40px;text-align:center;color:var(--mut)">${ic('check')} nothing here</div>`;
+  box.querySelectorAll('.row').forEach(r=>r.onclick=()=>{sel=r.dataset.id;renderRows();renderDetail();syncHash();});
+}
+function renderDetail(){
+  const d=document.getElementById('detail'); if(!d)return; const f=F.find(x=>x.fid===sel);
+  if(!f){d.innerHTML=`<div class="empty">${ic('check')} no findings in this view</div>`;return;}
+  const hasWB=!!f.wb; if(dtab==='wb'&&!hasWB)dtab='report';
+  const ctrls = T.edit ? editControls(f) : roControls(f);
+  const tabsH=`<div class="dtabs">
+     <span class="dtab ${dtab==='report'?'on':''}" data-dt="report" role="tab" tabindex="0">Report</span>
+     ${hasWB?`<span class="dtab ${dtab==='wb'?'on':''}" data-dt="wb" role="tab" tabindex="0" title="how &amp; why Claude decided this — decision trace + target context">${ic('bot',15)} Claude white-box</span>`:''}</div>`;
+  let bodyHTML;
+  if(dtab==='wb'&&hasWB){ bodyHTML=`<div class="body wb">${whiteboxHTML(f.wb)}</div>`; }
+  else { bodyHTML=`<div class="body">${f.report
+      ? `<iframe class="rpt" sandbox="allow-same-origin allow-popups allow-top-navigation-by-user-activation" src="${esc(f.report)}"></iframe>`
+      : '<div class="empty">No finding report yet — '+(hasWB?'see the Claude white-box tab for the decision trace.':'open this finding\'s run in the Runs tab for its verdict &amp; evidence.')+'</div>'}</div>`; }
+  d.innerHTML=`<div class="dhead"><h2>${esc(f.title)}</h2>
+     <div class="sub"><span class="pill" style="background:${sevc(f.severity)};color:${txt(sevc(f.severity))}">${esc(f.severity||'?')}</span><span>${esc(f.program)}</span>${f.report?`<span class="actions"><a class="iconbtn" href="${esc(f.report)}" target="_blank">${ic('ext')} Open report</a><a class="iconbtn sq" href="${esc(f.report)}" download title="Download this report">${ic('download')}</a></span>`:''}</div></div>
+   ${tabsH}${bodyHTML}${ctrls}`;
+  d.querySelectorAll('.dtab').forEach(t=>t.onclick=()=>{dtab=t.dataset.dt;renderDetail();});
+  if(T.edit) wireEdit(f,d);
+}
+function whiteboxHTML(wb){
+  const c=wb.context||{}, rr=wb.run_report||'', vb=VBC[c.verdict]||['',(ST[c.verdict]||{}).color||'#8a94a6'];
+  const kv=(k,v)=> v?`<div class="kv"><span class="k">${esc(k)}</span><span>${esc(v)}</span></div>`:'';
+  const head=`<div style="display:flex;gap:24px;flex-wrap:wrap">
+    <div style="flex:1;min-width:230px">
+      ${kv('Severity',c.severity)}${kv('Program',c.program)}${kv('Target',c.target)}
+      ${c.verdict?`<div class="kv"><span class="k">Verdict</span><span class="vb" style="background:${vb[1]};color:${txt(vb[1])}">${vb[0]||esc(c.verdict)}</span></div>`:''}
+    </div>
+    <div style="flex:1;min-width:230px">
+      ${kv('Environment',[c.tier,c.stand].filter((x,i,a)=>x&&a.indexOf(x)===i).join(' · '))}${kv('Host',c.host)}${kv('Build',c.build)}${kv('Run',c.run_id)}${kv('Date',c.date)}
+    </div></div>`;
+  const dec=wb.decision; let trace;
+  const STATUS_WORDS={'':1,vuln:1,safe:1,inconclusive:1,unverified:1,'not-tested':1};
+  const isRealSeq=s=>s!=null&&/^\d+$/.test(String(s));
+  const degenerate=x=>STATUS_WORDS[(x||'').trim().toLowerCase()]===1;
+  // The vocabulary arrives with the payload, like the triage statuses above it, so this page cannot
+  // hold a value the engine never publishes. Which two answers carry a signal is this page's own, not
+  // the engine's: it decides how they are drawn, and the run report draws the same two in its own
+  // palette. Every other published value is drawn in the caution colour.
+  const PRODKNOWN=p=>(T.prod_statuses||[]).indexOf(p)!==-1;
+  const PRODSIGNAL={'prod-vulnerable':'#c1121f','prod-safe':'#1f9d55'};
+  const PRODCOLOUR=p=>PRODSIGNAL[p]||(PRODKNOWN(p)?'#8a6d00':'');
+  if(dec&&(dec.flow||[]).length){
+    const prov=dec.origin==='synthesized'
+      ?`<span title="auto-derived from the recording agent's probes — no hand-authored reasoning" style="font-size:10px;font-weight:800;background:#f0f1f4;color:#6b7480;border:1px dashed #b9c0c9;padding:1px 7px;border-radius:11px;margin-left:.4rem">auto-derived</span>`
+      :dec.origin==='authored'?`<span title="hand-authored by the recording agent" style="font-size:10px;font-weight:800;background:#e7edfd;color:#2540b8;padding:1px 7px;border-radius:11px;margin-left:.4rem">authored</span>`:'';
+    // A stored value outside the vocabulary states no production verdict. Drawn marked and dashed, in
+    // the neutral colour, so it is not read as a fourth answer beside the three the program acts on.
+    const prodKnown=PRODKNOWN(dec.prod_status), prodColour=PRODCOLOUR(dec.prod_status);
+    const prod=dec.prod_status?`<span title="${prodKnown?'cross-environment prod verdict':'outside the production vocabulary \u2014 this states no production verdict'}" style="font-size:10px;font-weight:800;padding:1px 7px;border-radius:11px;margin-left:.4rem;color:${prodColour||'#6b7480'};border:1px ${prodKnown?'solid':'dashed'} ${prodColour||'#b9c0c9'}">${prodKnown?esc(dec.prod_status.toUpperCase()):'\u00ab'+esc(dec.prod_status)+'\u00bb'}</span>`:'';
+    trace=`<h3 style="margin:16px 0 6px;font-size:14px">How &amp; why this was decided ${prov}${prod}</h3>
+      ${dec.summary?`<p style="margin:.2rem 0;color:#28323f"><b style="color:${vb[1]}">${vb[0]||(c.verdict||'').toUpperCase()}</b> &mdash; ${esc(dec.summary)}</p>`:''}
+      <ol style="padding-left:1.4rem;margin:.4rem 0">${dec.flow.map(s=>`<li style="margin:.45rem 0;line-height:1.5">${isRealSeq(s.seq)?`<a href="${esc(rr)}#seq-${s.seq}" target="_blank" title="open this command in the run report's Command log" style="font-family:ui-monospace,monospace;font-weight:700;background:#eef3fb;color:#0b3d66;padding:0 6px;border-radius:4px;text-decoration:none;margin-right:.4rem">#${s.seq}</a>`:`<span title="source-review / no single activity seq" style="font-family:ui-monospace,monospace;font-weight:700;background:#f0f1f4;color:#8a94a6;padding:0 6px;border-radius:4px;margin-right:.4rem">#${esc(String(s.seq||'—'))}</span>`}${esc(s.why)}${s.observed?`<span style="display:block;font-family:ui-monospace,monospace;font-size:11.5px;color:#4a5563;background:#f5f7fa;border:1px solid var(--line);border-radius:5px;padding:2px 7px;margin-top:.25rem">${esc(s.observed)}</span>`:''}</li>`).join('')}</ol>
+      ${(dec.conclusion&&!degenerate(dec.conclusion))?`<p style="margin:.6rem 0;font-weight:600">&rarr; ${esc(dec.conclusion)}</p>`:''}
+      ${dec.ruled_out?`<div style="margin:.5rem 0;background:#f0fbf4;border:1px solid #bfe6cd;border-radius:7px;padding:.45rem .7rem;font-size:13px"><b style="color:#1f9d55">Why not a false positive:</b> ${esc(dec.ruled_out)}</div>`:''}`;
+  } else {
+    trace=`<h3 style="margin:16px 0 6px;font-size:14px">Reasoning</h3>
+      ${wb.hypothesis?`<p style="margin:.2rem 0"><span style="color:var(--mut)">Tested: </span>${esc(wb.hypothesis)}</p>`:''}
+      <p style="margin:.2rem 0;color:#28323f">${esc(wb.reasoning||'No structured decision trace was captured for this finding — open the run report Command log for the full evidence.')}</p>
+      <p style="font-size:12px;color:var(--mut);margin-top:.4rem">No step-by-step decision trace captured (older run, or set-decision not yet run for this check).</p>`;
+  }
+  const links=`<div class="wblinks" style="margin-top:16px;padding-top:11px;border-top:1px solid var(--line)">
+     <a href="${esc(rr)}#findings" target="_blank">open run report ${ic('ext',12)}</a>
+     <a href="${esc(rr)}#log" target="_blank">full command log ${ic('ext',12)}</a></div>`;
+  return head+trace+links;
+}
+function roControls(f){const st=ST[f.status||'not_reviewed']||{};
+  return `<div class="triage"><div class="fld"><label>Status</label><span class="badge" style="background:${st.color};color:${txt(st.color)}">${esc(st.label||f.status)}</span></div>
+    ${f.jira?`<div class="fld"><label>Jira</label><span class="jchip">${esc(f.jira)}</span></div>`:''}
+    ${f.dup_of?`<div class="fld"><label>Duplicate of</label><span>⊘ ${esc(f.dup_of)}</span></div>`:''}
+    ${f.note?`<div class="fld"><label>Note</label><span>${esc(f.note)}</span></div>`:''}</div>`;}
+function editControls(f){const opts=(T.statuses||[]).map(s=>`<option value="${s.key}" ${f.status===s.key?'selected':''}>${esc(s.label)}</option>`).join('');
+  const kind=(ST[f.status||'not_reviewed']||{}).kind;
+  const ref = kind==='duplicate'
+    ? `<div class="fld"><label>Duplicate of (finding id)</label><input id="dup" value="${esc(f.dup_of||'')}" placeholder="finding id"></div>`
+    : `<div class="fld"><label>${kind==='jira'?'Action item (Jira)':'Jira (optional)'}</label><input id="jira" value="${esc(f.jira||'')}" placeholder="${kind==='jira'?'PROJECT-123':'—'}"></div>`;
+  return `<div class="triage">
+    <div class="fld"><label>Status</label><div style="display:flex;gap:6px"><select id="stsel">${opts}</select><button class="addst" id="addst" title="add a new status">${ic('plus',13)} status</button></div></div>
+    ${ref}<div class="fld note"><label>Note</label><textarea id="note" placeholder="note… (saved on Save or when you click away)">${esc(f.note||'')}</textarea></div>
+    <button class="savebtn" id="savebtn" title="save status, note &amp; Jira for this finding">Save</button>
+    <span class="saved" id="saved" style="visibility:hidden">${ic('check',13)} saved</span></div>`;}
+function wireEdit(f,d){
+  const flash=ok=>{const b=d.querySelector('#savebtn'),s=d.querySelector('#saved');
+    if(s){s.style.visibility='visible';setTimeout(()=>s&&(s.style.visibility='hidden'),1400);}
+    if(b&&ok){b.classList.add('ok');b.innerHTML=ic('check',13)+' Saved';setTimeout(()=>{if(b){b.classList.remove('ok');b.textContent='Save';}},1400);}};
+  const save=(patch)=>{Object.assign(f,patch);
+    return fetch('api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({fid:f.fid},patch))})
+      .then(r=>{if(!r.ok)throw 0;flash(true);renderTabs();renderRows();})
+      .catch(()=>toast('save failed'));};
+  const collect=()=>{const p={status:d.querySelector('#stsel').value};
+    const n=d.querySelector('#note'); if(n)p.note=n.value;
+    const j=d.querySelector('#jira'); if(j)p.jira=j.value;
+    const dp=d.querySelector('#dup'); if(dp)p.dup_of=dp.value; return p;};
+  d.querySelector('#savebtn').onclick=()=>{const before=f.status; const p=collect(); save(p).then(()=>{if(p.status!==before)renderDetail();});};
+  d.querySelector('#stsel').onchange=e=>{f.status=e.target.value;save({status:e.target.value}).then(()=>renderDetail());};
+  const j=d.querySelector('#jira'); if(j)j.onchange=e=>save({jira:e.target.value});
+  const dp=d.querySelector('#dup'); if(dp)dp.onchange=e=>save({dup_of:e.target.value});
+  d.querySelector('#note').onchange=e=>save({note:e.target.value});
+  d.querySelector('#addst').onclick=()=>{const label=prompt('New status label:');if(!label)return;
+    fetch('api/status-add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label})}).then(r=>r.json()).then(s=>{T.statuses.push(s);ST[s.key]=s;toast('status "'+label+'" added');renderTabs();renderDetail();}).catch(()=>toast('failed'));};
+}
+function runsView(){
+  const m=document.getElementById('main'); m.className=''; m.style.overflow='auto'; m.style.height='calc(100vh - 86px)';
+  const rp=(bg,n,l)=>`<span class="rpill" style="background:${bg}">${n} ${l}</span>`;
+  m.innerHTML=`<table class="runs"><thead><tr><th>Run</th><th>Stand</th><th>Type</th><th>Target</th><th>Coverage</th><th>Pages</th><th>Download</th></tr></thead><tbody>`+
+    R.map(r=>`<tr><td><b>${esc(r.run_id)}</b><br><span style="color:var(--mut);font-size:11px">${esc(r.date)}</span></td>
+      <td>${esc(r.stand)}</td><td>${esc(r.run_type)}</td><td>${esc(r.target||r.program)}${(r.program&&r.program!==r.target)?` <span style="color:var(--mut)">· ${esc(r.program)}</span>`:''}</td>
+      <td style="display:flex;gap:5px;flex-wrap:wrap">${rp('#c1121f',r.vuln,'vuln')}${rp('#1f9d55',r.safe,'safe')}${rp('#8a94a6',r.nottested,'n/t')}${r.unverified?rp('#9100c7',r.unverified,'UNV'):''}</td>
+      <td>${r.report?`<a href="${esc(r.report)}">run report</a>`:'—'}${r.report?` &middot; <a href="${esc(r.report)}#target">target</a>`:''}${r.change?` &middot; <a href="${esc(r.change)}">diff</a>`:''}${r.verdicts?` &middot; <a href="${esc(r.verdicts)}">evidence</a>`:''}
+        &middot; <a href="#" onclick="event.preventDefault();gotoRun('${esc(r.run_id)}')">findings ${ic('arrow',12)}</a></td>
+      <td>${r.archive?`<a href="${esc(r.archive)}" download title="Download this run as a self-contained zip (report + findings + evidence)">${ic('download',13)} zip</a>`:'—'}</td></tr>`).join('')+
+    `</tbody></table>`+(R.length?'':'<div class="empty" style="height:200px">no runs indexed</div>');
+}
+function gotoRun(rid){view='findings';fR=rid;filter='all';sel=null;render();}
+function render(){
+  header();
+  if(view==='runs') runsView(); else findingsView();
+  syncHash();
+}
+document.addEventListener('keydown',e=>{
+  if(['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)&&e.key!=='Escape')return;
+  if(view!=='findings')return; const vv=vis(),i=vv.findIndex(f=>f.fid===sel);
+  if(e.key==='j'&&i<vv.length-1){sel=vv[i+1].fid;renderRows();renderDetail();}
+  else if(e.key==='k'&&i>0){sel=vv[i-1].fid;renderRows();renderDetail();}
+  else if(e.key==='/'){e.preventDefault();const q2=document.getElementById('q');if(q2)q2.focus();}
+  else if(T.edit&&/^[1-9]$/.test(e.key)){const f=F.find(x=>x.fid===sel),s=(T.statuses||[])[+e.key-1];if(f&&s){f.status=s.key;fetch('api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fid:f.fid,status:s.key})});renderRows();renderDetail();}}
+  else if(e.key==='Escape')document.activeElement.blur();
+});
+// Keyboard activation for the div/span controls (nav, filter tabs, rows, detail tabs): Enter or Space
+// fires their click handler, so the board is operable without a mouse (the j/k shortcuts still work too).
+document.addEventListener('keydown',e=>{const a=document.activeElement;
+  if((e.key==='Enter'||e.key===' ')&&a&&a.matches&&a.matches('.nav .v,.tab,.row,.dtab')){e.preventDefault();a.click();}});
+parseHash();render();
+// Re-apply state when the URL fragment changes in an already-open tab (e.g. pasting a
+// #sel=<fid> deep-link, or back/forward). Guarded against the syncHash() self-write so it
+// never loops: only re-render when the incoming hash differs from our canonical state.
+addEventListener('hashchange',()=>{if(location.hash.slice(1)!==buildQ()){parseHash();render();}});
+</script></body></html>
+{# jinja drops one trailing newline from a template's source, so this comment carries the #}
+{# one the page above ends with. #}
+
+{% include 'icon-notice.html.j2' %}

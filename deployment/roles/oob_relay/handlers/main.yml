@@ -1,0 +1,35 @@
+---
+- name: Restart interactsh-server
+  ansible.builtin.systemd_service:
+    name: interactsh-server
+    state: restarted
+    daemon_reload: true
+
+- name: Restart the JNDI referral server
+  ansible.builtin.systemd_service:
+    name: slapd
+    state: restarted
+
+- name: Restart the NTLM endpoint
+  ansible.builtin.systemd_service:
+    name: oob-ntlm
+    state: restarted
+    daemon_reload: true
+
+- name: Restart the raw listeners
+  ansible.builtin.systemd_service:
+    name: "oob-listener@{{ item }}"
+    state: restarted
+    daemon_reload: true
+  loop: "{{ oob_relay_listener_ports }}"
+
+- name: Restart the HTTP responder
+  ansible.builtin.systemd_service:
+    name: oob-responder
+    state: restarted
+    daemon_reload: true
+
+- name: Restart the local resolver
+  ansible.builtin.systemd_service:
+    name: systemd-resolved
+    state: restarted

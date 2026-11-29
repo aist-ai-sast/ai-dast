@@ -1,0 +1,29 @@
+name: dast_deployment_acceptance
+services:
+  host:
+    image: dast-tests:deployment-host
+    platform: linux/amd64
+    tty: true
+    cgroup: private
+    # These capabilities belong to the disposable OS fixture. The product's recipe
+    # containers retain their own stricter capability and mount policy.
+    cap_add: [SYS_ADMIN, NET_ADMIN, SYS_RESOURCE, SYS_PTRACE]
+    security_opt:
+      - seccomp=unconfined
+      - systempaths=unconfined
+      - apparmor=${DAST_DEPLOYMENT_APPARMOR:-unconfined}
+    environment:
+      container: docker
+      SYSTEMD_LOG_TARGET: console
+    tmpfs: [/run, /run/lock, /tmp]
+    command: [/bin/sh, -ec, "mount -o remount,rw /sys/fs/cgroup; exec /sbin/init"]
+    # Bound this test fixture's use of a shared development host. These are not
+    # product limits and do not change model context or normal deployment settings.
+    cpus: 4
+    mem_limit: 8g
+    volumes:
+      - nested-docker:/var/lib/docker
+      - runner-home:/home/dast-test-runner
+volumes:
+  nested-docker:
+  runner-home:

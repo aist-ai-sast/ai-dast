@@ -1,0 +1,128 @@
+<!-- Feather icon geometry; license follows.
+The MIT License (MIT)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="770" viewBox="0 0 1160 770" role="img" aria-labelledby="title desc">
+ <title id="title">How one DAST run proceeds</title>
+ <desc id="desc">A run prepares before it probes: it resolves the target and tier, stops at a connection gate and an operator go-ahead, authenticates and restores history, then snapshots the target and proves its command logging works or aborts. It then compares against the previous run, builds a worklist, and re-tests prior findings. Testing runs four channels — the audited required-check floor, the target's exploration menu, discovery of fresh vulnerabilities, and checks driven by the source diff. Candidates are challenged for false positives, audited for evidence, and only then published and persisted. Verification drops refuted candidates; the audit downgrades unsupported verdicts and fails the run.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.c{stroke:#52616b;stroke-width:2;fill:none}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
+  <symbol id="ico-tag" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M2 4h8l12 12-8 8L2 12V4z"/><circle cx="7" cy="9" r="1.4" fill="#3f7d92" stroke="none"/></symbol>
+  <symbol id="ico-lock" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 11V7a6 6 0 0 1 12 0v4M5 11h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="ico-key" viewBox="0 0 24 24"><circle cx="8" cy="12" r="5" fill="none" stroke="#3f7d92" stroke-width="2"/><path d="M13 12h9M18 12v3M21 12v3" stroke="#3f7d92" stroke-width="2" fill="none"/></symbol>
+  <symbol id="ico-alert" viewBox="0 0 24 24"><path d="M12 3l10 18H2L12 3zM12 9v5M12 18h.01" fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="ico-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2" fill="none" stroke="#3f7d92" stroke-width="1.8"/><circle cx="18" cy="7" r="2" fill="none" stroke="#3f7d92" stroke-width="1.8"/><circle cx="6" cy="19" r="2" fill="none" stroke="#3f7d92" stroke-width="1.8"/><path d="M6 7v10M8 9c5 0 6-2 8-2" fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="ico-list-check" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></symbol>
+  <symbol id="ico-refresh" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/></symbol>
+  <symbol id="ico-shield" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 2 4 5.5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11v-6z"/></symbol>
+  <symbol id="ico-search" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20.5 20.5l-4.3-4.3"/></symbol>
+  <symbol id="ico-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="#4d9874" stroke-width="1.8"/><circle cx="12" cy="12" r="4" fill="none" stroke="#4d9874" stroke-width="1.8"/><path d="M12 12l6-6" stroke="#4d9874" stroke-width="2"/><circle cx="12" cy="12" r="1.5" fill="#4d9874"/></symbol>
+  <symbol id="ico-git-branch" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 3v8M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9v1a5 5 0 0 1-5 5H9"/></symbol>
+  <symbol id="ico-bug" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9 9V7a3 3 0 1 1 6 0v2M8 9h8a4 4 0 0 1 4 4v3a6 6 0 0 1-12 0v-3a4 4 0 0 1 4-4zM3 13h4M17 13h4M5.5 8l2 1.8M18.5 8l-2 1.8M5.5 19l2-1.8M18.5 19l-2-1.8"/></symbol>
+  <symbol id="ico-eye" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="none" stroke="#b86161" stroke-width="1.8"/></symbol>
+  <symbol id="ico-gavel" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 2 4 5.5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11v-6zM8.5 12l2.5 2.5 4.5-5"/></symbol>
+  <symbol id="ico-archive" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></symbol>
+ </defs>
+
+ <rect width="1160" height="770" fill="#fbfcfd"/>
+ <text x="50" y="48" class="h">A run prepares, plans, tests four ways, and then has to survive two challenges</text>
+
+ <rect x="50" y="76" width="1060" height="140" class="lane"/>
+ <text x="78" y="106" class="h">Prepare — nothing is probed yet</text>
+ <rect x="78" y="118" width="236" height="60" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="98" y="144" class="t">Resolve target and tier</text><text x="98" y="166" class="s">which stand, light or deep</text>
+ <circle cx="298" cy="131" r="11" class="chip"/><use href="#ico-tag" x="290" y="123" width="16" height="16" aria-hidden="true"/>
+ <path d="M314 148L350 148" class="l"/>
+ <rect x="350" y="118" width="236" height="60" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="370" y="144" class="t">Gates: connection, then go</text><text x="370" y="166" class="s">an answer, never silence</text>
+ <circle cx="570" cy="131" r="11" class="chip"/><use href="#ico-lock" x="562" y="123" width="16" height="16" aria-hidden="true"/>
+ <path d="M586 148L622 148" class="l"/>
+ <rect x="622" y="118" width="236" height="60" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="642" y="144" class="t">Authenticate, restore</text><text x="642" y="166" class="s">accounts and prior history</text>
+ <circle cx="842" cy="131" r="11" class="chip"/><use href="#ico-key" x="834" y="123" width="16" height="16" aria-hidden="true"/>
+ <path d="M858 148L894 148" class="l"/>
+ <rect x="894" y="118" width="192" height="60" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="914" y="144" class="t">Snapshot, canary</text><text x="914" y="166" class="s">abort if logging is dead</text>
+ <circle cx="1070" cy="131" r="11" class="chip"/><use href="#ico-alert" x="1062" y="123" width="16" height="16" aria-hidden="true"/>
+ <text x="78" y="202" class="s">A gate needs the operator's actual answer. Until it clears, only local reads happen — nothing touches the target.</text>
+
+ <rect x="50" y="236" width="1060" height="120" class="lane"/>
+ <text x="78" y="266" class="h">Plan — what this run will cover</text>
+ <rect x="78" y="280" width="300" height="56" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="98" y="306" class="t">Compare with the last run</text><text x="98" y="326" class="s">new endpoints, versions, weakened defences</text>
+ <circle cx="362" cy="293" r="11" class="chip"/><use href="#ico-branch" x="354" y="285" width="16" height="16" aria-hidden="true"/>
+ <path d="M378 308L414 308" class="l"/>
+ <rect x="414" y="280" width="300" height="56" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="434" y="306" class="t">Build this run's worklist</text><text x="434" y="326" class="s">floor, exploration, regression, change-driven</text>
+ <circle cx="698" cy="293" r="11" class="chip"/><use href="#ico-list-check" x="690" y="285" width="16" height="16" aria-hidden="true"/>
+ <path d="M714 308L750 308" class="l"/>
+ <rect x="750" y="280" width="336" height="56" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="770" y="306" class="t">Re-test prior findings in scope</text><text x="770" y="326" class="s">fixed, still open, or fixed and back again</text>
+ <circle cx="1070" cy="293" r="11" class="chip"/><use href="#ico-refresh" x="1062" y="285" width="16" height="16" aria-hidden="true"/>
+
+ <rect x="50" y="376" width="1060" height="180" class="lane"/>
+ <text x="78" y="406" class="h">Test — four channels, and the floor is the floor, not the ceiling</text>
+ <rect x="78" y="420" width="232" height="90" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="98" y="452" class="t">Floor</text><text x="98" y="474" class="s">the target's required checks</text><text x="98" y="494" class="s">a missing one fails the run</text>
+ <circle cx="294" cy="433" r="11" class="chip"/><use href="#ico-shield" x="286" y="425" width="16" height="16" aria-hidden="true"/>
+ <rect x="337" y="420" width="232" height="90" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="357" y="452" class="t">Exploration</text><text x="357" y="474" class="s">the declared surface menu</text><text x="357" y="494" class="s">all of it, or a rotating slice</text>
+ <circle cx="553" cy="433" r="11" class="chip"/><use href="#ico-search" x="545" y="425" width="16" height="16" aria-hidden="true"/>
+ <rect x="596" y="420" width="232" height="90" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="616" y="452" class="t">Discovery</text><text x="616" y="474" class="s">fresh flaws for this build,</text><text x="616" y="494" class="s">and chains nothing else covers</text>
+ <circle cx="812" cy="433" r="11" class="chip"/><use href="#ico-radar" x="804" y="425" width="16" height="16" aria-hidden="true"/>
+ <rect x="855" y="420" width="231" height="90" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="875" y="452" class="t">Change-driven</text><text x="875" y="474" class="s">what changed in the source</text><text x="875" y="494" class="s">since the previous run</text>
+ <circle cx="1070" cy="433" r="11" class="chip"/><use href="#ico-git-branch" x="1062" y="425" width="16" height="16" aria-hidden="true"/>
+ <text x="78" y="538" class="s">Every command is recorded as it runs, with its raw output kept beside it. That record is what the audit later checks a verdict against.</text>
+
+ <path d="M194 556L194 590" class="c"/><path d="M453 556L453 590" class="c"/><path d="M712 556L712 590" class="c"/><path d="M971 556L971 590" class="c"/>
+ <rect x="50" y="600" width="1060" height="110" class="lane"/>
+ <text x="78" y="630" class="h">Settle — what survives becomes a report</text>
+ <rect x="78" y="644" width="220" height="52" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="98" y="676" class="t">Candidate findings</text>
+ <circle cx="282" cy="657" r="11" class="chip"/><use href="#ico-bug" x="274" y="649" width="16" height="16" aria-hidden="true"/>
+ <path d="M298 670L338 670" class="l"/>
+ <rect x="338" y="644" width="240" height="52" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="358" y="676" class="t">Verify: try to refute it</text>
+ <circle cx="562" cy="657" r="11" class="chip"/><use href="#ico-eye" x="554" y="649" width="16" height="16" aria-hidden="true"/>
+ <path d="M578 670L618 670" class="l"/>
+ <rect x="618" y="644" width="280" height="52" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="638" y="676" class="t">Audit: is every verdict backed?</text>
+ <circle cx="882" cy="657" r="11" class="chip"/><use href="#ico-gavel" x="874" y="649" width="16" height="16" aria-hidden="true"/>
+ <path d="M898 670L938 670" class="l"/>
+ <rect x="938" y="644" width="148" height="52" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="958" y="676" class="t">Publish, persist</text>
+ <circle cx="1070" cy="657" r="11" class="chip"/><use href="#ico-archive" x="1062" y="649" width="16" height="16" aria-hidden="true"/>
+
+ <path d="M458 696L458 724" class="l"/>
+ <rect x="358" y="724" width="200" height="34" class="b" fill="#f2f4f6" stroke="#8b98a4"/>
+ <text x="378" y="746" class="s">dropped: a false positive</text>
+ <path d="M758 696L758 724" class="l"/>
+ <rect x="640" y="724" width="236" height="34" class="b" fill="#f2f4f6" stroke="#8b98a4"/>
+ <text x="660" y="746" class="s">downgraded; the run fails</text>
+ <path d="M990 178L990 226L64 226L64 308L78 308" class="l"/>
+ <path d="M960 336L960 366L64 366L64 465L78 465" class="l"/>
+ <path d="M64 590L971 590" class="c"/><path d="M64 590L64 670L78 670" class="l"/>
+</svg>

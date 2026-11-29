@@ -1,0 +1,268 @@
+"""Validated target data revisions and atomic activation, independent of engine releases."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import os
+import shutil
+import stat
+import tempfile
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+from dastlib import kernel
+
+MANIFEST_FILE = "bundle.json"
+SHARED_RUNBOOKS_DIRECTORY = ".engine-runbooks"
+DEPENDENCIES_DIRECTORY = ".dependencies"
+
+
+class BundleInvalid(ValueError):
+    """The revision cannot be trusted or is not valid target data."""
+
+
+class ActivationConflict(ValueError):
+    """Another publication changed the active revision since approval."""
+
+
+class BundleManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    target: str
+    files: dict[str, str]
+    dependencies: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def revision(self) -> str:
+        # An older bundle without dependencies keeps its original content identity.
+        payload = self.model_dump(exclude={"dependencies"} if not self.dependencies else set())
+        return kernel.canonical_digest(payload).removeprefix("sha256:")
+
+    def runbook_path(self, directory, reference):
+        """Resolve a retained sibling-target reference inside this approved bundle."""
+        dependency = _dependency_name(reference)
+        if dependency in self.dependencies:
+            relative = PurePosixPath(reference).parts[2:]
+            candidate = Path(directory).joinpath(DEPENDENCIES_DIRECTORY, dependency, *relative)
+        else:
+            candidate = Path(directory) / reference
+        try:
+            name = candidate.resolve().relative_to(Path(directory).resolve()).as_posix()
+        except ValueError as error:
+            raise BundleInvalid(f"runbook reference escapes the approved bundle: {reference}") from error
+        if name not in self.files:
+            raise BundleInvalid(f"runbook document is missing from the approved bundle: {reference}")
+        return str(candidate)
+
+
+class BundleReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    directory: str
+    target: str
+    revision: str
+
+    @property
+    def shared_runbooks_directory(self) -> str:
+        return os.path.join(self.directory, SHARED_RUNBOOKS_DIRECTORY)
+
+    def relative_to(self, root: str | Path) -> BundleReference:
+        """Persist a location relative to the instance's run root, independent of its host mount."""
+        return self.model_copy(update={"directory": os.path.relpath(self.directory, root)})
+
+    def resolved(self, root: str | Path) -> BundleReference:
+        return self.model_copy(update={"directory": os.path.abspath(os.path.join(root, self.directory))})
+
+    def verify(self) -> BundleManifest:
+        manifest = read_bundle(self.directory, expected_revision=self.revision)
+        if manifest.target != self.target:
+            raise BundleInvalid("bundle belongs to a different target")
+        return manifest
+
+
+def _plain_name(value: str) -> str:
+    if not value or value in {".", ".."} or Path(value).name != value or "\\" in value or "\x00" in value:
+        raise BundleInvalid("target name must be one path component")
+    if value.startswith("."):
+        raise BundleInvalid("target name must not be hidden")
+    return value
+
+
+def _dependency_name(reference):
+    parts = PurePosixPath(reference).parts
+    if len(parts) >= 3 and parts[0] == "..":
+        name = _plain_name(parts[1])
+        if ".." in parts[2:]:
+            raise BundleInvalid("dependency setup must remain inside its target directory")
+        return name
+    return ""
+
+
+def dependency_runbook_targets(payload):
+    """Existing depends_on setup references that need another target's files."""
+    return tuple(dict.fromkeys(
+        name for reference in _dependency_runbooks(payload) if (name := _dependency_name(reference))
+    ))
+
+
+def _dependency_runbooks(payload):
+    return tuple(row["setup"] for row in payload.get("depends_on", ())
+                 if isinstance(row, dict) and isinstance(row.get("setup"), str) and row["setup"].strip())
+
+
+def _sync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _files(directory: Path) -> dict[str, str]:
+    files = {}
+    for path in sorted(directory.rglob("*")):
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise BundleInvalid(f"bundle contains a non-regular entry: {path.relative_to(directory)}")
+        if stat.S_ISREG(mode) and path != directory / MANIFEST_FILE:
+            with path.open("rb") as stream:
+                files[path.relative_to(directory).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if "target.yaml" not in files:
+        raise BundleInvalid("bundle has no target.yaml")
+    return files
+
+
+def read_bundle(directory: str | Path, *, expected_revision: str = "") -> BundleManifest:
+    """Verify all files, including added files; a manifest alone is not evidence of integrity."""
+    directory = Path(directory)
+    try:
+        manifest_path = directory / MANIFEST_FILE
+        if manifest_path.is_symlink():
+            raise BundleInvalid("bundle manifest must not be a symlink")
+        manifest = BundleManifest.model_validate_json(manifest_path.read_bytes())
+        _plain_name(manifest.target)
+        if manifest.files != _files(directory):
+            raise BundleInvalid("target bundle content differs from its manifest")
+        if expected_revision and manifest.revision != expected_revision:
+            raise BundleInvalid("target bundle differs from the approved revision")
+        return manifest
+    except (OSError, ValueError) as error:
+        raise BundleInvalid(str(error)) from error
+
+
+class TargetBundleStore:
+    """One instance's target data. Only the activation link is mutable.
+
+    `validate` is the engine's existing spec validator, including its instance policy and skills.
+    Build and activation are separate so approval can name the exact content being activated.
+    """
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        validate: Callable[[dict], list[str]],
+        active: str | Path | None = None,
+        shared_runbooks: str | Path | None = None,
+    ):
+        self.root = Path(root).absolute()
+        self.active = Path(active).absolute() if active is not None else self.root / "active"
+        self.revisions = self.root / "revisions"
+        self.validate = validate
+        self.shared_runbooks = Path(shared_runbooks) if shared_runbooks is not None else None
+
+    def prepare(self, source: str | Path, *, dependencies: dict[str, Path] | None = None) -> BundleManifest:
+        source = Path(source)
+        _files(source)
+        self.revisions.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".prepare-", dir=self.revisions) as temporary:
+            staging = Path(temporary) / "bundle"
+            # Preserve links so a source changed during copying is refused by the second inventory.
+            shutil.copytree(source, staging, symlinks=True)
+            # copytree copies private source modes, clearing inherited setgid. Restore it
+            # before adding manifests or dependencies so they keep the store's shared group.
+            staging.chmod(0o2700)
+            if self.shared_runbooks is not None:
+                shared = staging / SHARED_RUNBOOKS_DIRECTORY
+                if shared.exists():
+                    raise BundleInvalid("shared runbooks are supplied by the engine")
+                shutil.copytree(self.shared_runbooks, shared, symlinks=True)
+            try:
+                payload = yaml.safe_load((staging / "target.yaml").read_text())
+            except (OSError, yaml.YAMLError) as error:
+                raise BundleInvalid(str(error)) from error
+            if not isinstance(payload, dict):
+                raise BundleInvalid("target.yaml must contain a mapping")
+            name = _plain_name(str(payload.get("name") or ""))
+            problems = self.validate(payload)
+            if problems:
+                raise BundleInvalid("; ".join(problems))
+            retained = self._retain_dependencies(staging, payload, dependencies or {})
+            manifest = BundleManifest(target=name, files=_files(staging), dependencies=retained)
+            for reference in _dependency_runbooks(payload):
+                manifest.runbook_path(staging, reference)
+            kernel.atomic_jdump(str(staging / MANIFEST_FILE), manifest.model_dump())
+            destination = self.revisions / name / manifest.revision
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Serialize publishers of this target, not scans or research sessions.
+            with open(destination.parent / ".publish.lock", "a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if destination.exists():
+                    read_bundle(destination, expected_revision=manifest.revision)
+                else:
+                    for path in sorted(staging.rglob("*"), reverse=True):
+                        path.chmod(0o2750 if path.is_dir() else 0o640 | (path.stat().st_mode & 0o110))
+                        _sync(path)
+                    staging.chmod(0o2750)
+                    _sync(staging)
+                    staging.rename(destination)
+                    _sync(destination.parent)
+                    _sync(self.revisions)
+            return manifest
+
+    @staticmethod
+    def _retain_dependencies(staging, payload, authorized):
+        """Freeze authorized setup trees, including their helpers and already-pinned dependencies."""
+        destination = staging / DEPENDENCIES_DIRECTORY
+        if destination.exists():
+            raise BundleInvalid("dependency snapshots are supplied by the engine")
+        retained = {}
+        for name in dependency_runbook_targets(payload):
+            if name not in authorized:
+                raise BundleInvalid(f"dependency setup target {name!r} is not available for this publication")
+            source = Path(authorized[name])
+            original = _files(source)
+            manifest = read_bundle(source) if (source / MANIFEST_FILE).exists() else None
+            copied = destination / name
+            shutil.copytree(source, copied, symlinks=True)
+            if _files(copied) != original:
+                raise BundleInvalid(f"dependency {name!r} changed while preparing its snapshot")
+            if manifest is not None:
+                read_bundle(copied, expected_revision=manifest.revision)
+            retained[name] = manifest.revision if manifest else kernel.canonical_digest(original)
+        return retained
+
+    def activate(self, manifest: BundleManifest, *, expected_revision: str | None) -> Path:
+        """Compare-and-swap the active revision. Repeating a completed publication is idempotent."""
+        name = _plain_name(manifest.target)
+        destination = self.revisions / name / manifest.revision
+        read_bundle(destination, expected_revision=manifest.revision)
+        self.active.mkdir(parents=True, exist_ok=True)
+        with open(destination.parent / ".publish.lock", "a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pointer = self.active / name
+            current = read_bundle(pointer).revision if pointer.exists() else None
+            if current == manifest.revision:
+                return destination
+            if current != expected_revision:
+                raise ActivationConflict("active target changed since this proposal was prepared")
+            with tempfile.TemporaryDirectory(prefix=".activate-", dir=self.active) as temporary:
+                pending = Path(temporary) / name
+                pending.symlink_to(os.path.relpath(destination, pointer.parent), target_is_directory=True)
+                os.replace(pending, pointer)
+                _sync(self.active)
+            return destination

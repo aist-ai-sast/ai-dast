@@ -1,0 +1,1389 @@
+"""Operator commands exercise the same store used by dispatch and publication."""
+
+import json
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+from dastlib.domain.queue_control_models import QueueAction
+from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.integration_contract import DastRunState
+from dastlib.run import check_backlog
+from dastlib.secret_scrub import ProjectRedactor
+from dastlib.store.db_schema import apply_schema
+from dastlib.store.history_store import HistoryDatabase, insert_integration_run
+from dastlib.workflow.store import JobConflict, JobInvalid, WorkflowStore
+
+from tests.conftest import register_plan_rows, write_check_plan
+
+
+@pytest.fixture
+def queue(tmp_path):
+    runs = tmp_path / "runs"
+    folder = runs / "queue-run"
+    (folder / "work").mkdir(parents=True)
+    # The immutable spec every dispatched run has: the host resolves this run's read boundary from it
+    # before launching a delegated experiment, and refuses to launch when it cannot.
+    (folder / "work" / "target-spec.json").write_text(json.dumps({
+        "name": "fixture", "scenario_type": "blackbox", "component_type": "web-application",
+    }))
+    (folder / "run-state.json").write_text(json.dumps({"phase": "6"}))
+    (folder / "plan").mkdir()
+    write_check_plan(folder)
+    store = WorkflowStore(str(runs), redactor=ProjectRedactor((), ()))
+    store.ensure_ledger(folder.name)
+    store.add_job(
+        folder.name,
+        WorkflowJob(
+            job_id="research",
+            agent_contract="research",
+            agent_execution_version=1,
+            objective="Observe the fixture",
+            phase="6",
+        ),
+    )
+    return store, folder.name
+
+
+def _deadline(store, *, seconds=600):
+    """A deadline inside the operator's ceiling on one experiment, measured from the run's clock."""
+    return (datetime.fromisoformat(store.now()) + timedelta(seconds=seconds)).isoformat()
+
+
+def command(store, run_id, action, *, item_id="", request_id="", **fields):
+    return {
+        "action": action,
+        "item_id": item_id,
+        "request_id": request_id or f"{action}-{store.ledger(run_id).revision}",
+        "expected_revision": store.ledger(run_id).revision,
+        "reason": "operator investigation",
+        **fields,
+    }
+
+
+#: The one asset the fixtures arm, so a job scoping it is inside the engagement.
+ASSET = "https://asset.example"
+
+
+def arm(store, run_id, *, max_per_run):
+    """Give the run the armed surface and the check ceiling an agent-authored lead is judged against."""
+    snapshot = Path(store.runs_dir) / run_id / "snapshot"
+    snapshot.mkdir(exist_ok=True)
+    (snapshot / "target-spec.armed.json").write_text(json.dumps({
+        "checks": {"max_per_run": max_per_run},
+        "environments": {"default_tier": "test", "test": {"host": ASSET, "rules": "full"}},
+    }))
+    (snapshot / "resolved-target.json").write_text(json.dumps({"target_host": ASSET}))
+
+
+def test_batch_child_admission_cannot_bypass_budget_or_lose_overflow(queue):
+    from dastlib.workflow.engine_jobs import check_job
+    from dastlib.workflow.errors import JobBudgetExceeded
+
+    store, run_id = queue
+    arm(store, run_id, max_per_run=1)
+    children = [check_job(job_id=f"lead-{number}", objective="Investigate a distinct mechanism", skill="idor",
+                          scope=[ASSET], inputs=["shared-account"], origin="agent", phase="6")
+                for number in range(2)]
+    prepared = [store.prepare_proposal(run_id, child) for child in children]
+    store.add_scope_relations_and_jobs(run_id, [], prepared)
+    store.add_scope_relations_and_jobs(run_id, [], prepared)
+    ledger = store.ledger(run_id)
+    assert [job.job_id for job in ledger.jobs if job.purpose == "check"] == ["lead-0"]
+    assert len(ledger.rejected_proposals) == 1
+    assert ledger.rejected_proposals[0].proposal.job_id == "lead-1"
+    assert "budget" in ledger.rejected_proposals[0].reason
+    with pytest.raises(JobBudgetExceeded):
+        store.add_job(run_id, children[1])
+
+
+def test_registered_wait_retains_stand_and_resumes_once_with_real_process_error(queue, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from dastlib import run_folder
+    from dastlib.run import runner_operation
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    store.add_job(run_id, WorkflowJob(job_id="competing", agent_contract="research", agent_execution_version=1,
+                                    objective="Another live experiment", phase="6"))
+    held = store.claim(run_id, "worker", job_id="research")
+    packet = Path(run_folder.agent_input_file(store.runs_dir, run_id, held.job_id, held.attempt))
+    packet.parent.mkdir(parents=True, exist_ok=True)
+    packet.write_text(json.dumps({"scenario": {"type": "blackbox"}}))
+    request = {"argv": [sys.executable, "-c", "print('experiment failed at its own assertion'); raise SystemExit(7)"],
+               "deadline": _deadline(store), "description": "Measure one owned experiment"}
+    waiting = store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt, request=request)
+    assert store.wait_for_operation(run_id, held.job_id, held.claim_token,
+                                    attempt=held.attempt, request=request).operation_id == waiting.operation_id
+    with pytest.raises(JobConflict, match="environment"):
+        store.claim(run_id, "other", job_id="competing")
+    with pytest.raises(JobConflict, match="operation"):
+        store.complete(run_id, held.job_id, held.claim_token, {"outcome": "completed"})
+    decision = operations.next_action(store, run_id)
+    assert decision.kind == "RUN_OPERATION" and decision.job_id == held.job_id
+    assert operations.next_action(store, run_id) is None
+    layout = SimpleNamespace(project_root=str(tmp_path), runs_dir=store.runs_dir,
+                             target_sources_dir=str(tmp_path / "sources"),
+                             preparation_dir=str(tmp_path / "private-preparation"),
+                             source_read_boundary=(str(tmp_path / "sources"),),
+                             database_path=str(tmp_path / "history.db"))
+    runner_operation.execute(
+        store, run_id, held.job_id, held.claim_token, attempt=held.attempt, layout=layout,
+        sandbox_builder=lambda argv, **_kwargs: SimpleNamespace(command=tuple(argv)),
+    )
+    row = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
+    assert row.status == "pending" and row.operations[-1].state == "failed"
+    assert row.operations[-1].exit_code == 7 and row.operations[-1].evidence_seq == 1
+    assert (
+        "experiment failed at its own assertion" in Path(store.runs_dir, run_id, "evidence/auto/0001.txt").read_text()
+    )
+    with pytest.raises(JobConflict, match="environment"):
+        store.claim(run_id, "other", job_id="competing")
+    resumed = store.claim(run_id, "worker", job_id=held.job_id)
+    assert resumed.attempt == 2 and resumed.session_attempt == held.session_attempt
+    with pytest.raises(JobConflict):
+        store.finish_operation(run_id, held.job_id, held.claim_token, operation_id=waiting.operation_id,
+                               exit_code=0, evidence_seq=2, detail="late notification")
+    assert next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id).attempt == 2
+
+
+def test_an_uncertain_experiment_is_recorded_and_its_job_is_handed_out_again(queue):
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt,
+                             request={"argv": ["sleep", "720"], "deadline": _deadline(store),
+                                      "description": "Observe expiration without a model waiter"})
+    assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
+    assert store.start_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt)
+    store.recover_operations(run_id)
+    row = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
+    # The host could not establish what the experiment did, so that is what the record says — and the
+    # job goes back out, because an autonomous run has nobody to confirm an environment for it.
+    assert row.operations[-1].state == "uncertain"
+    assert store.claim(run_id, "worker", job_id=held.job_id).status == "running"
+
+
+def test_hold_is_immediate_durable_and_multiple_holds_need_individual_release(queue):
+    store, run_id = queue
+    first = store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
+    second = store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
+    restarted = WorkflowStore(store.runs_dir, redactor=ProjectRedactor((), ()))
+    assert restarted.queue_snapshot(run_id).state == "paused"
+    with pytest.raises(JobConflict, match="hold"):
+        restarted.claim(run_id, "worker", job_id="research")
+    assert (
+        restarted.claim_eligible(run_id, "worker", candidate_job_ids=["research"], capacity=4)
+        is None
+    )
+    restarted.control_queue(run_id, command(restarted, run_id, "resume", item_id=first.item_id), actor="operator")
+    assert restarted.queue_blocked(run_id)
+    restarted.control_queue(run_id, command(restarted, run_id, "resume", item_id=second.item_id), actor="operator")
+    assert restarted.claim(run_id, "worker", job_id="research").attempt == 1
+
+
+def test_pause_drains_running_claim_and_does_not_change_its_authority(queue):
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
+    snapshot = store.queue_snapshot(run_id)
+    assert snapshot.state == "pausing"
+    assert "claim_token" not in json.dumps(snapshot.model_dump(mode="json"))
+    with store.held_claim(run_id, held.job_id, held.claim_token, attempt=held.attempt):
+        store.complete(run_id, held.job_id, held.claim_token, {"outcome": "completed"})
+    assert store.queue_snapshot(run_id).state == "paused"
+
+
+def test_idempotent_command_does_not_reapply_and_stale_or_different_request_conflicts(queue):
+    store, run_id = queue
+    request = command(store, run_id, "pause")
+    receipt = store.control_queue(run_id, request, actor="operator")
+    after = store.ledger(run_id).revision
+    assert store.control_queue(run_id, request, actor="operator") == receipt
+    assert store.ledger(run_id).revision == after
+    with pytest.raises(JobConflict, match="different"):
+        store.control_queue(run_id, request | {"reason": "different"}, actor="operator")
+    with pytest.raises(JobConflict, match="revision"):
+        store.control_queue(run_id, request | {"request_id": "stale"}, actor="operator")
+
+
+def test_cancel_keeps_tombstone_and_does_not_invent_coverage(queue):
+    store, run_id = queue
+    store.control_queue(run_id, command(store, run_id, "cancel", item_id="research"), actor="operator")
+    snapshot = store.queue_snapshot(run_id)
+    assert snapshot.uncovered == 1
+    assert snapshot.items[0].status == "cancelled"
+    # A tombstone carries no answer: the ledger holds no result for it, and the page says so by
+    # the status rather than by an address into the run folder a reader cannot open.
+    assert store.ledger(run_id).jobs[0].result_ref == ""
+    assert "result_ref" not in snapshot.items[0].model_dump(mode="json")
+    with pytest.raises(JobConflict):
+        store.claim(run_id, "worker", job_id="research")
+
+
+def test_a_terminal_run_releases_its_hold_but_accepts_no_new_work(queue):
+    """An operator can still clear a pause on a finished run — a hold outliving the run would stop the
+    next one that reads it — but the run itself is over and takes no further command."""
+    store, run_id = queue
+    store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
+    state_file = Path(store.runs_dir) / run_id / "run-state.json"
+    state_file.write_text(json.dumps({"phase": "6", "lifecycle": "failed"}))
+
+    hold = store.ledger(run_id).holds[0]
+    store.control_queue(run_id, command(store, run_id, "resume", item_id=hold.hold_id), actor="operator")
+
+    assert not store.queue_blocked(run_id)
+    assert store.strict_state(run_id).lifecycle == "failed"
+    with pytest.raises(JobConflict, match="terminal"):
+        store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
+
+
+def test_edit_is_allowlisted_and_annotations_do_not_mutate_the_launch(queue):
+    store, run_id = queue
+    store.control_queue(
+        run_id,
+        command(store, run_id, "edit", item_id="research", changes={"objective": "Inspect proof"}),
+        actor="operator",
+    )
+    assert store.ledger(run_id).jobs[0].objective == "Inspect proof"
+    with pytest.raises(ValueError):
+        store.control_queue(
+            run_id, command(store, run_id, "edit", item_id="research", changes={"env_rules": "full"}), actor="operator"
+        )
+    store.control_queue(
+        run_id, command(store, run_id, "annotate", comment="Preserve the existing experiment."), actor="operator"
+    )
+    assert store.queue_snapshot(run_id).context_revision == 1
+    assert store.ledger(run_id).annotations[0].actor == "operator"
+
+
+def test_setup_and_cleanup_cannot_be_cancelled(queue):
+    store, run_id = queue
+    store.add_job(run_id, WorkflowJob(job_id="cleanup", agent_contract="close", agent_execution_version=1, phase="9"))
+    with pytest.raises(JobInvalid, match="cleanup"):
+        store.control_queue(run_id, command(store, run_id, "cancel", item_id="cleanup"), actor="operator")
+
+
+def test_a_running_cancellation_fences_publication_and_leaves_the_rest_of_the_queue_moving(queue):
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    receipt = store.control_queue(
+        run_id, command(store, run_id, "cancel", item_id=held.job_id), actor="operator",
+    )
+    assert receipt.status == "stop-requested"
+    assert store.ledger(run_id).jobs[0].status == "running"
+    with (pytest.raises(JobConflict, match="disposition"),
+          store.held_claim(run_id, held.job_id, held.claim_token, attempt=held.attempt)):
+        pytest.fail("a cancellation must fence new publication")
+    assert store.acknowledge_stopped(run_id, held.job_id, held.claim_token)
+    assert store.ledger(run_id).jobs[0].status == "cancelled"
+
+    # Cancelling one job is that job's end, not the run's: the rest of the queue keeps moving.
+    store.add_job(run_id, WorkflowJob(
+        job_id="research-two", agent_contract="check", agent_execution_version=1, phase="6",
+    ))
+    assert store.claim(run_id, "worker", job_id="research-two").status == "running"
+
+
+def test_a_lost_execution_is_recorded_on_its_job_and_the_run_keeps_going(queue):
+    """Losing contact with a process is one job's problem, not the run's.
+
+    What the host could not establish is written down with that job — including that the process had
+    started, so it may have touched the stand — and the work is handed out again. The alternative,
+    parking the run until a person confirms the environment, wedges an autonomous run on the one
+    event nobody is there to answer.
+    """
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    store.fail(run_id, held.job_id, held.claim_token, {"detail": "lost process"},
+               execution_failure=True, execution_started=True)
+    store.requeue(run_id, held.job_id)
+
+    failed = next(row for row in store.ledger(run_id).jobs if row.job_id == held.job_id)
+    recorded = json.loads(Path(store.runs_dir, run_id, failed.error_ref).read_text())
+    assert recorded["execution_failure"] and recorded["execution_started"], \
+        "what the host could not establish must stay with the job"
+    assert store.claim(run_id, "worker", job_id=held.job_id).status == "running"
+
+
+def test_cancelling_planned_work_settles_its_plan_row_and_never_reads_as_covered(queue):
+    """The ledger tombstone is half the answer; the plan is what coverage accounting and the run report
+    read. A cancelled row that still says `pending` is a run claiming it did work nobody did."""
+    store, run_id = queue
+    register_plan_rows(Path(store.runs_dir) / run_id, "AUTH-7", skill="auth")
+    plan_path = Path(store.runs_dir) / run_id / "plan" / "check-plan.json"
+    store.add_job(run_id, WorkflowJob(
+        job_id="floor-AUTH-7", agent_contract="check", agent_execution_version=1, phase="6",
+        purpose="check", plan_rows=["AUTH-7"],
+    ))
+
+    store.control_queue(
+        run_id, command(store, run_id, "cancel", item_id="floor-AUTH-7"), actor="operator",
+    )
+
+    row = json.loads(plan_path.read_text())["floor"][0]
+    assert row["status"] == "operator-cancelled", "the plan still offers work the operator withdrew"
+    assert row["rationale"], "the row must carry why it was withdrawn, not just that it was"
+
+
+def test_an_answer_that_cannot_be_written_ends_its_job_and_leaves_the_run_running(queue):
+    """A local write that keeps failing is one job's end, not a run that waits for a repair.
+
+    The accepted answer stays on record — it is what proves an answer existed and what a later run
+    reads — but nothing parks waiting for a person to fix a disk, because in an unattended run there
+    is no person to fix it.
+    """
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    store.begin_agent_publication(
+        run_id, held.job_id, held.claim_token,
+        result={"outcome": "completed", "payload": {}}, input_digest="d1",
+    )
+    assert store.ledger(run_id).jobs[0].status == "publication_pending"
+
+    attempts = store.ledger(run_id).jobs[0].retry.max_attempts
+    outcomes = [
+        store.defer_agent_publication(run_id, held.job_id, error="read-only file system")
+        for _ in range(attempts)
+    ]
+
+    assert outcomes[-1] == "failed" and outcomes[:-1] == ["publication_pending"] * (attempts - 1)
+    settled = store.ledger(run_id).jobs[0]
+    assert settled.status == "failed", "spent retries settle the job rather than holding the run"
+    assert store.accepted_agent_result(run_id, held.job_id) is not None, "the answer itself is kept"
+    assert not store.queue_blocked(run_id), "one job's unwritten answer does not stop the run"
+
+    store.add_job(run_id, WorkflowJob(
+        job_id="next-check", agent_contract="check", agent_execution_version=1, phase="6",
+    ))
+    assert store.claim(run_id, "worker", job_id="next-check").status == "running"
+
+
+def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_path):
+    """A black-box verdict has to be reproducible without the product's source, so the source is hidden
+    from the process physically rather than by asking it not to look.
+
+    The mask comes from the run's own scenario. The job's input packet names a scenario too, and this
+    test makes the two disagree so that a mask taken from the packet — which the session can write —
+    would be visibly the wrong one.
+    """
+    from types import SimpleNamespace
+
+    from dastlib.run import runner_operation
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    store.wait_for_operation(
+        run_id, held.job_id, held.claim_token, attempt=held.attempt,
+        request={"argv": ["true"], "deadline": _deadline(store), "description": "observe the boundary"},
+    )
+    assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
+    packet = Path(store.runs_dir, run_id, "agent-input", f"{held.job_id}.{held.attempt}.json")
+    packet.parent.mkdir(parents=True, exist_ok=True)
+    packet.write_text(json.dumps({"scenario": {"type": "source-driven"}}))
+
+    masked = []
+    layout = SimpleNamespace(project_root=str(tmp_path), runs_dir=store.runs_dir,
+                             target_sources_dir=str(tmp_path / "source-target"),
+                             preparation_dir=str(tmp_path / "private-preparation"),
+                             source_read_boundary=(str(tmp_path / "source-target"),),
+                             database_path=str(tmp_path / "history.db"))
+
+    def capture(argv, **kwargs):
+        masked.append(tuple(kwargs.get("masked_paths") or ()))
+        return SimpleNamespace(command=tuple(argv))
+
+    runner_operation.execute(
+        store, run_id, held.job_id, held.claim_token, attempt=held.attempt,
+        layout=layout, sandbox_builder=capture,
+    )
+
+    assert masked == [(str(tmp_path / "source-target"), str(tmp_path / "private-preparation"))], \
+        "the experiment runs with the mask its run's scenario declares, not one the packet names"
+
+
+def _freeze_handoff_authority(store, run_id, database, *, owner="one", tier="external", started_at=None):
+    folder = Path(store.runs_dir) / run_id
+    (folder / "snapshot").mkdir(exist_ok=True)
+    (folder / "snapshot/target-spec.armed.json").write_text(json.dumps({
+        "name": "probe-estate", "scenario_type": "network", "component_type": "network-perimeter",
+    }))
+    (folder / "snapshot/resolved-target.json").write_text(json.dumps({
+        "target_name": "probe-estate", "stand": "shared", "tier": tier, "env_rules": "read-only",
+    }))
+    (folder / "integration-context.json").write_text(json.dumps({"integrator_id": owner}))
+    connection = database.connect()
+    try:
+        insert_integration_run(
+            connection,
+            run_id,
+            integrator_public_id=owner,
+            target="perimeter",
+            tier=tier,
+            depth="light",
+            status="running",
+            created_at=started_at or (datetime.fromisoformat(store.now()) + timedelta(seconds=1)).isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _next_run(store, name):
+    folder = Path(store.runs_dir) / name
+    (folder / "work").mkdir(parents=True)
+    # The immutable spec every dispatched run has: the host resolves this run's read boundary from it
+    # before launching a delegated experiment, and refuses to launch when it cannot.
+    (folder / "work" / "target-spec.json").write_text(json.dumps({
+        "name": "fixture", "scenario_type": "blackbox", "component_type": "web-application",
+    }))
+    (folder / "run-state.json").write_text(json.dumps({"phase": "6"}))
+    store.ensure_ledger(name)
+
+
+def test_delay_reserves_once_and_recovers_between_reservation_and_admission(queue, tmp_path, monkeypatch):
+    store, run_id = queue
+    database_path = tmp_path / "history.db"
+    connection = sqlite3.connect(database_path)
+    apply_schema(connection, project_root=str(Path(__file__).parents[2]))
+    connection.close()
+    database = HistoryDatabase(str(database_path), lambda: sqlite3.connect(database_path))
+    _freeze_handoff_authority(store, run_id, database)
+    store.control_queue(run_id, command(store, run_id, "delay", item_id="research"), actor="operator")
+    check_backlog.offer_delayed(database, store, run_id)
+    check_backlog.offer_delayed(database, store, run_id)
+    assert len(check_backlog.handoffs_for_source(database, run_id)) == 1
+    assert check_backlog.drain(database, "perimeter") == []  # the ordinary budget planner cannot steal it
+    _next_run(store, "already-running")
+    _freeze_handoff_authority(store, "already-running", database, started_at="2020-01-01T00:00:00Z")
+    check_backlog.accept_delayed(database, store, "already-running")
+    assert store.ledger("already-running").jobs == []
+    _next_run(store, "incompatible")
+    _freeze_handoff_authority(store, "incompatible", database, owner="another")
+    check_backlog.accept_delayed(database, store, "incompatible")
+    assert store.ledger("incompatible").jobs == []
+    _next_run(store, "next")
+    _freeze_handoff_authority(store, "next", database)
+    original = store.add_job
+
+    def interrupted(*_args, **_kwargs):
+        raise OSError("crash after reservation")
+
+    monkeypatch.setattr(store, "add_job", interrupted)
+    with pytest.raises(OSError, match="reservation"):
+        check_backlog.accept_delayed(database, store, "next")
+    assert check_backlog.handoffs_for_source(database, run_id)[0].state == "reserved"
+    _next_run(store, "later")
+    _freeze_handoff_authority(store, "later", database)
+    check_backlog.accept_delayed(database, store, "later")
+    assert store.ledger("later").jobs == []
+    monkeypatch.setattr(store, "add_job", original)
+    check_backlog.accept_delayed(database, store, "next")
+    check_backlog.accept_delayed(database, store, "next")
+    jobs = store.ledger("next").jobs
+    assert len(jobs) == 1
+    assert jobs[0].status == "pending"
+    assert jobs[0].attempt == 0
+    assert jobs[0].deferred_from_run == run_id
+    assert jobs[0].deferred_from_job == "research"
+    assert jobs[0].env_rules == "read-only"
+    assert check_backlog.handoffs_for_source(database, run_id)[0].accepted_job == jobs[0].job_id
+
+
+def test_invalid_legacy_handoff_is_correctable_in_the_receiving_queue(queue, tmp_path):
+    from dastlib import run_folder
+    from dastlib.workflow.engine_jobs import check_job
+
+    store, run_id = queue
+    database_path = tmp_path / "history.db"
+    with sqlite3.connect(database_path) as connection:
+        apply_schema(connection, project_root=str(Path(__file__).parents[2]))
+    database = HistoryDatabase(str(database_path), lambda: sqlite3.connect(database_path))
+    _freeze_handoff_authority(store, run_id, database)
+    store.add_job(run_id, check_job(job_id="legacy-missing-skill", objective="Retained legacy lead",
+                                    skill="info-disclosure", scope=["qa.example"], inputs=["account"], phase="6"))
+    store.control_queue(run_id, command(store, run_id, "delay", item_id="legacy-missing-skill"), actor="operator")
+    check_backlog.offer_delayed(database, store, run_id)
+    _next_run(store, "receiver")
+    _freeze_handoff_authority(store, "receiver", database)
+    store.project_root = str(Path(__file__).parents[2])
+    scoped = Path(run_folder.scoped_assets_file(store.runs_dir, "receiver"))
+    scoped.parent.mkdir(parents=True, exist_ok=True)
+    scoped.write_text(json.dumps({"all": ["qa.example"]}))
+    check_backlog.accept_delayed(database, store, "receiver")
+    rejected = store.ledger("receiver").rejected_proposals
+    assert len(rejected) == 1
+    assert not store.ledger("receiver").jobs
+    key = rejected[0].proposal.job_id
+    store.control_queue("receiver", command(store, "receiver", "edit", item_id=key,
+                                             changes={"skill": "auth"}), actor="operator")
+    check_backlog.accept_delayed(database, store, "receiver")
+    assert [job.skill for job in store.ledger("receiver").jobs] == ["auth"]
+    assert check_backlog.handoffs_for_source(database, run_id)[0].accepted_job == key
+
+
+@pytest.fixture
+def affordances(queue, tmp_path):
+    """One run holding every kind of row an operator can be offered something to do with.
+
+    A planned plan-bound check, a derived verification, a production validation bound to the same
+    verdict, an agent-authored check, a lead the budget retained, and a pause.
+    """
+    from dastlib.workflow.engine_jobs import check_job
+
+    store, run_id = queue
+    project_root = tmp_path / "project"
+    checks = project_root / ".claude" / "commands" / "checks"
+    checks.mkdir(parents=True)
+    for name in ("403bypass", "idor"):
+        (checks / f"{name}.md").write_text("---\n---\n")
+    store = WorkflowStore(
+        store.runs_dir, redactor=ProjectRedactor((), ()), project_root=str(project_root),
+    )
+    arm(store, run_id, max_per_run=3)
+    register_plan_rows(
+        Path(store.runs_dir) / run_id, "FLOOR-1", item="tenant boundary", target=ASSET, skill="idor",
+    )
+    store.add_job(run_id, WorkflowJob(
+        job_id="verify-1", agent_contract="verify", agent_execution_version=1, purpose="validate",
+        source_verdict_id="verdict-1", objective="Challenge the stored finding", phase="7",
+    ))
+    store.add_job(run_id, WorkflowJob(
+        job_id="prodval-1", agent_contract="prodval", agent_execution_version=1, purpose="validate",
+        queue_name="prodval", validation_asset="https://prod.example", source_verdict_id="verdict-1",
+        objective="Re-test the finding on production", phase="7b",
+    ))
+    # One lead the run admits, and two it will not: the methodology they name does not exist, which
+    # is a refusal an operator answers with the one field the admission form offers.
+    leads = [check_job(job_id=f"lead-{number}", objective="Investigate a distinct mechanism",
+                       skill="idor" if number == 0 else "no-such-check", scope=[ASSET],
+                       inputs=["shared-account"], origin="agent", phase="6")
+             for number in range(3)]
+    prepared = [store.prepare_proposal(run_id, lead) for lead in leads]
+    store.add_scope_relations_and_jobs(
+        run_id, [],
+        [row for row in prepared if isinstance(row, WorkflowJob)],
+        rejected=[row for row in prepared if not isinstance(row, WorkflowJob)],
+    )
+    hold = store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
+    return store, run_id, hold.item_id
+
+
+def _rows(store, run_id, **query):
+    """Every row of one page, as the serialized form a consumer is handed."""
+    page = store.queue_snapshot(run_id, limit=500, **query)
+    return {row.item_id: row.model_dump(mode="json") for row in page.items}
+
+
+def _action(row, name):
+    return next(action for action in row["actions"] if action["name"] == name)
+
+
+def _writable(action):
+    return [field["name"] for field in action["fields"] if not field["read_only"]]
+
+
+def test_each_row_advertises_exactly_what_the_command_path_accepts_for_it(affordances):
+    """The affordance and the refusal are one answer.
+
+    Every advertised action is applied and accepted; one field a row did not advertise is applied
+    and refused, naming that field. A consumer can therefore build a form from the row alone.
+    """
+    from dastlib.workflow.errors import JobBudgetExceeded
+
+    store, run_id, hold_id = affordances
+    rows = _rows(store, run_id)
+
+    # Work the run is bound to keeps its assignment and takes context; an unbound check also takes
+    # its question, its methodology and an asset the run already reaches. A check is the only
+    # purpose that names a methodology, and `inputs` is shown to everyone and submitted by nobody.
+    expected = {
+        "row-floor-FLOOR-1": ["operator_note"],
+        "verify-1": ["operator_note"],
+        "prodval-1": ["operator_note"],
+        "lead-0": ["objective", "skill", "scope", "operator_note"],
+        "research": ["objective", "scope", "operator_note"],
+    }
+    for item_id, writable in expected.items():
+        edit = _action(rows[item_id], "edit")
+        assert edit["method"] == "PATCH"
+        assert edit["href"] == f"runs/{run_id}/queue/{item_id}"
+        assert _writable(edit) == [*writable, "reason"], item_id
+        shown = {field["name"] for field in edit["fields"] if field["read_only"]}
+        assert shown == ({"inputs"} if "objective" in writable else set()), item_id
+    # An enum field names the descriptor key holding its values rather than repeating them: a page
+    # of 500 rows each carrying every check name does not fit the gateway's response limit.
+    enum_fields = {field["name"]: field["values_from"]
+                   for field in _action(rows["lead-0"], "edit")["fields"] if field["type"] == "enum"}
+    assert enum_fields == {"skill": "skill", "scope": "scope"}
+    assert store.enum_values(run_id)["skill"] == ("403bypass", "idor")
+    assert ASSET in store.enum_values(run_id)["scope"]
+
+    # A retained lead is admitted, not edited: a different transition with its own receipt status.
+    assert [action["name"] for action in rows["lead-1"]["actions"]] == ["admit"]
+    assert _action(rows["lead-1"], "admit")["method"] == "PATCH"
+    assert [action["name"] for action in rows[hold_id]["actions"]] == ["resume"]
+    assert _action(rows[hold_id], "resume")["href"] == f"runs/{run_id}/queue/holds/{hold_id}"
+    assert rows["row-floor-FLOOR-1"]["type"] == "planned"
+
+    for item_id, writable in expected.items():
+        changes = {name: {"operator_note": "Context an operator added", "skill": "idor",
+                          "scope": [ASSET]}.get(name, "Re-state the question")
+                   for name in writable}
+        store.control_queue(
+            run_id, command(store, run_id, "edit", item_id=item_id, changes=changes), actor="operator",
+        )
+    admitted = store.control_queue(
+        run_id, command(store, run_id, "edit", item_id="lead-1", changes={"skill": "idor"}),
+        actor="operator",
+    )
+    assert admitted.status == "admitted"
+    # Admission is where the check budget is spent, so it is also where admission is refused.
+    with pytest.raises(JobBudgetExceeded):
+        store.control_queue(
+            run_id, command(store, run_id, "edit", item_id="lead-2", changes={"skill": "idor"}),
+            actor="operator",
+        )
+
+    store.control_queue(run_id, command(store, run_id, "resume", item_id=hold_id), actor="operator")
+    for item_id in expected:
+        store.control_queue(run_id, command(store, run_id, "cancel", item_id=item_id), actor="operator")
+
+    notes = {job.job_id: job.operator_note for job in store.ledger(run_id).jobs}
+    assert notes["row-floor-FLOOR-1"] == "Context an operator added"
+    assert store.ledger(run_id).operator_requests[1].note == "Context an operator added"
+
+
+def test_a_field_a_row_did_not_advertise_is_refused_and_the_refusal_names_it(affordances):
+    from dastlib.workflow.errors import JobFieldInvalid
+
+    store, run_id, _hold_id = affordances
+    # A shown-but-unsubmittable field is refused on the field, so an in-engagement value meets it
+    # too.
+    with pytest.raises(JobFieldInvalid) as shown_only:
+        store.control_queue(
+            run_id,
+            command(store, run_id, "edit", item_id="lead-0", changes={"inputs": ["another-source"]}),
+            actor="operator",
+        )
+    assert shown_only.value.field == "inputs"
+    assert "inputs" not in shown_only.value.allowed
+    assert store.ledger(run_id).jobs[3].inputs == ["shared-account"]
+
+    # Admission merges its change set through the same gate, by its own call.
+    with pytest.raises(JobFieldInvalid) as admitting:
+        store.control_queue(
+            run_id,
+            command(store, run_id, "edit", item_id="lead-1", changes={"inputs": ["another-source"]}),
+            actor="operator",
+        )
+    assert admitting.value.field == "inputs"
+    assert not any(job.job_id == "lead-1" for job in store.ledger(run_id).jobs)
+
+    with pytest.raises(JobFieldInvalid) as refusal:
+        store.control_queue(
+            run_id,
+            command(store, run_id, "edit", item_id="verify-1", changes={"objective": "Ask something else"}),
+            actor="operator",
+        )
+    assert refusal.value.field == "objective"
+    assert refusal.value.allowed == ("operator_note",)
+    assert store.ledger(run_id).jobs[1].objective == "Challenge the stored finding"
+
+    with pytest.raises(JobFieldInvalid) as scope_refusal:
+        store.control_queue(
+            run_id,
+            command(store, run_id, "edit", item_id="lead-0", changes={"scope": ["https://elsewhere.example"]}),
+            actor="operator",
+        )
+    assert scope_refusal.value.field == "scope"
+    assert ASSET in scope_refusal.value.allowed
+
+    with pytest.raises(JobFieldInvalid) as skill_refusal:
+        store.control_queue(
+            run_id,
+            command(store, run_id, "edit", item_id="lead-0", changes={"skill": "no-such-check"}),
+            actor="operator",
+        )
+    assert skill_refusal.value.field == "skill"
+    assert skill_refusal.value.allowed == ("403bypass", "idor")
+
+
+def test_counts_describe_the_whole_filtered_queue_and_agree_with_a_paged_walk(affordances):
+    store, run_id, _hold_id = affordances
+    page = store.queue_snapshot(run_id, limit=2)
+    walked = []
+    offset = 0
+    while True:
+        window = store.queue_snapshot(run_id, offset=offset, limit=2)
+        walked.extend(window.items)
+        if window.next_offset is None:
+            break
+        offset = window.next_offset
+
+    assert len(page.items) == 2, "the page is bounded"
+    assert page.counts.total == len(walked)
+    assert page.counts.planned == sum(row.type == "planned" for row in walked)
+    assert page.counts.by_status == {
+        status: sum(row.status == status for row in walked)
+        for status in sorted({row.status for row in walked})
+    }
+
+    without = store.queue_snapshot(run_id, limit=500, include_planned=False)
+    assert without.counts.planned == 0
+    assert not any(row.type == "planned" for row in without.items)
+    assert without.counts.total == len(without.items), "items and counts describe one set"
+
+
+def test_the_descriptor_describes_every_vocabulary_member_and_changes_only_with_the_vocabulary():
+    from dastlib.domain import plan_models, queue_control_models
+    from dastlib.domain.check_result_models import VerdictStatus
+    from dastlib.domain.workflow_models import AgentContractName, JobStatus
+    from dastlib.workflow import queue_descriptor
+    from dastlib.workflow.engine_models import WaitReason
+
+    def build(**overrides):
+        return _descriptor("run-1", **{
+            "capabilities": ["queue:read"],
+            "enum_values": {"skill": ("idor",), "scope": ("https://a.example",)},
+            **overrides,
+        })
+
+    built = build()
+    described = {
+        "status": {entry.id for entry in built.vocabulary.status},
+        "wait": {entry.id for entry in built.vocabulary.wait},
+        "kind": {entry.id for entry in built.vocabulary.kind},
+        "phase": {entry.id for entry in built.vocabulary.phase},
+        "run_state": {entry.id for entry in built.vocabulary.run_state},
+        "subject_role": {entry.id for entry in built.vocabulary.subject_role},
+        "verdict_status": {entry.id for entry in built.vocabulary.verdict_status},
+        "contract": {entry.id for entry in built.vocabulary.contract},
+    }
+    assert described["status"] >= {str(member) for member in JobStatus}
+    assert described["status"] >= {str(member) for member in queue_control_models.QueueRowStatus}
+    assert described["wait"] >= {str(member) for member in WaitReason}
+    assert described["kind"] == {str(member) for member in queue_control_models.QueueRowKind}
+    assert described["phase"] == {str(member) for member in plan_models.RunPhase}
+    assert described["run_state"] == {str(member) for member in DastRunState}
+    assert described["subject_role"] == {str(member) for member in queue_control_models.SubjectRole}
+    assert described["verdict_status"] == {str(member) for member in VerdictStatus}
+    assert described["contract"] == {str(member) for member in AgentContractName}
+
+    for name, entries in (("status", built.vocabulary.status), ("wait", built.vocabulary.wait),
+                          ("kind", built.vocabulary.kind), ("phase", built.vocabulary.phase),
+                          ("run_state", built.vocabulary.run_state),
+                          ("subject_role", built.vocabulary.subject_role),
+                          ("verdict_status", built.vocabulary.verdict_status),
+                          ("contract", built.vocabulary.contract)):
+        assert all(entry.icon in queue_descriptor.ICON_TOKENS for entry in entries), name
+        assert all(entry.label and entry.help for entry in entries), name
+    assert all(entry.group in ("open", "settled") for entry in built.vocabulary.status)
+    assert {entry.id for entry in built.vocabulary.run_state if entry.group == "settled"} == set(
+        FROZEN_LIFECYCLES
+    ), "a run state is grouped as settled exactly when the queue freezes at it"
+    assert all(entry.severity in ("", "attention", "bad") for entry in built.vocabulary.status)
+    assert set(built.action_catalog) == set(queue_descriptor.ACTION_NAMES)
+    assert all(entry.icon in queue_descriptor.ICON_TOKENS for entry in built.action_catalog.values())
+
+    assert built.model_dump(mode="json")["enums"] == {
+        "scope": [{"id": "https://a.example", "title": "https://a.example"}],
+        "skill": [{"id": "idor", "title": "idor"}],
+    }, "the admissible values a consumer renders, as they travel"
+
+    assert build(capabilities=["queue:read", "queue:control"]).descriptor_digest == (
+        built.descriptor_digest
+    ), "who is asking is not part of the vocabulary, so the page can carry this digest"
+    assert build(poll_interval_seconds=30).descriptor_digest != built.descriptor_digest, (
+        "a changed cadence is a changed descriptor"
+    )
+    assert build(enum_values={"skill": (), "scope": ()}).descriptor_digest != built.descriptor_digest, (
+        "and so is a changed set of admissible values"
+    )
+
+
+def test_every_affordance_the_engine_can_offer_has_a_capability_that_gates_it():
+    """An action the gateway's table does not name is offered to nobody and refused for everyone.
+
+    That is only safe while the table is complete: an action added to the engine and forgotten here
+    would otherwise be invisible rather than merely withheld, and the opposite default would expose
+    it to every caller holding the broad capability.
+    """
+    from dastlib.domain import policy
+    from dastlib.gateway import queue_service
+    from dastlib.workflow import queue_descriptor
+
+    assert set(queue_service._ACTION_CAPABILITY) == set(queue_descriptor.ACTION_NAMES)
+    assert set(queue_service._ACTION_CAPABILITY.values()) <= set(policy.QUEUE_CAPABILITIES)
+    assert not queue_service._permitted("a-name-the-table-does-not-carry", policy.QUEUE_CAPABILITIES)
+
+
+#: A target whose floor has two rows, so the queue these two tests read has planned work in it.
+QUEUE_CLI_SPEC = """\
+name: queuecli
+description: Synthetic target for the queue command surface below.
+component_type: spa-frontend
+product_family: queuecli
+environments:
+  default_tier: prod
+  prod: {host: "https://queuecli.example.test", rules: read-only}
+auth:
+  methods:
+    - {id: form-login, type: form}
+  accounts:
+    - {ref: queuecli-user, role: "standard user"}
+schema_urls: {}
+required_checks:
+  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+  - {id: AUTHZ, skill: idor, scope: "object access across users"}
+"""
+QUEUE_CLI_RUN = "2026-10-23_prod_deep_queuecli"
+
+
+def _armed_queue_run(isolated_dast):
+    """One run armed the way an operator arms it — `snapshot`, then `plan-build` — and nothing else."""
+    isolated_dast.run("init")
+    isolated_dast.add_target("queuecli", QUEUE_CLI_SPEC)
+    isolated_dast.arm(QUEUE_CLI_RUN, "queuecli")
+    return QUEUE_CLI_RUN
+
+
+def test_the_queue_subcommands_parse_and_run_through_the_real_entry_point(isolated_dast):
+    """`dast queue …` as an operator types it, argparse included.
+
+    The handler can be driven with a hand-built namespace, which proves nothing about the arguments
+    the CLI declares: a subcommand wired into the wrong branch, or a flag registered on one of
+    `list`/`show` but read for both, fails only at a terminal.
+    """
+    run_id = _armed_queue_run(isolated_dast)
+
+    descriptor = json.loads(isolated_dast.run("queue", "descriptor", run_id).stdout)
+    assert descriptor["capabilities"] == ["queue:control", "queue:read", "run:annotate"]
+
+    for subcommand in ("list", "show"):
+        arguments = ["queue", subcommand, run_id, "--no-planned"]
+        if subcommand == "show":
+            arguments += ["--item-id", "no-such-item"]
+        page = json.loads(isolated_dast.run(*arguments).stdout)
+        assert page["counts"]["planned"] == 0, subcommand
+        assert page["descriptor_digest"] == descriptor["descriptor_digest"], subcommand
+
+    listed = json.loads(isolated_dast.run("queue", "list", run_id).stdout)
+    assert listed["counts"]["planned"] > 0, "planned work is listed unless it is asked away"
+
+    refused = isolated_dast.run("queue", "pause", run_id, check=False)
+    assert refused.returncode != 0, "a mutation without its reason and revision is refused"
+
+
+def test_the_cli_prints_the_descriptor_and_a_page_that_agree_on_their_digest(isolated_dast, capsys):
+    """The CLI and the gateway are one service; this drives the CLI half.
+
+    An operator at a terminal holds every queue capability, so the local descriptor offers every
+    run-level control; which ones an integrator holds is the gateway's question, not this one.
+    """
+    from argparse import Namespace
+
+    run_id = _armed_queue_run(isolated_dast)
+    queue = isolated_dast.load_command("queue")
+
+    assert queue(Namespace(cmd="queue", queue_action="descriptor", run_id=run_id)) == 0
+    descriptor = json.loads(capsys.readouterr().out)
+    assert descriptor["capabilities"] == ["queue:control", "queue:read", "run:annotate"]
+    assert {action["name"] for action in descriptor["run_actions"]} == {"pause", "annotate"}
+    assert descriptor["vocabulary"]["status"] and descriptor["action_catalog"]["cancel"]["effect"]
+
+    assert queue(Namespace(
+        cmd="queue", queue_action="list", run_id=run_id, offset=0, limit=500, status="",
+        include_planned=False,
+    )) == 0
+    page = json.loads(capsys.readouterr().out)
+    assert page["descriptor_digest"] == descriptor["descriptor_digest"]
+    assert page["counts"]["planned"] == 0
+    assert page["counts"]["total"] == len(page["items"])
+
+
+def _wire_action(name):
+    """The command one affordance is sent as.
+
+    Admission travels as the edit that carries it, which is why `QueueAction` declares no member of
+    that name; every other affordance is named by the member it is.
+    """
+    from dastlib.workflow import queue_descriptor
+
+    return QueueAction.EDIT if name == queue_descriptor.ADMIT else QueueAction(name)
+
+
+def _lifecycle(store, run_id, value):
+    """Put the run in one lifecycle, at the phase these fixtures use."""
+    path = Path(store.runs_dir) / run_id / "run-state.json"
+    path.write_text(json.dumps({"phase": "6", "lifecycle": value}))
+
+
+def _descriptor(run_id, run_state=None, **overrides):
+    """One descriptor built the way the application builds it, for the inputs a test states."""
+    from dastlib.workflow import queue_descriptor
+
+    return queue_descriptor.build(**{
+        "run_id": run_id,
+        "run_state": run_state or str(DastRunState.RUNNING),
+        "capabilities": ["queue:read", "queue:control", "run:annotate"],
+        "session_capacity": 1,
+        "poll_interval_seconds": 60,
+        "enum_values": {"skill": ("idor",), "scope": (ASSET,)},
+        **overrides,
+    })
+
+
+def _offered(store, run_id, lifecycle):
+    """Every (item, action) this run advertises: its rows' actions and its run-level ones."""
+    page = store.queue_snapshot(run_id, limit=500)
+    offered = [(row.item_id, action.name) for row in page.items for action in row.actions]
+    return page, [*offered, *(("", action.name) for action in _descriptor(run_id, lifecycle).run_actions)]
+
+
+def _send(store, run_id, item_id, name, attempt):
+    """Send one advertised affordance as the command the wire carries for it."""
+    from dastlib.domain.queue_control_models import ITEM_ACTIONS
+
+    action = _wire_action(name)
+    extra = {}
+    if action is QueueAction.EDIT:
+        extra["changes"] = {"operator_note": "Context an operator added"}
+    if action is QueueAction.ANNOTATE:
+        extra["comment"] = "A note for whoever reads this run next"
+    store.control_queue(run_id, command(
+        store, run_id, action, item_id=item_id if action in ITEM_ACTIONS else "",
+        request_id=f"{name}-{item_id}-{attempt}", **extra,
+    ), actor="operator")
+
+
+#: Every lifecycle a run can report, and whether the queue refuses mutations at it. Written here
+#: rather than taken from `DastRunState.terminal`, which is the answer under test: a table derived
+#: from the predicate would agree with it however wrong it is.
+FROZEN_AT = {
+    "accepted": False,
+    "selecting": False,
+    "running": False,
+    "stop_requested": False,
+    "succeeded": True,
+    "completed_with_degradation": True,
+    "failed_with_partial_results": True,
+    "failed": True,
+    "stopped": True,
+}
+LIFECYCLES = sorted(FROZEN_AT)
+FROZEN_LIFECYCLES = sorted(name for name, frozen in FROZEN_AT.items() if frozen)
+
+
+def test_every_lifecycle_this_engine_can_report_is_ruled_on_by_the_table_below():
+    """A lifecycle added to the engine is a case in `FROZEN_AT`, or these tests silently skip it."""
+    assert set(FROZEN_AT) == {str(member) for member in DastRunState}
+
+
+@pytest.mark.parametrize("lifecycle", LIFECYCLES)
+def test_no_action_a_row_advertises_is_refused_for_a_lifecycle_reason(affordances, lifecycle):
+    """The invariant the affordance contract exists for, as a property.
+
+    Every action the queue offers is sent to the command path. A refusal about the inputs — a field
+    this row does not take, a budget already spent — is the command path doing its job; a refusal
+    about the run being over means the queue advertised a control whose every use comes back
+    `JobConflict`, which is the consumer's problem to re-derive and exactly what it may not have to.
+    """
+    from dastlib.workflow.errors import JobBudgetExceeded, JobFieldInvalid, RunIsTerminal
+
+    store, run_id, _hold_id = affordances
+    _lifecycle(store, run_id, lifecycle)
+    _page, offered = _offered(store, run_id, lifecycle)
+    assert offered, "the fixture advertises something to send"
+
+    for attempt, (item_id, name) in enumerate(offered):
+        try:
+            _send(store, run_id, item_id, name, attempt)
+        except RunIsTerminal as refusal:
+            raise AssertionError(f"{name} on {item_id!r} is advertised and refused: {refusal}") from refusal
+        except (JobConflict, JobBudgetExceeded, JobFieldInvalid, JobInvalid):
+            pass
+
+
+@pytest.mark.parametrize("lifecycle", FROZEN_LIFECYCLES)
+def test_a_terminal_run_advertises_the_pause_it_can_release_and_nothing_else(affordances, lifecycle):
+    """A finished run is read, not driven — except for the one pause an operator may still lift."""
+    store, run_id, hold_id = affordances
+    _lifecycle(store, run_id, lifecycle)
+
+    page, offered = _offered(store, run_id, lifecycle)
+    assert page.run_state == lifecycle
+    assert page.mutations_frozen
+    assert offered == [(hold_id, str(QueueAction.RESUME))], (
+        "the hold, its one action, and nothing anywhere else"
+    )
+    assert {row.item_id: row.allowed_actions for row in page.items
+            if row.allowed_actions} == {hold_id: [str(QueueAction.RESUME)]}, (
+        "the older bare-name field says the same thing as the addressed one"
+    )
+    assert any(row.type == "proposal" for row in page.items), (
+        "a retained lead is still listed; admitting it is what is withheld"
+    )
+    assert set(_descriptor(run_id, lifecycle).action_catalog) == set(
+        _descriptor(run_id, str(DastRunState.RUNNING)).action_catalog
+    ), "the catalog is a dictionary of wordings, not a grant"
+
+
+def test_a_run_winding_down_keeps_every_control_it_had(affordances):
+    """`stop_requested` is not terminal: withdrawing the rest of the work is what an operator
+    wants there, so the queue it is steering with must not shrink."""
+    store, run_id, _hold_id = affordances
+    live, stopping_state = str(DastRunState.RUNNING), str(DastRunState.STOP_REQUESTED)
+    _lifecycle(store, run_id, live)
+    _page, running = _offered(store, run_id, live)
+    _lifecycle(store, run_id, stopping_state)
+    page, stopping = _offered(store, run_id, stopping_state)
+
+    assert stopping == running
+    assert page.run_state == stopping_state
+    assert not page.mutations_frozen
+
+
+@pytest.mark.parametrize("lifecycle", LIFECYCLES)
+def test_the_page_reports_the_lifecycle_the_command_path_acts_on(affordances, lifecycle):
+    """`run_state` and `mutations_frozen` are what the guard answers, both checked against the table."""
+    from dastlib.workflow.errors import RunIsTerminal
+
+    store, run_id, _hold_id = affordances
+    _lifecycle(store, run_id, lifecycle)
+    page = store.queue_snapshot(run_id)
+    assert page.run_state == lifecycle
+    assert page.state in ("active", "pausing", "paused"), "the queue's own state, unchanged"
+
+    refused = False
+    try:
+        store.control_queue(run_id, command(
+            store, run_id, QueueAction.ANNOTATE, request_id=f"note-{lifecycle}",
+            comment="A note for whoever reads this run next",
+        ), actor="operator")
+    except RunIsTerminal:
+        refused = True
+    assert refused == FROZEN_AT[lifecycle], "the command path answers what the table says"
+    assert page.mutations_frozen == FROZEN_AT[lifecycle], "and so does the page"
+
+
+def test_a_run_that_ends_builds_a_descriptor_with_a_different_digest(affordances):
+    """The descriptor's run-level actions depend on the lifecycle, so the digest has to move.
+
+    A consumer is told to fetch the descriptor once and re-fetch when the page reports a different
+    `descriptor_digest`. If the digest stood still while `run_actions` emptied, that consumer would
+    keep rendering Pause and Add-a-note on a finished run. That the page carries this digest is
+    `test_integration_gateway`'s, over HTTP; this is the builder half.
+    """
+    store, run_id, _hold_id = affordances
+    _lifecycle(store, run_id, str(DastRunState.RUNNING))
+    live = _descriptor(run_id, str(DastRunState.RUNNING))
+    done = _descriptor(run_id, str(DastRunState.SUCCEEDED))
+
+    assert [action.name for action in live.run_actions] == ["pause", "annotate"]
+    assert done.run_actions == []
+    assert live.descriptor_digest != done.descriptor_digest
+
+    before = store.queue_snapshot(run_id)
+    _lifecycle(store, run_id, str(DastRunState.SUCCEEDED))
+    after = store.queue_snapshot(run_id)
+    assert (live.run_state, done.run_state) == (before.run_state, after.run_state), (
+        "the page reports the lifecycle each of these descriptors was built for"
+    )
+
+
+def test_a_torn_run_state_file_refuses_the_queue_rather_than_answering_from_a_default(affordances):
+    """The page reports what the guard reads, so it cannot read it more leniently than the guard.
+
+    A run-state file that is present but incomplete is the one case where the tolerant answer would
+    be `mutations_frozen: false` for a run every command is being refused on.
+    """
+    from dastlib.workflow.errors import WorkflowRunInvalid
+
+    store, run_id, _hold_id = affordances
+    (Path(store.runs_dir) / run_id / "run-state.json").write_text('{"phase": "6", "lifecy')
+
+    with pytest.raises(WorkflowRunInvalid):
+        store.queue_snapshot(run_id)
+    with pytest.raises(WorkflowRunInvalid):
+        store.control_queue(run_id, command(
+            store, run_id, QueueAction.ANNOTATE, request_id="note-torn", comment="A note",
+        ), actor="operator")
+
+
+def _verdicts(store, run_id, rows):
+    """This run's recorded verdicts, written where the engine reads them."""
+    (Path(store.runs_dir) / run_id / "check_results.json").write_text(json.dumps(rows))
+
+
+def _decisions(store, run_id, traces):
+    """The decision traces, keyed by verdict identity the way the engine keys them."""
+    (Path(store.runs_dir) / run_id / "decisions.json").write_text(json.dumps(traces))
+
+
+def test_a_row_says_which_finding_its_work_is_about_and_what_was_concluded(queue):
+    """A row names its verdict as an id, which tells a reader nothing.
+
+    What an operator steers by is which check, on which asset, what it answered and why — for the
+    check that answered it and for the verification raised from it. Both come from the run's own
+    verdict and decision, so the page cannot say something the run does not.
+    """
+    from dastlib.domain.check_result_models import assigned_verdict_id
+    from dastlib.domain.workflow_models import WorkflowJob
+
+    store, run_id = queue
+    verdict_id = assigned_verdict_id(ASSET, "ATHZ-idor")
+    _verdicts(store, run_id, [{
+        "target": ASSET, "item": "Cross-tenant read of orders", "status": "vuln",
+        "check_id": "ATHZ-idor", "reasoning": "two accounts, one order",
+    }])
+    _decisions(store, run_id, {verdict_id: {
+        "verdict": "vuln",
+        "summary": "Tenant A read tenant B's order through the export endpoint.",
+        "conclusion": "vuln",
+        "flow": [{"seq": 412, "why": "the export resolved an id from another tenant"}],
+    }})
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        objective="Probe the export endpoint across tenants", phase="6", scope=[ASSET],
+        inputs=["ATHZ-idor"],
+    ))
+    store.add_job(run_id, WorkflowJob(
+        job_id="verify-athz", agent_contract="verify", agent_execution_version=1,
+        purpose="validate", queue_name="verify", queue_item="Cross-tenant read of orders",
+        source_verdict_id=verdict_id, phase="7", scope=[ASSET], inputs=["Cross-tenant read of orders"],
+        objective="Challenge the stored finding before it is reported",
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+
+    answered = rows["ATHZ-idor"].work_subjects
+    assert [(subject.role, subject.item, subject.status) for subject in answered] == [
+        ("outcome", "Cross-tenant read of orders", "vuln")
+    ], "the check that ran says what it found, not only that it finished"
+    assert answered[0].conclusion == "Tenant A read tenant B's order through the export endpoint."
+    assert answered[0].verdict_id == verdict_id
+
+    working_from = rows["verify-athz"].work_subjects
+    assert [(subject.role, subject.item) for subject in working_from] == [
+        ("source", "Cross-tenant read of orders")
+    ], "the verification says which finding it took into work"
+    assert working_from[0].conclusion == answered[0].conclusion
+    assert rows["research"].work_subjects == [], "work that names no verdict carries none"
+
+
+def test_a_check_that_has_not_answered_yet_names_the_slot_it_owes(queue):
+    """Before the verdict exists the row still says what it is going to answer."""
+    from dastlib.domain.workflow_models import WorkflowJob
+
+    store, run_id = queue
+    _verdicts(store, run_id, [])
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        objective="Probe the export endpoint across tenants", phase="6", scope=[ASSET],
+        inputs=["ATHZ-idor"],
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+    owed = rows["ATHZ-idor"].work_subjects
+
+    assert [(subject.role, subject.item, subject.target, subject.verdict_id) for subject in owed] == [
+        ("assigned", "ATHZ-idor", ASSET, "")
+    ]
+    assert owed[0].status == "" and owed[0].conclusion == ""
+
+
+def test_a_conclusion_longer_than_the_page_carries_is_cut_visibly(queue):
+    """The queue carries a line to steer by; the reasoning is published where it can be acted on."""
+    from dastlib.domain.check_result_models import assigned_verdict_id
+    from dastlib.domain.workflow_models import WorkflowJob
+    from dastlib.workflow.queue_subjects import MAX_CONCLUSION_CHARS
+
+    store, run_id = queue
+    verdict_id = assigned_verdict_id(ASSET, "ATHZ-idor")
+    _verdicts(store, run_id, [{"target": ASSET, "item": "Cross-tenant read", "status": "vuln",
+                               "check_id": "ATHZ-idor"}])
+    _decisions(store, run_id, {verdict_id: {"summary": "opening words " + "filler " * 400}})
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        phase="6", scope=[ASSET], inputs=["ATHZ-idor"],
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+    conclusion = rows["ATHZ-idor"].work_subjects[0].conclusion
+
+    assert len(conclusion) <= MAX_CONCLUSION_CHARS
+    assert conclusion.endswith("…")
+    assert conclusion.startswith("opening words "), "the line kept is the start of what was written"
+
+
+def test_each_row_names_its_own_verdict_when_the_run_holds_several(queue):
+    """Two findings in one run, and every row has to say which of them its work is about.
+
+    A row that resolved by anything looser than the exact result — the first recorded verdict, or a
+    blank label matching a row with no item — would show an operator a conclusion that belongs to
+    another finding and have them cancel the wrong work.
+    """
+    from dastlib.domain.check_result_models import assigned_verdict_id
+    from dastlib.domain.workflow_models import WorkflowJob
+
+    store, run_id = queue
+    idor = assigned_verdict_id(ASSET, "ATHZ-idor")
+    fixation = assigned_verdict_id(ASSET, "SESS-fixation")
+    _verdicts(store, run_id, [
+        {"target": ASSET, "item": "Cross-tenant read of orders", "status": "vuln",
+         "check_id": "ATHZ-idor"},
+        {"target": ASSET, "item": "Session survives re-authentication", "status": "inconclusive",
+         "check_id": "SESS-fixation"},
+        # A verdict recorded without an item: a blank address resolves to it, which is what makes
+        # asking on behalf of work that names no verdict wrong rather than merely pointless.
+        {"target": ASSET, "item": "", "status": "safe", "check_id": "CRYP-tls"},
+    ])
+    _decisions(store, run_id, {
+        idor: {"summary": "Tenant A read tenant B's order."},
+        fixation: {"summary": "The old session kept working after the password changed."},
+    })
+    for check_id in ("ATHZ-idor", "SESS-fixation"):
+        store.add_job(run_id, WorkflowJob(
+            job_id=check_id, agent_contract="check", agent_execution_version=1, purpose="check",
+            objective=f"Probe {check_id}", phase="6", scope=[ASSET], inputs=[check_id],
+        ))
+    store.add_job(run_id, WorkflowJob(
+        job_id="verify-fixation", agent_contract="verify", agent_execution_version=1,
+        purpose="validate", queue_name="verify", queue_item="Session survives re-authentication",
+        source_verdict_id=fixation, phase="7", scope=[ASSET],
+        inputs=["Session survives re-authentication"], objective="Challenge the stored finding",
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+
+    assert [(s.verdict_id, s.conclusion) for s in rows["ATHZ-idor"].work_subjects] == [
+        (idor, "Tenant A read tenant B's order.")
+    ]
+    assert [(s.verdict_id, s.conclusion) for s in rows["SESS-fixation"].work_subjects] == [
+        (fixation, "The old session kept working after the password changed.")
+    ]
+    assert [(s.role, s.verdict_id) for s in rows["verify-fixation"].work_subjects] == [
+        ("source", fixation)
+    ], "the verification names the finding it was raised from, not the run's other one"
+    assert rows["research"].work_subjects == [], "the item-less verdict is nobody's source"
+
+
+def test_a_check_scoped_to_two_assets_owes_a_slot_on_each(queue):
+    """One registered check against two hosts owes two answers, and one of them arriving is not both."""
+    from dastlib.domain.check_result_models import assigned_verdict_id
+    from dastlib.domain.workflow_models import WorkflowJob
+
+    store, run_id = queue
+    second = "https://second.example"
+    _verdicts(store, run_id, [{"target": ASSET, "item": "Cross-tenant read", "status": "vuln",
+                               "check_id": "ATHZ-idor"}])
+    _decisions(store, run_id, {assigned_verdict_id(ASSET, "ATHZ-idor"): {"summary": "One host answered."}})
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        objective="Probe the export endpoint across tenants", phase="6", scope=[ASSET, second],
+        inputs=["ATHZ-idor"],
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+
+    assert [(s.role, s.target) for s in rows["ATHZ-idor"].work_subjects] == [
+        ("outcome", ASSET), ("assigned", second)
+    ], "the asset the check has not answered on is still owed"
+
+
+def test_a_production_validation_carries_the_verdict_it_came_from_and_the_slot_it_owes(queue):
+    """The one row documented to carry two subjects, and the only path that reaches the prodval rule."""
+    from dastlib.domain.check_result_models import assigned_verdict_id, production_validation_id
+    from dastlib.domain.workflow_models import WorkflowJob
+
+    store, run_id = queue
+    production = "https://prod.example"
+    verdict_id = assigned_verdict_id(ASSET, "ATHZ-idor")
+    _verdicts(store, run_id, [{"target": ASSET, "item": "Cross-tenant read", "status": "vuln",
+                               "check_id": "ATHZ-idor"}])
+    _decisions(store, run_id, {verdict_id: {"summary": "Reproduced on the test stand."}})
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        objective="Probe the export endpoint across tenants", phase="6", scope=[ASSET],
+        inputs=["ATHZ-idor"],
+    ))
+    store.add_job(run_id, WorkflowJob(
+        job_id="prodval-athz", agent_contract="prodval", agent_execution_version=1,
+        purpose="validate", queue_name="prodval", queue_item="Cross-tenant read",
+        source_verdict_id=verdict_id, validation_asset=production, phase="7", scope=[ASSET],
+        inputs=["Cross-tenant read"], objective="Re-test the finding against production",
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+    subjects = rows["prodval-athz"].work_subjects
+
+    assert [(s.role, s.target, s.item) for s in subjects] == [
+        ("source", ASSET, "Cross-tenant read"),
+        ("assigned", production, production_validation_id("ATHZ-idor")),
+    ], "the verdict it was raised from, and the production slot it still owes"
+    assert subjects[0].conclusion == "Reproduced on the test stand."
+
+
+def test_a_verdict_a_status_outside_the_vocabulary_claims_is_published_as_none(queue):
+    """The page tells a consumer to render `status` from a closed vocabulary, so it must be in it."""
+    from dastlib.domain.workflow_models import WorkflowJob
+
+    store, run_id = queue
+    _verdicts(store, run_id, [{"target": ASSET, "item": "Cross-tenant read", "status": "VULN",
+                               "check_id": "ATHZ-idor"}])
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        phase="6", scope=[ASSET], inputs=["ATHZ-idor"],
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+
+    assert rows["ATHZ-idor"].work_subjects[0].status == "", (
+        "a mis-cased artifact value has no vocabulary entry, so the page publishes none"
+    )
+
+
+def test_a_page_still_serves_when_one_registered_slot_names_two_verdicts(queue):
+    """An artifact the engine's own resolvers call ambiguous must not take the whole page down."""
+    from dastlib.domain.workflow_models import WorkflowJob
+
+    store, run_id = queue
+    _verdicts(store, run_id, [
+        {"target": ASSET, "item": "Cross-tenant read", "status": "vuln", "check_id": "ATHZ-idor"},
+        {"target": ASSET, "item": "Cross-tenant read, again", "status": "safe",
+         "check_id": "ATHZ-idor"},
+    ])
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        phase="6", scope=[ASSET], inputs=["ATHZ-idor"],
+    ))
+
+    rows = {row.item_id: row for row in store.queue_snapshot(run_id, limit=500).items}
+
+    assert rows["ATHZ-idor"].work_subjects == [], (
+        "the slot names no one verdict, so the row names none rather than guessing or raising"
+    )
+
+
+def test_a_damaged_decisions_file_is_refused_rather_than_read_as_no_conclusions(queue):
+    """A run that concluded nothing and a run whose traces cannot be read are different answers."""
+    from dastlib.domain.workflow_models import WorkflowJob
+    from dastlib.run.lifecycle import LifecycleArtifactInvalid
+
+    store, run_id = queue
+    _verdicts(store, run_id, [{"target": ASSET, "item": "Cross-tenant read", "status": "vuln",
+                               "check_id": "ATHZ-idor"}])
+    (Path(store.runs_dir) / run_id / "decisions.json").write_text('{"dast-result-": {"sum')
+    store.add_job(run_id, WorkflowJob(
+        job_id="ATHZ-idor", agent_contract="check", agent_execution_version=1, purpose="check",
+        phase="6", scope=[ASSET], inputs=["ATHZ-idor"],
+    ))
+
+    with pytest.raises(LifecycleArtifactInvalid):
+        store.queue_snapshot(run_id, limit=500)

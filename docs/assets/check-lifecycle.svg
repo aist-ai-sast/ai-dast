@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="620" viewBox="0 0 1160 620" role="img" aria-labelledby="title desc">
+ <title id="title">What happens to one security check</title>
+ <desc id="desc">The engine queues a check and reserves the place its answer will occupy, then hands it to an agent session. The session investigates the asset and returns a verdict of vulnerable, safe, inconclusive or not tested, which the engine accepts and writes down. From the investigation two things can branch back into the queue. The session can say the work needs a separate check, which joins the queue as its own check while the current one still answers. And it can hand a long experiment to the host, which frees the session's slot and queues this same check again with the result. Three kinds of failure are handled differently: an answer the engine refuses stops after three tries, because asking again gives the same answer; a session that died is retried with growing waits up to eight attempts; and a failure to write an already accepted answer repeats only the write, so no second session is paid for.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <marker id="g" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#8b98a4"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.m{font-family:"SFMono-Regular",Consolas,monospace;font-size:12px;fill:#52616b}.b{stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.d{stroke:#8b98a4;stroke-width:1.5;stroke-dasharray:6 5;fill:none;marker-end:url(#g)}.p{stroke:#8b98a4;stroke-width:1.5;stroke-dasharray:6 5;fill:none}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.who{font-size:12px;font-weight:700;fill:#52616b;letter-spacing:.5px}</style>
+ </defs>
+
+ <rect width="1160" height="620" fill="#fbfcfd"/>
+ <text x="50" y="44" class="h">A check is one question about one asset.</text>
+
+ <rect x="50" y="66" width="1060" height="316" class="lane"/>
+ <text x="74" y="96" class="h">What happens to one check</text>
+
+ <rect x="74" y="112" width="196" height="74" fill="#ffffff" stroke="#52616b" class="b"/>
+ <text x="90" y="132" class="who">ENGINE</text>
+ <text x="90" y="156" class="t">Queued, and its</text><text x="90" y="176" class="t">answer's place kept</text>
+
+ <rect x="312" y="112" width="196" height="74" fill="#edf5ff" stroke="#3f7d92" class="b"/>
+ <text x="328" y="132" class="who">AGENT</text>
+ <text x="328" y="156" class="t">Investigating</text><text x="328" y="176" class="t">the asset</text>
+
+ <rect x="550" y="112" width="196" height="74" fill="#ffffff" stroke="#52616b" class="b"/>
+ <text x="566" y="132" class="who">ENGINE</text>
+ <text x="566" y="156" class="t">Answer accepted,</text><text x="566" y="176" class="t">writing it down</text>
+
+ <rect x="788" y="112" width="298" height="74" fill="#eef7f1" stroke="#4d9874" class="b"/>
+ <text x="804" y="132" class="who">RESULT</text>
+ <text x="804" y="156" class="t">A verdict on that asset</text>
+ <text x="804" y="176" class="s">vulnerable · safe · inconclusive · not tested</text>
+
+ <path d="M270 149H308" class="l"/>
+ <path d="M508 149H546" class="l"/>
+ <path d="M746 149H784" class="l"/>
+
+ <rect x="74" y="230" width="420" height="84" fill="#edf5ff" stroke="#3f7d92" class="b"/>
+ <text x="92" y="252" class="who">AGENT</text>
+ <text x="92" y="276" class="t">"This needs a separate check"</text>
+ <text x="92" y="298" class="s">it joins the queue as its own check — this one still answers</text>
+
+ <rect x="546" y="230" width="540" height="84" fill="#fff8e8" stroke="#9e751d" class="b"/>
+ <text x="564" y="252" class="who">HOST</text>
+ <text x="564" y="276" class="t">Running a long experiment the agent handed over</text>
+ <text x="564" y="298" class="s">the agent's slot is freed — the result queues this same check again</text>
+
+ <path d="M350 186V226" class="d"/>
+ <path d="M470 186V206H700V226" class="d"/>
+
+ <path d="M700 314V334H164" class="p"/>
+ <path d="M160 314V334H60V149H70" class="d"/>
+ <text x="200" y="356" class="s">both come back into the queue</text>
+
+ <rect x="50" y="400" width="1060" height="186" class="lane"/>
+ <text x="74" y="430" class="h">When no verdict arrives, the reason decides what happens next</text>
+
+ <rect x="74" y="444" width="326" height="122" fill="#fdf0f0" stroke="#b86161" class="b"/>
+ <text x="94" y="470" class="t">The engine refused the answer</text>
+ <text x="94" y="492" class="s">it named a place that was not reserved</text>
+ <text x="94" y="516" class="s">Asking again gives the same answer,</text>
+ <text x="94" y="534" class="s">so the run stops paying for it.</text>
+ <text x="94" y="556" class="m">gives up after 3 tries</text>
+
+ <rect x="418" y="444" width="326" height="122" fill="#fff8e8" stroke="#9e751d" class="b"/>
+ <text x="438" y="470" class="t">The session died</text>
+ <text x="438" y="492" class="s">no answer came back at all</text>
+ <text x="438" y="516" class="s">This may work next time, so it waits</text>
+ <text x="438" y="534" class="s">longer each time instead of looping.</text>
+ <text x="438" y="556" class="m">30s · 60s · 120s … up to 8 tries</text>
+
+ <rect x="762" y="444" width="324" height="122" fill="#eef7f1" stroke="#4d9874" class="b"/>
+ <text x="782" y="470" class="t">Writing it down failed</text>
+ <text x="782" y="492" class="s">the agent had already answered</text>
+ <text x="782" y="516" class="s">The answer was stored first, so only</text>
+ <text x="782" y="534" class="s">the write repeats — not the session.</text>
+ <text x="782" y="556" class="m">no second agent is paid for</text>
+</svg>

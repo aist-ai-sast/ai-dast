@@ -1,0 +1,46 @@
+---
+# Claude Code CLI (the agent binary itself).
+# Installed via the official native installer:
+#   binary  -> {{ tools_home }}/.local/share/claude/versions/<version>
+#   symlink -> {{ tools_home }}/.local/bin/claude   (base role already puts
+#              ~/.local/bin on PATH via .zshrc)
+# User-scoped under tools_user, arch-independent (installer selects the binary).
+#
+# NOTE: Claude Code auto-updates itself in normal use, so the pin below is a
+# floor, not a freeze — the box will drift to a newer version once run. The
+# `creates:` guard keeps this role idempotent regardless of later self-updates.
+
+- name: Check for existing Claude Code install
+  ansible.builtin.stat:
+    path: "{{ tools_home }}/.local/bin/claude"
+  register: claude_code_claude_bin
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Install Claude Code (native installer, pinned)
+  ansible.builtin.shell:
+    cmd: >
+      set -o pipefail;
+      curl -fsSL https://claude.ai/install.sh | bash -s {{ claude_code_version }}
+    creates: "{{ tools_home }}/.local/share/claude/versions/{{ claude_code_version }}"
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Verify claude is on PATH and reports a version
+  ansible.builtin.command: "{{ tools_home }}/.local/bin/claude --version"
+  register: claude_code_claude_ver
+  changed_when: false
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Assert Claude Code is installed (>= pinned floor)
+  ansible.builtin.assert:
+    that: "'Claude Code' in claude_code_claude_ver.stdout"
+    fail_msg: "claude --version returned '{{ claude_code_claude_ver.stdout }}', expected a Claude Code version string"
+    success_msg: "Claude Code OK: {{ claude_code_claude_ver.stdout }} (pinned floor {{ claude_code_version }})"

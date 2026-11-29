@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DAST Triage — sign in</title>
+<style>
+  :root{--bg:#f4f6f9;--card:#fff;--line:#e2e6ec;--ink:#1b2330;--sub:#67727f;--acc:#3554d1;--vuln:#c1121f}
+  *{box-sizing:border-box}
+  body{font:15px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Arial,sans-serif;color:var(--ink);
+    background:radial-gradient(1200px 600px at 50% -10%,#eaeffb 0%,var(--bg) 55%);
+    display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:20px;-webkit-font-smoothing:antialiased}
+  form{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:30px 30px 26px;width:340px;
+    box-shadow:0 12px 34px rgba(16,24,40,.10),0 2px 6px rgba(16,24,40,.06)}
+  .brand{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:700;margin:0 0 3px}
+  .brand svg{color:var(--acc);flex:none}
+  .tag{color:var(--sub);font-size:13px;margin:0 0 18px}
+  label{display:block;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--sub);margin:12px 0 5px}
+  input{width:100%;padding:10px 12px;border:1px solid #d8dde4;border-radius:9px;font:inherit;background:#fff}
+  input:focus{border-color:var(--acc);outline:2px solid rgba(53,84,209,.18);outline-offset:0}
+  button{width:100%;padding:11px;border:0;border-radius:9px;background:var(--acc);color:#fff;font-weight:700;font-size:14px;cursor:pointer;margin-top:20px}
+  button:hover{filter:brightness(1.07)}
+  .err{color:var(--vuln);font-size:13px;min-height:18px;margin-top:12px}
+  .err:not(:empty){background:#fdeef0;border:1px solid #f3c6cd;border-radius:8px;padding:7px 10px}
+</style>
+<form method="post">
+  <div class="brand">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+    DAST · Triage
+  </div>
+  <p class="tag">Sign in to the security-finding triage board.</p>
+  <label for="u">Username</label>
+  <input id="u" name="username" placeholder="username" autofocus autocomplete="username">
+  <label for="p">Password</label>
+  <input id="p" name="password" type="password" placeholder="password" autocomplete="current-password">
+  <button>Sign in</button>
+  <div class="err">{{ err }}</div>
+</form>
+
+{% include 'icon-notice.html.j2' %}

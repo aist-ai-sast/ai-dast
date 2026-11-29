@@ -1,0 +1,80 @@
+---
+# What this role fixes for itself: container-internal paths shared by the image, the compose template
+# and the admin CLI, and the host-side facts its own tasks agree on. Values an operator sets live in
+# ``defaults/main.yml``, where an inventory may override them; nothing here may be overridden that way.
+
+# Application tree mounted read-only.
+dast_gateway_container_app_root: /opt/dast/current
+# The admin CLI the role runs for migrate / ensure-integrator / probe / bundle. Five call sites.
+dast_gateway_container_admin_cli: "{{ dast_gateway_container_app_root }}/deployment/gateway/deployment_admin.py"
+
+# The shared runtime store: one database, the reports tree, and the spool the runner exchanges files
+# through. Group-writable on the host, which is why the engine sets umask 007.
+dast_gateway_container_runtime_root: /var/lib/dast
+dast_gateway_container_database: "{{ dast_gateway_container_runtime_root }}/history.db"
+dast_gateway_container_reports: "{{ dast_gateway_container_runtime_root }}/reports"
+# Where a one-off container leaves a result for the role's next task to read back.
+dast_gateway_container_state_root: "{{ dast_gateway_container_runtime_root }}/.deployment"
+
+# Pre-migration database snapshots.
+dast_gateway_container_backup_root: /var/lib/dast-backups
+
+# Where the metrics listener reads each AWS profile's last credential refresh. Written on the host by
+# `dast-aws-creds` and mounted here read-only, so the writer's path and the reader's path differ.
+dast_gateway_container_credential_state_root: /var/lib/dast-credential-state
+
+# Where the onboarding directory is mounted for the one task that writes the bundle. A separate
+# mount, not a subdirectory of the runtime store — the two are different host directories with
+# different ownership, and treating this as `runtime_root + "-onboarding"` is how a prefix rewrite
+# silently re-pointed it.
+dast_gateway_container_onboarding_root: /var/lib/dast-onboarding
+
+# The service account's home, the boundary for Claude and AWS state.
+dast_gateway_container_service_home: /home/dast
+
+# Read-only configuration, holding the autonomous policy the integrator is validated against.
+dast_gateway_container_config_root: /etc/dast
+dast_gateway_container_policy: "{{ dast_gateway_container_config_root }}/autonomous-policy.yml"
+dast_gateway_container_org_config: /run/dast-instance-org.yaml
+
+# TLS material. `internal_ca` publishes the private CA's root here; `provided_certificate` puts the
+# operator's chain under the second path. Both are what the authenticated probe trusts.
+dast_gateway_container_ca_root: /run/dast-ca
+dast_gateway_container_ca_certificate: "{{ dast_gateway_container_ca_root }}/root_ca.crt"
+dast_gateway_container_tls_root: /run/dast-tls
+dast_gateway_container_ca_bundle: "{{ dast_gateway_container_tls_root }}/ca-bundle.crt"
+dast_gateway_container_certificate: "{{ dast_gateway_container_tls_root }}/gateway.crt"
+dast_gateway_container_private_key: "{{ dast_gateway_container_tls_root }}/gateway.key"
+
+# --- host side ---
+# The repository trees the host runs from, each installed under the application root at the same
+# relative path. One list, because the task that creates them and the task that fills them must name
+# the same set: rsync makes the directory it syncs into and not that directory's parent, so a tree
+# nested below the root reaches a parent that exists only if this list created it.
+dast_gateway_app_trees:
+  - .claude
+  - dast/config
+  - dast/engine
+  - deployment/gateway
+  - dast/report-templates
+  - sql
+
+# Trees a release once shipped and ships no longer. The delete-sync reaches only what
+# `dast_gateway_app_trees` lists, so a tree dropped from that list stays on every host that already
+# received it — still resolving the engine beside it, and calling names the engine has since moved.
+# An entry leaves this list the moment its tree rejoins `dast_gateway_app_trees`: the play REFUSES a
+# name that collides with a shipped one, on path boundaries rather than on whole names, so shipping
+# `scripts/migrations` again while `scripts` is still retired stops the release instead of installing
+# the tree and deleting it. Otherwise an entry leaves when no supported host can still be carrying it.
+dast_gateway_retired_app_trees:
+  - scripts
+  - dast/targets
+
+# The spool the gateway and the runner exchange files through, and the marker `site.yml` writes after
+# a successful run. Derived, not chosen: `dastlib.host_run_spool` fixes the first and the drift check
+# reads the second, so an operator setting either can only break the handoff or the check. They are
+# named rather than composed at each use because `deployment/deploy` reads them for its two refusals,
+# and a path it derived itself would put the in-flight check on a directory that never exists — whose
+# absence the guard reads as "not this machine", letting every release through.
+dast_gateway_runs_root: "{{ dast_gateway_runtime_root }}/runs"
+dast_gateway_revision_marker: "{{ dast_gateway_app_root }}/.deployed-revision"

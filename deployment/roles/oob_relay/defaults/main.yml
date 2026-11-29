@@ -1,0 +1,85 @@
+---
+# Public callback relay, separate from scanning hosts and targets.
+
+# Parent-delegated zone; must match ``oob.interactsh_server`` in org.yaml.
+oob_relay_zone: ""
+
+# The address the parent zone's glue record points at. interactsh answers every name in its zone with
+# this, so it is what a target resolves and then connects to.
+oob_relay_public_ip: ""
+
+# Pinned upstream ProjectDiscovery server.
+oob_relay_version: "1.3.1"
+oob_relay_checksum: ""   # sha256 of the release zip; empty skips the check
+
+# Sliding retention for untouched callback data; run-owned redacted evidence is stored separately.
+oob_relay_retention_days: 90
+
+# Raw TCP listener records peer addresses for attributable chosen-port callbacks.
+oob_relay_listener: true
+# Port 1389 is reserved for the LDAP referral service below.
+oob_relay_listener_ports: [4444]
+
+# Packaged LDAP referral service with a fixed DN; modern JVMs may stop after the observable lookup.
+oob_relay_jndi: true
+oob_relay_jndi_port: 1389
+oob_relay_jndi_suffix: dc=oob
+oob_relay_jndi_cn: Exploit
+
+# Responder owns port 445 and records attributable NTLMv2 evidence; all other responder services stay off.
+oob_relay_ntlm: true
+oob_relay_ntlm_dir: /opt/responder
+oob_relay_ntlm_version: v3.1.7.0
+oob_relay_ntlm_interface: "{{ ansible_default_ipv4.interface }}"
+# The journal identifier its records carry. journald is the store, so nothing here rotates a file or
+# holds a lock, and `journalctl -o json` returns the fields to the reader whole.
+oob_relay_listener_tag: oob-listener
+
+# Public nginx responder for path-selected redirects and paced bodies. It runs off 80/443,
+# logs client and destination, and can be disabled when an engagement forbids an open redirect.
+oob_relay_responder: true
+# Dedicated responder ports, separate from the relay's 80/443.
+oob_relay_responder_port: 8080
+oob_relay_responder_tls_port: 8443
+oob_relay_responder_conf: /etc/nginx/oob-responder.conf
+# Must exceed the highest client redirect limit under test (30).
+oob_relay_responder_chain_hops: 40
+# Leave half of the worker's 512 connection slots for the other responder routes.
+oob_relay_responder_slow_connections: 256
+
+oob_relay_install_dir: /opt/interactsh
+oob_relay_state_dir: /var/lib/interactsh
+
+# Certmagic certificate store shared with the SAML IdP role.
+oob_relay_certificate_dir: /.local/share/certmagic/certificates/acme-v02.api.letsencrypt.org-directory
+oob_relay_binary: /usr/local/bin/interactsh-server
+
+# Shown on the landing page so a defender who investigates a callback closes the incident instead of
+# escalating it. A domain with no page is what turns an authorized test into someone's night shift.
+oob_relay_contact: ""
+
+# Ports the service owns. 53 is the whole point; 80/443 carry HTTP callbacks and ACME; 25/465/587 and
+# 389 make SMTP and JNDI/LDAP payloads observable, which several checks conclude from; 445 and 21/990
+# carry the SMB and FTP listeners below.
+oob_relay_ports:
+  - 53/udp
+  - 53/tcp
+  - 80/tcp
+  - 443/tcp
+  - 25/tcp
+  - 465/tcp
+  - 587/tcp
+  - 389/tcp
+  - 445/tcp
+  - 21/tcp
+  - 990/tcp
+
+# Interactsh SMB events are unattributable to jobs, so this listener is off by default.
+# Use ``operator.listener_host`` when attributable NTLM evidence is required.
+oob_relay_smb: false
+
+# The FTP listener. `electron`'s macOS variant loads an `ftp://` URI so Finder mounts the share and
+# hands the payload a stable local path; the fetch is what proves the chain reached that far.
+# `ftp-dir` is the same document root the HTTP listener serves, so a file staged once is reachable
+# by both.
+oob_relay_ftp: true

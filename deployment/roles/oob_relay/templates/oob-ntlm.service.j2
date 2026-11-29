@@ -1,0 +1,19 @@
+[Unit]
+Description=Responder (SMB only) — answers the NTLM challenge a coerced target sends, and records the hash
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ oob_relay_ntlm_dir }}
+ExecStart=/usr/bin/python3 {{ oob_relay_ntlm_dir }}/Responder.py -I {{ oob_relay_ntlm_interface }} -A
+# Pinned Responder rejects nonzero geteuid before binding.
+User=root
+Restart=always
+RestartSec=5
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+UMask=0077
+StandardOutput=null
+
+[Install]
+WantedBy=multi-user.target

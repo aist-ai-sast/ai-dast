@@ -1,0 +1,66 @@
+---
+argument_specs:
+  main:
+    short_description: Ship this host's DAST journal records to a log platform (Fluent Bit to Loki)
+    description:
+      - Single owner of log shipping - the vendor apt source, the Fluent Bit unit, its configuration, the bearer token and the delivery assert.
+      - Nothing inbound is opened - the shipper reads journald locally and pushes outbound over HTTPS.
+      - The endpoint, the tenant and the token are per-site values; the role holds none of them.
+    options:
+      dast_log_shipper_project_root:
+        description: Absolute path of the project tree on the target (locates org.yaml, which names the credentials store).
+        type: path
+        required: true
+      dast_log_shipper_owner:
+        description: Account that runs DAST and owns the credentials store; expands a `~` in the configured store path.
+        type: str
+        required: true
+      dast_log_shipper_owner_home:
+        description: Home directory of that account.
+        type: path
+        required: false
+      dast_log_shipper_endpoint:
+        description: HTTPS base URL of the log platform's ingest. Empty takes the role's off branch.
+        type: str
+        required: false
+      dast_log_shipper_tenant:
+        description: Tenant sent as X-Scope-OrgID. Empty sends no tenant header.
+        type: str
+        required: false
+      dast_log_shipper_require_delivery:
+        description: Fail the deploy when the shipper is not delivering to the endpoint.
+        type: bool
+        required: false
+      dast_log_shipper_units:
+        description: Journal identifiers to ship. Records under any other identifier stay on the host.
+        type: list
+        elements: str
+        required: false
+      dast_log_shipper_probe_identifier:
+        description: Journal identifier the delivery probe writes its record under.
+        type: str
+        required: false
+      dast_log_shipper_environment:
+        description: Environment label the probe record carries; defaults to the deployment-wide one.
+        type: str
+        required: false
+      dast_log_shipper_state_directory:
+        description: The role's own subtree for the journal cursor and the disk buffer; removed on the off branch.
+        type: path
+        required: false
+      dast_log_shipper_token_ref:
+        description: Ref in the credentials store holding the ingest bearer token.
+        type: str
+        required: false
+      dast_log_shipper_version:
+        description: apt version of fluent-bit to pin.
+        type: str
+        required: false
+      dast_log_shipper_pin_version:
+        description: Install the exact pinned version; false keeps the package and drops the pin.
+        type: bool
+        required: false
+      dast_log_shipper_apt_codename:
+        description: Debian codename of the vendor repository to install from.
+        type: str
+        required: false

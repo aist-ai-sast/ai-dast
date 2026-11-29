@@ -1,0 +1,107 @@
+# Durable-backup exclusions (restic --exclude-file). One list with one consumer — the engine's sync, which
+# passes it on every push and refuses the push if it is missing. The dast_backup ansible role does not read it:
+# it renders an environment for running restic by hand, and that path applies no exclusions at all, which is
+# why the rendered file warns against `restic backup`.
+#
+# The engine also excludes exact private-store paths resolved by sync_runtime._private_backup_paths;
+# these cannot be basename patterns because unrelated reports may share a directory name.
+# A pattern without a slash matches that basename at any depth; a pattern with a slash is matched
+# against the path. History outside those exclusions is backed up.
+
+# ── Live SQLite database and its WAL sidecars ──
+# A file-level copy of a live WAL database can be torn or miss un-checkpointed commits.
+# The backup carries history.db.snapshot instead — a consistent copy
+# written through SQLite's online-backup API immediately before each snapshot.
+history.db
+history.db-wal
+history.db-shm
+history.db.snapshot.tmp
+
+# ── Local crash-recovery copies ──
+# These exist so a bad restore stays reversible without reaching the remote at all. They are a
+# local safety net, not remote state, and each is a near-duplicate of the DB snapshot.
+history.db.pre-restore-*
+history.db.known-good-*
+
+# ── Which run is armed on THIS machine ──
+# `.current_run` tells the activity hook where to log right now. It is live local state, not durable
+# history: restoring it re-arms whatever run happened to be armed when the snapshot was taken, which
+# on a recovered machine points the hook at a run nobody is running — and makes the restore guard
+# refuse the NEXT run's Phase 1 because that stale run still looks in progress.
+.current_run
+
+# ── The gateway's own private state ──
+# The gateway process writes these as `dast-gateway` with mode 0700/0600, so the engine's own user cannot
+# read them: restic aborts the whole scan with `permission denied` and the durability gate fails every
+# unattended run. Both are per-machine coordination state like `.current_run`, not durable history — a
+# restore could not repopulate them readably anyway — and pushing state the engine cannot inspect to
+# third-party storage is what the secrets policy below forbids. The lock is named per target, so the
+# pattern covers the class rather than the one target that happened to run first.
+.deployment
+.integration-run-*.lock
+.runner-state
+
+# ── Secrets and transient editor state ──
+# Secrets live only in the credentials store outside the repository and outside the backup.
+creds.json
+.triage_secret
+triage.db
+
+# ── The autonomous session's raw stream ──
+# `session.log` is the run's mirror of every session's stream. Each line passes the capture redactor first
+# (`runner_one_shot.OneShotStream`), but that redactor cannot recognise a credential the target itself handed
+# the run — a session cookie or bearer a subagent then put on a command line — and this backup's destination
+# is third-party storage.
+#
+# Excluded rather than redacted-then-backed-up because it is local evidence, not durable history: what the
+# audit reads is `activity.jsonl`, which passes the capture-time scrubber. The file still has a local reader —
+# `gateway.supervisor._reconcile_orphan` replays it to rebuild an integrator's `/logs` history after a gateway
+# restart — so it stays on disk.
+session.log
+# Claude's private provider configuration and raw session history.
+claude-clients
+# ── The callback channel's own key material ──
+# `session.yaml` is the interactsh client's private key and correlation id for one check job's channel:
+# whoever holds it can read every interaction that channel received. It is a live poll credential rather
+# than evidence — what a finding cites is `interactions.jsonl`, which passes the capture-time scrubber —
+# so it stays on the host and out of third-party storage.
+session.yaml
+# The interactsh client's raw capture for one poll, before the run's redactor has seen it. `oob.poll`
+# unlinks both once it has merged them into `interactions.jsonl`, so they exist only while a poll runs —
+# but a sync that overlaps a poll, or a poll that dies mid-merge, would otherwise carry an unredacted
+# second copy of the same interactions off the host.
+client.jsonl
+client.log
+client-payload.txt
+# Repair candidates are untrusted raw agent output. Accepted content is redacted and published through its
+# artifact owner; the staging copy is transient and must never become a second durable representation.
+repair-staging
+
+# ── What a check's own techniques wrote ──
+# `artifacts/check-work/<job>` is the directory a check is handed as `$work_dir`, and what lands there is
+# whatever its tools produced: ffuf's JSON, which records the request headers and so a live session cookie
+# for the identity the check authenticated as; sqlmap's output directory, whose session database caches the
+# rows read out of the target while proving the injection; a heapdump pulled back from an actuator endpoint.
+#
+# None of it passes a redaction seam. The run's redactor runs at capture time in the activity hook and in
+# `oob.poll`; a file a check writes through its own `-o` or a shell redirection is seen by neither. And
+# `secret_scrub` states the part that makes redaction impossible here anyway: it cannot recognise a
+# credential the run minted against the TARGET — a session cookie or bearer the target itself handed back.
+#
+# So this is another organisation's live secrets and data, and the destination is third-party storage.
+# Excluded for the same reason as `session.log` above — a target-issued credential and a third-party
+# destination — and the delete a check performs after reading a
+# dump is not a substitute: `client.jsonl` is excluded despite `oob.poll` unlinking it, because a sync that
+# overlaps the work, or a session that stops before the delete, carries the copy off the host anyway.
+#
+# What survives as evidence is what the check CITES — the grep output, the interaction, the response
+# excerpt — which reaches the report through the capture seam like every other finding artifact.
+check-work
+
+# ── Derived artifacts ──
+# Per-run offline zip: rebuilt by `dast report <run>` from the bundle it is made of, and being
+# deflate-compressed it does not deduplicate against those same loose files.
+# The pattern is deliberately depth-specific: a curated zip elsewhere under reports/ stays in the backup.
+reports/_runs/*/*.zip
+
+__pycache__

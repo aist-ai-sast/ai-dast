@@ -1,0 +1,254 @@
+---
+# Provision the toolchain and product stacks. ``deployment/deploy`` is the entry point.
+
+- name: Validate the typed config before contacting or mutating the target
+  hosts: localhost
+  tags: ["always"]
+  connection: local
+  gather_facts: false
+  # Controller-side validation needs no privilege; the controller image has no sudo.
+  become: false
+  tasks:
+    - name: Validate typed config before contacting or mutating the target
+      ansible.builtin.command:
+        argv:
+          - python3
+          - /workspace/deployment/deployment_config.py
+          - --config
+          - /run/dast-deployment/config.yml
+      changed_when: false
+
+- name: Provision Kali security-tools VM (pinned snapshot)
+  hosts: tools_vm
+  become: true
+  gather_facts: true
+
+  # Fact-setting pre-tasks use ``always`` so tag filtering cannot change pinning defaults.
+  pre_tasks:
+    - name: Assert we are on the expected distro
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] | lower == target_distro_id
+        fail_msg: >-
+          Target is '{{ ansible_facts['distribution'] }}', expected
+          '{{ target_distro_id }}'. This playbook reproduces a Kali Rolling
+          {{ target_version_id }} tools VM.
+        success_msg: "Distro OK: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] | default('') }}"
+      # `os`, not `always`: the two set_fact tasks below need `always` so a tag filter cannot silently
+      # fall back to their group_vars defaults, but an assertion is not a fact. Left `always`, it
+      # fails every gateway-only run whose controller is not Kali.
+      tags: ["os"]
+
+    # Exact package pins apply only to canonical amd64; other architectures keep the package set.
+    - name: Decide APT pin strictness (strict only on canonical amd64)
+      ansible.builtin.set_fact:
+        apt_pins_strict: >-
+          {{ (apt_pins_strict | default(ansible_facts['architecture'] == 'x86_64')) | bool }}
+      tags: ["always"]
+
+    # Snapshot pinning follows exact-version pinning unless explicitly overridden.
+    - name: Couple APT snapshot pinning to pin strictness (unless overridden)
+      ansible.builtin.set_fact:
+        use_apt_snapshot: "{{ apt_pins_strict | bool }}"
+      tags: ["always"]
+
+    - name: Report build mode
+      ansible.builtin.debug:
+        msg: >-
+          arch={{ ansible_facts['architecture'] }}
+          apt_pins_strict={{ apt_pins_strict }}
+          ({{ 'exact version pins — reproducible amd64 build'
+              if apt_pins_strict
+              else 'version pins relaxed for foreign arch — package set only, NOT version-identical' }})
+      tags: ["always"]
+
+  # Stack tags are also present where a release depends on an OS-level prerequisite.
+  roles:
+    - { role: base, tags: ["os", "base", "apt"] }
+    - { role: apt_tools, tags: ["os", "apt", "tools"] }
+    - { role: go_tools, tags: ["os", "go", "tools"] }
+    - { role: pipx_tools, tags: ["os", "pipx", "tools"] }
+    - { role: binary_tools, tags: ["os", "binary", "tools"] }
+    - { role: claude_code, tags: ["os", "claude", "agent"] }
+    - { role: git_tools, tags: ["os", "git", "tools"] }
+    # x86_64 only: uv ships an x86_64 static binary here and fetches an x86_64 standalone python3.12 that
+    # plormber's pinned scientific stack (wheels only ≤ cp312) needs. On arm64 the pinned URL is
+    # wrong-arch, so the role is skipped there rather than aborting the provision.
+    - { role: plormber, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "plormber", "tools"] }
+    - { role: nuclei_templates, tags: ["os", "nuclei", "state"] }
+    - { role: metasploit_db, tags: ["os", "msf", "state"] }
+    - { role: browser, tags: ["os", "browser", "state"] }
+    # x86_64 only: the role installs an x86_64 system image and needs KVM. On arm64 it would install a
+    # wrong-arch image, so it is skipped there rather than aborting the provision (the KVM-less-but-x86_64
+    # case degrades inside the role instead — it installs the SDK and skips the accel-check).
+    - { role: android_sdk, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "android", "state"] }
+    - { role: capabilities, tags: ["os", "caps", "state"] }
+
+
+# Deployed stacks selected by tag:
+#
+#   os       the 11 roles above, on the tools VM
+#   gateway  the integration gateway and its TLS edge
+#   triage   the triage stack (its edge binds a different port from the gateway's)
+#   backup   the durable-backup tooling
+#   logs     the log shipper, or its retraction where no endpoint is configured
+- name: Validate the x64 Kali gateway host before deployment
+  hosts: dast_gateway
+  become: true
+  gather_facts: true
+  vars_files:
+    - /run/dast-deployment/config.yml
+  pre_tasks:
+    - name: Validate bind interface and address against target facts
+      ansible.builtin.command:
+        argv:
+          - python3
+          - /workspace/deployment/deployment_config.py
+          - --config
+          - /run/dast-deployment/config.yml
+          - --available-addresses-json
+          - "{{ ((ansible_all_ipv4_addresses | default([])) + (ansible_all_ipv6_addresses | default([]))) | to_json }}"
+          - --available-interfaces-json
+          - "{{ (ansible_interfaces | default([])) | to_json }}"
+      delegate_to: localhost
+      # Runs on the controller container as the invoking user; the play-level become would
+      # invoke sudo (absent in the controller image) for a read-only validation that needs none.
+      become: false
+      changed_when: false
+      tags: ["gateway", "triage", "backup", "logs"]
+  roles:
+    - role: dast_gateway
+      tags: ["gateway"]
+    # Triage is provisioned after the gateway and uses a distinct edge port.
+    - role: dast_triage
+      tags: ["triage"]
+      # A host can carry the gateway alone. The config decides, not a tag an operator has to
+      # remember: no `dast_triage_domain` means no triage stack, and the whole role is skipped
+      # including its argument-spec validation.
+      when: dast_triage_domain | default('') | length > 0
+
+    - role: dast_backup
+      tags: ["backup"]
+      vars:
+        dast_backup_project_root: "{{ dast_gateway_app_root }}"
+        dast_backup_owner: "{{ dast_runner_user }}"
+        dast_backup_owner_home: "{{ dast_runner_home }}"
+
+    - role: dast_log_shipper
+      tags: ["logs"]
+      vars:
+        dast_log_shipper_project_root: "{{ dast_gateway_app_root }}"
+        dast_log_shipper_owner: "{{ dast_runner_user }}"
+        dast_log_shipper_owner_home: "{{ dast_runner_home }}"
+      # No `when:` here, unlike the triage stack: a host whose endpoint is withdrawn has to reach the
+      # role's off branch, which stops the shipper this deployment installed and removes its token.
+  post_tasks:
+    - name: Fetch the protected onboarding bundle to the controller
+      ansible.builtin.fetch:
+        src: "{{ dast_gateway_bundle }}"
+        dest: "{{ dast_gateway_controller_bundle_output }}"
+        flat: true
+        fail_on_missing: true
+      no_log: true
+      when: dast_gateway_controller_bundle_output is defined
+      tags: ["gateway", "triage", "backup", "logs"]
+
+    - name: Keep the controller onboarding bundle owner-readable only
+      ansible.builtin.file:
+        path: "{{ dast_gateway_controller_bundle_output }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      no_log: true
+      when: dast_gateway_controller_bundle_output is defined
+      tags: ["gateway", "triage", "backup", "logs"]
+
+    # The engine's own preflight, as the account that will run every scan, and here rather than inside
+    # `dast_gateway` for the reason the revision marker below is here: it reads state that `dast_backup`
+    # leaves. Its first check is that the durable repository, its password file and restic are in place,
+    # and `dast_backup` is what provisions all three — inside the gateway role this task would fail every
+    # first provision and abort the play before the role that satisfies it ever ran.
+    #
+    # `DAST_PROJ`/`DAST_HIST` are the two values `dast_runner.py` sets for its own engine calls, so the
+    # tree this verifies is the tree the gateway role repaired and a run's records land in. Without them
+    # the engine resolves a tree from its own module path, which on a host whose install root and working
+    # tree differ is neither.
+    # `gateway` alone, unlike the tasks around it: the repair this verifies lives in that role, and a
+    # cadence that cannot select the repair may not assert its result. Every default `provision` and
+    # `release` includes the tag.
+    - name: Check whether the durable-backup tooling this host needs is installed
+      ansible.builtin.shell: command -v restic
+      # noqa: command-instead-of-shell  `command -v` is a shell builtin; the command module runs no
+      # shell, so it looks for an executable named `command` and reports restic as absent on every host.
+      register: dast_gateway_restic_present
+      changed_when: false
+      failed_when: false
+      tags: ["gateway"]
+
+    # Skipped where restic is absent, which on a `--only gateway` run means `dast_backup` was not
+    # selected. The row it would fail is that role's to satisfy, so asserting it here would fail a
+    # release on a precondition nothing in the run can meet.
+    - name: Verify the engine's invariants as the account that runs scans
+      become: true
+      become_user: "{{ dast_runner_user }}"
+      ansible.builtin.command:
+        argv: [/usr/local/bin/dast, selftest]
+        chdir: "{{ dast_runner_project_root }}"
+      environment:
+        DAST_PROJ: "{{ dast_runner_project_root }}"
+        DAST_INSTANCE_ROOT: "{{ dast_runner_instance_root }}"
+        DAST_ORG_CONFIG: "{{ dast_gateway_org_config }}"
+        # Derived from `dast_gateway_runs_root` the way the runner derives it, rather than named again:
+        # the unit passes that variable as `--runs-root` and `dast_runner.py` sets `DAST_HIST` to its
+        # parent, so both sides read one value and repointing it cannot leave this verifying another tree.
+        DAST_HIST: "{{ dast_gateway_runs_root | dirname }}"
+      register: dast_gateway_engine_selftest
+      changed_when: false
+      when: dast_gateway_restic_present.rc == 0
+      tags: ["gateway"]
+
+    # The play's last task, not the gateway role's. The marker means "a release got all the way
+    # through", and `dast_backup` and the bundle fetch above run after that role — written inside
+    # it, a release that failed in either would still leave the host claiming this revision, and
+    # the next release's drift check would believe the claim.
+    - name: Record the revision this host now runs
+      ansible.builtin.copy:
+        content: "{{ dast_deployed_revision }}\n"
+        dest: "{{ dast_gateway_revision_marker }}"
+        owner: root
+        group: root
+        mode: "0644"
+      when: dast_deployed_revision | default('') | length > 0
+      tags: ["gateway", "triage", "backup", "logs"]
+
+# The out-of-band callback relay. A separate play against a separate host, tagged `oob` so it runs
+# only when asked — a deployment with no relay never contacts it, and no other tag can reach it.
+#
+# It is deliberately not part of `os` or `gateway`: this host is public, holds no credentials store
+# and no findings, and exists to be called by the targets under test. Keeping it out of the scanning
+# host's plays is what keeps those two facts true.
+- name: Provision the out-of-band callback relay
+  hosts: oob_relay
+  become: true
+  # Deliberately off at play level: gathering happens before pre_tasks, so with no relay configured
+  # ansible would try to reach a host named `oob-relay` and fail on name resolution instead of saying
+  # the config declares no relay. The guard below runs first, then facts are gathered.
+  gather_facts: false
+  tags: ["oob"]
+
+  pre_tasks:
+    - name: End the play when the config declares no relay
+      ansible.builtin.meta: end_play
+      when: oob_relay_host | default('') | length == 0
+      tags: ["oob"]
+
+    - name: Gather facts now that the host is known
+      ansible.builtin.setup:
+      tags: ["oob"]
+
+  roles:
+    - { role: oob_relay, tags: ["oob"] }
+    # The identity provider shares this host for the reason its role states: the browser and the
+    # target's broker both reach it from the public Internet, and the scanning host is behind NAT.
+    # Its own flag, so a relay can carry the callback channel and no identity provider.
+    - { role: saml_idp, tags: ["oob"] }

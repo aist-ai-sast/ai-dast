@@ -1,0 +1,24 @@
+---
+# The role telling a caller where the host's trees are, resolved by ansible itself.
+#
+# `deployment/deploy` needs these before it can run either release refusal, and it must get
+# the values the ROLE will use. Reading `defaults/main.yml` and passing it as `--extra-vars` looked
+# equivalent and is not: extra-vars is the highest precedence tier, so promoting the defaults into it
+# inverts every tier in between — a root set in `group_vars`, `host_vars` or a play's `vars:` is what
+# the role uses and what the caller would then ignore, which points the in-flight check at a directory
+# that never exists and lets every release through.
+#
+# Reached with `-m include_role -a "name=dast_gateway tasks_from=resolve_paths.yml"`, which loads this
+# role's defaults and vars and leaves the rest of the ladder alone. It reads nothing and changes
+# nothing, so it is safe against a live host and needs no connection.
+- name: Report the host's resolved trees
+  ansible.builtin.debug:
+    msg: >-
+      {{
+        {
+          "app": dast_gateway_app_root,
+          "runs": dast_gateway_runs_root,
+          "runner_project": dast_runner_project_root,
+          "marker": dast_gateway_revision_marker,
+        } | to_json
+      }}

@@ -1,0 +1,31 @@
+x-email-application: &email-application quay.io/keycloak/keycloak:26.5.7@sha256:45ae20191531eb608ddb0b775d012b40d3e4f942697f3214694887dd7c108d13
+x-mailbox: &mailbox axllent/mailpit@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
+
+services:
+  email-application-image:
+    image: *email-application
+    profiles: [images]
+
+  mailbox-image:
+    image: *mailbox
+    profiles: [images]
+
+  tests:
+    image: dast-tests:live-model
+    build:
+      target: live-model
+    environment:
+      DAST_PREPARATION_TEST_IMAGE: dast-tests:live-model
+      DAST_EMAIL_APPLICATION_TEST_IMAGE: *email-application
+      DAST_MAILBOX_TEST_IMAGE: *mailbox
+    command:
+      - pytest
+      - -q
+      - -s
+      - -n
+      - "0"
+      - -o
+      - cache_dir=${DAST_PREPARATION_WORKDIR}/pytest-cache
+      - --basetemp=${DAST_PREPARATION_WORKDIR}/tests
+      - --junitxml=${DAST_PREPARATION_WORKDIR}/results.xml
+      - tests/integration/test_onboarding_live_model.py::test_live_agent_confirms_temporary_email_and_saved_credentials_support_a_fresh_login

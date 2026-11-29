@@ -1,0 +1,47 @@
+---
+# Go tools installed via `go install <module>@<version>` with explicit module versions.
+go_tools_go_tools:
+  - { name: subfinder, pkg: "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.14.0" }
+  - { name: assetfinder, pkg: "github.com/tomnomnom/assetfinder@v0.1.1" }
+  - { name: dnsx, pkg: "github.com/projectdiscovery/dnsx/cmd/dnsx@v1.2.3" }
+  - { name: katana, pkg: "github.com/projectdiscovery/katana/cmd/katana@v1.6.1" }
+  - { name: hakrawler, pkg: "github.com/hakluke/hakrawler@v0.0.0-20241221204001-76152559a809" }
+  - { name: gau, pkg: "github.com/lc/gau/v2/cmd/gau@v2.2.4" }
+  - { name: waybackurls, pkg: "github.com/tomnomnom/waybackurls@v0.1.0" }
+  - { name: dalfox, pkg: "github.com/hahwul/dalfox/v2@v2.13.0" }
+  - { name: crlfuzz, pkg: "github.com/dwisiswant0/crlfuzz/cmd/crlfuzz@v1.4.1" }
+  - { name: gitleaks, pkg: "github.com/zricethezav/gitleaks/v8@v8.30.1" }
+  - { name: subzy, pkg: "github.com/PentestPad/subzy@v1.2.1" }
+  - { name: interactsh-client, pkg: "github.com/projectdiscovery/interactsh/cmd/interactsh-client@v1.3.1" }
+  - { name: gf, pkg: "github.com/tomnomnom/gf@v0.0.0-20200618134122-dcd4c361f9f5" }
+  - { name: qsreplace, pkg: "github.com/tomnomnom/qsreplace@v0.0.3" }
+  - { name: anew, pkg: "github.com/tomnomnom/anew@v0.1.1" }
+  - { name: unfurl, pkg: "github.com/tomnomnom/unfurl@v0.4.3" }
+  - { name: notify, pkg: "github.com/projectdiscovery/notify/cmd/notify@v1.0.7" }
+  # `active-directory` enumerates and sprays with this; it is pre-auth Kerberos, which leaves no 4625
+  # on member servers, and the skill picks it over a login-form spray for that reason.
+  - { name: kerbrute, pkg: "github.com/ropnop/kerbrute@v1.0.3" }
+  # `prototype` probes prototype pollution with it.
+  - { name: ppmap, pkg: "github.com/kleiton0x00/ppmap@v1.2.0" }
+  # `prototype` audits a dependency manifest for unclaimed internal packages with it. The repo's v0.x
+  # tags do not resolve as go module versions, so it is pinned by full commit SHA — a valid, deterministic
+  # `go install` version query (go rewrites it to a pseudo-version at build).
+  - { name: confused, pkg: "github.com/visma-prodsec/confused@96fb2e46047e9c0c4b7dfa29d03f36463fd54b2b" }
+  # `403bypass` runs its permutation set through this.
+  - { name: byp4xx, pkg: "github.com/lobuhi/byp4xx@v0.0.0-20230308104322-b337580a3a62" }
+  # `signature-abuse` exploits CBC padding oracles with padre (Go, concurrent), alongside the apt
+  # padbuster. Its v2.x tags carry a go.mod whose module path lacks the required /v2 suffix, so `@v2.1.0`
+  # does not resolve as a module version; pinned by the v2.1.0 commit SHA — a valid, deterministic
+  # `go install` query that go rewrites to a pseudo-version at build — the same as `confused` above.
+  - { name: padre, pkg: "github.com/glebarez/padre@7e8ed4ecf5ccc2c0596e73859c1e93d9c12a68a0" }
+  # `subdomain` runs takeover fingerprinting with subjack alongside the deployed subzy. Its v2/v3 tags
+  # carry a go.mod whose module path lacks the /vN suffix, so `@v3.0.0` does not resolve; pinned by the
+  # default-branch commit SHA — the same commit-pin pattern as padre/confused above.
+  - { name: subjack, pkg: "github.com/haccer/subjack@b53899ce6230767beb1c4a9f879c6ebba23a98fa" }
+  # `virtual-hosts` runs similarity-based vhost discovery with VhostFinder — it defeats the SPA/default-vhost
+  # catch-all that gobuster/ffuf vhost mode false-positive on. Pinned to its v0.1.2 release tag (v0.x, so the
+  # module path needs no /vN suffix and the tag resolves directly).
+  - { name: VhostFinder, pkg: "github.com/wdahlenburg/VhostFinder@v0.1.2" }
+  # `wordpress` runs fast plugin enumeration with wpprobe, whose bundled offline vuln DB is the tokenless
+  # stand-in for WPVulnDB (root main.go; v0.x tag, so the module path needs no /vN suffix, resolves directly).
+  - { name: wpprobe, pkg: "github.com/Chocapikk/wpprobe@v0.12.11" }

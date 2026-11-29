@@ -1,0 +1,14 @@
+{{ saml_idp_log_dir }}/*.log {
+    daily
+    rotate {{ saml_idp_log_retention_days }}
+    maxage {{ saml_idp_log_retention_days }}
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        [ -f /run/saml-idp-nginx.pid ] && kill -USR1 "$(cat /run/saml-idp-nginx.pid)"
+    endscript
+}

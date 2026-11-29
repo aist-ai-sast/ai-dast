@@ -1,0 +1,98 @@
+<!-- Feather icon geometry; license follows.
+The MIT License (MIT)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="662" viewBox="0 0 1160 662" role="img" aria-labelledby="title desc">
+ <title id="title">From a logged command to a finding report</title>
+ <desc id="desc">Every command a run executes is recorded with its raw output and a sequence number, with our own credentials stripped at the moment of capture. A verdict — vulnerable, safe, inconclusive or not tested — cites the commands that produced it. Verification independently tries to refute a candidate. The audit reconciles every verdict against the recorded trail and downgrades any verdict the trail does not support, failing the run. The report then distils minimal reproduction steps, each linked back to the command that produced it. Outputs are one report per confirmed finding, one per inconclusive lead naming what a person needs to settle it, and a hub and board across runs.</desc>
+ <defs>
+  <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
+  <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.d{stroke:#8b98a4;stroke-width:1.5;stroke-dasharray:6 5;fill:none;marker-end:url(#a)}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
+  <symbol id="ico-log" viewBox="0 0 24 24"><path fill="none" stroke="#9e751d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Zm0 0v5h5M9 13h6M9 17h6"/></symbol>
+  <symbol id="ico-hash" viewBox="0 0 24 24"><path fill="none" stroke="#9e751d" stroke-width="1.8" stroke-linecap="round" d="M9 3L7 21M17 3l-2 18M4 8h17M3 16h17"/></symbol>
+  <symbol id="ico-lock" viewBox="0 0 24 24"><path fill="none" stroke="#9e751d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6 11V7a6 6 0 0 1 12 0v4M5 11h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="ico-bug" viewBox="0 0 24 24"><path fill="none" stroke="#3f7d92" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9 9V7a3 3 0 1 1 6 0v2M8 9h8a4 4 0 0 1 4 4v3a6 6 0 0 1-12 0v-3a4 4 0 0 1 4-4zM3 13h4M17 13h4M5.5 8l2 1.8M18.5 8l-2 1.8M5.5 19l2-1.8M18.5 19l-2-1.8"/></symbol>
+  <symbol id="ico-eye" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="none" stroke="#b86161" stroke-width="1.8"/></symbol>
+  <symbol id="ico-gavel" viewBox="0 0 24 24"><path fill="none" stroke="#b86161" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 2 4 5.5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11v-6zM8.5 12l2.5 2.5 4.5-5"/></symbol>
+  <symbol id="ico-file" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Zm0 0v5h5M9 13h6M9 17h4"/></symbol>
+  <symbol id="ico-check-circle" viewBox="0 0 24 24"><path fill="none" stroke="#4d9874" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM7.5 12l3 3 6-6.5"/></symbol>
+  <symbol id="ico-inbox" viewBox="0 0 24 24"><path fill="none" stroke="#9e751d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 13h5l1.5 3h5L16 13h5M3 13l3-8h12l3 8v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="ico-eye2" viewBox="0 0 24 24"><path fill="none" stroke="#7d69aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="none" stroke="#7d69aa" stroke-width="1.8"/></symbol>
+ </defs>
+
+ <rect width="1160" height="662" fill="#fbfcfd"/>
+ <text x="50" y="48" class="h">A verdict is worth exactly as much as the commands that back it</text>
+
+ <rect x="50" y="76" width="300" height="404" class="lane"/>
+ <text x="74" y="106" class="h">The evidence trail</text>
+ <rect x="74" y="120" width="252" height="72" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="94" y="150" class="t">Every command, as it ran</text><text x="94" y="172" class="s">with its raw output kept beside it</text>
+ <circle cx="310" cy="133" r="11" class="chip"/><use href="#ico-log" x="302" y="125" width="16" height="16" aria-hidden="true"/>
+ <rect x="74" y="212" width="252" height="72" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="94" y="242" class="t">Each one numbered</text><text x="94" y="264" class="s">so a verdict can point at it</text>
+ <circle cx="310" cy="225" r="11" class="chip"/><use href="#ico-hash" x="302" y="217" width="16" height="16" aria-hidden="true"/>
+ <rect x="74" y="304" width="252" height="72" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="94" y="334" class="t">Our credentials stripped</text><text x="94" y="356" class="s">when captured, not when shown</text>
+ <circle cx="310" cy="317" r="11" class="chip"/><use href="#ico-lock" x="302" y="309" width="16" height="16" aria-hidden="true"/>
+ <text x="74" y="410" class="s">Written as the run goes, and</text>
+ <text x="74" y="430" class="s">never edited afterwards. This</text>
+ <text x="74" y="450" class="s">is what makes a result auditable</text>
+ <text x="74" y="470" class="s">by somebody who was not there.</text>
+
+ <rect x="400" y="76" width="710" height="404" class="lane"/>
+ <text x="424" y="106" class="h">What has to happen to a candidate</text>
+ <rect x="424" y="120" width="662" height="72" class="b" fill="#edf5ff" stroke="#3f7d92"/>
+ <text x="446" y="150" class="t">The verdict</text><text x="446" y="172" class="s">vulnerable, safe, inconclusive or not tested — citing the commands that produced it</text>
+ <circle cx="1070" cy="133" r="11" class="chip"/><use href="#ico-bug" x="1062" y="125" width="16" height="16" aria-hidden="true"/>
+ <path d="M755 192L755 212" class="l"/>
+ <rect x="424" y="212" width="662" height="72" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="446" y="242" class="t">Verification</text><text x="446" y="264" class="s">an independent attempt to refute it; a candidate that falls is dropped here</text>
+ <circle cx="1070" cy="225" r="11" class="chip"/><use href="#ico-eye" x="1062" y="217" width="16" height="16" aria-hidden="true"/>
+ <path d="M755 284L755 304" class="l"/>
+ <rect x="424" y="304" width="662" height="72" class="b" fill="#fdeeee" stroke="#b86161"/>
+ <text x="446" y="334" class="t">The audit</text><text x="446" y="356" class="s">a verdict the trail does not support is downgraded, and the run fails rather than publishes</text>
+ <circle cx="1070" cy="317" r="11" class="chip"/><use href="#ico-gavel" x="1062" y="309" width="16" height="16" aria-hidden="true"/>
+ <path d="M755 376L755 396" class="l"/>
+ <rect x="424" y="396" width="662" height="72" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="446" y="426" class="t">The report</text><text x="446" y="448" class="s">the shortest steps that reproduce it, each one linked back to the command it came from</text>
+ <circle cx="1070" cy="409" r="11" class="chip"/><use href="#ico-file" x="1062" y="401" width="16" height="16" aria-hidden="true"/>
+
+ <path d="M326 340L424 340" class="d"/>
+ <path d="M326 356L360 356L360 432L424 432" class="d"/>
+ <text x="336" y="330" class="s">checked against</text>
+ <text x="368" y="404" class="s">cited by</text>
+
+ <rect x="50" y="510" width="1060" height="106" class="lane"/>
+ <text x="78" y="540" class="h">What a person ends up with</text>
+ <rect x="78" y="552" width="320" height="48" class="b" fill="#eaf8f1" stroke="#4d9874"/>
+ <text x="98" y="582" class="t">A report per confirmed finding</text>
+ <circle cx="382" cy="565" r="11" class="chip"/><use href="#ico-check-circle" x="374" y="557" width="16" height="16" aria-hidden="true"/>
+ <rect x="422" y="552" width="320" height="48" class="b" fill="#fff8e8" stroke="#9e751d"/>
+ <text x="442" y="576" class="t">A report per unsettled lead</text><text x="442" y="594" class="s">naming what a person needs to finish it</text>
+ <circle cx="726" cy="565" r="11" class="chip"/><use href="#ico-inbox" x="718" y="557" width="16" height="16" aria-hidden="true"/>
+ <rect x="766" y="552" width="320" height="48" class="b" fill="#f4efff" stroke="#7d69aa"/>
+ <text x="786" y="576" class="t">A hub across every run,</text><text x="786" y="594" class="s">and a board to work through them</text>
+ <circle cx="1070" cy="565" r="11" class="chip"/><use href="#ico-eye2" x="1062" y="557" width="16" height="16" aria-hidden="true"/>
+
+ <text x="50" y="644" class="s">Nothing reaches the hub that the audit did not pass, and by default nothing is published from a run whose evidence could not leave the machine.</text>
+</svg>

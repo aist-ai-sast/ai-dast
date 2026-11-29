@@ -1,0 +1,172 @@
+---
+# Install pinned pipx tools as the tools user (venvs under ~/.local/share/pipx,
+# apps exposed in ~/.local/bin). pipx install is idempotent and version-aware.
+
+- name: Install pinned pipx tools
+  community.general.pipx:
+    name: "{{ item.split('==')[0] }}"
+    source: "{{ item }}"
+    state: present
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+    PIPX_HOME: "{{ tools_home }}/.local/share/pipx"
+    PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  loop: "{{ pipx_tools_pipx_tools }}"
+  loop_control:
+    label: "{{ item }}"
+  register: pipx_tools_pipx_result
+
+# badsecrets pulls yara-python, whose native build needs Python headers and ships no wheel for a very new
+# interpreter — on a bleeding-edge pipx default it fails to compile. python3.13
+# has a yara-python wheel, so badsecrets is pinned to it; convergence rests on python3.13
+# being present. Installed through the version-aware pipx module (not a `creates:`-guarded command) so a
+# bump of badsecrets_version actually reinstalls rather than being skipped. `deserialization` Block 5 runs
+# it to detect a known/leaked .NET machineKey from a captured __VIEWSTATE.
+- name: Install badsecrets on python3.13 (yara-python wheel), version-aware
+  community.general.pipx:
+    name: badsecrets
+    source: "badsecrets=={{ badsecrets_version }}"
+    python: python3.13
+    state: present
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+    PIPX_HOME: "{{ tools_home }}/.local/share/pipx"
+    PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Assert badsecrets actually starts (pipx list can report a broken venv as installed)
+  ansible.builtin.command: "{{ tools_home }}/.local/bin/badsecrets --help"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# MobSF pulls native deps (brotli, msgpack) whose C build needs headers/wheels absent on the pipx-default
+# 3.14 — it compiles and installs on python3.13, same as badsecrets. `mobile-*` use its static APK analysis
+# (device-free) and, with the emulator, its dynamic analyzer.
+- name: Install MobSF on python3.13 (native brotli/msgpack), version-aware
+  community.general.pipx:
+    name: mobsf
+    source: "mobsf=={{ mobsf_version }}"
+    python: python3.13
+    state: present
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+    PIPX_HOME: "{{ tools_home }}/.local/share/pipx"
+    PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Assert MobSF's venv imports (pipx list can report a broken venv as installed)
+  # Import rather than `mobsf --help`, which boots the whole Django app + DB — the import proves the venv
+  # is intact without the server side effects.
+  ansible.builtin.command: "{{ tools_home }}/.local/share/pipx/venvs/mobsf/bin/python -c 'import mobsf'"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# pipx records the app's own version, not the commit it was built from, so `state: present` alone
+# reports a bumped ref as already installed. The marker below is what makes a bump reinstall.
+- name: Read the source each repository-installed pipx tool was built from
+  ansible.builtin.slurp:
+    src: "{{ tools_home }}/.local/share/pipx/.{{ item.name }}-source"
+  register: pipx_tools_source_marks
+  failed_when: false
+  loop: "{{ pipx_tools_from_source }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Install the pipx tools that come from a repository rather than a release
+  community.general.pipx:
+    name: "{{ item.item.name }}"
+    source: "{{ item.item.source }}"
+    state: present
+    force: "{{ ((item.content | default('') | b64decode) | trim) != item.item.source }}"
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+    PIPX_HOME: "{{ tools_home }}/.local/share/pipx"
+    PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  loop: "{{ pipx_tools_source_marks.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Record the source each repository-installed pipx tool was built from
+  ansible.builtin.copy:
+    dest: "{{ tools_home }}/.local/share/pipx/.{{ item.name }}-source"
+    content: "{{ item.source }}\n"
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0644"
+  become: true
+  loop: "{{ pipx_tools_from_source }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Inject the extra dependencies a tool's own venv needs
+  community.general.pipx:
+    name: "{{ item.tool }}"
+    inject_packages: "{{ item.packages }}"
+    state: inject
+    force: true
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+    PIPX_HOME: "{{ tools_home }}/.local/share/pipx"
+    PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  loop: "{{ pipx_tools_injections }}"
+  loop_control:
+    label: "{{ item.tool }}"
+
+# `pipx list` reports installation state; run each app to verify its imports and startup.
+- name: Assert each installed app actually starts
+  ansible.builtin.shell: "{{ item }}"
+  # noqa: command-instead-of-shell  each line pipes into a guard; that pipeline is the assertion.
+  changed_when: false
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  loop:
+    - "dirsearch --version"
+    - "semgrep --version"
+    # `source-review` reads its dependency verdict from this one. Its failure mode is the venv, not the
+    # network: a missing transitive import raises on startup, which `pipx list` still reports as installed.
+    - "pip-audit --version | grep -q '^pip-audit '"
+    - "arjun -h >/dev/null"
+    - "git-dumper --help >/dev/null"
+    - "flask-unsign --help >/dev/null"
+    - "zap-cli --help >/dev/null"
+    - "twine --version >/dev/null"
+    - "objection version >/dev/null"
+    - "frida --version >/dev/null"
+    - "echo 'https://x.test/a?b=1' | uro | grep -q x.test"
+    # The one that installs and then cannot import: its venv carries no `requests` until injected.
+    - "graphqlmap --help 2>&1 | grep -q 'usage: graphqlmap'"
+    # `insecure-randomness` parses UUIDv1 tokens with it; from-source like graphqlmap, so exercise the venv
+    # by actually parsing a known UUIDv1 rather than only `--help`.
+    - "guidtool -i 95f6e264-bb00-11ec-8833-00155d01ef00 | grep -q 'UUID version: 1'"
+    # `--version` is not enough for this one. `prompt-injection` reaches the target ONLY through the
+    # `rest` generator; a garak whose generator list lacks it installs, starts, and leaves that check
+    # with nothing but its manual batteries, while the deploy reports success.
+    - "garak --list_generators 2>&1 | grep -q 'rest.RestGenerator'"
+    # `cloud` invokes `pacu` and `scout` (scoutsuite's binary is `scout`, not `scoutsuite`); assert each
+    # starts, and that `scout` still carries the `aws` subcommand the check calls.
+    - "pacu --help >/dev/null"
+    - "scout --help 2>&1 | grep -q aws"
+    # `regex-dos` reads its verdict from regexploit. Exercise the venv by actually analyzing a known-evil
+    # pattern rather than `--help`: a broken venv (the dirsearch failure mode above) prints neither word.
+    - "echo '^(a+)+$' | regexploit 2>&1 | grep -qiE 'redos|complexity'"
+    # `reverse-proxy-misconfig` drives its bypass sweep through this. Grep the tool's tagline, not its
+    # name: the name is in every broken-venv traceback path (the ModuleNotFoundError mode this loop
+    # exists to catch), so `grep bypass` would pass on a dead venv. The tagline prints only on a real start.
+    - "bypass-url-parser --help 2>&1 | grep -qi 'tests many url bypasses'"
+    # `web-vuln-hunter` collects URLs with waymore. Grep the argparse `usage: waymore` line, which a
+    # broken-venv traceback (path frames only) does not print.
+    - "waymore --help 2>&1 | grep -qi 'usage: waymore'"
+    # Anchor to the click subcommand so an import traceback cannot satisfy the check.
+    - "xcat --help 2>&1 | grep -qiE '^[[:space:]]*detect$'"

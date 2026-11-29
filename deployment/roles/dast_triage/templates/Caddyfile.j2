@@ -1,0 +1,74 @@
+# Caddy config for the DAST triage server.
+# TLS certs come from the internal step-ca over ACME (not Let's Encrypt), auto-renewed by Caddy.
+
+{
+	email {$ACME_EMAIL}
+
+	# Use the internal step-ca as the ACME certificate authority instead of Let's Encrypt.
+	acme_ca https://step-ca:9000/acme/acme/directory
+	# Trust step-ca's OWN TLS endpoint (its :9000 leaf is signed by our internal root).
+	acme_ca_root {{ dast_edge_container_ca_certificate }}
+}
+
+# One site block per hostname. Add space-separated names here if you also have an FQDN,
+# e.g.:  triage triage.corp.example.com {
+{$TRIAGE_DOMAIN} {
+	encode zstd gzip
+
+	# Proxy everything to the triage app on the private network. Caddy speaks HTTP to it;
+	# X-Forwarded-Proto=https is set automatically so the app knows the edge is TLS.
+	reverse_proxy triage:8770
+
+	# Optional hardening headers (safe for an internal tool).
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		# SAMEORIGIN, not DENY: the triage board previews each finding report in a
+		# same-origin <iframe> (triage-board.html). DENY blocks that too, leaving the
+		# report pane blank; SAMEORIGIN still blocks cross-origin (clickjacking) framing.
+		X-Frame-Options "SAMEORIGIN"
+		# Don't leak internal report paths to any external link a finding report may contain.
+		Referrer-Policy "no-referrer"
+		# Reports are served same-origin; contain any future escaping regression by refusing
+		# external/inline-injected resources. The board + reports use inline <script>/<style>
+		# and data: images, so those are allowed; everything else is same-origin only.
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'; object-src 'none'"
+		-Server
+	}
+}
+
+{% if dast_metrics_scraper_cidr %}
+# The scrape and probe site, on its own explicitly named port so it does not collide with the board.
+# These paths carry no credential; the pinned client certificate, the address restriction and an
+# unpublished host port are what guard them.
+#
+# dast_metrics_require_client_cert: false drops the client_auth block below (and, with it, the whole
+# `tls { }` wrapper — Caddy refuses an empty one, so this is never rendered half-open), leaving the
+# address restriction as the ONLY guard. A deliberate, meant-to-be-temporary bridge for a scraper that
+# has not wired the cert in yet — the certificate is still issued and pinned-ready, just not enforced.
+# Flip back (or unset — the default is true) once the scraper presents it.
+{$TRIAGE_DOMAIN}:{{ dast_triage_metrics_edge_port }} {
+{% if dast_metrics_require_client_cert | default(true) %}
+	tls {
+		client_auth {
+			# require, not require_and_verify: Caddy's VerifyPeerCertificate (which is what actually
+			# checks the presented cert against trusted_leaf_cert_file) only runs after Go's normal
+			# CA-chain verification succeeds, and require_and_verify demands that chain check up
+			# front — which a deliberately self-signed, CA-less pinned leaf can never pass, so no
+			# certificate (including the correct one) authenticates. require alone still means a
+			# client certificate is mandatory; trusted_leaf_cert_file is what does the actual pinning.
+			# https://github.com/caddyserver/caddy/issues/4518
+			mode require
+			trusted_leaf_cert_file {{ dast_edge_container_metrics_certificate }}
+		}
+	}
+{% endif %}
+	@scraper remote_ip {{ dast_metrics_scraper_cidr }}
+	handle @scraper {
+		reverse_proxy triage:{{ dast_metrics_listener_port }}
+	}
+	handle {
+		respond 403
+	}
+}
+{% endif %}

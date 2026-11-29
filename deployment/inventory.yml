@@ -1,0 +1,26 @@
+# Shared inventory for toolchain and deployed-stack cadences. Typed configuration
+# supplies connection variables for the static ``gateway`` host.
+all:
+  children:
+    # The OS and security toolchain, on the same host the stacks go on.
+    #
+    # A host may belong to both groups while tag-selected deployment cadences remain separate.
+    tools_vm:
+      hosts:
+        gateway:
+
+    # The host the gateway and triage stacks are deployed to.
+    dast_gateway:
+      hosts:
+        gateway:
+
+    # The out-of-band callback relay: a small public host that is authoritative for the callback zone.
+    #
+    # A separate host on purpose, and a separate group so no play can reach it by accident. The
+    # callback is made BY THE TARGET, inbound from the Internet, and the scanning host is behind NAT —
+    # so the listener cannot live there without forwarding 53/80/443 to the box that holds the
+    # credentials store and the findings. Its play carries the `oob` tag and runs only when asked, so
+    # a deployment that has no relay is unaffected.
+    oob_relay:
+      hosts:
+        oob-relay:

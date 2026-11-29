@@ -1,0 +1,14 @@
+---
+- name: Restart the identity provider
+  ansible.builtin.systemd_service:
+    name: saml-idp.service
+    state: restarted
+    enabled: true
+    daemon_reload: true
+
+- name: Restart the identity provider listener
+  ansible.builtin.systemd_service:
+    name: saml-idp-nginx.service
+    state: restarted
+    enabled: true
+    daemon_reload: true

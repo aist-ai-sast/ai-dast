@@ -1,0 +1,312 @@
+---
+# Central toolchain version pins for the configured Kali snapshot.
+
+# ---- Base OS / repo pin ------------------------------------------------------
+target_distro_id: kali
+target_distro_codename: kali-rolling
+target_version_id: "2026.2"
+target_kernel: "6.19.14+kali-amd64"      # informational; CI image must match
+target_arch: amd64                       # canonical target; CI provisions amd64
+
+# APT version-pin strictness. Leave UNSET to auto-decide by architecture:
+#   x86_64  -> true  (exact pins, reproducible — the CI build)
+#   other   -> false (same package set, snapshot picks the arch version —
+#                     used for arm64 test VMs, e.g. Kali on Apple Silicon)
+# Force with: -e apt_pins_strict=true|false   (set_fact in site.yml respects this)
+# apt_pins_strict: true
+
+# The dated snapshot is the strict amd64 default; non-strict builds use the live mirror.
+use_apt_snapshot: true
+apt_snapshot_date: "2026/06/03"
+apt_snapshot_url: "https://snapshot.kali.org/kali/{{ apt_snapshot_date }}"
+apt_live_url: "https://http.kali.org/kali"
+apt_components: "main contrib non-free non-free-firmware"
+
+# Owner of the user-scoped toolchains (go bins, pipx venvs, nvm).
+# The account the user-scoped toolchains (go, pipx, nvm) install into. It has to exist on the
+# TARGET: since the toolchain roles and the stacks share one host, a name carried over from an
+# operator's own box installs into an account the deployment target does not have.
+tools_user: "{{ dast_runner_user | default('kali') }}"
+tools_home: "/home/{{ tools_user }}"
+gopath: "{{ tools_home }}/go"
+
+# ---- Runtime versions (apt) --------------------------------------------------
+ver_golang_go: "2:1.26~1"               # go1.26.3  (GOROOT /usr/lib/go-1.26)
+ver_ruby: "1:3.3+b1"                    # ruby 3.3.8
+ver_default_jre: "2:1.25-77"            # pulls openjdk-25 (java 25.0.3)
+ver_php_cli: "8.4.21-1"                 # php8.4-cli
+ver_pipx: "1.12.0"
+# `virtual-hosts` computes the mmh3 favicon hash (the Shodan/FOFA convention) to pivot to co-hosted IPs.
+# mmh3 has no apt package, so it is the one host python library installed via pip rather than apt.
+ver_mmh3: "5.3.0"
+node_version: "v20.20.2"                # via nvm
+nvm_version: "v0.40.1"
+csp_evaluator_version: "1.1.8"          # npm lib (ships no CLI); csp-bypass runs it via a wrapper (binary_tools)
+badsecrets_version: "1.2.1"             # pipx; .NET ViewState / known-key detection (deserialization Block 5)
+# MobSF is pinned to Python 3.13 for its native dependencies.
+mobsf_version: "4.5.3"
+# Android SDK coordinates; the downloaded command-line tools are also digest-pinned.
+android_sdk_root: "/opt/android-sdk"
+# sdkmanager and avdmanager require the pinned JDK 21 runtime.
+android_java_home: "/usr/lib/jvm/java-21-openjdk-amd64"
+android_jdk_package: "openjdk-21-jdk-headless"
+android_cmdline_tools_build: "11076708"
+android_cmdline_tools_sha1: "d313adb7aedccf6cf0cfca51ec180f0059f5f8f8"
+android_api_level: "34"
+android_system_image: "system-images;android-34;google_apis;x86_64"
+android_avd_name: "dast"
+android_avd_device: "pixel_6"
+# Frida client and AVD server versions must match; the server archive is digest-pinned.
+frida_version: "17.18.0"
+frida_server_sha256: "c2bd76f2a26330f8d0c104d104cec7fe91a6f607dc930902ffeed68ba1a37b7b"
+
+# ---- Result-affecting pins ---------------------------------------------------
+nuclei_templates_version: "v10.4.4"     # release tag matching ~/.local/nuclei-templates
+chromium_version: "148.0.7778.178-1"    # MUST equal chromedriver_version
+chromedriver_version: "148.0.7778.178-1"
+
+# ---- Third-party binary pins -------------------------------------------------
+trufflehog_version: "3.95.3"            # static ELF from official install.sh
+# `source-review` runs CodeQL variant analysis with this. The CLI ships only as a GitHub release zip —
+# no apt repository carries it — and the release publishes its own SHA-256, which the install verifies
+# before unpacking so a substituted archive fails the release rather than running.
+codeql_version: "2.27.0"
+codeql_sha256: "9ce76544eff4cb7f5b6d3c3ae14598686dd63dbb7dbc61ffd9b52a7e73151bd2"
+# `prototype` fuzzes prototype pollution with ppfuzz — a Rust static (musl) binary, not on PyPI/go, so it
+# comes in as a pinned release tarball with its checksum, the CodeQL shape.
+ppfuzz_version: "1.0.2"
+ppfuzz_sha256: "e4f591ac6a561d61312fc4742664d6246209479936f4e1817ae2f2bba725b194"
+# `secrets` turns a recovered `.DS_Store` into the directory listing it encodes. This is a LIBRARY on
+# PyPI, not a command, so pipx cannot expose it and `command -v` cannot see it; the role wraps it as a
+# command so a check can gate on its presence like any other tool.
+ds_store_version: "1.3.3"
+# `source-review` audits a Gemfile.lock with `bundle-audit`. Packaged only as a gem; installed
+# system-wide so it lands on the default PATH rather than in a per-user gem directory the unattended
+# shell never sees.
+bundler_audit_version: "0.9.3"
+# Credential-minting signing helper; pin both version and vendor-published digest.
+aws_signing_helper_version: "1.6.0"
+aws_signing_helper_sha256: "a535748e6a54687e945eab1d058062d7656f54db5c447172e14354d5243c1c9a"
+# `k8s-docker` drives the kubelet attack surface with this. Its own `go.mod` declares the module path as
+# `kubeletctl` rather than its repository path, so `go install github.com/cyberark/kubeletctl` cannot
+# resolve it and the release binary is the only channel.
+kubeletctl_version: "v1.13"
+# The WebSocket client `websocket` and `k8s-docker` speak WS with. No apt repository here carries it and
+# this host has no cargo, so the release binary is the channel.
+websocat_version: "v1.14.1"
+# `network-services` calls `mongosh`; apt carries only the legacy `mongo` shell, which speaks an older
+# wire protocol. Vendor tarball rather than MongoDB's apt repository, so no third-party apt source is
+# added to the scanning host.
+mongosh_version: "2.3.8"
+# Pinned like the rest: the `rapid` channel URL is rolling, so two hosts provisioned a month apart
+# would carry different `gcloud`/`gsutil`/`bq` and neither would ever move again.
+gcloud_sdk_version: "584.0.0"
+
+# ---- Java deserialization / RMI-JMX tooling ----------------------------------
+# Runtime checks may not download these JARs; roles install their pinned artifacts.
+# mjet also requires ysoserial at its relative ``jars/`` path.
+ysoserial_version: "0.0.6"
+# remote-method-guesser: the RMI registry/DGC/activator enumerator and the only tool that frames a
+# JRMP call at all three default components. `java-rmi` Blocks 4 and 7 gate on it.
+rmg_version: "5.1.0"
+# beanshooter: the JMX half — anonymous enumeration, the documented-default credential set, MBean
+# attribute reads. `java-rmi` Block 5 gates on it, and `deserialization` names it too.
+beanshooter_version: "4.1.0"
+# rmiscout works on JDK 25 despite a cosmetic missing-CORBA traceback; validation reads its usage line.
+rmiscout_version: "1.4"
+# rmiscout's `wordlist` mode needs an external prototype list (`-i`), which the release jar does NOT
+# carry — it lives in the repo under `lists/prototypes.txt`. `java-rmi` references it, so it is fetched
+# from a pinned commit (content-addressed by both the commit and the sha256). Note the repo path is
+# `lists/`, not `wordlists/`.
+rmiscout_wordlist_ref: "f4cca0853e68a72f7c4102a46d89eefddc2b2171"
+rmiscout_wordlist_sha256: "4c927e343b782e7240253fee64edd4782dc876a35b474b7af54be80dc4b1934a"
+# BaRMIe: the fast attack-tree printer, and the only registry attack tool here that is NOT rmg — so it
+# is what a host falls back to when the rmg jar is unavailable. Its banner prints "v1.0" while the
+# release tag is "v1.01"; the tag is what the URL needs, so do not "correct" this to match the banner.
+barmie_version: "1.01"
+# jmxterm: the interactive JMX console — `deserialization` Block 7 drives it (open/beans/bean/run) to
+# invoke an MBean operation once beanshooter has enumerated an unauthenticated endpoint. The release
+# ships a `-uber.jar` that HAS a Main-Class, so it gets a `java -jar` PATH wrapper like the other jars.
+jmxterm_version: "1.0.4"
+# marshalsec is built from a pinned commit on JDK 11 and invoked by classpath; it has no Main-Class.
+marshalsec_repo: "https://github.com/mbechler/marshalsec.git"
+marshalsec_ref: "243c5aa878b7385ca91c6c17c31eef6dc39f6a6b"
+marshalsec_version: "0.0.3"
+
+# ---- Agent CLI ---------------------------------------------------------------
+# Claude Code, native installer (~/.local/share/claude/versions/<ver>). Soft
+# pin: Claude Code self-updates, so this is the install floor, not a freeze.
+claude_code_version: "2.1.332"
+
+# ---- plormber (ORM-leak extraction) via a uv-provisioned python3.12 ----------
+# `orm-leak` drives elttam's plormber. It is not on PyPI, and its pinned scientific stack
+# (numpy 1.26.2 / pandas 2.1.3 / scipy 1.11.3) ships wheels only through cpython 3.12 — which the base
+# system (3.13/3.14) does not provide and the signed apt repo does not carry. So the `plormber` role
+# provisions a standalone python3.12 through uv (a pinned static binary) and installs plormber into an
+# isolated uv tool env on it. uv is checksum-pinned; the standalone interpreter resolves to a 3.12.x uv
+# supports (the same per-patch limitation sdkmanager's platform-tools carry). plormber has one commit.
+uv_version: "0.12.20"
+uv_sha256: "6590717592ace991ff83a63fef799e3ad9d33ecc8f96c5d6bdd732496e79337f"
+plormber_repo: "https://github.com/elttam/plormber.git"
+plormber_ref: "b1231758eccc9609eb514ff2d77196d28d8baa26"
+
+# ---- git+build tools ---------------------------------------------------------
+jwt_tool_repo: "https://github.com/ticarpi/jwt_tool"
+jwt_tool_ref: "master"                  # repo has no tags; pin a commit in CI if needed
+# `network-services` drives PRET (Printer Exploitation Toolkit) for PJL/PS/PCL filesystem access and
+# NVRAM dumps. A py2-era cmd.Cmd tool that runs on python3 (SyntaxWarnings only) and batches commands
+# over stdin; colorama + pysnmp are its optional deps. Pinned by commit (the repo has no tags).
+pret_repo: "https://github.com/RUB-NDS/PRET"
+pret_ref: "a04bd04b5490ea6a88d11951a55997113f526b77"
+# `regex-dos` proves a JS/other regex safe-or-not with redos-detector (npm). Same asar/electronegativity
+# shape: a pinned npm release into a versioned /opt prefix, then a symlink onto PATH.
+redos_detector_version: "6.1.4"
+# `cors` names Corsy as one of the two published scanners for its class. It is a bare script repo —
+# no setup.py, no pyproject — so pipx refuses it ("does not appear to be a Python project") and it
+# comes in here as a clone plus a PATH wrapper, the jwt_tool shape. Pinned to a commit because the
+# repo carries no tags and an unpinned branch makes two releases install different code.
+corsy_repo: "https://github.com/s0md3v/Corsy"
+corsy_ref: "2985ae24da524ba6905d36bfbadca7fe71a9f199"
+# Bare script repositories installed from pinned commits rather than package indexes.
+smuggler_repo: "https://github.com/defparam/smuggler"
+smuggler_ref: "2be871e6151ce85167a277fab21c74c851d8b20b"
+h2csmuggler_repo: "https://github.com/BishopFox/h2csmuggler"
+h2csmuggler_ref: "7ea573a9b13bfce6d0f5d4a96a82e637a9dafe2e"
+openredirex_repo: "https://github.com/devanshbatham/OpenRedireX"
+openredirex_ref: "383aea012eed8f3dce2b285d6df73fe5512fde03"
+# Maintained fork retaining the install.py and CLI contract.
+torghostng_repo: "https://github.com/Zopolis4/TorghostNG"
+torghostng_ref: "master"
+# Gopherus3, the maintained Python 3 refactor. Upstream tarunkant/Gopherus is Python 2 and this host
+# carries no python2 interpreter, so that one cannot execute.
+gopherus_repo: "https://github.com/Esonhugh/Gopherus3"
+gopherus_ref: "5fff73c0d9b25e4727e613e16bab5dd528f59800"
+hash_extender_repo: "https://github.com/iagox86/hash_extender"
+hash_extender_ref: "f00b1a02eca02b0907e26726f7efe437bc396aa4"
+# Source-only secret scanners installed from pinned commits.
+subdomainizer_repo: "https://github.com/nsonaniya2010/SubDomainizer"
+subdomainizer_ref: "b86b73ffbfbfb4a25243d90d7f1ac0c59c1f8e10"
+svn_extractor_repo: "https://github.com/anantshri/svn-extractor"
+svn_extractor_ref: "68298048d560722d0f3d90f161655576fb2ef725"
+# The repository ships no requirements file, so its two imports are pinned here rather than floating.
+svn_extractor_requests: "requests==2.32.3"
+svn_extractor_beautifulsoup: "beautifulsoup4==4.12.3"
+mjet_repo: "https://github.com/mogwailabs/mjet"
+mjet_ref: "c85ba1ede23ae723604d26fe621ec576abca9785"
+# `insecure-randomness` reverses a PHP mt_rand()/rand() token seed with ambionics/mt_rand-reverse
+# (`reverse_mt_rand.py` + `display_mt_rand.php`). No published distribution; pinned clone + PATH wrappers.
+mt_rand_reverse_repo: "https://github.com/ambionics/mt_rand-reverse"
+mt_rand_reverse_ref: "3ad07a56d1c33e71250667510f28d355681f6234"
+# `insecure-randomness` inspects/predicts a UUIDv1 token (timestamp + MAC) with intruder-io/guidtool.
+# It is NOT on PyPI as `guidtool`; it installs from the repository, so it lives in the from-source pipx
+# list. Pinned here for the same reason as the clones above.
+guidtool_ref: "5f851d15b5199cc4624ea405e383f4d9c5178567"
+# GraphQLmap has no published distribution that carries the schema dump `graphql-advanced` uses, so it
+# installs from the repository — pinned here for the same reason as the clones above.
+graphqlmap_ref: "59305d7570c8fbbb04a324e869ec9a196c150936"
+# `salesforce` drives its Aura enumeration, record-ID brute-force, record dump and Apex-source recovery
+# with SALSA (cosad3s) — a Maven/Java tool with no release jar, built from this commit. SALSA targets
+# Java 17 and its pinned Lombok 1.18.28 breaks on the host's JDK 25, so the build runs under JDK 21's
+# javac (JAVA_HOME below) with the Lombok version overridden to one that supports JDK 21; the resulting
+# jar runs on the default JRE. The override is pinned too, so two builds produce the same jar.
+salsa_repo: "https://github.com/cosad3s/salsa.git"
+salsa_ref: "9209f2101873f69c64cb23c96b78807c4b307d66"
+salsa_lombok_version: "1.18.34"
+salsa_build_java_home: "/usr/lib/jvm/java-21-openjdk-amd64"
+# `salesforce`'s object / custom-field / Apex-source dump uses Project Black's aura-dump (pure stdlib
+# python3, no deps). Pinned for the same reason as the clones above.
+aura_dump_repo: "https://github.com/prjblk/aura-dump.git"
+aura_dump_ref: "2a8a537f2b171d1103346ead0e90fefad131a2bb"
+# `websocket` runs CSWSH/known-vuln detection and server fingerprinting with STEWS (PalindromeLabs). It has
+# no requirements.txt (deps named in git_tools), so its own venv keeps cprint/websocket-client off the
+# system interpreter. Pinned like the clones above.
+stews_repo: "https://github.com/PalindromeLabs/STEWS.git"
+stews_ref: "c7bba5a3970c031a9a0bc199c722b667167393e8"
+stews_cprint_version: "1.2.2"
+stews_websocket_client_version: "1.9.0"
+stews_requests_version: "2.32.3"
+# asar 3.4.1 supports the pinned Node 20; 4.x requires Node 22.12+.
+asar_version: "3.4.1"
+# `electron` runs it for an automated misconfiguration pass over the unpacked app; no apt package
+# provides it. A PUBLISHED npm release into a versioned prefix, the same shape as asar. 1.10.3 declares
+# no `engines.node`, so it does not refuse on this host's Node the way asar 4.x does; the deploy's
+# run-verify is what proves it starts.
+electronegativity_version: "1.10.3"
+# `ssrf` drives its port-scan and file-read modules from a saved request. Python, requirements in-tree.
+ssrfmap_repo: "https://github.com/swisskyrepo/SSRFmap"
+ssrfmap_ref: "290e07d75c52d68e021b6d0b4200c2a41ea20365"
+# `file-inclusion` LFI tooling — none is on PyPI or in apt, so each is a commit-pinned clone (behaviour
+# should not drift because an upstream pushed overnight).
+#   php_filter_chain_generator (synacktiv): builds php://filter chains for blind read / CVE-2024-2961.
+#     python3, stdlib only -> a bare wrapper, no venv.
+php_filter_chain_generator_repo: "https://github.com/synacktiv/php_filter_chain_generator"
+php_filter_chain_generator_ref: "ce3cc76800827ad6f5a6438c69882068f3e0d71a"
+#   evilarc (ptoomey3): path-traversal zip/tar generator. Its one python2 `print` statement is converted
+#     in the role (2to3 is gone from python3.13); stdlib otherwise, so a bare wrapper.
+evilarc_repo: "https://github.com/ptoomey3/evilarc"
+evilarc_ref: "f561268a690a96f507798e19af6c570ea3a4cd76"
+#   lfito_rce (roughiz): the phpinfo()/log-file LFI->RCE race. python3, third-party deps
+#     (requests/termcolor/pyfiglet) -> its own venv, like SubDomainizer.
+lfito_rce_repo: "https://github.com/roughiz/lfito_rce"
+lfito_rce_ref: "285e9be726596d50f8b56fa3772a55be1f715fdc"
+# `graphql-advanced` GraphQL tooling — none is on PyPI or in apt, each a commit-pinned clone in its own venv.
+#   graphql-cop (dolevf): automated introspection/batching/GET-mutation detection; loads local modules by
+#     relative path, so its wrapper enters the clone. Deps in its requirements.txt.
+graphql_cop_repo: "https://github.com/dolevf/graphql-cop"
+graphql_cop_ref: "2b7e086efae672f28b419c7fcdfe6b48d846c9dc"
+#   clairvoyance (nikitastupin — the maintained fork, NOT nicholasaleks): field-suggestion schema recovery
+#     when introspection is off. A poetry package, so pip installs the clone and it runs as `python -m clairvoyance`.
+clairvoyance_repo: "https://github.com/nikitastupin/clairvoyance"
+clairvoyance_ref: "3492afd418c5761876b557f781cd387088c1af5b"
+#   shapeshifter (szski): blackbox schema reconstruction; a setuptools package whose console entry is `shifter`.
+shapeshifter_repo: "https://github.com/szski/shapeshifter"
+shapeshifter_ref: "7df74fb75942cce1a8bc9395c88391564217ef41"
+# `headless-browser` CDP cookie/page dumper — a single-file Go program with no go.mod, so the role inits a
+# module and `go mod tidy` fetches its two deps (argparse, x/net/websocket) before `go build`.
+whitechocolate_repo: "https://github.com/slyd0g/WhiteChocolateMacademiaNut"
+whitechocolate_ref: "b024f72f6350fb62853f06052a8431d20e76db7a"
+
+# Where the controller can read this repository. It is the bind-mount point inside the pinned
+# ansible container (`execution-environment.Dockerfile`), meaningless to any other execution model —
+# so the roles name this variable rather than the literal, and a different controller changes one
+# line instead of five.
+dast_source_root: /workspace
+
+# Paths inside the caddy edge container, which both stacks run. Named here rather than in either
+# role's `vars/`, because both roles need them and `include_role` scopes a role's own variables to
+# itself: the compose file declares these as mount targets and each stack's Caddyfile reads them, so
+# a literal on one side and a variable on the other is how the edge comes to read a file nothing
+# mounted — a TLS front end that fails to start part-way through a release.
+dast_edge_container_config: /etc/caddy/Caddyfile
+dast_edge_container_ca_certificate: /etc/caddy/step-root.crt
+
+# The journal's disk ceiling. Every process logs there, including both containers through Docker's
+# journald driver, so this one value is the whole retention policy.
+journal_system_max_use: 2G
+
+# The level every process logs at, and the deployment name its records and metrics are labelled with.
+# Both stacks and the host runner read them, so they live here rather than in one of the three.
+dast_log_level: INFO
+dast_environment: production
+
+# Prometheus scraping. Both stacks read these, and each stack is its own role, so they live here for
+# the same reason the edge paths above do.
+#
+# Left empty, neither stack publishes its metrics port at all: the address restriction is normally
+# half of what guards the port (the pinned client certificate below is the other half — see
+# dast_metrics_require_client_cert if that half has been deliberately, temporarily dropped), and a
+# port open to everyone is not a default worth having. Fill it in with the scraper's CIDR.
+dast_metrics_scraper_cidr: ""
+# The scraper's client certificate on the HOST — one scraper, so one certificate, issued once by the
+# gateway role and mounted into both edges. The private key is written beside it for the operator to
+# hand over, and is mounted nowhere.
+dast_metrics_scraper_certificate: /etc/dast/metrics-scraper.crt
+dast_metrics_scraper_private_key: /etc/dast/metrics-scraper.key
+# Where each edge mounts that certificate, and what its Caddyfile pins as the trusted leaf. Pinned as
+# a leaf rather than trusted through its CA: verifying against the CA accepts any leaf it issued
+# carrying a client-auth usage, and the step-ca profile issues both usages — so the edge's own server
+# certificate would authenticate as the scraper.
+dast_edge_container_metrics_certificate: /etc/caddy/metrics-scraper.crt
+# The port each application's metrics listener binds inside the container network, and what its edge
+# proxies a scrape to. Not published to the host by the application container.
+dast_metrics_listener_port: 9464

@@ -1,0 +1,14 @@
+---
+- name: Update the host CA trust store
+  ansible.builtin.command: update-ca-certificates
+  register: dast_triage_trust_update
+  changed_when: "'added' in dast_triage_trust_update.stdout or 'updated' in dast_triage_trust_update.stdout"
+
+- name: Restart the triage edge
+  community.docker.docker_compose_v2:
+    project_src: "{{ dast_triage_deployment_root }}"
+    profiles: ["triage"]
+    services: [caddy-triage]
+    state: restarted
+    wait: true
+    wait_timeout: 120

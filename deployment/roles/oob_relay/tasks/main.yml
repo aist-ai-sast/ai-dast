@@ -1,0 +1,869 @@
+---
+# A relay with no zone answers for nothing and a relay with no address is delegated nowhere, so both
+# are refused here rather than producing a running service that no callback can reach.
+- name: Require the zone and the address the parent delegates to
+  ansible.builtin.assert:
+    that:
+      - oob_relay_zone | length > 0
+      - oob_relay_public_ip | length > 0
+      - not oob_relay_responder or oob_relay_contact | length > 0
+      - not (oob_relay_smb and oob_relay_ntlm)
+      - oob_relay_retention_days | int > 0
+      - oob_relay_responder_chain_hops | int > 0
+    fail_msg: >-
+      Set `oob_relay_zone` and `oob_relay_public_ip`. The zone must already carry an NS record in its
+      parent pointing at a name whose A record is this address; without that delegation the world
+      never asks this host anything.
+
+- name: Install the tools this role needs
+  ansible.builtin.apt:
+    name: [unzip, ufw, ca-certificates, socat, curl, openssl, python3, cron, logrotate]
+    state: present
+    update_cache: true
+
+- name: Read existing units before stopping optional services
+  ansible.builtin.service_facts:
+
+- name: Stop an already installed packaged nginx before masking
+  ansible.builtin.systemd_service:
+    name: nginx
+    state: stopped
+    enabled: false
+  when: oob_relay_responder and 'nginx.service' in ansible_facts.services
+
+# interactsh implements the SMB listener by shelling out to impacket rather than in Go, so `-smb`
+# without these is a listener that never starts — and the flag is not what fails, the payload is: a
+# UNC path addresses a name nobody answers and the check reads its own silence as the target being
+# safe. Installed before the unit is written so the first start already has them.
+- name: Install what the SMB listener shells out to
+  ansible.builtin.apt:
+    name: [python3, python3-impacket]
+    state: present
+  when: oob_relay_smb
+
+# systemd-resolved's stub listener binds 127.0.0.53:53, which collides with binding 0.0.0.0:53. The
+# host still needs to resolve names itself, so it is pointed at the upstream resolvers directly.
+- name: Stop the local stub listener from holding port 53
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/00-no-stub.conf
+    content: |
+      [Resolve]
+      DNSStubListener=no
+      DNS=1.1.1.1 9.9.9.9
+    mode: "0644"
+  notify: Restart the local resolver
+
+- name: Point resolv.conf at the stubless resolver
+  ansible.builtin.file:
+    src: /run/systemd/resolve/resolv.conf
+    dest: /etc/resolv.conf
+    state: link
+    force: true
+
+# Flushed here rather than at the end of the play: the next tasks claim port 53, and they cannot
+# while the stub listener still holds it.
+- name: Free port 53 before anything tries to bind it
+  ansible.builtin.meta: flush_handlers
+
+- name: Assert the host still resolves names for itself
+  ansible.builtin.command: getent hosts github.com
+  changed_when: false
+
+- name: Create the service directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0750"
+  loop:
+    - "{{ oob_relay_install_dir }}"
+    - "{{ oob_relay_install_dir }}/www"
+    - "{{ oob_relay_state_dir }}"
+
+- name: Fetch the pinned interactsh-server release
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/projectdiscovery/interactsh/releases/download/v{{ oob_relay_version }}/interactsh-server_{{ oob_relay_version }}_linux_amd64.zip
+    dest: "/tmp/interactsh-server-{{ oob_relay_version }}.zip"
+    checksum: "{{ ('sha256:' + oob_relay_checksum) if oob_relay_checksum | length > 0 else omit }}"
+    mode: "0644"
+
+- name: Unpack it
+  ansible.builtin.unarchive:
+    src: "/tmp/interactsh-server-{{ oob_relay_version }}.zip"
+    dest: /tmp
+    remote_src: true
+    creates: /tmp/interactsh-server
+
+- name: Install the binary
+  ansible.builtin.copy:
+    src: /tmp/interactsh-server
+    dest: "{{ oob_relay_binary }}"
+    remote_src: true
+    mode: "0755"
+  notify: Restart interactsh-server
+
+# Generated on the host and never in the repository: it is a secret, and the one place a secret lives
+# is the operator's credentials store. `creates:` makes this idempotent, so a re-run keeps the token
+# the engine is already configured with rather than silently invalidating every client.
+- name: Generate the shared token if this host has none
+  ansible.builtin.shell: "umask 077 && openssl rand -hex 24 > {{ oob_relay_install_dir }}/token"
+  args:
+    creates: "{{ oob_relay_install_dir }}/token"
+
+- name: Read the token back so it can be rendered into the unit's environment file
+  ansible.builtin.slurp:
+    src: "{{ oob_relay_install_dir }}/token"
+  register: oob_relay_token_raw
+  no_log: true
+
+- name: Write the unit's environment file
+  ansible.builtin.copy:
+    dest: "{{ oob_relay_install_dir }}/env"
+    content: "OOB_TOKEN={{ oob_relay_token_raw.content | b64decode | trim }}\n"
+    mode: "0600"
+  no_log: true
+  notify: Restart interactsh-server
+
+- name: Render the landing page a defender reaches
+  ansible.builtin.template:
+    src: index.html.j2
+    dest: "{{ oob_relay_install_dir }}/index.html"
+    mode: "0644"
+
+- name: Render the service unit
+  ansible.builtin.template:
+    src: interactsh-server.service.j2
+    dest: /etc/systemd/system/interactsh-server.service
+    mode: "0644"
+  notify: Restart interactsh-server
+
+- name: Install the JNDI referral server
+  ansible.builtin.apt:
+    name: [slapd, ldap-utils, python3-ldap]
+    state: present
+    policy_rc_d: 101
+  when: oob_relay_jndi
+
+- name: Point it at the JNDI port, leaving 389 to the relay
+  ansible.builtin.lineinfile:
+    path: /etc/default/slapd
+    regexp: '^SLAPD_SERVICES='
+    line: 'SLAPD_SERVICES="ldap://0.0.0.0:{{ oob_relay_jndi_port }}/ ldapi:///"'
+  when: oob_relay_jndi
+  notify: Restart the JNDI referral server
+
+- name: Apply the JNDI listener configuration before querying it
+  ansible.builtin.meta: flush_handlers
+
+- name: Start the configured JNDI service including after re-enabling it
+  ansible.builtin.systemd_service:
+    name: slapd
+    enabled: true
+    state: started
+  when: oob_relay_jndi
+
+- name: Ask whether the Java schema is already loaded
+  # Asked, not inferred from a failed load: slapd refuses a second load with "Duplicate attributeType",
+  # which is neither the wording a re-run guard would guess nor distinguishable from a real conflict.
+  ansible.builtin.command:
+    cmd: ldapsearch -Q -Y EXTERNAL -H ldapi:/// -b cn=schema,cn=config -s one dn
+  register: oob_relay_jndi_schemas
+  changed_when: false
+  when: oob_relay_jndi
+
+- name: Load the Java schema its entry needs
+  # `javaNamingReference` and its structural companion `javaContainer` live here.
+  ansible.builtin.command:
+    cmd: ldapadd -Q -Y EXTERNAL -H ldapi:/// -f /etc/ldap/schema/java.ldif
+  changed_when: true
+  when: oob_relay_jndi and 'java,cn=schema' not in oob_relay_jndi_schemas.stdout
+
+- name: Give the database a deterministic suffix and an anonymous-readable ACL
+  # The suffix slapd derives from the hostname would make the payload DN differ per deployment. The
+  # ACL keeps root's write AND anonymous read: with read alone the entry cannot be created, and with
+  # write alone slapd answers a JNDI client "No such object" rather than refusing it.
+  ansible.builtin.command:
+    cmd: ldapmodify -Q -Y EXTERNAL -H ldapi:///
+    stdin: |
+      dn: olcDatabase={1}mdb,cn=config
+      changetype: modify
+      replace: olcSuffix
+      olcSuffix: {{ oob_relay_jndi_suffix }}
+      -
+      replace: olcRootDN
+      olcRootDN: cn=admin,{{ oob_relay_jndi_suffix }}
+      -
+      replace: olcAccess
+      olcAccess: to * by dn.exact=gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth manage by * read
+  changed_when: true
+  when: oob_relay_jndi
+  notify: Restart the JNDI referral server
+
+- name: Ensure the referral parent exists independently of its child
+  community.general.ldap_entry:
+    dn: "{{ oob_relay_jndi_suffix }}"
+    objectClass: [dcObject, organization]
+    attributes:
+      dc: "{{ oob_relay_jndi_suffix | regex_replace('^dc=', '') }}"
+      o: "{{ oob_relay_jndi_suffix | regex_replace('^dc=', '') }}"
+  when: oob_relay_jndi
+
+- name: Ensure the referral object exists
+  community.general.ldap_entry:
+    dn: "cn={{ oob_relay_jndi_cn }},{{ oob_relay_jndi_suffix }}"
+    objectClass: [top, javaContainer, javaNamingReference]
+    attributes:
+      cn: "{{ oob_relay_jndi_cn }}"
+      javaClassName: "{{ oob_relay_jndi_cn }}"
+  when: oob_relay_jndi
+
+- name: Reconcile the referral destination
+  community.general.ldap_attrs:
+    dn: "cn={{ oob_relay_jndi_cn }},{{ oob_relay_jndi_suffix }}"
+    state: exact
+    attributes:
+      javaClassName: "{{ oob_relay_jndi_cn }}"
+      javaCodebase: "http://{{ oob_relay_zone }}/s/jndi/"
+      javaFactory: "{{ oob_relay_jndi_cn }}"
+  when: oob_relay_jndi
+
+- name: Open the JNDI port
+  community.general.ufw:
+    rule: allow
+    port: "{{ oob_relay_jndi_port }}"
+    proto: tcp
+  when: oob_relay_jndi
+
+- name: Assert an anonymous client gets the codebase
+  # The whole point of the service, asserted the way a target asks: anonymously, over the network. A
+  # bound port proves only that slapd started.
+  ansible.builtin.command:
+    cmd: >-
+      ldapsearch -x -H ldap://127.0.0.1:{{ oob_relay_jndi_port }}
+      -b cn={{ oob_relay_jndi_cn }},{{ oob_relay_jndi_suffix }} javaCodeBase
+  register: oob_relay_jndi_probe
+  changed_when: false
+  failed_when: >-
+    oob_relay_jndi_probe.rc != 0 or
+    ('javaCodebase: http://' ~ oob_relay_zone ~ '/s/jndi/') not in oob_relay_jndi_probe.stdout
+  when: oob_relay_jndi
+
+- name: Install what the NTLM endpoint imports
+  # Responder imports aioquic at startup even with its QUIC server switched off, so without this it
+  # exits before binding and the port is simply absent.
+  ansible.builtin.apt:
+    name: [git, python3-aioquic, python3-netifaces]
+    state: present
+  when: oob_relay_ntlm
+
+- name: Fetch Responder at the pinned tag
+  # `force` because the two tasks below edit `Responder.conf`, which is a tracked file: without it the
+  # second run of this role stops on "Local modifications exist" and the endpoint is never updated.
+  # Discarding them is safe — they are re-applied immediately, and that is also what keeps a hand edit
+  # on the host from surviving a deploy.
+  ansible.builtin.git:
+    repo: https://github.com/lgandx/Responder.git
+    dest: "{{ oob_relay_ntlm_dir }}"
+    version: "{{ oob_relay_ntlm_version }}"
+    depth: 1
+    force: true
+  when: oob_relay_ntlm
+
+- name: Create the private Responder capture directory
+  ansible.builtin.file:
+    path: "{{ oob_relay_ntlm_dir }}/logs"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: oob_relay_ntlm
+
+- name: Configure only SMB among the pinned Responder protocols
+  community.general.ini_file:
+    path: "{{ oob_relay_ntlm_dir }}/Responder.conf"
+    section: Responder Core
+    option: "{{ item }}"
+    value: "{{ 'On' if item == 'SMB' else 'Off' }}"
+    mode: "0644"
+  loop: [MDNS, LLMNR, NBTNS, SQL, SMB, QUIC, RDP, Kerberos, FTP, POP, SMTP, IMAP, HTTP, HTTPS, DNS, LDAP, DCERPC, WINRM, SNMP, MQTT]
+  when: oob_relay_ntlm
+  notify: Restart the NTLM endpoint
+
+- name: Render the NTLM endpoint unit
+  ansible.builtin.template:
+    src: oob-ntlm.service.j2
+    dest: /etc/systemd/system/oob-ntlm.service
+    mode: "0644"
+  when: oob_relay_ntlm
+  notify: Restart the NTLM endpoint
+
+- name: Render the raw listener unit
+  ansible.builtin.template:
+    src: oob-listener@.service.j2
+    dest: /etc/systemd/system/oob-listener@.service
+    mode: "0644"
+  when: oob_relay_listener
+  notify: Restart the raw listeners
+
+# Masked BEFORE the package arrives, not after. The distribution's default site binds 80, which
+# interactsh owns here, and dpkg's own post-install starts the packaged unit — so without this the
+# relay's HTTP listener is contested for however long it takes the next task to run. `deb-systemd-invoke`
+# skips a masked unit, so the package installs and starts nothing.
+# Masking is a symlink to /dev/null, and writing it directly is what lets it happen BEFORE the unit
+# exists — `systemctl mask` refuses a unit it cannot find, which is every unit that has not been
+# installed yet, and that is precisely the moment this has to be in place.
+- name: Mask the packaged web server so it can never take the relay's port
+  ansible.builtin.file:
+    src: /dev/null
+    dest: /etc/systemd/system/nginx.service
+    state: link
+    force: true
+  when: oob_relay_responder
+
+- name: Make the mask visible to the package's own post-install start
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: oob_relay_responder
+
+- name: Install the web server the responder runs
+  ansible.builtin.apt:
+    name: nginx
+    state: present
+  when: oob_relay_responder
+
+- name: Read the packaged nginx mask
+  ansible.builtin.stat:
+    path: /etc/systemd/system/nginx.service
+    follow: false
+  register: oob_relay_nginx_mask
+  failed_when: oob_relay_nginx_mask.stat.lnk_source | default('') != '/dev/null'
+  when: oob_relay_responder
+
+# Self-signed, and the config template says why: the responder answers names across the whole zone and
+# a wildcard covers one level, so the real certificate matches only part of what it serves. It IS
+# readable on this host — `oob_relay_certificate_dir` publishes where — and the `saml_idp` listener
+# presents it for its single name. `creates:` keeps a re-run from minting a new one, which would change
+# the fingerprint under a target mid-engagement.
+- name: Generate the responder's TLS certificate if this host has none
+  ansible.builtin.shell:
+    cmd: >-
+      umask 077 && openssl req -new -x509 -newkey rsa:2048 -nodes -days 3650
+      -keyout {{ oob_relay_install_dir }}/responder.key
+      -out {{ oob_relay_install_dir }}/responder.crt
+      -subj "/CN={{ oob_relay_zone }}"
+    creates: "{{ oob_relay_install_dir }}/responder.crt"
+  when: oob_relay_responder
+
+- name: Let the server read its own certificate
+  ansible.builtin.file:
+    path: "{{ item }}"
+    owner: root
+    group: www-data
+    mode: "0640"
+  loop:
+    - "{{ oob_relay_install_dir }}/responder.key"
+    - "{{ oob_relay_install_dir }}/responder.crt"
+  when: oob_relay_responder
+
+# The document root is interactsh's and both directories above it are 0750 root:root, while the nginx
+# worker runs as www-data — so without this the worker cannot TRAVERSE to a staged file and `/f/`
+# answers 403 for a file that is sitting there readable. The install directory is included for that
+# traversal alone: the two secrets in it are 0600, so group execute reveals nothing, and the one file
+# www-data is meant to read is the responder's own key, given to it explicitly above.
+- name: Let the server reach the staged files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    group: www-data
+    mode: "0750"
+  loop:
+    - "{{ oob_relay_install_dir }}"
+    - "{{ oob_relay_install_dir }}/www"
+  when: oob_relay_responder
+
+- name: Create responder logs outside the packaged nginx rotation glob
+  ansible.builtin.file:
+    path: /var/log/oob-responder
+    state: directory
+    owner: root
+    group: adm
+    mode: "0750"
+  when: oob_relay_responder
+
+- name: Render the responder's configuration
+  ansible.builtin.template:
+    src: oob-responder.conf.j2
+    dest: "{{ oob_relay_responder_conf }}"
+    mode: "0644"
+    validate: "/usr/sbin/nginx -t -c %s"
+  when: oob_relay_responder
+  notify: Restart the HTTP responder
+
+- name: Render the responder unit
+  ansible.builtin.template:
+    src: oob-responder.service.j2
+    dest: /etc/systemd/system/oob-responder.service
+    mode: "0644"
+  when: oob_relay_responder
+  notify: Restart the HTTP responder
+
+- name: Install responder log retention
+  ansible.builtin.template:
+    src: oob-responder.logrotate.j2
+    dest: /etc/logrotate.d/oob-responder
+    mode: "0644"
+  when: oob_relay_responder
+
+- name: Create the local helper directory
+  ansible.builtin.file:
+    path: /usr/local/libexec
+    state: directory
+    mode: "0755"
+
+- name: Install staged payload retention
+  ansible.builtin.template:
+    src: oob-payloads.tmpfiles.j2
+    dest: /etc/tmpfiles.d/oob-payloads.conf
+    mode: "0644"
+
+- name: Enable standard staged payload cleanup
+  ansible.builtin.systemd_service:
+    name: systemd-tmpfiles-clean.timer
+    enabled: true
+    state: started
+
+- name: Install NTLM log rotation
+  ansible.builtin.template:
+    src: oob-ntlm.logrotate.j2
+    dest: /etc/logrotate.d/oob-ntlm
+    mode: "0644"
+
+- name: Install Responder database retention worker
+  ansible.builtin.copy:
+    src: oob_retention.py
+    dest: /usr/local/libexec/oob-retention.py
+    mode: "0755"
+
+- name: Retire combined file and database cleanup schedule
+  ansible.builtin.cron:
+    name: Expire relay payloads and captured credentials
+    state: absent
+
+- name: Schedule Responder database expiration
+  ansible.builtin.cron:
+    name: Expire relay NTLM database rows
+    minute: "17"
+    hour: "3"
+    job: >-
+      /usr/bin/python3 /usr/local/libexec/oob-retention.py
+      --responder {{ oob_relay_ntlm_dir | quote }} --days {{ oob_relay_retention_days | int }}
+
+- name: Enable the scheduler for Responder database expiration
+  ansible.builtin.systemd_service:
+    name: cron
+    enabled: true
+    state: started
+
+- name: Stop disabled optional relay services
+  ansible.builtin.systemd_service:
+    name: "{{ item.name }}"
+    enabled: false
+    state: stopped
+    daemon_reload: true
+  loop:
+    - {name: oob-responder, enabled: "{{ oob_relay_responder }}"}
+    - {name: oob-ntlm, enabled: "{{ oob_relay_ntlm }}"}
+    - {name: slapd, enabled: "{{ oob_relay_jndi }}"}
+  when: not item.enabled | bool and (item.name ~ '.service') in ansible_facts.services
+
+- name: Close ports of disabled optional relay services
+  community.general.ufw:
+    rule: allow
+    delete: true
+    port: "{{ item.port }}"
+    proto: tcp
+  loop:
+    - {port: "{{ oob_relay_responder_port }}", enabled: "{{ oob_relay_responder }}"}
+    - {port: "{{ oob_relay_responder_tls_port }}", enabled: "{{ oob_relay_responder }}"}
+    - {port: "445", enabled: "{{ oob_relay_ntlm or oob_relay_smb }}"}
+    - {port: "{{ oob_relay_jndi_port }}", enabled: "{{ oob_relay_jndi }}"}
+  when: not item.enabled | bool
+
+- name: Stop disabled raw listener instances
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop: "{{ ansible_facts.services.keys() | select('match', '^oob-listener@.+\\.service$') | list }}"
+  when: not oob_relay_listener
+
+- name: Close disabled raw listener ports
+  community.general.ufw:
+    rule: allow
+    delete: true
+    port: "{{ item }}"
+    proto: tcp
+  loop: "{{ oob_relay_listener_ports }}"
+  when: not oob_relay_listener
+
+- name: Remove our packaged nginx mask when the responder is disabled
+  ansible.builtin.systemd_service:
+    name: nginx
+    masked: false
+    daemon_reload: true
+  when: not oob_relay_responder and 'nginx.service' in ansible_facts.services
+
+- name: Open the responder's ports
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: "{{ [oob_relay_responder_port, oob_relay_responder_tls_port] if oob_relay_responder else [] }}"
+
+- name: Start the responder
+  ansible.builtin.systemd_service:
+    name: oob-responder
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: oob_relay_responder
+
+- name: Open only the ports the service answers on
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.split('/')[0] }}"
+    proto: "{{ item.split('/')[1] }}"
+  loop: >-
+    {{ ['22/tcp'] + (oob_relay_ports | difference(['445/tcp', '21/tcp', '990/tcp']))
+       + (['445/tcp'] if oob_relay_smb else []) + (['21/tcp', '990/tcp'] if oob_relay_ftp else []) }}
+
+- name: Open the raw listener's ports
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: "{{ oob_relay_listener_ports if oob_relay_listener else [] }}"
+
+- name: Enable the firewall, default deny inbound
+  community.general.ufw:
+    state: enabled
+    policy: deny
+    direction: incoming
+
+- name: Start the service
+  ansible.builtin.systemd_service:
+    name: interactsh-server
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Open the NTLM endpoint's port
+  community.general.ufw:
+    rule: allow
+    port: "445"
+    proto: tcp
+  when: oob_relay_ntlm
+
+- name: Start the NTLM endpoint
+  ansible.builtin.systemd_service:
+    name: oob-ntlm
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: oob_relay_ntlm
+
+- name: Assert the NTLM endpoint is bound
+  # On the interface address, not loopback: Responder binds the interface it was given (`*%ens3:445`),
+  # so a loopback probe reports a timeout for a listener that is up and answering the internet.
+  ansible.builtin.wait_for:
+    port: 445
+    host: "{{ ansible_default_ipv4.address }}"
+    timeout: 30
+  when: oob_relay_ntlm
+
+- name: Start a raw listener on each port
+  ansible.builtin.systemd_service:
+    name: "oob-listener@{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: "{{ oob_relay_listener_ports if oob_relay_listener else [] }}"
+
+- name: Assert each raw listener is bound
+  ansible.builtin.wait_for:
+    port: "{{ item }}"
+    host: 127.0.0.1
+    timeout: 30
+  loop: "{{ oob_relay_listener_ports if oob_relay_listener else [] }}"
+
+- name: Apply any pending restart before the assertions read the running state
+  ansible.builtin.meta: flush_handlers
+
+# Validate responder semantics as well as port availability.
+- name: Ask the responder who it is
+  ansible.builtin.command:
+    argv: [curl, -s, --max-time, "10", "http://127.0.0.1:{{ oob_relay_responder_port }}/"]
+  register: oob_relay_responder_id
+  changed_when: false
+  when: oob_relay_responder
+
+- name: Probe every redirect status over HTTP and TLS from outside the relay
+  ansible.builtin.command:
+    argv:
+      - curl
+      - -sk
+      - --max-time
+      - "15"
+      - -o
+      - /dev/null
+      - -D
+      - "-"
+      - "{{ item.0.scheme }}://{{ oob_relay_public_ip }}:{{ item.0.port }}/r/{{ item.1 }}/gopher://127.0.0.1:6379/_%0D%0A"
+  delegate_to: localhost
+  become: false
+  register: oob_relay_external_redirect
+  changed_when: false
+  failed_when: >-
+    oob_relay_external_redirect.rc != 0 or
+    ('Location: gopher://127.0.0.1:6379/_%0D%0A' | lower) not in (oob_relay_external_redirect.stdout | lower) or
+    (oob_relay_external_redirect.stdout | regex_findall('(?im)^location:') | length) != 1 or
+    (' ' ~ item.1 ~ ' ') not in oob_relay_external_redirect.stdout
+  loop: >-
+    {{ [{'scheme': 'http', 'port': oob_relay_responder_port}, {'scheme': 'https', 'port': oob_relay_responder_tls_port}]
+       | product([301, 302, 303, 307, 308]) | list }}
+  when: oob_relay_responder
+
+- name: Assert this config answered, and not the distribution's default site
+  ansible.builtin.assert:
+    that: "'oob-responder' in oob_relay_responder_id.stdout"
+    fail_msg: >-
+      Port {{ oob_relay_responder_port }} answered {{ oob_relay_responder_id.stdout | trim | default('nothing') }}
+      rather than this responder's identity page. Something else holds the port, or the packaged nginx
+      unit is serving /etc/nginx/nginx.conf instead of {{ oob_relay_responder_conf }}.
+  when: oob_relay_responder
+
+- name: Ask it for a protocol upgrade, the way a redirected fetcher would
+  ansible.builtin.command:
+    argv:
+      - curl
+      - -s
+      - -o
+      - /dev/null
+      - -D
+      - "-"
+      - --max-time
+      - "10"
+      # Encoded Redis CRLF exercises the redirect destination's raw-URI preservation.
+      - "http://127.0.0.1:{{ oob_relay_responder_port }}/r/302/gopher://127.0.0.1:6379/_%2A1%0D%0A%244%0D%0AINFO%0D%0A"
+  register: oob_relay_responder_hop
+  changed_when: false
+  when: oob_relay_responder
+
+- name: Assert one Location header, with the scheme and the encoded CRLF intact
+  ansible.builtin.assert:
+    that:
+      - "'302' in oob_relay_responder_hop.stdout"
+      - "'gopher://127.0.0.1:6379/_%2A1%0D%0A%244%0D%0AINFO%0D%0A' in oob_relay_responder_hop.stdout"
+      - oob_relay_responder_hop.stdout | regex_findall('(?im)^location:') | length == 1
+    fail_msg: >-
+      The single-hop redirect is wrong, and every `gopher://`, `dict://` and `file://` upgrade built on
+      it would point somewhere that does not exist. A 404 means the destination is being matched
+      against the decoded uri instead of `$request_uri`; a `gopher:/` with one slash is slash merging;
+      two Location headers is the `add_header` spelling instead of `return <code> "<url>"`.
+      What came back: {{ oob_relay_responder_hop.stdout | trim }}
+  when: oob_relay_responder
+
+# The serving half has its own assertion because its failure is invisible to every other one: the
+# redirects answer correctly while `/f/` returns 403 for a file that is present and readable, because
+# a directory ABOVE the document root denies the worker traversal.
+- name: Put a file where a staged one lands
+  ansible.builtin.copy:
+    dest: "{{ oob_relay_install_dir }}/www/oob-responder-probe.txt"
+    content: "oob-responder-serves-this\n"
+    mode: "0644"
+  when: oob_relay_responder
+
+- name: Ask the responder to serve it
+  ansible.builtin.command:
+    argv: [curl, -s, --max-time, "10", "http://127.0.0.1:{{ oob_relay_responder_port }}/f/oob-responder-probe.txt"]
+  register: oob_relay_responder_file
+  changed_when: false
+  when: oob_relay_responder
+
+- name: Assert a staged file is reachable through the responder
+  ansible.builtin.assert:
+    that: "'oob-responder-serves-this' in oob_relay_responder_file.stdout"
+    fail_msg: >-
+      The responder cannot serve the document root it shares with interactsh. A 403 here is the worker
+      being denied traversal on a directory above it; a 404 is the alias pointing somewhere else.
+      Every payload that must be LOADED rather than merely reached is affected.
+      What came back: {{ oob_relay_responder_file.stdout | trim | default('nothing') }}
+  when: oob_relay_responder
+
+- name: Follow the ladder end to end
+  ansible.builtin.command:
+    argv:
+      - curl
+      - -s
+      - -o
+      - /dev/null
+      - -L
+      - --max-redirs
+      - "10"
+      - --max-time
+      - "20"
+      - -w
+      - "%{num_redirects} %{http_code}"
+      # The path names the hop count, so the assertion is exact: ask for five, get five.
+      - "http://127.0.0.1:{{ oob_relay_responder_port }}/chain/{{ [5, oob_relay_responder_chain_hops] | min }}/http://127.0.0.1:{{ oob_relay_responder_port }}/"
+  register: oob_relay_responder_chain
+  changed_when: false
+  when: oob_relay_responder
+
+- name: Assert the ladder is exactly as long as the path asked for
+  ansible.builtin.assert:
+    that: oob_relay_responder_chain.stdout | trim == ([5, oob_relay_responder_chain_hops] | min) ~ " 200"
+    fail_msg: >-
+      /chain/5/ produced {{ oob_relay_responder_chain.stdout | trim }} rather than "5 200". The hop
+      count is the measurement this ladder exists to make — a client's redirect limit is what
+      identifies the library — so a ladder of the wrong length silently fingerprints the wrong one.
+  when: oob_relay_responder
+
+# The longest rung, checked separately: the per-hop locations are generated, so an off-by-one at the
+# top of the range is invisible at five hops and is exactly where the client limits worth telling
+# apart (Go 10, libcurl/Java/Node 20, requests 30) actually sit.
+- name: Follow the longest ladder the responder offers
+  ansible.builtin.command:
+    argv:
+      - curl
+      - -s
+      - -o
+      - /dev/null
+      - -L
+      - --max-redirs
+      - "{{ oob_relay_responder_chain_hops + 5 }}"
+      - --max-time
+      - "40"
+      - -w
+      - "%{num_redirects} %{http_code}"
+      - "http://127.0.0.1:{{ oob_relay_responder_port }}/chain/{{ oob_relay_responder_chain_hops }}/http://127.0.0.1:{{ oob_relay_responder_port }}/"
+  register: oob_relay_responder_longchain
+  changed_when: false
+  when: oob_relay_responder
+
+- name: Assert the longest ladder is complete
+  ansible.builtin.assert:
+    that: oob_relay_responder_longchain.stdout | trim == oob_relay_responder_chain_hops ~ " 200"
+    fail_msg: >-
+      /chain/{{ oob_relay_responder_chain_hops }}/ produced
+      {{ oob_relay_responder_longchain.stdout | trim }} rather than
+      "{{ oob_relay_responder_chain_hops }} 200".
+  when: oob_relay_responder
+
+- name: Assert the loop points to itself
+  ansible.builtin.command:
+    argv: [curl, -sS, --max-time, "10", -o, /dev/null, -D, "-", "http://127.0.0.1:{{ oob_relay_responder_port }}/loop"]
+  register: oob_relay_loop
+  changed_when: false
+  failed_when: "('Location: http://127.0.0.1:' ~ oob_relay_responder_port ~ '/loop') not in oob_relay_loop.stdout"
+  when: oob_relay_responder
+
+- name: Assert the file route cannot traverse to the relay identity page
+  ansible.builtin.command:
+    argv: [curl, -sS, --path-as-is, --max-time, "10", -o, /dev/null, -w, "%{http_code}", "http://127.0.0.1:{{ oob_relay_responder_port }}/f/../index.html"]
+  register: oob_relay_traversal
+  changed_when: false
+  failed_when: oob_relay_traversal.stdout != '404'
+  when: oob_relay_responder
+
+- name: Measure slow delivery of the deployed probe file
+  ansible.builtin.command:
+    argv:
+      - curl
+      - -fsS
+      - --max-time
+      - "10"
+      - -o
+      - /dev/null
+      - -w
+      - "%{time_total}"
+      - "http://127.0.0.1:{{ oob_relay_responder_port }}/slow/oob-responder-probe.txt?rate=64"
+  register: oob_relay_slow
+  changed_when: false
+  failed_when: oob_relay_slow.rc != 0 or oob_relay_slow.stdout | float < 3
+  when: oob_relay_responder
+
+- name: Remove the deployment probe from the public document root
+  ansible.builtin.file:
+    path: "{{ oob_relay_install_dir }}/www/oob-responder-probe.txt"
+    state: absent
+  when: oob_relay_responder
+
+# Validate that the running relay answers authoritatively for its configured zone.
+- name: Give ACME time to obtain the wildcard certificate
+  ansible.builtin.wait_for:
+    port: 443
+    host: 127.0.0.1
+    timeout: 180
+
+- name: Ask the server for a name in its own zone
+  ansible.builtin.command: "dig +short +time=5 A probe-deploy.{{ oob_relay_zone }} @127.0.0.1"
+  register: oob_relay_local_answer
+  changed_when: false
+
+- name: Assert the server is authoritative for its zone
+  ansible.builtin.assert:
+    that: oob_relay_public_ip in oob_relay_local_answer.stdout
+    fail_msg: >-
+      interactsh-server answered {{ oob_relay_local_answer.stdout | trim | default('nothing') }} for a
+      name in {{ oob_relay_zone }}; it should answer {{ oob_relay_public_ip }}.
+
+# The flag being on the command line proves nothing: `-smb` starts a python subprocess and `-ftp` binds
+# a second listener, and either can fail while the DNS and HTTP halves stay healthy — which is the
+# shape that makes a payload observe nothing and its check answer `safe`. A bound port is the test.
+- name: Assert the SMB listener is bound
+  ansible.builtin.wait_for:
+    port: 445
+    host: 127.0.0.1
+    timeout: 30
+  when: oob_relay_smb
+
+- name: Assert the FTP listener is bound
+  ansible.builtin.wait_for:
+    port: 21
+    host: 127.0.0.1
+    timeout: 30
+  when: oob_relay_ftp
+
+# The one check that cannot be faked locally: a public recursive resolver has to reach this host on
+# UDP/53 and get an answer. Providers filter inbound UDP/53 by default as DNS-amplification defence,
+# and that filter is invisible from the host — the service listens, the firewall allows, and nothing
+# arrives. Without this assertion the play reports success on a relay no target can ever call.
+- name: Resolve a name in the zone through a public resolver
+  ansible.builtin.uri:
+    url: "https://dns.google/resolve?name=probe-deploy-{{ 999999 | random }}.{{ oob_relay_zone }}&type=A"
+    headers:
+      accept: application/dns-json
+    return_content: true
+  register: oob_relay_public_answer
+  retries: 6
+  delay: 10
+  until: oob_relay_public_answer.json.Status | default(2) == 0
+  failed_when: false
+
+- name: Assert the world can reach this relay on UDP/53
+  ansible.builtin.assert:
+    that: oob_relay_public_answer.json.Status | default(2) == 0
+    fail_msg: >-
+      A public resolver could not resolve a name in {{ oob_relay_zone }}. Either the parent zone does
+      not delegate it to {{ oob_relay_public_ip }} yet, or the provider filters inbound UDP/53 for this
+      address — the common default, invisible from the host, and lifted only by asking them. Confirm
+      with a packet capture: traffic to another UDP port arrives while port 53 shows nothing.
+
+- name: State where the token has to be copied
+  ansible.builtin.debug:
+    msg: >-
+      The relay is up. Copy {{ oob_relay_install_dir }}/token into the operator credentials store under
+      the ref named by `oob.token_ref` in dast/config/org.yaml, and set `oob.interactsh_server` to
+      {{ oob_relay_zone }}. Without the token every client registration is refused and every blind
+      check settles `cannot-perform`.

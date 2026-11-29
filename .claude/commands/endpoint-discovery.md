@@ -1,0 +1,1 @@
+checks/.support/endpoint-discovery.md

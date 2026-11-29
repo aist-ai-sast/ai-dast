@@ -1,0 +1,7 @@
+---
+# The caller supplies a distinct Compose project name for each independently managed stack.
+
+# Which stacks this render covers. A profile absent from this list has its whole block omitted, so a
+# gateway-only host never needs the triage variables to be defined.
+dast_compose_profiles:
+  - gateway

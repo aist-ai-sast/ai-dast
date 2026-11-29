@@ -1,0 +1,7 @@
+---
+# The connection for the statically-named `oob-relay` host, bound from the typed config the entry
+# point validated — the same shape `dast_gateway.yml` uses, so there is no second way to say where a
+# host is. Both keys are optional in the config: a deployment with no relay simply never runs the
+# `oob` tag.
+ansible_host: "{{ oob_relay_host | default('') }}"
+ansible_user: "{{ oob_relay_ssh_user | default('root') }}"

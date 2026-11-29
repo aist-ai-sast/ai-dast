@@ -1,0 +1,186 @@
+---
+# The durable-backup mechanism, provisioned in one place: tooling, environment, repository password,
+# and a reachability assert. Configuration is READ FROM THE ENGINE'S OWN org.yaml rather than
+# restated here — `backup.repo` / `backup.password_file` / `backup.transport_args` have exactly one
+# definition, and this role and the engine consume the same one.
+
+- name: Require a Debian-family target
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family == 'Debian'
+    fail_msg: dast_backup installs apt packages; the target must be Debian-family
+    quiet: true
+
+- name: Build the effective package list (drop version pins when not pinning)
+  ansible.builtin.set_fact:
+    dast_backup_packages: >-
+      {{ dast_backup_pinned_packages if dast_backup_pin_versions | bool
+         else (dast_backup_pinned_packages | map('regex_replace', '=.*$', '') | list) }}
+  vars:
+    dast_backup_pinned_packages:
+      - "restic={{ dast_backup_restic_version }}"
+      - "rclone={{ dast_backup_rclone_version }}"
+      - "fuse3={{ dast_backup_fuse_version }}"
+
+- name: Install the durable-backup tooling
+  ansible.builtin.apt:
+    name: "{{ dast_backup_packages }}"
+    state: present
+    install_recommends: false
+    allow_downgrade: true
+
+- name: Verify the backup tooling resolves on PATH
+  ansible.builtin.shell: "command -v {{ item }}"
+  # noqa: command-instead-of-shell  `command -v` is a shell builtin; the command module runs no
+  # shell, so it looks for an executable named `command` and reports the tool as absent.
+  changed_when: false
+  loop:
+    - restic
+    - rclone
+    - fusermount3
+
+# ── configuration, resolved from the engine's own config file ─────────────────────────────────
+
+- name: Read the engine's org config from the target
+  ansible.builtin.slurp:
+    src: "{{ dast_backup_org_config }}"
+  register: dast_backup_org_raw
+
+- name: Resolve the backup settings the engine itself uses
+  ansible.builtin.set_fact:
+    dast_backup_settings: "{{ (dast_backup_org_raw.content | b64decode | from_yaml).backup | default({}) }}"
+
+- name: Require the repository and password path used by the engine
+  ansible.builtin.assert:
+    that:
+      - (dast_backup_settings.repo | default('')) | length > 0
+      - (dast_backup_settings.password_file | default('')) | length > 0
+    fail_msg: >-
+      Set backup.repo and backup.password_file in {{ dast_backup_org_config }}.
+      Deployment and the engine must use the same external password file.
+    quiet: true
+
+- name: Resolve the password file path for the owning account
+  ansible.builtin.set_fact:
+    dast_backup_password_path: >-
+      {{ dast_backup_settings.password_file
+         | regex_replace('^~', dast_backup_owner_home) }}
+
+# Defined once and reused by every restic invocation below. Without the transport arguments from the
+# config, restic falls back to its OWN defaults - unpaced - and the backend's shared-OAuth-client
+# quota answers 403 RATE_LIMIT_EXCEEDED, so this role's own checks would be slower and flakier than
+# the engine's while appearing to test the same thing.
+- name: Assemble the restic invocation environment and transport options
+  ansible.builtin.set_fact:
+    dast_backup_restic_env:
+      RESTIC_REPOSITORY: "{{ dast_backup_settings.repo }}"
+      RESTIC_PASSWORD_FILE: "{{ dast_backup_password_path }}"
+    dast_backup_restic_options: >-
+      {{ (['-o', 'rclone.args=' + dast_backup_settings.transport_args]
+          if (dast_backup_settings.transport_args | default('')) | length > 0 else [])
+         + (['-o', 'rclone.timeout=' + dast_backup_settings.transport_timeout]
+            if (dast_backup_settings.transport_timeout | default('')) | length > 0 else []) }}
+
+# ── repository password ───────────────────────────────────────────────────────────────────────
+# The secret is never rendered into a log, a fact, or the repository. A caller may supply it (vault
+# variable or a file on the controller); otherwise it must already be present on the target, and its
+# absence is a hard failure rather than a machine that silently cannot back up.
+
+- name: Ensure the credentials directory exists
+  ansible.builtin.file:
+    path: "{{ dast_backup_password_path | dirname }}"
+    state: directory
+    owner: "{{ dast_backup_owner }}"
+    group: "{{ dast_backup_owner }}"
+    mode: "0700"
+
+- name: Install the repository password from the caller's vault variable
+  ansible.builtin.copy:
+    content: "{{ dast_backup_password }}\n"
+    dest: "{{ dast_backup_password_path }}"
+    owner: "{{ dast_backup_owner }}"
+    group: "{{ dast_backup_owner }}"
+    mode: "0600"
+  no_log: true
+  when: dast_backup_password | default('') | length > 0
+
+- name: Install the repository password from a file on the controller
+  ansible.builtin.copy:
+    src: "{{ dast_backup_password_src }}"
+    dest: "{{ dast_backup_password_path }}"
+    owner: "{{ dast_backup_owner }}"
+    group: "{{ dast_backup_owner }}"
+    mode: "0600"
+  no_log: true
+  when:
+    - dast_backup_password | default('') | length == 0
+    - dast_backup_password_src | default('') | length > 0
+
+- name: Check the repository password is present on the target
+  ansible.builtin.stat:
+    path: "{{ dast_backup_password_path }}"
+  register: dast_backup_password_stat
+
+- name: Require the repository password
+  ansible.builtin.assert:
+    that:
+      - dast_backup_password_stat.stat.exists
+    fail_msg: >-
+      No repository password at {{ dast_backup_password_path }}. Supply it (dast_backup_password from
+      vault, or dast_backup_password_src pointing at a file on the controller). A copy must also live
+      OUTSIDE this machine - losing the password loses the backup.
+    quiet: true
+
+# ── environment ───────────────────────────────────────────────────────────────────────────────
+# Keep the backup remote and pacing in managed configuration so provisioning reproduces them.
+
+- name: Install the durable-backup environment for interactive shells
+  ansible.builtin.template:
+    src: dast-backup.sh.j2
+    dest: /etc/profile.d/dast-backup.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+# ── reachability ──────────────────────────────────────────────────────────────────────────────
+
+- name: Assert the repository is reachable and the password opens it
+  ansible.builtin.command:
+    argv: "{{ ['restic', 'cat', 'config'] + dast_backup_restic_options }}"
+  become: true
+  become_user: "{{ dast_backup_owner }}"
+  environment: "{{ dast_backup_restic_env }}"
+  changed_when: false
+  register: dast_backup_probe
+  failed_when: dast_backup_probe.rc != 0
+
+# ── optional passes, explicit only (a variable keeps them out of a default run; a tag cannot,
+#    because a role-level tag is unioned onto every task and defeats `never`) ──────────────────
+# Both delegate to the engine rather than re-running restic by hand: the verification depth and the
+# restore semantics are decisions the engine owns, and a second copy of them here would drift.
+
+- name: Verify the repository against its own hashes
+  ansible.builtin.command:
+    argv: [python3, "{{ dast_backup_project_root }}/dast/engine/dast_engine.py", verify-backup]
+  become: true
+  become_user: "{{ dast_backup_owner }}"
+  args:
+    chdir: "{{ dast_backup_project_root }}"
+  changed_when: false
+  # Opt-in by variable, not by `never`: ansible unions a role-level tag onto every task, and
+  # `never` stops excluding a task as soon as ANY of its tags is requested. The role carries
+  # `backup`, so a routine `--tags backup` can select the task even when it also has `never`.
+  when: dast_backup_verify | default(false) | bool
+
+- name: Hydrate the runtime tree from the newest snapshot (fresh machine)
+  ansible.builtin.command:
+    argv: [python3, "{{ dast_backup_project_root }}/dast/engine/dast_engine.py", restore]
+  become: true
+  become_user: "{{ dast_backup_owner }}"
+  args:
+    chdir: "{{ dast_backup_project_root }}"
+  register: dast_backup_restore
+  changed_when: "'restored' in dast_backup_restore.stdout"
+  # Opt-in by variable — see the note on the verify task above. This one hydrates the runtime tree
+  # from a snapshot, so being selected by a routine deployment is the worst version of that bug.
+  when: dast_backup_restore_from_snapshot | default(false) | bool

@@ -1,0 +1,57 @@
+# Everything the test job and the review layer need, and nothing that is already declared elsewhere.
+#
+# Include both runtime dependency sets so tests import the same packages the deployed services use.
+#
+# Each unit still installs its own file at build time, so a container carries its runtime and not the
+# toolchain. Where both name a package, pip takes the intersection of the two specifiers.
+-r deployment/requirements.txt
+
+pytest>=9,<10
+
+# The suite is spawn-bound: most of what it covers is reached by running `dast_engine.py`, and an engine
+# startup contributes to its execution time. The runner and CI jobs use `-n` for parallel workers. The mode is
+# `pytest.ini`'s `addopts`, which states why it cannot live on a command line; `-n` is not, so a single
+# test named on the command line still runs in this process with its output unmultiplexed.
+pytest-xdist>=3,<4
+
+# Pinned exactly: `lint:ruff` gates every push, so a version resolved at job time means a developer's green
+# `ruff check` does not establish a green job. Rule bug-fixes ship in patch releases and `ruff.toml` selects
+# by family prefix, so a patch bump can change the verdict with no change here. Accepted cost: a fix arrives
+# when this line moves, which is a reviewed change rather than a job that changes its mind.
+ruff==0.15.22
+
+# The regression reviewer does not read test files to guess whether a changed line is covered —
+# diff-cover computes it from a coverage report and a diff. Declared because the reviewer's brief
+# carries that report, and a review dispatched without it reviews an unmeasured change.
+# `tests/conftest.py` imports `coverage` directly to decide whether to arm subprocess collection,
+# and the `.pth` hook that starts a recorder in a spawned process ships with this distribution —
+# both were reaching it transitively through `pytest-cov`.
+coverage>=7,<8
+pytest-cov>=6,<8
+diff-cover>=9,<10
+
+# `tests/unit/test_integration_deployment.py` parses `deployment/requirements.lock` with
+# `packaging` to learn which ansible-core the deploy installs. Declared because it is a direct
+# import of the test job's own code: `deptry`'s default excludes skip `tests/`, so nothing computes
+# this one, and it is satisfied today only transitively through pytest and ansible-lint.
+packaging>=23
+
+# The deployment checks this project's own register names. `ansible-lint` needs the pinned
+# collections installed to resolve modules, which `lint:ansible` does from `deployment/requirements.yml`
+# — without them every `community.*` task reports as an unknown module.
+ansible-lint==25.9.2
+deptry==0.23.1
+
+# `tests/unit/test_integration_deployment.py` renders the gateway role's own Jinja expressions through
+# Ansible's real `Templar`, not a hand-rolled Jinja mock — a mock's escaping semantics can silently
+# disagree with Ansible's own (Ansible doubles backslashes inside `{{ }}` string constants before its
+# own Jinja lexer runs; plain Jinja does not). Include the same version as deployment: both consumers
+# render the SAME role's tasks, so a test passing under a newer Ansible than the one that deploys
+# establishes nothing about what actually ships, and a restated version number is exactly the drift this
+# file's own opening paragraph exists to prevent. `deptry` does not enter into it either way, since its
+# default excludes skip `tests/` in this repo.
+-r deployment/requirements.lock
+
+# Pylint's duplicate-code report helps reviewers locate shared implementations.
+# It is navigation for review, not an independent lint gate.
+pylint==4.1.2

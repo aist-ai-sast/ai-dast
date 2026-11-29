@@ -1,0 +1,9 @@
+---
+- name: Restart the gateway edge
+  community.docker.docker_compose_v2:
+    project_src: "{{ dast_gateway_deployment_root }}"
+    profiles: ["gateway"]
+    services: [caddy-gateway]
+    state: restarted
+    wait: true
+    wait_timeout: 120

@@ -1,0 +1,849 @@
+"""The workflow's own artifact models: the job ledger, and the status projected over a run.
+
+The lifecycle fields are finite; investigative content is not. No model here declares an allow-list of
+hypotheses, techniques, related assets, job purposes or validation requirements.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from dastlib.domain.domain_base import (
+    ArtifactModel,
+    Count,
+    EvidenceSeqs,
+    Flag,
+    Identifier,
+    OmitWhenBlank,
+    Rows,
+    Text,
+    Texts,
+)
+from dastlib.domain.operation_models import OwnedOperation
+from dastlib.domain.plan_models import SurfaceCoverage
+from dastlib.domain.queue_control_models import QueueHold, QueueReceipt, RunAnnotation
+
+
+class JobStatus(StrEnum):
+    """Every state one ledger job can hold. The sole vocabulary; readers compare against members.
+
+    `PENDING` is queued and unclaimed, `RUNNING` is handed out, `WAITING` holds a claim while the host
+    supervises a registered experiment, and `PUBLICATION_PENDING` holds one while an accepted result is
+    published locally. `CANCELLED` and `DELAYED` are operator tombstones and assert no coverage.
+    """
+
+    PENDING = "pending"
+    RUNNING = "running"
+    WAITING = "waiting"
+    PUBLICATION_PENDING = "publication_pending"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    DELAYED = "delayed"
+
+
+#: Values, not members, so a refusal naming the vocabulary reads as the statuses a ledger carries.
+JOB_STATUSES = tuple(status.value for status in JobStatus)
+#: Holding a claim or awaiting one: work this run still owes.
+OPEN_JOB_STATUSES = (
+    JobStatus.PENDING, JobStatus.RUNNING, JobStatus.WAITING, JobStatus.PUBLICATION_PENDING,
+)
+#: Open work that occupies, or will occupy, a model session.
+SESSION_OPEN_JOB_STATUSES = (JobStatus.PENDING, JobStatus.RUNNING)
+#: Operator tombstones: the work is settled without a verdict and counts as uncovered.
+UNCOVERED_JOB_STATUSES = (JobStatus.CANCELLED, JobStatus.DELAYED)
+#: Statuses in which one claim token still holds the job; only its holder may settle it.
+HELD_JOB_STATUSES = (JobStatus.RUNNING, JobStatus.WAITING, JobStatus.PUBLICATION_PENDING)
+REPAIR_SCOPE = "derived-artifacts"
+class RestartPolicy(StrEnum):
+    """What a restart does to a job interrupted mid-flight."""
+
+    REQUEUE = "requeue"
+    KEEP_RUNNING = "keep-running"
+    FAIL = "fail"
+
+
+class UnrecoverablePolicy(StrEnum):
+    """What a stage means when it failed and has nothing left to repair."""
+
+    FAIL = "fail"
+    CONTINUE = "continue"
+    #: The run is unaffected: its own work neither produced this stage's effect nor depends on it, so
+    #: the fault is the stage's to report and the run's verdict stays the verdict on its own work.
+    UNAFFECTED = "unaffected"
+
+
+#: The member values, not the members: this tuple is formatted whole into
+#: `job_validation`'s refusal, and a tuple of members renders their reprs there.
+RESTART_POLICIES = tuple(policy.value for policy in RestartPolicy)
+AGENT_EXECUTION_VERSION = 1
+
+
+#: The value `origin` carries for work an agent proposed. It is spelled here rather than read off
+#: `JobExecutor`, which answers a different question — who runs a job, not where it came from — and
+#: shares this spelling by coincidence.
+AGENT_ORIGIN = "agent"
+
+
+def is_agent_proposed_check(job) -> bool:
+    """Whether an agent proposed this check itself, rather than the run's plan declaring it.
+
+    These are the leads a run admits beyond its plan, so they are what the check budget counts and
+    what the budget gate refuses on. Both halves must read the same rule or the count and the refusal
+    disagree, which is why this is a predicate rather than an expression written at each.
+    """
+    return job.origin == AGENT_ORIGIN and job.purpose == JobPurpose.CHECK and not job.plan_rows
+
+
+def retry_stage_command(run_id, stage):
+    """How an operator releases a stage its restart policy will not release by itself.
+
+    One spelling, because three places say it: the decision that waits on the stage, the error the
+    recovery writes against it, and the status that lists it apart from work the dispatcher requeues.
+    """
+    return f"dast workflow-retry-stage {run_id} --stage {stage} --acknowledge-possible-prior-effect"
+
+
+class JobExecutor(StrEnum):
+    """Who runs a job: a model session, or the engine itself."""
+
+    AGENT = "agent"
+    ENGINE = "engine"
+
+
+class JobPurpose(StrEnum):
+    """What kind of work a job is, coarser than its `agent_contract`.
+
+    Two contracts can share a purpose — `verify` and `prodval` are both `VALIDATE` — so a reader
+    asking what a job publishes asks its contract, and one asking what kind of work it is asks this.
+    """
+
+    CHECK = "check"
+    VALIDATE = "validate"
+    REPORT = "report"
+    DISCOVER = "discover"
+    ANALYSE = "analyse"
+    TROUBLESHOOT = "troubleshoot"
+    MECHANICAL = "mechanical"
+    CUSTOM = "custom"
+
+
+class LaunchMode(StrEnum):
+    """Who performs a run's jobs.
+
+    `ATTENDED` hands each job to the operator's own session, so the operator paces the run directly.
+    `UNATTENDED` has the driver spawn a session per job and nobody is at the keyboard.
+    """
+
+    ATTENDED = "attended"
+    UNATTENDED = "unattended"
+
+
+class AgentContractName(StrEnum):
+    RECON = "recon"
+    ACCOUNT_PROVISION = "account-provision"
+    ENVIRONMENT_PREPARATION = "environment-preparation"
+    CHANGE_ANALYSIS = "change-analysis"
+    CHECK = "check"
+    DISCOVERY = "discovery"
+    VERIFY = "verify"
+    PRODVAL = "prodval"
+    REPORT = "report"
+    CLOSE = "close"
+    SKILL_AUDIT = "skill-audit"
+    SKILL_REVISION = "skill-revision"
+    REPAIR = "repair"
+    RESEARCH = "research"
+
+
+class DerivedQueueName(StrEnum):
+    """The queues a run mints its own work into, named rather than spelled.
+
+    `PRODVAL` is the one whose work is a production verdict, and `job_validation` decides by it whether
+    a job carries a production asset. Spelled as a bare string, a misspelling at a comparison selects
+    the non-production branch silently, and that reads exactly like a run that owes production nothing.
+
+    `queue_updates.QUEUE_NAMES` is this set, and `_QUEUE_JOBS` is reconciled against it at import, so a
+    member declared here without a job shape is refused rather than silently absent from minting.
+    """
+
+    VERIFY = "verify"
+    PRODVAL = "prodval"
+    REPORT = "report"
+
+
+#: Contracts whose result publishes a verdict against a registered result slot.
+VERDICT_AUTHORING_CONTRACTS = (AgentContractName.CHECK, AgentContractName.PRODVAL)
+
+#: Contracts whose pending work an operator may cancel, delay or edit. Safety gates, setup, cleanup,
+#: repair and finalization are absent: removing one would let a run report coverage it never had.
+OPERATOR_EDITABLE_CONTRACTS = (
+    AgentContractName.CHECK,
+    AgentContractName.VERIFY,
+    AgentContractName.PRODVAL,
+    AgentContractName.REPORT,
+    AgentContractName.RESEARCH,
+)
+
+
+#: Contracts that act on the world outside the run folder whatever the run's writes are allowed to touch.
+STATEFUL_CONTRACTS = frozenset(
+    (
+        AgentContractName.ACCOUNT_PROVISION,
+        AgentContractName.ENVIRONMENT_PREPARATION,
+        AgentContractName.CLOSE,
+    )
+)
+
+#: Contracts whose subject is the run's own proposed text: they read the repository and return a judgement
+#: or a body, reaching no target at all. A lost attempt has nothing to reconcile, so they answer the
+#: predicate below before the env rules do, which otherwise read "anything but `read-only` may have
+#: written something".
+READING_CONTRACTS = frozenset(
+    (
+        AgentContractName.SKILL_AUDIT,
+        AgentContractName.SKILL_REVISION,
+    )
+)
+
+#: Contracts whose session never works a target: it writes up, audits or repairs material the run has
+#: already recorded. They take no share of the run's one research reservation, so several run at once
+#: up to the model-session ceiling. Listed as the exception, so a contract added later is treated as
+#: investigating until someone says otherwise.
+NON_INVESTIGATING_CONTRACTS = frozenset(
+    (
+        AgentContractName.REPORT,
+        AgentContractName.REPAIR,
+        AgentContractName.SKILL_AUDIT,
+        AgentContractName.SKILL_REVISION,
+    )
+)
+
+
+def needs_research_reservation(agent_contract) -> bool:
+    """Whether a job under this contract must hold the run's one research environment.
+
+    Every investigating session can reach the stand and the shared out-of-band channel, so two at
+    once make either one's evidence unattributable. Writing up a finding reaches neither.
+    """
+    return agent_contract not in NON_INVESTIGATING_CONTRACTS
+
+
+def holds_research_reservation(job) -> bool:
+    """Whether this ROW is one of the sessions the run's one research environment admits.
+
+    Both halves, because the contract alone does not answer it: mechanical work leaves
+    `agent_contract` at its zero value, and the predicate above reads an unset contract as
+    investigating — it is an exception list, so anything unnamed is. Every reader of "who holds the
+    reservation" asks this rather than composing the two itself; a reader that composed only one half
+    counted an engine stage as an investigating session.
+    """
+    return job.executor == JobExecutor.AGENT and needs_research_reservation(job.agent_contract)
+
+
+def running_agent_jobs(jobs):
+    """The model sessions in flight among these rows, which is what the session ceiling counts.
+
+    A different question from `holds_research_reservation`: every agent session spends a session,
+    and only an investigating one spends the reservation. Stated once because three readers ask it —
+    the claim path, the queue view and the dispatcher — and a ceiling three readers each count for
+    themselves is one number with three meanings.
+    """
+    return [row for row in jobs
+            if row.executor == JobExecutor.AGENT and row.status == JobStatus.RUNNING]
+
+
+def may_have_external_side_effects(agent_contract, env_rules, required_outputs=()):
+    """Whether a lost attempt must reconcile externally observable state before retrying."""
+    if agent_contract in READING_CONTRACTS:
+        return False
+    return (
+        agent_contract in STATEFUL_CONTRACTS
+        or env_rules != "read-only"
+        or (agent_contract == AgentContractName.REPORT and "tracker-record:inputs" in required_outputs)
+    )
+
+
+def answerable_attempts(handouts):
+    """The attempts of one job this run can account for, as a range over its handouts.
+
+    `attempt` counts handouts and a per-attempt artifact names the attempt that produced it, so this is
+    what decides which of those artifacts are answers the run itself produced. Stated once because three
+    readers ask it of the same ledger — the review loop that steps on them, the packet that carries the
+    last one back to the agent that wrote it, and the gate that lands what they settled — and because
+    what it bounds is the authorization for a write into the skills every later run executes.
+    """
+    return range(1, int(handouts or 0) + 1)
+
+
+def handouts_of(ledger_payload, job_id):
+    """How often the stored ledger says one job was handed out; zero for a job it never minted.
+
+    Reads the payload a caller already holds rather than reaching for the store, so a reader that opened
+    the run folder to replay it and one driving a live run ask the same question the same way.
+    """
+    rows = ledger_payload.get("jobs") if isinstance(ledger_payload, dict) else None
+    return next(
+        (
+            int(row.get("attempt") or 0)
+            for row in rows or ()
+            if isinstance(row, dict) and str(row.get("job_id") or "") == job_id
+        ),
+        0,
+    )
+
+
+#: The fields the workflow itself sets as it moves a job, as opposed to the fields its author declared.
+#: One list because two callers ask the same question of it: what an agent is not handed in a work order,
+#: and what is not part of "is this re-add the same work".
+LIFECYCLE_FIELDS = (
+    "status",
+    "attempt",
+    "futile_attempts",
+    "not_before",
+    "publication_failures",
+    "operations",
+    "wave",
+    "session_attempt",
+    "claimed_by",
+    "claim_token",
+    "claimed_at",
+    "updated_at",
+    "result_ref",
+    "error_ref",
+    "restart_blocked",
+    "disposition",
+    "disposition_reason",
+)
+
+
+class WorkflowOperation(StrEnum):
+    """What a workflow event says happened. The operator's event stream and the metrics counter both
+    bucket on this name, so a misspelling is a row that silently leaves every bucket."""
+
+    ADDED = "added"
+    CLAIMED = "claimed"
+    COMPLETED = "completed"
+    PUBLICATION_PENDING = "publication-pending"
+    PUBLICATION_INTENT = "publication-intent"
+    FAILED = "failed"
+    REQUEUED = "requeued"
+    RECOVERED = "recovered"
+    REJECTED = "rejected"
+    STAGE_STARTED = "stage-started"
+    STAGE_PROGRESS = "stage-progress"
+    STAGE_COMPLETED = "stage-completed"
+    STAGE_FAILED = "stage-failed"
+    STAGE_DEGRADED = "stage-degraded"
+    BOOTSTRAP_RESOLVED = "bootstrap-resolved"
+    CONNECTION_READY = "connection-ready"
+    GATE_WAITING = "gate-waiting"
+    BOOTSTRAP_FAILED = "bootstrap-failed"
+    BOOTSTRAP_READY = "bootstrap-ready"
+    BOOTSTRAP_RELEASE_FAILED = "bootstrap-release-failed"
+    BOOTSTRAP_OUTCOME = "bootstrap-outcome"
+    DISPATCH_DECISION = "dispatch-decision"
+    OPERATION_WAIT = "operation-wait"
+    OPERATION_COMPLETED = "operation-completed"
+    AGENT_RESULT_NORMALIZED = "agent-result-normalized"
+    REPAIR_PUBLISHED = "repair-published"
+    TERMINAL_ISSUE = "terminal-issue"
+    TERMINAL_ISSUE_STORAGE_FAILED = "terminal-issue-storage-failed"
+    #: An operator tombstone: the job settled without coverage. The strings come from the
+    #: `JobStatus` members `store_control` records the transition under.
+    CANCELLED = "cancelled"
+    DELAYED = "delayed"
+
+
+class OperatorClassification(StrEnum):
+    """Why a run handed this work to a person, which is how an operator sorts the queue."""
+
+    ENGINE_DEFECT = "engine_defect"
+    CONTRACT_DEFECT = "contract_defect"
+    AUTHORITY_REQUIRED = "authority_required"
+    EVIDENCE_CORRUPT = "evidence_corrupt"
+    INFRASTRUCTURE = "infrastructure"
+    DELIVERY = "delivery"
+    TEARDOWN = "teardown"
+    OPERATOR_STOP = "operator_stop"
+
+
+class OperatorImpact(StrEnum):
+    """What the run owes because of it, which is how an operator sizes the consequence."""
+
+    COVERAGE = "coverage"
+    FINDINGS = "findings"
+    AUDIT = "audit"
+    DELIVERY = "delivery"
+    CLEANUP = "cleanup"
+    SOURCE = "source"
+    NONE = "none"
+
+
+class EventLevel(StrEnum):
+    """How loudly one workflow event reaches the operator."""
+
+    INFO = "INFO"
+    WARN = "WARN"
+    ERROR = "ERROR"
+
+
+WORKFLOW_OPERATIONS = tuple(operation.value for operation in WorkflowOperation)
+
+
+class RepairResultInvalid(ValueError):
+    """A repair job result does not satisfy the workflow-ledger contract."""
+
+
+class FinalizationKind(StrEnum):
+    """The one word a finalization record's `kind` may carry."""
+
+    FINALIZED = "FINALIZED"
+
+
+class FinalizationRecord(BaseModel):
+    """What `workflow-finalize` publishes about a run it settled."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    kind: FinalizationKind = FinalizationKind.FINALIZED
+    complete: bool = True
+    status: str
+    terminal_outcome: dict = Field(default_factory=dict)
+    superseded_outcomes: list = Field(default_factory=list)
+    operations: dict = Field(default_factory=dict)
+
+
+class RepairPublication(BaseModel):
+    """One engine-authorized staged artifact named by a repair result."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    staged_path: str
+    destination: str
+    before_sha256: str
+    reason: str
+
+
+def _contained_relative(value, *, field: str) -> str:
+    relative = str(value or "").replace("\\", "/")
+    if (
+        not relative
+        or relative.startswith("/")
+        or relative != os.path.normpath(relative).replace("\\", "/")
+        or relative == "."
+        or relative.startswith("../")
+    ):
+        raise RepairResultInvalid(f"{field} must be a contained relative path")
+    return relative
+
+
+def validate_repair_publications(result) -> tuple[RepairPublication, ...]:
+    """Validate the result shape before a repair claim may settle."""
+    if not isinstance(result, dict) or set(result) != {"outcome", "outputs", "repair_publications"}:
+        raise RepairResultInvalid(
+            "successful repair result must contain exactly outcome, outputs and repair_publications"
+        )
+    if result["outcome"] != "settled":
+        raise RepairResultInvalid("successful repair outcome must be settled")
+    if not isinstance(result["outputs"], list) or not all(
+        isinstance(value, str) and value for value in result["outputs"]
+    ):
+        raise RepairResultInvalid("successful repair outputs must be a list of non-empty strings")
+    rows = result.get("repair_publications") if isinstance(result, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise RepairResultInvalid("repair result requires a non-empty repair_publications list")
+    validated = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or set(row) != {
+            "staged_path",
+            "destination",
+            "before_sha256",
+            "reason",
+        }:
+            raise RepairResultInvalid(
+                f"repair_publications[{index}] must contain exactly staged_path, destination, before_sha256 and reason"
+            )
+        before = str(row["before_sha256"] or "")
+        if before != "absent" and not re.fullmatch(r"[0-9a-f]{64}", before):
+            raise RepairResultInvalid("before_sha256 must be a lowercase sha256 or 'absent'")
+        reason = str(row["reason"] or "").strip()
+        if not reason or len(reason) > 500:
+            raise RepairResultInvalid("repair publication reason must contain 1..500 characters")
+        validated.append(
+            RepairPublication(
+                staged_path=_contained_relative(row["staged_path"], field="staged_path"),
+                destination=_contained_relative(row["destination"], field="destination"),
+                before_sha256=before,
+                reason=reason,
+            )
+        )
+    destinations = [row.destination for row in validated]
+    if len(destinations) != len(set(destinations)):
+        raise RepairResultInvalid("a repair result may publish each destination only once")
+    return tuple(validated)
+
+
+def validate_repair_terminal_issue(result) -> dict | None:
+    """Validate a typed out-of-authority diagnosis recorded by a failed repair job."""
+    issue = result.get("repair_terminal_issue") if isinstance(result, dict) else None
+    if issue is None:
+        return None
+    if set(result) != {"repair_terminal_issue"}:
+        raise RepairResultInvalid("failed repair result must contain only repair_terminal_issue")
+    required = {"classification", "impact", "error", "action", "authority_boundary"}
+    if not isinstance(issue, dict) or set(issue) != required:
+        raise RepairResultInvalid(
+            "repair_terminal_issue must contain exactly classification, impact, error, action and authority_boundary"
+        )
+    classification = str(issue["classification"] or "")
+    impact = str(issue["impact"] or "")
+    if classification not in {"engine_defect", "contract_defect"} or impact not in {
+        "audit",
+        "delivery",
+        "findings",
+        "source",
+    }:
+        raise RepairResultInvalid("repair_terminal_issue classification or impact is not permitted")
+    validated = {"classification": classification, "impact": impact}
+    for field in ("error", "action", "authority_boundary"):
+        value = str(issue[field] or "").strip()
+        if not value or len(value) > 2_000:
+            raise RepairResultInvalid(f"repair_terminal_issue {field} must contain 1..2000 characters")
+        validated[field] = value
+    return validated
+
+
+class PlanSummary(ArtifactModel):
+    total: Count = 0
+    pending: Count = 0
+    running: Count = 0
+    done: Count = 0
+    blocked: Count = 0
+    settled: Count = 0
+
+
+class VerdictSummary(ArtifactModel):
+    total: Count = 0
+    vuln: Count = 0
+    safe: Count = 0
+    inconclusive: Count = 0
+    not_tested: Count = 0
+
+
+class FindingSummary(ArtifactModel):
+    confirmed: Count = 0
+    inconclusive: Count = 0
+
+
+class GateOutcome(ArtifactModel):
+    gate: Text = ""
+    outcome: Text = ""
+    detail: Text = ""
+
+
+class TokenSummary(ArtifactModel):
+    sessions: Count = 0
+    calls: Count = 0
+    input: Count = 0
+    output: Count = 0
+    cache_read: Count = 0
+    cache_creation: Count = 0
+    thinking: Count = 0
+    total: Count = 0
+
+
+class CompletionStatus(ArtifactModel):
+    handlers_complete: Flag = False
+    required_jobs_open: Count = 0
+    required_jobs_failed: Count = 0
+    required_jobs_uncovered: Count = 0
+    active_holds: Count = 0
+    #: Of the failed, the ones that will not come back on their own: their restart policy is `fail` and
+    #: recovery found an effect that may already have happened. Counted apart because the two call for
+    #: different things — one waits for the dispatcher, the other for a person.
+    required_jobs_blocked: Count = 0
+    scenario_postconditions_complete: Flag = False
+    open_applicable_gates: Count = 0
+    checkpoint_recorded: Flag = False
+    complete: Flag = False
+    reasons: Texts = []
+
+
+class ValidationRequirement(ArtifactModel):
+    """One caller- or agent-authored validation factor; its content is unbounded."""
+
+    model_config = ConfigDict(frozen=False, extra="allow", populate_by_name=True)
+
+    id: Text = ""
+    objective: Text = ""
+    required: Flag = True
+    outcome: Text = ""
+    detail: Text = ""
+
+
+class RetryPolicy(ArtifactModel):
+    """What restart does to an interrupted claim, and how many futile attempts the job may cost.
+
+    One rule rather than a list of cases: an attempt counts against the bound when its cause is known to
+    reproduce, and the site that settles the attempt is the one that knows — so that site says so,
+    through `store.fail`'s `repeat_is_futile`. A cause nobody classified is handed back, because an
+    attempt is a whole agent session paid in full and abandoning work that may well settle costs more
+    than repeating it. Naming the causes here instead would put a second authority over a decision the
+    settling sites own, and it disagrees with them the moment either side gains a case.
+
+    At the bound the job becomes terminal under `on_restart: fail`, which the dispatcher already
+    understands, and a person is told.
+    """
+
+    #: Kept as text, not as `RestartPolicy`, because this model is loaded from a durable ledger: a
+    #: value no longer in the set must reach `job_validation`'s refusal as this engine's own error
+    #: rather than as a parse failure. The members are what every comparison uses.
+    on_restart: Text = RestartPolicy.REQUEUE
+    max_futile_attempts: Count = 3
+    max_attempts: Count = 8
+    backoff_seconds: Count = 30
+    max_backoff_seconds: Count = 300
+
+    def backoff_for(self, failures: int) -> int:
+        """Seconds to withhold work after ``failures`` consecutive failures of one kind.
+
+        The exponent is capped before the shift so a corrupted counter cannot build an
+        unbounded integer on its way to being clamped.
+        """
+        if failures < 1:
+            return 0
+        return min(self.max_backoff_seconds, self.backoff_seconds * 2 ** min(failures - 1, 16))
+
+
+class RepairDecisionIdentity(ArtifactModel):
+    """One engine-authorized decision trace that a repair may add."""
+
+    key: Identifier[Text] = ""
+    target: Identifier[Text] = ""
+    item: Identifier[Text] = ""
+
+
+class WorkflowJob(ArtifactModel):
+    """First-class investigative or mechanical work owned by one run.
+
+    ``purpose``, ``objective``, validation factors and scope relations are not closed vocabularies: the
+    workflow constrains lifecycle and authority, not what may be investigated.
+    """
+
+    model_config = ConfigDict(frozen=False, extra="allow", populate_by_name=True)
+
+    #: `Identifier` throughout this model marks the values the dispatcher mints and then looks a job up
+    #: by. Redaction skips them, because a replaced id addresses nothing: minting is idempotent on
+    #: `job_id`, so an id altered on the way to disk reads as a row that was never declared and the same
+    #: work is minted again on every pass. `objective` and the other authored prose stay redacted.
+    job_id: Identifier[Text] = ""
+    executor: Identifier[Text] = "agent"
+    #: The closed execution contract selects one profile, input projection, result schema and applicator.
+    #: It is explicit rather than inferred from purpose/phase/job id. Mechanical work leaves both fields at
+    #: their zero values.
+    agent_contract: Identifier[Text] = ""
+    agent_execution_version: Count = 0
+    purpose: Identifier[Text] = "custom"
+    objective: Text = ""
+    #: Context an operator added after the work was declared. It reaches the session that runs this
+    #: job beside the run's annotations, and carries no authority: it replaces no part of the
+    #: assignment, which is why work bound to a plan row or a source verdict still accepts it.
+    operator_note: Text = ""
+    skill: Identifier[Text] = ""
+    #: The bounded subjects of this work.  For a check job these are concrete execution assets; for other
+    #: purposes the purpose-specific contract owns their meaning.  A derived queue job keeps the source
+    #: finding's asset here for ownership/disambiguation. They are never finding lookup keys.
+    scope: Identifier[Texts] = []
+    #: The concrete production asset a PRODVAL queue job executes against. It is separate from ``scope``
+    #: because that field continues to own the source finding on its original asset. It is not a catalog
+    #: target id, finding identity or alternate lookup selector.
+    validation_asset: Identifier[Text] = ""
+    engagement_boundary: Identifier[Text] = ""
+    env_rules: Text = ""
+    launch_mode: Identifier[Text] = ""
+    #: Owner-addressed inputs: plan-row ids for an engine plan check, one exact ``item`` for an agent-authored
+    #: check or derived queue job, and artifact paths where that artifact's owner says so.  Consumers must not
+    #: reinterpret every input as either a check id or a finding identity.
+    inputs: Identifier[Texts] = []
+    #: The plan rows this check job executes, as their ids. One entry for an ordinary row, several for rows a
+    #: scenario grouped into one work unit. Non-empty is also what marks a job as addressed by the plan at all:
+    #: an agent-authored check leaves it empty and is addressed by its own ``inputs`` item instead, so the two
+    #: kinds cannot be told apart by ``inputs``, which carries row ids for one and an item for the other.
+    plan_rows: Identifier[OmitWhenBlank[Texts]] = []
+    #: The plan address this job executes, as fields rather than as a sentence: `dast plan-row` takes the
+    #: section and the id. `work_unit` is the scenario-defined grouping a job covers several rows under.
+    plan_section: Identifier[Text] = ""
+    work_unit: Identifier[Text] = ""
+
+    def detached(self) -> WorkflowJob:
+        """A validated copy, so a caller holding it cannot reach the row the ledger owns.
+
+        Round-tripped through validation rather than `model_copy`, because the copy handed out is
+        also the one every validator has had its say about.
+        """
+        return WorkflowJob.model_validate(self.model_dump(by_alias=True, exclude_unset=True))
+
+    def check_targets(self, assigned_rows):
+        """Concrete assets, independent of the opaque work-unit key in a grouped job's scope."""
+        values = (row.get("target") or "" for row in assigned_rows) if self.plan_rows else self.scope
+        return tuple(dict.fromkeys(str(value) for value in values))
+
+    required_outputs: Identifier[Texts] = []
+    validation_requirements: Rows[ValidationRequirement] = []
+    parent_job_id: Identifier[Text] = ""
+    deferred_from_run: Identifier[Text] = ""
+    deferred_from_job: Identifier[Text] = ""
+    origin: Identifier[Text] = "engine"
+    required: Flag = True
+    phase: Identifier[Text] = ""
+    queue_name: Identifier[Text] = ""
+    queue_item: Identifier[Text] = ""
+    source_verdict_id: Identifier[Text] = ""
+    #: Opaque scenario-defined resource identity. Jobs with the same non-empty key do not overlap.
+    concurrency_key: Identifier[Text] = ""
+    status: Identifier[Text] = "pending"
+    disposition: Identifier[Text] = ""
+    disposition_reason: Text = ""
+    not_before: Text = ""
+    publication_failures: Count = 0
+    operations: list[OwnedOperation] = Field(default_factory=list)
+    attempt: Count = 0
+    #: Attempts whose outcome another attempt would reproduce. Counted apart from `attempt`, which
+    #: counts claims of every kind, so an interruption never spends the retry bound.
+    futile_attempts: Count = 0
+    #: Phase-6 dispatch wave assigned atomically with the first claim. Zero means not handed out yet.
+    #: It is lifecycle bookkeeping, not an instruction the agent may choose or change.
+    wave: Count = 0
+    #: The attempt whose session carries this job's work. Zero until one is opened.
+    #:
+    #: A session is a unit of context, not of handout: a job handed out again for the same question —
+    #: because its answer went stale, or because the host asked it to repair its own result — is answered
+    #: by the session that already holds what it read, which is why that session has to outlive the attempt
+    #: that opened it. The identity of a session is therefore this field rather than `attempt`, and
+    #: everything that addresses a session derives it from here: the launcher that opens or continues one,
+    #: and the registry reader that decides which processes are live.
+    #:
+    #: Set by the claim that opens the session, kept by a `reopen` whose caller says the next handout may
+    #: continue it, cleared when it may not or when the session is gone — failed or interrupted work, and
+    #: work whose contract delivers its methodology as a skill invocation, start over with a fresh one.
+    session_attempt: Count = 0
+    claimed_by: Identifier[Text] = ""
+    #: The claim's own proof, which its holder presents back to settle the job: an altered copy releases
+    #: nothing and the claim can only time out.
+    claim_token: Identifier[Text] = ""
+    claimed_at: Text = ""
+    updated_at: Text = ""
+    result_ref: Identifier[Text] = ""
+    error_ref: Identifier[Text] = ""
+    #: Set only when recovery found a mechanical effect whose policy forbids an automatic repeat.
+    restart_blocked: Flag = False
+    retry: RetryPolicy = RetryPolicy()
+    #: Repair is the only agent contract allowed to author a staged derived-artifact candidate. These
+    #: fields are explicit ledger data rather than untyped extras so host publication can consume them
+    #: without rediscovering intent from prose.
+    repair_scope: Identifier[Text] = ""
+    repair_source: Identifier[Text] = ""
+    repair_destinations: Identifier[Texts] = []
+    repair_decision_keys: Rows[RepairDecisionIdentity] = []
+
+
+class WorkflowEvent(ArtifactModel):
+    """A durable operator-facing lifecycle event mirrored into the integration log page."""
+
+    event_id: Identifier[Text] = ""
+    timestamp: Text = ""
+    level: Identifier[Text] = "INFO"
+    operation: Identifier[Text] = ""
+    #: The one authored field of an event, and the only one redaction has anything to find in.
+    message: Text = ""
+    job_id: Identifier[Text] = ""
+    phase: Identifier[Text] = ""
+    duration_ms: Count = 0
+
+
+class RejectedProposal(ArtifactModel):
+    """A retained lead that failed admission; not executable work or expanded authority."""
+
+    proposal: WorkflowJob
+    reason: Text
+    recorded_at: Text = ""
+    resolved_at: Text = ""
+    admitted_job_id: Identifier[Text] = ""
+    raw_proposal: Any = None
+
+
+class JobLedger(ArtifactModel):
+    """All jobs a run has accumulated, including agent-created required children."""
+
+    model_config = ConfigDict(frozen=False, extra="allow", populate_by_name=True)
+
+    version: Count = 1
+    revision: Count = 0
+    run_id: Identifier[Text] = ""
+    updated_at: Text = ""
+    jobs: Rows[WorkflowJob] = []
+    events: Rows[WorkflowEvent] = []
+    rejected_proposals: Rows[RejectedProposal] = []
+    holds: Rows[QueueHold] = []
+    operator_requests: Rows[QueueReceipt] = []
+    annotations: Rows[RunAnnotation] = []
+
+
+class ScopeRelation(ArtifactModel):
+    """One asset an agent proved related to a seed asset, and accepted into the run's engagement.
+
+    `relation` is the agent's explanation. `evidence_seqs` addresses the existing PostToolUse evidence
+    ledger, so an explanation alone cannot expand the work a run is allowed to schedule. What IS closed is
+    whether the asset is inside the engagement, which the scenario answers and this row records with the
+    reason.
+    """
+
+    model_config = ConfigDict(frozen=False, extra="allow", populate_by_name=True)
+
+    asset: Text = ""
+    seed_asset: Text = ""
+    relation: Text = ""
+    evidence_seqs: EvidenceSeqs = []
+    accepted_because: Text = ""
+    parent_job_id: Text = ""
+    recorded_at: Text = ""
+
+
+class ScopeRelations(ArtifactModel):
+    """The run's accepted related assets. One writer, and the run folder is where it lives."""
+
+    #: Mutable, against the base's default: the store appends a relation and re-stamps the file, the way
+    #: `RunState` is updated in place by `state-set`.
+    model_config = ConfigDict(frozen=False)
+
+    version: Count = 1
+    run_id: Text = ""
+    updated_at: Text = ""
+    relations: Rows[ScopeRelation] = []
+
+
+class WorkflowStatus(ArtifactModel):
+    """A run's fully computed workflow status projection."""
+
+    version: Count = 1
+    run_id: Text = ""
+    target_name: Text = ""
+    scenario_type: Text = ""
+    phase: Text = ""
+    phase_name: Text = ""
+    outcome: Text = "running"
+    plan: PlanSummary = Field(default_factory=PlanSummary)
+    verdicts: VerdictSummary = Field(default_factory=VerdictSummary)
+    findings: FindingSummary = Field(default_factory=FindingSummary)
+    gates: Rows[GateOutcome] = []
+    coverage: SurfaceCoverage = Field(default_factory=SurfaceCoverage)
+    tokens: TokenSummary = Field(default_factory=TokenSummary)
+    artifacts: Texts = []
+    completion: CompletionStatus = Field(default_factory=CompletionStatus)

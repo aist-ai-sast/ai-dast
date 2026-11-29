@@ -1,0 +1,60 @@
+---
+argument_specs:
+  main:
+    short_description: The triage stack — a private ACME CA, the triage app, and its TLS edge.
+    description:
+      - Carries the provisioning half of the retired TLS scripts.
+      - >-
+        Declared here so a missing option fails at role entry naming the option, rather than part
+        way through the play at a template task, after directories and a CA password already exist.
+    options:
+      dast_triage_domain:
+        description: The hostname the edge serves and requests its certificate for.
+        type: str
+        required: true
+      dast_triage_acme_email:
+        description: Contact address the internal ACME account registers with.
+        type: str
+        required: true
+      dast_triage_initialise_new_ca:
+        description:
+          - Whether this host may create a new certificate authority.
+          - >-
+            False adopts the state already at dast_triage_ca_data and refuses when there is none,
+            because minting a replacement root silently invalidates every certificate the previous
+            authority issued.
+        type: bool
+        required: false
+        default: false
+      dast_triage_edge_port:
+        description: Host TCP port the TLS edge binds.
+        type: int
+        required: false
+        default: 443
+      dast_triage_metrics_edge_port:
+        description: Host TCP port a Prometheus scrape reaches this stack's metrics on.
+        type: int
+        required: false
+        default: 9444
+      dast_metrics_scraper_cidr:
+        description:
+          - Address range the scrape port is restricted to. Empty leaves the port unpublished.
+        type: str
+        required: false
+      dast_metrics_require_client_cert:
+        description:
+          - Enforce the pinned client certificate on the metrics edge. False drops it, leaving the
+            address restriction as the only guard — a meant-to-be-temporary bridge for a scraper
+            that has not wired the certificate in yet.
+        type: bool
+        default: true
+        required: false
+      dast_metrics_listener_port:
+        description: Port this stack's application binds its metrics listener on, proxied by its edge.
+        type: int
+        required: false
+      dast_triage_compose_project:
+        description: Compose project this stack runs as. Keep stable across upgrades to preserve service identity.
+        type: str
+        required: false
+        default: dast-triage-tls
