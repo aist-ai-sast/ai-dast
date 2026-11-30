@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from dastlib.integration_contract import ContractErrorCode, DastContractError, DastRunState
 from dastlib.domain import plan_models as plan_models_mod
+from dastlib.integration_contract import ContractErrorCode, DastContractError, DastRunState
 from dastlib.run import plan_state as plan_state_mod
 
 

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -32,7 +33,7 @@ TEST_ORG_CONFIG = Path(__file__).resolve().parent / "fixtures" / "org.yaml"
 #: Everything a test project may reach from the checkout, by the product's own use of
 #: `project_root`: agent contracts, the triage deployment tree and the schema SQL. A test needing
 #: anything else — a git repository, a source clone — builds its own inside its project.
-PROJECT_ROOT_ENTRIES = (".claude", "deployment", "sql")
+PROJECT_ROOT_ENTRIES = ("deployment", "sql")
 
 #: The same, under `dast/`: the engine, the operator config it reads, the CLI entry point, the report
 #: templates and the setup runbooks an agent packet references. `targets`, `runtime` and the clone
@@ -43,6 +44,38 @@ DAST_ENGINE_SCRIPT = REPO_ROOT / "dast" / "engine" / "dast_engine.py"
 GATEWAY_SCRIPT = REPO_ROOT / "dast" / "engine" / "integration_gateway.py"
 BOARD_SCRIPT = REPO_ROOT / "dast" / "engine" / "triage_server.py"
 EXAMPLE_TARGETS = REPO_ROOT / "tests" / "fixtures" / "targets"
+TEST_SKILL_PROJECT = REPO_ROOT / "tests" / "fixtures" / "skills"
+TEST_CHECKS = TEST_SKILL_PROJECT / ".claude" / "commands" / "checks"
+
+
+def _project_tree(root: Path) -> Path:
+    """Give engine tests real project assets and their own public check inputs."""
+    project = root / "project"
+    targets = project / "dast" / "targets"
+    if targets.is_dir():
+        return project
+    targets.mkdir(parents=True)
+    for reachable in PROJECT_ROOT_ENTRIES + DAST_ENTRIES:
+        entry = REPO_ROOT / reachable
+        if entry.exists():
+            (project / reachable).parent.mkdir(parents=True, exist_ok=True)
+            (project / reachable).symlink_to(entry)
+    commands = project / ".claude" / "commands"
+    commands.mkdir(parents=True)
+    for directory in (REPO_ROOT / ".claude", REPO_ROOT / ".claude" / "commands"):
+        for entry in directory.iterdir():
+            if entry.name in {"commands", "checks"}:
+                continue
+            destination = project / entry.relative_to(REPO_ROOT)
+            if entry.is_symlink():
+                destination.symlink_to(os.readlink(entry))
+            elif entry.is_dir():
+                shutil.copytree(entry, destination, symlinks=True)
+            else:
+                shutil.copy2(entry, destination)
+    shutil.copytree(TEST_CHECKS, commands / "checks")
+    (project / layout_mod.TARGET_SOURCES_DIRNAME).mkdir()
+    return project
 
 
 def network_estate_spec(name: str = "probe-estate", **overrides) -> dict:
@@ -157,27 +190,13 @@ class DastWorkspace:
     def own_project(self) -> Path:
         """Point `DAST_PROJ` at a project tree of this workspace's own, and answer its target directory.
 
-        The tree links every product asset the engine resolves from `project_root` back to the checkout and
-        carries no committed target spec, so what a case's engine loads is what that case registered.
+        Product assets link to the engine; check inputs are public test fixtures and targets are
+        created by each case. Enterprise methodology is never needed to construct this workspace.
         Idempotent: the second caller gets the tree the first built.
         """
-        project = self.root / "project"
-        targets = project / "dast" / "targets"
-        if not targets.is_dir():
-            targets.mkdir(parents=True)
-            # Allowlists, not denylists: what a test project can reach is stated, rather than being
-            # whatever the checkout happens to hold. A denylist links the rest — `.git`, the venvs,
-            # the operator's own workspaces — and a test writing through one of those writes into
-            # the operator's checkout. The target specs, the runtime tree and the clone tree are
-            # the project's own, built empty below.
-            for reachable in PROJECT_ROOT_ENTRIES + DAST_ENTRIES:
-                entry = REPO_ROOT / reachable
-                if entry.exists():
-                    (project / reachable).parent.mkdir(parents=True, exist_ok=True)
-                    (project / reachable).symlink_to(entry)
-            (project / layout_mod.TARGET_SOURCES_DIRNAME).mkdir()
-            self.env["DAST_PROJ"] = str(project)
-        return targets
+        project = _project_tree(self.root)
+        self.env["DAST_PROJ"] = str(project)
+        return project / "dast" / "targets"
 
     def add_target(self, name: str, spec: str | dict) -> Path:
         """Make `name` a target the engine loads, from the spec the test states as text or as a mapping.
@@ -535,7 +554,7 @@ def workspace_env(base_env: dict, *, root, history_dir, db_path, reports_dir, op
         base_env,
         HIST=history_dir,
         DB=db_path,
-        PROJ=REPO_ROOT,
+        PROJ=_project_tree(Path(root)),
         INSTANCE_ROOT="",
         REPORTS=reports_dir,
         OPERATOR_WORKSPACE=operator_workspace_dir,

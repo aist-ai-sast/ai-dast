@@ -146,7 +146,9 @@ def seal_spec(runs_dir, run_id, payload, *, database_path="", bundle: BundleRefe
         existing_bundle = connection.execute(
             "SELECT bundle_json FROM workflow_bundle_authority WHERE run_id=?", (run_id,),
         ).fetchone()
-        retained = BundleReference.model_validate_json(existing_bundle[0]).resolved(runs_dir) if existing_bundle else None
+        retained = (
+            BundleReference.model_validate_json(existing_bundle[0]).resolved(runs_dir) if existing_bundle else None
+        )
         if retained != bundle:
             raise SpecAuthorityDrift("launch target bundle differs from its engine-owned record")
     finally:

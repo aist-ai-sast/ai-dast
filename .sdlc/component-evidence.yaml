@@ -45,7 +45,7 @@ components:
       - tests/unit/test_audit_runtime.py::test_audit_backfills_agent_attributed_evidence_and_passes
       - tests/unit/test_audit_runtime.py::test_audit_downgrades_unbacked_verdicts_and_fails
       - tests/unit/test_audit_runtime.py::test_prod_validation_gate_fails_when_confirmed_vuln_has_no_prodval
-      - tests/unit/test_workflow_dispatcher.py::test_audit_output_is_redacted_durable_and_never_leaks_to_protocol_stdout
+      - tests/unit/test_stage_callables.py::test_audit_output_is_redacted_durable_and_never_leaks_to_protocol_stdout
 
   reporting:
     state: working

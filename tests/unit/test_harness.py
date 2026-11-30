@@ -52,11 +52,7 @@ def test_fixture_isolation_survives_an_engine_variable_exported_on_the_box(isola
             f"{label} resolves to {resolved}, outside the per-test workspace {isolated_dast.root}"
         )
 
-    # `PROJ` is the deliberate exception and is pinned rather than merely excluded: it points at the real
-    # repository, because the engine reads target specs, report templates and org.yaml from there. A change
-    # that made it per-test would break every test that reads a target spec.
-    assert isolated_dast.env["DAST_PROJ"] == str(REPO_ROOT)
-    assert not Path(REPO_ROOT).is_relative_to(isolated_dast.root)
+    assert Path(layout.project_root).is_relative_to(isolated_dast.root)
 
     # Test subprocesses use the suite's isolated organization configuration, not the operator's services.
     assert isolated_dast.env["DAST_ORG_CONFIG"] == str(TEST_ORG_CONFIG)

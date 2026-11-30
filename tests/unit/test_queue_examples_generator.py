@@ -6,6 +6,7 @@ out under a name that says otherwise. These cases drive that machinery over a pa
 """
 
 import json
+from pathlib import Path
 
 import pytest
 from dastlib.domain.queue_control_models import (
@@ -164,7 +165,7 @@ def test_the_item_read_is_published_when_it_carries_both(monkeypatch):
     assert _served(generator._read_addressed(None, None, "run-1")) == served
 
 
-def test_the_generator_renders_every_moment_it_publishes(tmp_path, monkeypatch):
+def test_the_generator_renders_every_moment_it_publishes(tmp_path, monkeypatch, isolated_dast):
     """Each moment rendered through the whole path, which nothing else in the suite walks.
 
     The payloads are not committed, so this is the only place the arming, the moment dispatch, the
@@ -173,6 +174,7 @@ def test_the_generator_renders_every_moment_it_publishes(tmp_path, monkeypatch):
     """
     generator = _load_generator()
     monkeypatch.setenv("DAST_TARGETS_ROOT", str(EXAMPLE_TARGETS))
+    monkeypatch.setattr(generator, "REPOSITORY", Path(isolated_dast.env["DAST_PROJ"]))
 
     for moment in generator.MomentName:
         generator.generate(tmp_path / str(moment), moment=str(moment), limit=1)
@@ -180,10 +182,11 @@ def test_the_generator_renders_every_moment_it_publishes(tmp_path, monkeypatch):
         assert [row["moment"] for row in index["examples"]] == [str(moment)]
 
 
-def test_the_generator_renders_a_finished_run_end_to_end(tmp_path, monkeypatch):
+def test_the_generator_renders_a_finished_run_end_to_end(tmp_path, monkeypatch, isolated_dast):
     """The terminal moment, read back in full: it is the one the README makes claims about."""
     generator = _load_generator()
     monkeypatch.setenv("DAST_TARGETS_ROOT", str(EXAMPLE_TARGETS))
+    monkeypatch.setattr(generator, "REPOSITORY", Path(isolated_dast.env["DAST_PROJ"]))
     output = tmp_path / "examples"
 
     generator.generate(output, moment=str(generator.MomentName.FINISHED), limit=1)

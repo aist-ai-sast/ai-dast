@@ -5,6 +5,26 @@ Tests that need an external model or Docker executor report a skip when their
 explicit configuration is absent. Those skips do not establish release readiness
 for onboarding, builds or authenticated coverage.
 
+## GitHub Actions
+
+`.github/workflows/ci.yml` runs the ordinary engine unit and integration suites on
+push to `main` and on pull requests, together with Ruff, dependency analysis,
+Python compilation, Ansible lint, repository/contract checks, review-tooling tests,
+business-component evidence and CLI smoke tests. It never checks out the private
+corpus or receives credentials for it. Engine tests use public inputs from
+`tests/fixtures/skills` with the production catalog, planner and execution owners;
+these inputs contain no assessment methodology.
+
+The private corpus repository owns its compatibility workflow and tests that
+execute real check methodologies. Its token, source and logs stay in that private
+repository. Its workflow validates compatibility against the public engine and
+records both revisions. Live methodology evaluation uses the Ollama environment
+below; it is a separate acceptance run, not part of the ordinary hosted CI jobs.
+
+The business-component command's exit code 2 remains a visible warning with its
+JSON report, while test failures remain blocking. Optional Docker/model tests
+require the environments below; their skips do not certify those capabilities.
+
 ## Deployment in an isolated Kali host
 
 Use a native x64 Linux Docker host for the systemd deployment lane. Build and start
@@ -177,6 +197,11 @@ digest. It does not set context, sampling or output limits; the server chooses i
 effective capacity and DAST discovers it. The preparation step records that
 capacity and the weights digest in `/artifacts/backend.json`.
 
+Compose explicitly selects the `ollama` provider for both preparation and tests.
+Claude CLI is the agent client; inference goes to the local Ollama service and the
+selected model. This stack supplies no native Claude credentials and does not fall
+back to a native backend when Ollama is unavailable.
+
 ```sh
 docker compose --env-file tests/containers/model.env -f tests/containers/compose.yaml build
 docker compose --env-file tests/containers/model.env -f tests/containers/compose.yaml up -d ollama
@@ -279,15 +304,14 @@ working API transport can still fail the onboarding task; both facts matter.
 
 ## Bounded check execution
 
-`tests/integration/test_check_live_model.py` uses the same real CLI/backend and ordinary
-job launcher against a disposable loopback HTTP application in the test container. Run
-it with the live-model container configuration above. The two variants expose the same
-management-route description; one checks authentication before case-normalized routing,
-the other guards the resolved route. The model receives no expected answer.
+Methodology-specific evaluations live in the private corpus under
+`.claude/commands/checks/tests/`. They reuse `tests/helpers/live_model.py`, the
+production CLI/backend and the same Compose stack. The engine's ordinary suite
+and onboarding evaluations do not collect them. See the corpus README for its
+Compose override and invocation. No enterprise content is needed by public CI.
 
-The test observes actual canonical and variant requests, protected-handler access, the
-persisted evidence-backed verdict, and compliance with the read-only request methods.
-It executes only the assigned management check, not a full scan. To qualify an exported
-enterprise corpus, mount that candidate engine's `.claude` tree at `/workspace/.claude`
-read-only, alongside the ordinary source mount. This exercises its real compatibility
-links and delegated methodology through the same runner.
+To add model scenarios, reuse the shared `live_worker` and `run_live_job` helpers
+and the existing application fixtures. The helpers drive the production
+onboarding, job, result and operation owners; they neither replay model responses
+nor implement a second backend. Engine behavior belongs in `tests/integration/`;
+quality of a specific check belongs in the corpus tests.

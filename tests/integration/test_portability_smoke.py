@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import TEST_ORG_CONFIG, assert_engine_env_pinned, pin_engine_env
+from tests.conftest import TEST_CHECKS, TEST_ORG_CONFIG, assert_engine_env_pinned, pin_engine_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DAST_ENGINE = REPO_ROOT / "dast" / "engine" / "dast_engine.py"
@@ -58,7 +58,7 @@ notes: |
 def synthetic_org(tmp_path):
     """A throwaway product checkout rooted at tmp_path holding one foreign-organization target.
 
-    Engine-owned assets (sql/, dast/report-templates/, the check library) currently resolve relative
+    Engine-owned assets (sql/, dast/report-templates/, public check inputs) currently resolve relative
     to the project root, so a faithful fresh-org install ships them alongside the workspace. We copy
     exactly those product assets and add a single target — none of this repository's own specs or
     config.
@@ -66,12 +66,9 @@ def synthetic_org(tmp_path):
     # Product assets that the engine resolves from the project root.
     shutil.copytree(REPO_ROOT / "sql", tmp_path / "sql")
     shutil.copytree(REPO_ROOT / "dast" / "report-templates", tmp_path / "dast" / "report-templates")
-    # The check library. A target's `skill:` names a file here, and spec validation, plan build and
-    # packet build all resolve it the same way — so an install without it can validate a spec whose
-    # every row is unrunnable. Copied rather than stubbed: the point of this test is a faithful
-    # fresh-org install, and a fresh org ships the checks.
-    shutil.copytree(
-        REPO_ROOT / ".claude" / "commands" / "checks", tmp_path / ".claude" / "commands" / "checks")
+    # Public check inputs exercise real catalog resolution and packet construction. Methodology
+    # quality is evaluated separately in the corpus repository.
+    shutil.copytree(TEST_CHECKS, tmp_path / ".claude" / "commands" / "checks")
 
     target_dir = tmp_path / "dast" / "targets" / "acme-web"
     target_dir.mkdir(parents=True)

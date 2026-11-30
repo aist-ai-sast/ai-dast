@@ -15,7 +15,7 @@ from dastlib.store.db_schema import apply_schema
 from dastlib.store.history_store import HistoryDatabase, insert_integration_run
 from dastlib.workflow.store import JobConflict, JobInvalid, WorkflowStore
 
-from tests.conftest import register_plan_rows, write_check_plan
+from tests.conftest import TEST_SKILL_PROJECT, register_plan_rows, write_check_plan
 
 
 @pytest.fixture
@@ -511,7 +511,7 @@ def test_invalid_legacy_handoff_is_correctable_in_the_receiving_queue(queue, tmp
     check_backlog.offer_delayed(database, store, run_id)
     _next_run(store, "receiver")
     _freeze_handoff_authority(store, "receiver", database)
-    store.project_root = str(Path(__file__).parents[2])
+    store.project_root = str(TEST_SKILL_PROJECT)
     scoped = Path(run_folder.scoped_assets_file(store.runs_dir, "receiver"))
     scoped.parent.mkdir(parents=True, exist_ok=True)
     scoped.write_text(json.dumps({"all": ["qa.example"]}))

@@ -512,16 +512,16 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
 @pytest.mark.parametrize("compatible", [False, True], ids=["native", "configured-backend"])
-def test_research_transport_runs_confined_without_host_credentials_or_secret_argv(tmp_path, monkeypatch, compatible):
+def test_research_transport_runs_confined_without_host_credentials_or_secret_argv(
+    tmp_path, monkeypatch, compatible, isolated_dast,
+):
     secret = "synthetic-model-token"
     monkeypatch.setenv("ANTHROPIC_API_KEY", secret)
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "private-native-subscription")
     monkeypatch.setenv("UNRELATED_PRIVATE_VALUE", "another-task")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    corpus = tmp_path / "corpus"
-    corpus.mkdir()
-    (corpus / "onboarding-research.md").write_text("Research the example")
+    corpus = Path(isolated_dast.env["DAST_PROJ"]) / ".claude" / "commands"
     credentials = tmp_path / "credentials.json"
     backend_secret = "private-alternative-backend-token"
     credentials.write_text(json.dumps({"model": {"token": backend_secret}}))
@@ -548,7 +548,9 @@ def test_research_transport_runs_confined_without_host_credentials_or_secret_arg
                     f"assert {backend_secret!r} not in ' '.join(sys.argv)",
                 ] if compatible else ["assert os.environ['ANTHROPIC_API_KEY'] == 'synthetic-model-token'"]),
                 f"assert not os.path.exists({str(tmp_path / 'private')!r})",
-                "assert os.path.isfile('/corpus/onboarding-research.md')",
+                "prompt_path = sys.argv[sys.argv.index('--append-system-prompt-file') + 1]",
+                "assert open(prompt_path).read(), 'research prompt must be readable inside the sandbox'",
+                "assert open('/corpus/onboard-target.md').read(), 'onboarding contract must be readable'",
                 "print(json.dumps({'type': 'result', 'subtype': 'success', 'structured_output': "
                 "{'result': {'decision': 'question', 'message': 'Please provide the source archive', "
                 "'notes': packet['research_notes'], 'review': {'diagnostic': "

@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PYTHONPYCACHEPREFIX: /tmp/dast-pycache
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    container: python@sha256:f758b6ca6fd1a733d6d50584acca528421c0d86d260107ede3f14ba1928b1343
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [ruff, dependencies, python-compile, ansible, sdlc, repository, unit, integration, business-components, cli-smoke]
+    steps:
+      - name: Checkout engine
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+      - name: Trust the job's checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install Python dependencies
+        if: matrix.name != 'unit'
+        run: |
+          python -m pip install pip==26.2.1
+          python -m pip install -r requirements-dev.txt
+      - name: Record tested revision
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-results"
+          engine_revision=$(git rev-parse HEAD)
+          echo "Engine: $engine_revision" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Engine suite with public test inputs; no enterprise corpus access.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Ruff
+        if: matrix.name == 'ruff'
+        run: ruff check dast tests scripts deployment .sdlc dast/bin/dast-aws-creds
+      - name: Dependency analysis
+        if: matrix.name == 'dependencies'
+        run: >-
+          deptry .
+          --requirements-files deployment/requirements.txt
+          --requirements-files-dev requirements-dev.txt
+          --known-first-party dastlib
+          --known-first-party dast_engine
+          --known-first-party deployment_config
+          --known-first-party deployment_prompts
+          --known-first-party gateway_config
+          --known-first-party helpers
+          --per-rule-ignores 'DEP001=playwright|z3,DEP002=gunicorn,DEP003=marshmallow|werkzeug'
+          --extend-exclude '\.sdlc/(.*/)?test_[^/]*\.py'
+      - name: Compile Python
+        if: matrix.name == 'python-compile'
+        run: |
+          python -m compileall -q dast/engine scripts deployment
+          python -m py_compile dast/bin/dast-aws-creds
+      - name: Ansible lint
+        if: matrix.name == 'ansible'
+        run: |
+          ansible-galaxy collection install --force -r deployment/requirements.yml -p /tmp/collections
+          cd deployment
+          ANSIBLE_COLLECTIONS_PATH=/tmp/collections ansible-lint --offline site.yml roles/
+      - name: Review tooling tests
+        if: matrix.name == 'sdlc'
+        run: pytest -q -n auto .sdlc --junitxml="$RUNNER_TEMP/ci-results/sdlc.xml"
+      - name: Repository and contract checks
+        if: matrix.name == 'repository'
+        run: |
+          python .sdlc/routing_invariants.py
+          python .sdlc/contract_invariants.py --engine-only
+          status=0
+          git grep -lI --cached -e 'LEGACY_DAST_' -- . ':!tests/unit/test_env_names.py' ':!.github/workflows/ci.yml' || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo 'Retired environment aliases found, or repository scan failed.' >&2
+            exit 1
+          fi
+      - name: Unit tests
+        if: matrix.name == 'unit'
+        run: ./run-dast-unit-tests.sh --inside-container tests/unit --junitxml="$RUNNER_TEMP/ci-results/unit.xml"
+      - name: Integration tests
+        if: matrix.name == 'integration'
+        run: pytest -q -n auto tests/integration --junitxml="$RUNNER_TEMP/ci-results/integration.xml"
+      - name: Business component evidence
+        if: matrix.name == 'business-components'
+        run: |
+          status=0
+          python .sdlc/component_verdict.py --report "$RUNNER_TEMP/ci-results/component-verdict.json" || status=$?
+          if [ "$status" -eq 2 ]; then
+            echo '::warning::Business evidence contains unverified components; see component-verdict.json.'
+            echo 'Business evidence contains unverified components. This is not a complete product acceptance pass.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            exit "$status"
+          fi
+      - name: CLI smoke
+        if: matrix.name == 'cli-smoke'
+        run: >-
+          pytest -q tests/unit/test_targets_cli.py
+          tests/integration/test_portability_smoke.py
+          --junitxml="$RUNNER_TEMP/ci-results/cli-smoke.xml"
+      - name: Retain test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-${{ matrix.name }}
+          path: ${{ runner.temp }}/ci-results/
+          if-no-files-found: ignore

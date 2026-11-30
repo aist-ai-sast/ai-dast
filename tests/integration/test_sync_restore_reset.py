@@ -490,7 +490,7 @@ def test_every_ended_lifecycle_this_engine_can_report_frees_the_next_run(isolate
     """The cases below name the ended states by hand so a narrowing of `terminal` reddens rather than
     silently shrinks them. This is what keeps that hand list from going stale instead: a state the
     engine gains, or loses, lands here."""
-    assert ENDED_LIFECYCLES == [state.value for state in DastRunState if state.terminal]
+    assert [state.value for state in DastRunState if state.terminal] == ENDED_LIFECYCLES
 
 
 @pytest.mark.integration

@@ -9,7 +9,6 @@ case per field shape rather than one per model: the absent key, the alias walk t
 import json
 
 import pytest
-
 from dastlib import run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.run import plan_state as plan_state_mod

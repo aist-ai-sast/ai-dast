@@ -39,6 +39,8 @@ from pydantic import ValidationError
 from tests.conftest import (
     EXAMPLE_TARGETS,
     REPO_ROOT,
+    TEST_CHECKS,
+    TEST_SKILL_PROJECT,
     prepare_registry_run as _prepare_registry_run,
     registry_runtime as _registry_runtime,
     result_identity,
@@ -4880,10 +4882,9 @@ def test_the_planner_and_spec_validation_ask_the_check_question_not_the_any_kind
     from dastlib.registry import targets as targets_mod
     from dastlib.scenarios import registry as scenarios_registry_mod
 
-    repo_root = pathlib.Path(__file__).resolve().parents[2]
     checks = tmp_path / ".claude/commands/checks"
     checks.mkdir(parents=True)
-    (checks / "idor.md").write_text((repo_root / ".claude/commands/checks/idor.md").read_text())
+    (checks / "idor.md").write_text((TEST_CHECKS / "idor.md").read_text())
     metadata = (
         tmp_path / ".claude/commands/searchsploit.md" if non_check == "searchsploit" else checks / f"{non_check}.md"
     )
@@ -4916,7 +4917,7 @@ def test_the_planner_and_spec_validation_ask_the_check_question_not_the_any_kind
     }
     problems = targets_mod.validate_target_spec(
         spec,
-        schema_path=str(repo_root / "dast" / "config" / "target-schema.json"),
+        schema_path=str(REPO_ROOT / "dast" / "config" / "target-schema.json"),
         resolve_scenario_type=scenarios_registry_mod.scenario_type_for,
         resolve_spec_model=scenarios_registry_mod.resolve_spec_model,
         resolve_launch_requirements=scenarios_registry_mod.launch_requirements_for,
@@ -4936,7 +4937,7 @@ def test_a_skill_name_that_is_not_one_path_segment_resolves_to_no_check(tmp_path
     """
     from dastlib.workflow import skill_arguments as skill_arguments_mod
 
-    repo_root = str(pathlib.Path(__file__).resolve().parents[2])
+    repo_root = str(TEST_SKILL_PROJECT)
 
     assert skill_arguments_mod.check_skill_path(repo_root, "../../etc/passwd") == ""
     assert skill_arguments_mod.check_skill_path(repo_root, "nested/idor") == ""
@@ -6396,7 +6397,7 @@ def _research_job_minting_a_check(tmp_path):
     )
     skill = pathlib.Path(layout.project_root) / ".claude/commands/checks/auth.md"
     skill.parent.mkdir(parents=True, exist_ok=True)
-    skill.write_text((pathlib.Path(__file__).parents[2] / ".claude/commands/checks/auth.md").read_text())
+    skill.write_text((TEST_CHECKS / "auth.md").read_text())
     evidence = pathlib.Path(layout.runs_dir, decision.run_id, "evidence", "auto")
     evidence.mkdir(parents=True)
     (evidence / "0001.txt").write_text("delegated access reaches a second tenant\n", encoding="utf-8")
@@ -6464,7 +6465,7 @@ def test_an_admitted_discovery_lead_becomes_the_next_runnable_check(tmp_path):
     runs_dir, run_id = _runs(tmp_path)
     skill = tmp_path / ".claude/commands/checks/idor.md"
     skill.parent.mkdir(parents=True, exist_ok=True)
-    skill.write_text((pathlib.Path(__file__).parents[2] / ".claude/commands/checks/idor.md").read_text())
+    skill.write_text((TEST_CHECKS / "idor.md").read_text())
     _write_state(runs_dir, run_id, phase="6")
     _write_plan(runs_dir, run_id, {"floor": []})
     scoped = pathlib.Path(run_folder.scoped_assets_file(str(runs_dir), run_id))
@@ -7434,7 +7435,7 @@ def test_proposals_each_naming_several_inputs_do_not_reject_the_parent_result(tm
     skills = pathlib.Path(layout.project_root) / ".claude/commands/checks"
     skills.mkdir(parents=True)
     for skill in proposals:
-        shutil.copy2(pathlib.Path(__file__).parents[2] / ".claude/commands/checks" / f"{skill}.md", skills)
+        shutil.copy2(TEST_CHECKS / f"{skill}.md", skills)
     pathlib.Path(run_folder.scoped_assets_file(layout.runs_dir, decision.run_id)).write_text(
         json.dumps({"all": ["qa.example.test"]}), encoding="utf-8",
     )

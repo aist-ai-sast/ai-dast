@@ -3,33 +3,27 @@
 import io
 import json
 import os
-import shutil
-import subprocess
 import uuid
 import zipfile
 from pathlib import Path
 
 import pytest
-import yaml
 from dastlib.cli import registry as cli_registry
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, TargetKind
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
 from dastlib.domain.workflow_models import WorkflowJob
-from dastlib.gateway import integrators
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.executor import PreparationExecutor, operation_directory
 from dastlib.preparation.models import PreparationRequest, PreparationSettings
 from dastlib.registry.target_catalog import build_target_catalog
-from dastlib.run import runner_operation
-from dastlib.scenarios import registry as scenarios
 from dastlib.scenarios.registry import launch_requirements_for
-from dastlib.workflow import agent_input, engine, engine_jobs, operations
+from dastlib.workflow import engine_jobs
 from dastlib.workflow.agent_input_context import _Projection
 from dastlib.workflow.agent_input_projection import project_environment
 
-from deployment.gateway import dast_runner
+from tests.helpers.live_model import live_worker, run_live_job
 
 pytestmark = [
     pytest.mark.integration,
@@ -38,48 +32,11 @@ pytestmark = [
 ]
 
 
-def _worker(isolated_dast, *, preparation=None):
-    isolated_dast.own_project()
-    auth_directory = isolated_dast.root.parent / "claude-client"
-    auth_directory.mkdir(mode=0o700, exist_ok=True)
-    config = yaml.safe_load(Path(isolated_dast.env["DAST_ORG_CONFIG"]).read_text())
-    config["onboarding_worker"] = {
-        "scan_cli": shutil.which("claude") or "claude",
-    }
-    config["claude"] = {
-        "backend": "acceptance",
-        "backends": {"acceptance": {
-            "auth_directory": str(auth_directory),
-            "base_url": os.environ.get("ANTHROPIC_BASE_URL") or None,
-            "model": os.environ["DAST_LIVE_MODEL"],
-            "provider": os.environ.get("DAST_LIVE_MODEL_PROVIDER", "ollama"),
-            "auth_token_env": os.environ.get("DAST_LIVE_AUTH_TOKEN_ENV", ""),
-        }},
-    }
-    if preparation is not None:
-        config["preparation"] = preparation
-        secrets = isolated_dast.root.parent / "host-secrets"
-        secrets.mkdir(mode=0o700, exist_ok=True)
-        config["creds_path"] = str(secrets / "credentials.json")
-    config_path = isolated_dast.root / "live-model-org.yaml"
-    config_path.write_text(yaml.safe_dump(config))
-    isolated_dast.env["DAST_ORG_CONFIG"] = str(config_path)
-    runtime = isolated_dast.load_runtime()
-    with runtime.open_connection() as connection:
-        owner, _token, _changed = integrators.ensure(
-            connection, name="local-model-acceptance", cidrs=[], targets=[],
-            policy=integrators.merge_policy({}), expires_at=None, now=runtime.now(),
-            capabilities=["targets:onboard"],
-        )
-    worker = OnboardingWorker(runtime)
-    return worker, str(owner["id"])
-
-
 @pytest.mark.parametrize("archive_source", [False, True], ids=["blackbox", "source-archive"])
 def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_after_approval(
     isolated_dast, archive_source,
 ):
-    worker, owner = _worker(isolated_dast)
+    worker, owner = live_worker(isolated_dast)
     runtime = worker.runtime
     target_name = "catalog-" + uuid.uuid4().hex[:12]
     application_name = "Public catalog " + uuid.uuid4().hex
@@ -189,7 +146,7 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
         "description": "Python HTTP client with access only to the isolated test application",
         "image": image, "network": juice_shop,
     }}})
-    worker, owner = _worker(isolated_dast, preparation=settings.model_dump(mode="json"))
+    worker, owner = live_worker(isolated_dast, preparation=settings.model_dump(mode="json"))
     target_name = "shop-" + uuid.uuid4().hex[:12]
     task = worker.store.create(owner, "create", OnboardingInput(
         target_url="http://application:3000", auto_register=True,
@@ -289,7 +246,7 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
         close.as_work(authority),
     ):
         store.add_job(run_id, job)
-        completed = _run_live_job(runtime, store, run_id, job.job_id, spec, worker.store.redactor)
+        completed = run_live_job(runtime, store, run_id, job.job_id, spec, worker.store.redactor)
         assert any(row.preparation and row.state == "completed" for row in completed.operations)
         if job.agent_contract != "research":
             count = 1 if job.agent_contract == "environment-preparation" else 0
@@ -302,40 +259,6 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
             assert observed.state == "completed", observed.model_dump_json()
 
 
-def _run_live_job(runtime, store, run_id, job_id, spec, redactor):
-    """Drive only the selected existing job contract, using the deployed model/result/operation owners."""
-    layout = runtime.layout
-    scenario = scenarios.resolve("blackbox")
-    boundary = (*scenario.read_boundary(layout), layout.preparation_dir)
-    run_directory = str(Path(layout.runs_dir) / run_id)
-    for _ in range(8):
-        job = next(row for row in store.ledger(run_id).jobs if row.job_id == job_id)
-        decision = engine._claim_decision(store, run_id, job)
-        assert decision.kind == "RUN_AGENT", decision.model_dump_json()
-        held = next(row for row in store.ledger(run_id).jobs if row.job_id == job_id)
-        built = agent_input.build_agent_invocation(
-            decision=decision, job=held, target_spec=spec,
-            runs_dir=layout.runs_dir, project_root=layout.project_root, instance_root=layout.instance_root,
-            reports_dir=layout.reports_dir, scenario=scenario, session_read_boundary=boundary, redactor=redactor,
-        )
-        prepared = decision.model_copy(update={
-            "agent_input": built.agent_input, "agent_profile": built.agent_profile,
-            "result_schema": built.result_schema, "session_read_boundary": boundary,
-        })
-        outcome = dast_runner._run_job_session(
-            runs_root=layout.runs_dir, project_root=layout.project_root, run_id=run_id,
-            decision=prepared.wire_dump(), scan_cli=shutil.which("claude"), scan_run_dir=run_directory,
-            spool_dir=run_directory, grace_seconds=2, poll_seconds=1, popen=subprocess.Popen, mirror_stop=False,
-        )
-        job = next(row for row in store.ledger(run_id).jobs if row.job_id == job_id)
-        if job.status == "completed":
-            return job
-        assert job.status == "waiting", (job.status, outcome.detail)
-        assert operations.next_action(store, run_id).job_id == job_id
-        runner_operation.execute(store, run_id, job_id, job.claim_token, attempt=job.attempt, layout=layout)
-    pytest.fail(f"{job_id} did not settle after its isolated operations")
-
-
 def test_live_agent_confirms_temporary_email_and_saved_credentials_support_a_fresh_login(
     isolated_dast, verified_email_application,
 ):
@@ -346,7 +269,7 @@ def test_live_agent_confirms_temporary_email_and_saved_credentials_support_a_fre
         "description": "HTTP research inside the isolated identity application and temporary inbox network",
         "image": image, "network": verified_email_application,
     }}})
-    worker, owner = _worker(isolated_dast, preparation=settings.model_dump(mode="json"))
+    worker, owner = live_worker(isolated_dast, preparation=settings.model_dump(mode="json"))
     target_name = "verified-account-" + uuid.uuid4().hex[:12]
     task = worker.store.create(owner, "create", OnboardingInput(
         target_url="http://application:8080/realms/onboarding", auto_register=True,

@@ -9,10 +9,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import REPO_ROOT, pin_engine_env
+
 pytestmark = pytest.mark.skipif(os.geteuid() != 0, reason="requires the isolated container UID acceptance lane")
 
 SCRIPT = '''
-import io, json, sqlite3, sys
+import io, json, os, sqlite3, sys
 from pathlib import Path
 from types import SimpleNamespace
 from dastlib.cli.composition import open_database
@@ -27,7 +29,7 @@ from dastlib.registry.target_bundles import TargetBundleStore
 from dastlib.registry.targets import load_target_spec
 from dastlib.secret_scrub import ProjectRedactor
 root, action = Path(sys.argv[1]), sys.argv[2]
-layout = SimpleNamespace(database_path=str(root / 'history.db'), project_root='/workspace')
+layout = SimpleNamespace(database_path=str(root / 'history.db'), project_root=os.environ['DAST_PROJ'])
 store = OnboardingStore(root / 'onboarding/control.sqlite', redactor=ProjectRedactor([], []),
     host_access=HostAccess(root / 'worker-private/access.sqlite')
     if action in {'consume', 'grant', 'verify', 'revoke', 'replay'} else None)
@@ -124,11 +126,14 @@ def test_gateway_intake_is_consumed_by_worker_without_exposing_its_secret_store(
         private.mkdir(mode=0o700)
         os.chown(private, worker, worker)
 
+        env = pin_engine_env(os.environ, PROJ=REPO_ROOT)
+        env["PYTHONPATH"] = str(REPO_ROOT / "dast" / "engine")
+
         def run(uid, action, *arguments):
             result = subprocess.run(
                 [sys.executable, "-c", SCRIPT, str(root), action, *arguments],
                 user=uid, group=uid, extra_groups=[group], umask=0o007,
-                env={**os.environ, "PYTHONPATH": "/workspace/dast/engine"},
+                env=env,
                 capture_output=True, text=True, check=False,
             )
             assert result.returncode == 0, result.stderr

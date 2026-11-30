@@ -16,14 +16,11 @@ from dastlib.scenarios.network import assets as assets_mod
 from dastlib.store import history_store as history_store_mod
 from dastlib.workflow import result_identity as result_identity_mod, skill_arguments as skill_arguments_mod
 
-from tests.conftest import write_check_plan
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-
+from tests.conftest import TEST_CHECKS, TEST_SKILL_PROJECT, write_check_plan
 
 
 def _performable_run():
-    """The production performability answer, over the repository's own checks and a run that has a
+    """The production performability answer, over the public check inputs and a run that has a
     callback channel and one source checkout.
 
     The real owner rather than a stand-in that says yes: "can this row be performed" is the question
@@ -42,12 +39,11 @@ def _performable_run():
 
 
 def _check_skill_path(skill):
-    """The production resolver over the repository's own checks directory.
+    """The production resolver over the public check inputs directory.
 
-    A run folder under `tmp_path` is isolated; the skill corpus a row's name is judged against is not,
-    and pointing this at an empty tree would settle every row instead of the ones under test.
+    The inputs declare argument requirements; the production resolver decides which rows can run.
     """
-    return skill_arguments_mod.check_skill_path(str(REPO_ROOT), skill)
+    return skill_arguments_mod.check_skill_path(str(TEST_SKILL_PROJECT), skill)
 
 
 def test_floor_rows_are_the_static_and_scenario_owned_requirements_with_prior_state_preserved(isolated_dast):
@@ -745,7 +741,7 @@ def test_a_re_test_of_a_source_finding_binds_the_checkout_the_original_work_read
         source_checkouts={"core": "/src/core", "portal_source": "/src/cp"},
         repository=rows[0].repository,
     )
-    source_review = (REPO_ROOT / ".claude/commands/checks/source-review.md").read_text(encoding="utf-8")
+    source_review = (TEST_CHECKS / "source-review.md").read_text(encoding="utf-8")
     assert skill_arguments_mod.unsatisfiable_at_plan(source_review, values) == ""
 
 

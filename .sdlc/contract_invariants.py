@@ -32,6 +32,7 @@ Prints each violation and exits 1; exits 0 when there are none.
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -51,8 +52,14 @@ _ARTIFACT = re.compile(r"`[^`]*?(artifacts/[a-z0-9][a-z0-9./_-]*\.jsonl?)`")
 _GATE = re.compile(r"`([a-z-]+):([a-z-]+)`")
 
 
-def _contract_files():
-    return sorted(path for directory in CONTRACT_DIRS for path in directory.rglob("*.md"))
+def _corpus_contract(path: Path) -> bool:
+    """Include compatibility links with the dependency that owns their content."""
+    return path.resolve().is_relative_to(ROOT / ".claude" / "commands" / "checks")
+
+
+def _contract_files(*, engine_only: bool = False):
+    return sorted(path for directory in CONTRACT_DIRS for path in directory.rglob("*.md")
+                  if not engine_only or not _corpus_contract(path))
 
 
 def artifact_violations(contracts, inventory) -> list[str]:
@@ -158,10 +165,15 @@ def main() -> int:
     from dastlib.scenarios import registry as scenarios_registry
     from dastlib.workflow import agent_contracts
 
-    contracts = _contract_files()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine-only", action="store_true",
+                        help="Validate engine-owned contracts without the optional enterprise corpus")
+    options = parser.parse_args()
+    contracts = _contract_files(engine_only=options.engine_only)
     contract_by_scenario = {
         scenario: dispatch.for_scenario(scenario).scenario_contract
         for scenario in scenarios_registry.SCENARIOS
+        if not options.engine_only or not _corpus_contract(ROOT / dispatch.for_scenario(scenario).scenario_contract)
     }
     found = (
         artifact_violations(contracts, {entry.name for entry in run_folder.RUN_ARTIFACTS})

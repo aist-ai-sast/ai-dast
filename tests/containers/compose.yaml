@@ -14,6 +14,7 @@ x-test-runtime: &test-runtime
   environment: &model-environment
     PYTHONPATH: /workspace/dast/engine
     ANTHROPIC_BASE_URL: http://ollama:11434
+    DAST_LIVE_MODEL_PROVIDER: ollama
     DAST_LIVE_MODEL: ${DAST_LIVE_MODEL:?Supply --env-file tests/containers/model.env}
     DAST_LIVE_MODEL_DIGEST: ${DAST_LIVE_MODEL_DIGEST:?Supply a pinned model digest}
 

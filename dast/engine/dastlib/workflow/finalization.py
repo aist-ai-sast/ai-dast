@@ -14,8 +14,8 @@ from typing import Any
 from dastlib import aist_export as aist_export_mod, kernel as kernel_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.domain.workflow_models import (
-    FinalizationRecord,
     EventLevel,
+    FinalizationRecord,
     JobStatus,
     OperatorClassification,
     OperatorImpact,

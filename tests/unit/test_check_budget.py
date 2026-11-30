@@ -21,6 +21,8 @@ from dastlib.workflow import (
     skill_arguments as skill_arguments_mod,
 )
 
+from tests.conftest import TEST_CHECKS, TEST_SKILL_PROJECT
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -316,7 +318,7 @@ def test_discovery_leads_beyond_budget_spill_to_the_backlog_redacted(tmp_path):
     skills = tmp_path / ".claude/commands/checks"
     skills.mkdir(parents=True)
     for name in ("ssrf", "idor"):
-        shutil.copyfile(REPO_ROOT / ".claude/commands/checks" / f"{name}.md", skills / f"{name}.md")
+        shutil.copyfile(TEST_CHECKS / f"{name}.md", skills / f"{name}.md")
     store = WorkflowStore(layout.runs_dir, project_root=str(tmp_path), redactor=ProjectRedactor((), ()))
     store.ensure_ledger(run_id)
     parent = WorkflowJob(job_id="phase-6-discovery", phase="6", agent_contract="discovery", agent_execution_version=1)
@@ -387,7 +389,7 @@ def test_cmd_plan_build_drains_owed_leads_into_the_explore_section(tmp_path):
     layout = SimpleNamespace(
         runs_dir=str(runs_dir),
         operator_workspace_dir=str(tmp_path / "workspace"),
-        project_root=str(REPO_ROOT),
+        project_root=str(TEST_SKILL_PROJECT),
         instance_root=str(tmp_path),
     )
     spec = targets_mod.TargetSpec.from_mapping(
@@ -402,11 +404,11 @@ def test_cmd_plan_build_drains_owed_leads_into_the_explore_section(tmp_path):
         args,
         layout=layout,
         load_spec=lambda _name: spec,
-        # The production resolver over the real checks directory: `ssrf` and `network-services` are
+        # The production resolver over the public check inputs: `ssrf` and `network-services` are
         # checks, so their rows stay performable and the drained lead reaches the explore section. A
         # resolver that found neither would settle both rows `cannot-perform` instead.
         history_db=history,
-        check_skill_path=lambda skill: skill_arguments_mod.check_skill_path(str(REPO_ROOT), skill),
+        check_skill_path=lambda skill: skill_arguments_mod.check_skill_path(str(TEST_SKILL_PROJECT), skill),
     )
 
     plan = json.loads((runs_dir / run_id / "plan" / "check-plan.json").read_text())
