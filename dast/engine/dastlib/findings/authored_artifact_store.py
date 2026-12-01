@@ -328,7 +328,8 @@ def _publish_authored_report(
     the publication path produced it.
     """
     finding = model.model_validate(redactor.payload(finding.model_dump(by_alias=True, exclude_unset=True)))
-    finding, disputes = bind_finding_identity(layout.runs_dir, run_id, finding)
+    bound = bind_finding_identity(layout.runs_dir, run_id, finding)
+    finding, disputes = bound.finding, bound.disputes
     product_family, output_dir, base_name = _finding_output_components(layout, run_id, finding, load_spec)
     base_name = f"{base_name}{suffix}"
     os.makedirs(output_dir, exist_ok=True)
@@ -518,12 +519,9 @@ def store_change_analysis(runs_dir, run_id, payload, *, redactor):
 def store_recon(runs_dir, run_id, payload, *, redactor):
     """Validate, redact and idempotently publish one reconnaissance artifact."""
     artifact = artifact_models_mod.ReconArtifact.model_validate(redactor.payload(payload))
-    if not artifact.target:
-        raise ValueError("recon.target is required")
-    if not (artifact.observations or artifact.candidate_surfaces or artifact.anomalies):
-        raise ValueError(
-            "recon must record observations, candidate_surfaces or anomalies; an empty file is not research"
-        )
+    shortfall = artifact.research_shortfall()
+    if shortfall:
+        raise ValueError(shortfall)
     path = run_folder.recon_file(runs_dir, run_id)
     lifecycle_mod.atomic_store(path, artifact.model_dump(by_alias=True, exclude_unset=True))
     return artifact

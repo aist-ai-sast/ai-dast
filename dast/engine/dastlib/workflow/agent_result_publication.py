@@ -14,7 +14,15 @@ from dastlib.domain import (
     check_result_models,
     runbook_artifact_models,
 )
-from dastlib.domain.workflow_models import RejectedProposal, WorkflowOperation
+from dastlib.domain.workflow_models import (
+    AgentContractName,
+    EventLevel,
+    JobSettlement,
+    JobStatus,
+    RejectedProposal,
+    ScopeRelation,
+    WorkflowOperation,
+)
 from dastlib.findings import (
     authored_artifact_store as artifact_store_mod,
     check_publication as check_publication_mod,
@@ -27,6 +35,7 @@ from dastlib.run import (
 )
 from dastlib.scenarios import base as scenarios_base_mod, registry as scenarios_registry_mod
 from dastlib.workflow import (
+    agent_check_admission as agent_check_admission_mod,
     engine_jobs as engine_jobs_mod,
     facts as workflow_facts_mod,
 )
@@ -50,14 +59,12 @@ from dastlib.workflow.agent_result_models import (
     AppliedContractResult,
     PreparedCommonPublications,
     PreparedRunbookPublication,
-    PreparedScopeRelation,
 )
-from dastlib.workflow.agent_result_policy import AGENT_CHECK_PHASE
 from dastlib.workflow.agent_tool_growth import evidence_sequences as _evidence_sequences
 from dastlib.workflow.result_identity import validates_production
 
 
-def _announce(context, operation, message, *, level="INFO"):
+def _announce(context, operation, message, *, level=EventLevel.INFO):
     """Publish one bounded operator line for a domain fact this applicator has just made canonical.
 
     Called after the owner's write, never before: an event announcing a verdict the store then refused
@@ -78,9 +85,14 @@ def prepare_scope_and_jobs(store, layout, run_id, job, result):
     Relations are validated before child jobs so a job in the same result can address an asset this
     result just proved.
     """
-    launch_spec = kernel_mod.json_file_or_default(run_folder.workflow_launch_spec_file(layout.runs_dir, run_id), {})
-    spec = targets_mod.TargetSpec.from_mapping(launch_spec)
-    scenario = scenarios_registry_mod.resolve(scenarios_registry_mod.scenario_type_for(launch_spec))
+    if result.scope_relations:
+        # Only a relation is judged by the scenario, and a run with no frozen spec has no scenario to
+        # judge it by: an empty spec reads as a blackbox target and would accept by the wrong rules.
+        try:
+            spec = targets_mod.launch_spec(layout.runs_dir, run_id)
+        except targets_mod.LaunchSpecUnavailable as refusal:
+            raise AgentResultInvalid(f"related assets cannot be judged: {refusal}") from refusal
+        scenario = scenarios_registry_mod.resolve(scenarios_registry_mod.scenario_type_for(spec.to_dict()))
     permitted = (
         *workflow_facts_mod.engagement_assets(layout.runs_dir, run_id),
         *store.scope_relations(run_id),
@@ -102,39 +114,36 @@ def prepare_scope_and_jobs(store, layout, run_id, job, result):
         )
         if not accepted:
             raise AgentResultInvalid(f"related asset {relation.asset!r} was refused: {because}")
-        relations.append(PreparedScopeRelation(relation, because))
+        relations.append(ScopeRelation.model_validate({
+            **relation.model_dump(mode="json"), "parent_job_id": job.job_id, "accepted_because": because,
+        }))
         permitted = (*permitted, relation.asset)
     jobs, rejected = [], []
     for raw, reason in result.rejected_new_jobs:
         authored = raw if isinstance(raw, dict) else {}
-        fields = {key: value for key in ("objective", "skill")
-                  if isinstance(value := authored.get(key), str)}
-        fields.update({key: value for key in ("scope", "inputs")
-                       if isinstance(value := authored.get(key), list)
-                       and all(isinstance(item, str) for item in value)})
-        candidate = engine_jobs_mod.check_job(
-            job_id=store.agent_job_id({"parent_job_id": job.job_id, "raw_proposal": raw}),
-            parent_job_id=job.job_id, origin="agent", phase=AGENT_CHECK_PHASE,
-            **({"objective": "Invalid child proposal requires operator correction"} | fields),
+        texts = {key: value for key in ("objective", "skill", "repository")
+                 if isinstance(value := authored.get(key), str)}
+        lists = {key: value for key in ("scope", "inputs")
+                 if isinstance(value := authored.get(key), list) and all(isinstance(item, str) for item in value)}
+        candidate = engine_jobs_mod.agent_check_job(
+            parent_job_id=job.job_id,
+            objective=texts.get("objective", "Invalid child proposal requires operator correction"),
+            skill=texts.get("skill", ""), scope=lists.get("scope", ()), inputs=lists.get("inputs", ()),
+            repository=texts.get("repository", ""),
         )
+        candidate.job_id = store.agent_job_id({"parent_job_id": job.job_id, "raw_proposal": raw})
         rejected.append(RejectedProposal(proposal=candidate, reason=reason, raw_proposal=raw,
                                          recorded_at=store.now()))
     for declared in result.new_jobs:
-        payload = declared.model_dump(mode="json")
-        payload.update(
-            {
-                "parent_job_id": job.job_id,
-                "origin": "agent",
-                "phase": AGENT_CHECK_PHASE,
-            }
+        candidate = agent_check_admission_mod.proposed_check(
+            store, parent_job_id=job.job_id, objective=declared.objective, skill=declared.skill,
+            scope=declared.scope, inputs=declared.inputs, repository=declared.repository,
         )
-        candidate = engine_jobs_mod.check_job(job_id="", **payload)
-        candidate.job_id = store.agent_job_id(candidate.model_dump(mode="json", exclude_unset=True))
         # Only what this result proved. The store adds the armed surface and the accepted relations for
         # itself; handing it the whole engagement pool would let a child job scope a pool host for which
         # no relation was ever proved or recorded.
         admitted = store.prepare_proposal(
-            run_id, candidate, additional_scope=tuple(row.relation.asset for row in relations),
+            run_id, candidate, additional_scope=tuple(row.asset for row in relations),
         )
         if isinstance(admitted, RejectedProposal):
             rejected.append(admitted)
@@ -143,22 +152,8 @@ def prepare_scope_and_jobs(store, layout, run_id, job, result):
     return PreparedCommonPublications(tuple(relations), tuple(jobs), tuple(rejected))
 
 
-def apply_scope_and_jobs(store, run_id, job, prepared):
-    store.add_scope_relations_and_jobs(
-        run_id,
-        [
-            (
-                {
-                    **relation.relation.model_dump(mode="json"),
-                    "parent_job_id": job.job_id,
-                },
-                relation.accepted_because,
-            )
-            for relation in prepared.relations
-        ],
-        prepared.jobs,
-        rejected=prepared.rejected,
-    )
+def apply_scope_and_jobs(store, run_id, prepared):
+    store.add_scope_relations_and_jobs(run_id, prepared.relations, prepared.jobs, rejected=prepared.rejected)
 
 
 def _merge_runbook_rows(current, update, key, *, preserve_current=False):
@@ -249,22 +244,23 @@ def _prepare_account_runbook(context, payload, *, require_all_available):
         identity.job_id,
         identity.attempt,
         identity.agent_contract,
-    ) != (context.run_id, context.job_id, context.job.attempt, "account-provision"):
+    ) != (context.run_id, context.job_id, context.job.attempt, AgentContractName.ACCOUNT_PROVISION):
         raise AgentResultInvalid("prepared account input identity differs from the held claim")
     assigned = set(packet.prepared_context.get("missing_account_refs") or [])
     returned = [row.ref for row in payload.accounts]
     if set(returned) != assigned or len(returned) != len(set(returned)):
         raise AgentResultInvalid("account result must cover every assigned ref exactly once")
-    if require_all_available and any(row.status != "available" for row in payload.accounts):
+    usable = agent_execution_models.AccountStatus.AVAILABLE
+    if require_all_available and any(row.status != usable for row in payload.accounts):
         raise AgentResultInvalid("completed account provisioning requires every ref available")
     available = _evidence_sequences(context.layout.runs_dir, context.run_id)
     if any(
-        row.status == "available" and (not row.evidence_seqs or not set(row.evidence_seqs) <= available)
+        row.status == usable and (not row.evidence_seqs or not set(row.evidence_seqs) <= available)
         for row in payload.accounts
     ):
         raise AgentResultInvalid("every provisioned account ref needs existing evidence sequences")
     recorded_refs = {row.record_key for row in payload.runbook.accounts_created}
-    required_recorded = {row.ref for row in payload.accounts if row.status == "available"}
+    required_recorded = {row.ref for row in payload.accounts if row.status == usable}
     if not required_recorded <= recorded_refs:
         raise AgentResultInvalid("available account refs need matching records in the runbook delta")
     return _prepare_runbook_publication(
@@ -293,7 +289,7 @@ def _apply_account(context, _payload, prepared):
             context,
             WorkflowOperation.AGENT_RESULT_NORMALIZED,
             "ignored non-canonical runbook fields: " + ", ".join(prepared.ignored_fields),
-            level="WARN",
+            level=EventLevel.WARN,
         )
     return AppliedContractResult()
 
@@ -373,11 +369,12 @@ def _apply_check(context, payload, prepared):
         expected_revisions=prepared,
     )
     kind = "production validation" if validates_production(context.job) else "verdict"
-    for record, superseded, _elsewhere in publications:
+    for publication in publications:
+        record, superseded = publication.record, publication.superseded
         verb = "updated" if superseded else "recorded"
         _announce(
             context,
-            f"verdict-{verb}",
+            WorkflowOperation.VERDICT_UPDATED if superseded else WorkflowOperation.VERDICT_RECORDED,
             f"{kind} {verb}: {record.status} — {record.target} — {record.item} "
             f"(check {record.check_id}, job {context.job_id})"
             + (f"; superseded statuses: {', '.join(row.status for row in superseded)}" if superseded else ""),
@@ -414,7 +411,7 @@ def _apply_discovery_result(context, _payload, prepared):
             "dropped discovery fields this contract does not accept: "
             + ", ".join(prepared.dropped_fields)
             + " — a lead belongs in new_checks",
-            level="WARN",
+            level=EventLevel.WARN,
         )
     return AppliedContractResult()
 
@@ -441,7 +438,7 @@ def _apply_verify(context, payload, prepared):
     )
     _announce(
         context,
-        "verification-recorded",
+        WorkflowOperation.VERIFICATION_RECORDED,
         f"verification {payload.ruling}: {prepared.updated_verdict.target} — "
         f"{prepared.updated_verdict.item}; source verdict now {prepared.updated_verdict.status} "
         f"(job {context.job_id})",
@@ -472,7 +469,7 @@ def _apply_report_result(context, payload, _prepared):
     # Into the run's own stream, where an unattended run keeps it: what the engine measured and the
     # author wrote disagree here, and the operator reads this run's record rather than a job's stdout.
     for dispute in published.disputes:
-        _announce(context, "finding-disputed", dispute, level="WARN")
+        _announce(context, WorkflowOperation.FINDING_DISPUTED, dispute, level=EventLevel.WARN)
     # After the local report exists and before the job claims `tracker-record:inputs`: the host owns
     # this write so a lost response cannot create the issue twice.
     tracker_mod.publish_report_issue(
@@ -493,7 +490,7 @@ def _apply_report_result(context, payload, _prepared):
     ]
     _announce(
         context,
-        "finding-stored",
+        WorkflowOperation.FINDING_STORED,
         f"{payload.kind} finding stored: " + " — ".join(parts) + f" (job {context.job_id})",
     )
     return AppliedContractResult()
@@ -530,7 +527,7 @@ def _apply_skill_audit(context, payload, prepared):
     )
     _announce(
         context,
-        "skill-audit-recorded",
+        WorkflowOperation.SKILL_AUDIT_RECORDED,
         f"skill audit {payload.verdict}: {payload.path} — {payload.reason} (job {context.job_id})",
     )
     return AppliedContractResult()
@@ -561,7 +558,7 @@ def _apply_skill_revision(context, payload, prepared):
     )
     _announce(
         context,
-        "skill-revision-recorded",
+        WorkflowOperation.SKILL_REVISION_RECORDED,
         f"skill revision: {payload.path} — addressed {', '.join(prepared['addressed'])} (job {context.job_id})",
     )
     return AppliedContractResult()
@@ -594,9 +591,9 @@ def _apply_repair(context, _payload, prepared):
         context.run_id,
         context.job_id,
         context.job.claim_token,
-        prepared,
+        JobSettlement.model_validate(prepared),
     )
-    return AppliedContractResult(status="publication_pending")
+    return AppliedContractResult(status=JobStatus.PUBLICATION_PENDING)
 
 
 def _prepared_research(context, payload, _additional_scope):
@@ -604,7 +601,9 @@ def _prepared_research(context, payload, _additional_scope):
 
 
 def _apply_research(_context, payload, _prepared):
-    return AppliedContractResult(settlement={"operator_objective_result": payload.model_dump(mode="json")})
+    return AppliedContractResult(
+        settlement=JobSettlement(operator_objective_result=payload.model_dump(mode="json")),
+    )
 
 
 RECON_APPLICATOR = AgentResultApplicator(_prepared_recon, _apply_recon)

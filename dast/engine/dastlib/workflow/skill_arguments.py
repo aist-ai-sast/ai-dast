@@ -17,6 +17,7 @@ import yaml
 
 from dastlib import org_config
 from dastlib.domain import resolved_target_models
+from dastlib.registry import spec_models as spec_models_mod
 
 #: Check-skill invocation namespace and repository root.
 COMMAND_NAMESPACE = "checks"
@@ -329,14 +330,14 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         "the credentials-store key of the least-privileged identity this run holds — the principal a "
         "check uses when asking whether something is reachable that should not be",
         "the target spec account row declaring `privilege: low`",
-        _account_key("low"),
+        _account_key(spec_models_mod.AccountPrivilege.LOW),
         decided_at_plan=True,
     ),
     "account_high": ArgumentSource(
         "the credentials-store key of the most-privileged identity this run holds — the principal that "
         "legitimately owns the objects a lower one must not reach",
         "the target spec account row declaring `privilege: high`",
-        _account_key("high"),
+        _account_key(spec_models_mod.AccountPrivilege.HIGH),
         decided_at_plan=True,
     ),
     "dictionaries_dir": ArgumentSource(
@@ -408,11 +409,6 @@ def run_values(
         repository=str(repository or ""),
         project_root=str(project_root or ""),
     )
-
-
-def source_repository_names(target_spec) -> tuple[str, ...]:
-    """The repositories a check may bind a checkout for, as the spec itself answers it."""
-    return target_spec.source_repository_names()
 
 
 def dictionaries_dir(project_root: str) -> str:

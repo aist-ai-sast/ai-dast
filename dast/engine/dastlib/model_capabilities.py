@@ -2,13 +2,13 @@
 
 from pydantic import BaseModel, Field, ValidationError
 
-from dastlib.domain.claude_models import ClaudeBackend
+from dastlib.domain.claude_models import ClaudeBackend, ModelProvider
 
 
 def context_environment(backend: ClaudeBackend, *, token: str) -> dict[str, str]:
-    if backend.provider == "ollama":
+    if backend.provider == ModelProvider.OLLAMA:
         capacity = _ollama_capacity(backend, token)
-    elif backend.provider == "llamacpp":
+    elif backend.provider == ModelProvider.LLAMACPP:
         capacity = _llamacpp_capacity(backend, token)
     else:
         return {}

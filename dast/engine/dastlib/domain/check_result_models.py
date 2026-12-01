@@ -16,7 +16,7 @@ from dastlib.domain.analysis_models import (
     PROD_VULNERABLE,
     DecisionTrace,
 )
-from dastlib.domain.domain_base import ArtifactModel, Text, comma_values
+from dastlib.domain.domain_base import ArtifactModel, Rows, Text, comma_values
 
 
 class VerdictStatus(StrEnum):
@@ -195,6 +195,16 @@ def _verdict_id(namespace: str, target: str, address: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([namespace, target, address], ensure_ascii=False)))
 
 
+class CededSubject(ArtifactModel):
+    """One subject a verdict examined and leaves to another verdict of the same run, which owns it."""
+
+    subject: Text = Field(default="", description="The defect or question ceded, as this verdict examined it.")
+    owner_verdict_id: Text = Field(
+        default="", description="The `verdict_id` of the recorded verdict that owns it, exactly as the run "
+        "recorded it — read it from the overlap this run supplied.",
+    )
+
+
 class RecordedCheckResult(ArtifactModel):
     #: `target`, `item` and `status` are what every reader identifies a verdict by, and they default to blank
     #: rather than being required, because a required field makes `model_validate({})` raise and reading an artifact
@@ -221,6 +231,13 @@ class RecordedCheckResult(ArtifactModel):
         default="",
         description="The engine-assigned registered result slot, or `PRODVAL-<registered-id>` "
         "for production validation. Copy the assignment exactly; inputs are provenance, not this identity.",
+    )
+
+    ceded: Rows[CededSubject] = Field(
+        default=[], description="Subjects this verdict examined that another verdict of this run, recorded as "
+        + " or ".join(f"`{status}`" for status in VERDICT_STATUSES)
+        + ", already owns; an owner recorded with any other status is refused. This verdict's `status` is then "
+        "decided by the subjects it does own, and its report leaves these to their owner.",
     )
 
     def matches_record_identity(self, other: RecordedCheckResult) -> bool:
@@ -344,6 +361,15 @@ class RecordedCheckResults:
     def counts_by_status(self):
         """How many verdicts the run recorded under each status. A blank status counts as none."""
         return dict(collections.Counter(row.status for row in self.rows if row.status))
+
+    def analysed_check_ids(self) -> tuple[str, ...]:
+        """The distinct check ids these verdicts count as analysed, sorted.
+
+        Only a row that reached a verdict counts. `not-tested` makes no claim — the audit counts and prints
+        it apart from verdicts for that reason — so counting it would report an endpoint the run explicitly
+        did not test as checked.
+        """
+        return tuple(sorted({row.check_id for row in self.rows if row.check_id and row.status in VERDICT_STATUSES}))
 
     def select(self, *, verdict_id="", target="", item=""):
         """Resolve an exact identity, or an unambiguous legacy label; never choose by file order."""

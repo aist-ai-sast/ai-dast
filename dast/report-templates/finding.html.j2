@@ -1,24 +1,14 @@
 {# The curated finding report: one confirmed vulnerability, written up for a triager. #}
 {# Every line here is one fragment of the page and the newlines between them are part of it. #}
+{% import 'finding-parts.html.j2' as parts %}
 <meta charset=utf-8><title>{{ finding.title or 'Finding' }}</title><style>{% include 'finding.css.j2' %}</style>
 <h1>{{ finding.title or 'Finding' }}</h1>
 <div class=bar>{% if severity_label %}<span class='sev {{ severity_class }}'>{{ severity_label }}</span>{% endif %}{% if finding.severity.score or finding.severity.cvss_vector %}<span class=cvss>CVSS {{ finding.severity.score }} · {{ finding.severity.cvss_vector }}</span>{% endif %}{% if finding.prod_status %}<span class='sev {{ 'crit' if finding.prod_status == 'prod-vulnerable' else 'info' }}'>{{ finding.prod_status }}</span>{% endif %}<span class=asset>{{ finding.asset }}</span></div>
-<h2>Summary</h2><p>{{ finding.summary|hilite }}</p>
+{{ parts.summary(finding, summary_paragraphs) }}
 <h2>Impact</h2><ul>{% for line in finding.impact %}<li>{{ line|hilite }}</li>{% endfor %}</ul>
 <h2>Steps to reproduce</h2><ol class=steps>
 {% for step, logged in steps %}
-<li>
-<div class=act>{{ step.action|hilite }}</div>
-{% if step.request %}
-<pre class=cmd>{{ step.request }}</pre>
-{% endif %}
-{% if step.expect %}
-<div class=expect><b>Expected:</b> {{ step.expect|hilite }}</div>
-{% endif %}
-{% for row in logged %}
-<details class=trace><summary>▸ logged command &amp; response (seq {{ row.seq }})</summary><pre class=cmd>{{ row.command }}</pre>{% if row.response %}<pre class=resp>{{ row.response }}</pre>{% endif %}</details>
-{% endfor %}
-</li>
+{{ parts.step_li(step, logged) }}
 {% endfor %}
 </ol>
 {% if finding.evidence %}

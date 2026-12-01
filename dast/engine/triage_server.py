@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # those names exists.
 from dastlib import observability, templating as templating_mod
 from dastlib.cli import composition as composition_mod
+from dastlib.domain.triage_models import StatusKind
 from dastlib.observability import flask_metrics, listener as listener_mod, metrics as metrics_mod
 from dastlib.triage import accounts as triage_accounts, board as triage_board
 from flask import (
@@ -252,7 +253,8 @@ def api_status_add():
     # does with every finding already carrying that status.
     try:
         triage_board.add_status(
-            c, key=key, label=label, color=color, order_index=o, is_open=True, kind="plain", replace=False
+            c, key=key, label=label, color=color, order_index=o, is_open=True, kind=StatusKind.PLAIN.value,
+            replace=False,
         )
     except sqlite3.IntegrityError:
         c.close()
@@ -260,7 +262,7 @@ def api_status_add():
     c.commit()
     _export_and_write_board(c)
     c.close()
-    return jsonify(key=key, label=label, color=color, open=True, kind="plain", ord=o)
+    return jsonify(key=key, label=label, color=color, open=True, kind=StatusKind.PLAIN.value, ord=o)
 
 
 def _is_ready():

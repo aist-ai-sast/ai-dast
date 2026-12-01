@@ -11,6 +11,7 @@ from dastlib.integration_contract import (
     DastLogPage,
     DastRunState,
     DastRunStatus,
+    RunEventCode,
 )
 
 
@@ -84,12 +85,12 @@ def request_stop(runtime, *, integrator_id, run_id, supervisor, set_state):
         run_id,
         status.correlation_id,
         DastRunState.STOP_REQUESTED,
-        code="STOP_REQUESTED",
+        code=RunEventCode.STOP_REQUESTED,
         message="cooperative stop requested",
         stop_requested=1,
     )
     handle = supervisor.get_handle(run_id)
     if handle is not None:
         with handle.lock:
-            handle.status = DastRunState.STOP_REQUESTED.value
+            handle.status = DastRunState.STOP_REQUESTED
     return get_run_status(runtime.history_db, integrator_id=integrator_id, run_id=run_id), True

@@ -24,7 +24,7 @@ class SelectionCandidate(models_mod.PerimeterEndpoint):
 @dataclass(frozen=True, slots=True)
 class ReconciledPool:
     endpoints: tuple[SelectionCandidate, ...]
-    coverage: dict[str, dict[str, Any]]
+    coverage: dict[str, assets_mod.AssetCoverage]
     delta: PoolDelta
 
 
@@ -43,7 +43,7 @@ class PerimeterAssetRepository:
         self.connection = connection
         self.target = target
 
-    def coverage(self, skills) -> dict[str, dict[str, Any]]:
+    def coverage(self, skills) -> dict[str, assets_mod.AssetCoverage]:
         rows = self.connection.execute(
             "SELECT cr.check_id, MAX(r.run_date) FROM check_results cr JOIN runs r ON cr.run_id=r.run_id "
             "WHERE r.target=? AND cr.check_id LIKE 'NET-%' GROUP BY cr.check_id",

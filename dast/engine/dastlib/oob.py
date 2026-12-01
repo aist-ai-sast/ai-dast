@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import glob
-import hashlib
 import json
 import os
 import re
@@ -14,11 +13,13 @@ import subprocess
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from importlib.resources import files as package_files
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import kernel as kernel_mod, oob_shared as oob_shared_mod, run_folder
+from dastlib.oob_shared import SharedAction
 
 #: The run-level directory the per-job channel directories sit under.
 ARTIFACT_DIR = "oob"
@@ -58,6 +59,14 @@ class OobError(Exception):
     """The channel cannot serve this request, with the reason a check records as its gating artifact."""
 
 
+class ChannelStatus(StrEnum):
+    """Where one job's callback channel stands, as its channel file records it."""
+
+    BOUND = "bound"
+    UNBOUND = "unbound"
+    UNAVAILABLE = "unavailable"
+
+
 @dataclasses.dataclass(frozen=True)
 class Channel:
     """What one job's callback channel is, and whether it is usable."""
@@ -65,12 +74,12 @@ class Channel:
     domain: str
     correlation_id: str
     bound_at: str
-    status: str
+    status: ChannelStatus
     detail: str
 
     @property
     def usable(self):
-        return self.status == "bound" and bool(self.domain)
+        return self.status == ChannelStatus.BOUND and bool(self.domain)
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -297,15 +306,14 @@ def stage(runs_dir, run_id, job_id, *, file_path, name="", server="", transport=
                 "ssh",
                 *_ssh_base(settings),
                 target,
-                _shared_command("stage", settings, owner, f"{prefix}/{served_as}", upload),
+                _shared_command(SharedAction.STAGE.value, settings, owner, f"{prefix}/{served_as}", upload),
             ],
             "publishing the shared file",
         )
     url = f"https://{zone}/{quote(url_path, safe='/')}"
     record = kernel_mod.jload(staged_file(runs_dir, run_id, job_id), default=False)
     files = list(record.get("files") or []) if isinstance(record, dict) else []
-    with open(source, "rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    digest = oob_shared_mod.digest(Path(source))
     files = [row for row in files if row.get("url") != url]
     files.append(
         {
@@ -475,7 +483,10 @@ def unstage_run(runs_dir, run_id, *, transport=None, runner=None):
                     remaining.append(f"{remote_path}: legacy shared file has no ownership link; preserved")
                     continue
                 result = send(
-                    ["ssh", *_ssh_base(settings), target, _shared_command("release", settings, owner, remote_path)],
+                    [
+                        "ssh", *_ssh_base(settings), target,
+                        _shared_command(SharedAction.RELEASE.value, settings, owner, remote_path),
+                    ],
                     "releasing this job's shared file",
                 )
                 if result.strip():
@@ -594,7 +605,8 @@ def bind(runs_dir, run_id, job_id, *, server="", token="", redactor=None, popen=
         )
     except OSError as error:
         channel = Channel(
-            "", "", kernel_mod.now_iso(), "unavailable", f"interactsh-client could not be started: {error}"
+            "", "", kernel_mod.now_iso(), ChannelStatus.UNAVAILABLE,
+            f"interactsh-client could not be started: {error}",
         )
     else:
         domain = _registered_domain(runs_dir, run_id, job_id, server=server)
@@ -603,14 +615,14 @@ def bind(runs_dir, run_id, job_id, *, server="", token="", redactor=None, popen=
                 domain,
                 domain.split(".")[0][:20],
                 kernel_mod.now_iso(),
-                "bound",
+                ChannelStatus.BOUND,
                 f"registered against {domain.split('.', 1)[1]}",
             )
         else:
             reason = kernel_mod.one_line(log, 300) or "the client printed no payload domain"
             if redactor:
                 reason = redactor(reason)
-            channel = Channel("", "", kernel_mod.now_iso(), "unavailable", reason)
+            channel = Channel("", "", kernel_mod.now_iso(), ChannelStatus.UNAVAILABLE, reason)
     kernel_mod.jdump(channel_file(runs_dir, run_id, job_id), channel.to_dict())
     # The registration log is the client's own output; `channel.detail` already carries the one line
     # worth keeping from it, redacted above.
@@ -630,12 +642,17 @@ def read_channel(runs_dir, run_id, job_id):
     # a blank reason where the caller needs one.
     stored = kernel_mod.jload(channel_file(runs_dir, run_id, job_id), default=False)
     if not isinstance(stored, dict) or not stored:
-        return Channel("", "", "", "unbound", "no channel has been registered for this job")
+        return Channel("", "", "", ChannelStatus.UNBOUND, "no channel has been registered for this job")
+    try:
+        status = ChannelStatus(stored.get("status") or ChannelStatus.UNBOUND)
+    except ValueError:
+        # A status no writer here stores registers no usable channel, so the job's channel is bound anew.
+        status = ChannelStatus.UNBOUND
     return Channel(
         domain=str(stored.get("domain") or ""),
         correlation_id=str(stored.get("correlation_id") or ""),
         bound_at=str(stored.get("bound_at") or ""),
-        status=str(stored.get("status") or "unbound"),
+        status=status,
         detail=str(stored.get("detail") or ""),
     )
 
@@ -650,7 +667,7 @@ def host(runs_dir, run_id, job_id):
 
 def run_has_no_channel(runs_dir, run_id) -> bool:
     """Return whether the run-level probe explicitly recorded an unavailable channel."""
-    return read_channel(runs_dir, run_id, PROBE_JOB_ID).status == "unavailable"
+    return read_channel(runs_dir, run_id, PROBE_JOB_ID).status == ChannelStatus.UNAVAILABLE
 
 
 def callback_for(runs_dir, run_id, job_id, *, server="", token="", redactor=None, popen=None):
@@ -658,18 +675,26 @@ def callback_for(runs_dir, run_id, job_id, *, server="", token="", redactor=None
     probed = read_channel(runs_dir, run_id, PROBE_JOB_ID)
     if run_has_no_channel(runs_dir, run_id):
         channel = Channel(
-            "", "", probed.bound_at, "unavailable", f"this run's channel probe could not register: {probed.detail}"
+            "", "", probed.bound_at, ChannelStatus.UNAVAILABLE,
+            f"this run's channel probe could not register: {probed.detail}",
         )
         kernel_mod.jdump(channel_file(runs_dir, run_id, job_id), channel.to_dict())
     else:
         channel = bind(runs_dir, run_id, job_id, server=server, token=token, redactor=redactor, popen=popen)
-    prepared = {
-        "status": channel.status,
-        "detail": channel.detail,
+    return callback_packet(
+        run_id, job_id, status=channel.status, detail=channel.detail,
+        host_name=host(runs_dir, run_id, job_id) if channel.usable else "",
+    )
+
+
+def callback_packet(run_id, job_id, *, status, detail, host_name=""):
+    """The callback facts a job's packet carries: the channel's state, why, how to poll it, and its host."""
+    return {
+        "status": status,
+        "detail": detail,
         "poll_command": f"dast oob poll {run_id} --job {job_id}",
-        "host": host(runs_dir, run_id, job_id) if channel.usable else "",
+        "host": host_name,
     }
-    return prepared
 
 
 def _read_jsonl(path):

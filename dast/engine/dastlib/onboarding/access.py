@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from dastlib import kernel
 from dastlib.domain.onboarding_models import TaskAccess
 
+#: The SQLite journal mode a cross-database grant needs, as the pragma sets it and reports it back.
+_ROLLBACK_JOURNAL = "delete"
+
 
 def task_storage_key(task) -> str:
     """A task's storage namespace includes its owner and never contains caller-selected paths."""
@@ -48,8 +51,8 @@ class HostAccess:
         connection.execute("ATTACH DATABASE ? AS host_access", (str(self.database),))
         # Cross-database atomic commit requires disk databases with rollback journals, not WAL.
         for schema in ("main", "host_access"):
-            mode = connection.execute(f"PRAGMA {schema}.journal_mode=DELETE").fetchone()[0]
-            if mode != "delete":
+            mode = connection.execute(f"PRAGMA {schema}.journal_mode={_ROLLBACK_JOURNAL}").fetchone()[0]
+            if mode != _ROLLBACK_JOURNAL:
                 raise ValueError("onboarding grants require SQLite rollback journals")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS host_access.tasks ("

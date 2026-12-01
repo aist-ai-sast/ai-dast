@@ -10,14 +10,13 @@ import zipfile
 from pathlib import Path
 
 import pytest
-import yaml
 from dastlib import run_folder
 from dastlib.credentials_store import CredentialChanges, apply_credentials, load_credentials_store
 from dastlib.domain.operation_models import OperationState
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.preparation.container import ContainerExecutor
 from dastlib.preparation.executor import PreparationExecutor, operation_directory
-from dastlib.preparation.models import PreparationReceipt, PreparationRequest, PreparationSettings
+from dastlib.preparation.models import PreparationInput, PreparationReceipt, PreparationRequest, PreparationSettings
 from dastlib.run import runner_operation
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.source_archives import SourceArchive, retain_source_archive
@@ -26,6 +25,7 @@ from dastlib.workflow.store import WorkflowStore
 from git import Actor, Repo
 
 IMAGE = os.environ.get("DAST_PREPARATION_TEST_IMAGE", "")
+PREPARATION = {"profiles": {"python": {"description": "Isolated source build", "image": IMAGE}}}
 pytestmark = pytest.mark.skipif(
     not IMAGE or not shutil.which("docker"), reason="requires the isolated OCI acceptance lane"
 )
@@ -33,14 +33,8 @@ pytestmark = pytest.mark.skipif(
 
 def test_run_builds_and_executes_approved_archive_without_a_git_checkout(isolated_dast, monkeypatch):
     isolated_dast.own_project()
-    config = yaml.safe_load(Path(isolated_dast.env["DAST_ORG_CONFIG"]).read_text())
-    config["preparation"] = {"profiles": {"python": {"description": "Isolated source build", "image": IMAGE}}}
-    config_path = isolated_dast.root / "org.yaml"
-    config_path.write_text(yaml.safe_dump(config))
-    isolated_dast.env["DAST_ORG_CONFIG"] = str(config_path)
-    for name, value in isolated_dast.env.items():
-        if name.startswith("DAST_"):
-            monkeypatch.setenv(name, value)
+    isolated_dast.overlay_org(preparation=PREPARATION)
+    isolated_dast.export_env(monkeypatch)
     runtime = isolated_dast.load_runtime()
     content = io.BytesIO()
     with zipfile.ZipFile(content, "w") as archive:
@@ -56,9 +50,7 @@ def test_run_builds_and_executes_approved_archive_without_a_git_checkout(isolate
         "required_checks": [{"id": "SOURCE", "skill": "auth", "scope": "application"}],
     })
     run_id = "archive-source-build"
-    isolated_dast.run("workflow-bootstrap", run_id, "--target", "archive-build", "--mode", "attended",
-                      "--connection", "direct", "--stand", "test", "--tier", "test", "--type", "deep",
-                      "--env-rules", "full")
+    isolated_dast.bootstrap(run_id, "archive-build")
     isolated_dast.arm(run_id, "archive-build", tier="test", env_rules="full")
     store = WorkflowStore(runtime.layout.runs_dir, layout=runtime.layout, load_spec=runtime.load_spec,
                           project_root=runtime.layout.project_root, redactor=ProjectRedactor([], []))
@@ -86,14 +78,8 @@ def test_run_builds_and_executes_approved_archive_without_a_git_checkout(isolate
 
 def test_run_builds_pinned_repositories_and_submodule_instead_of_changed_working_copies(isolated_dast, monkeypatch):
     isolated_dast.own_project()
-    config = yaml.safe_load(Path(isolated_dast.env["DAST_ORG_CONFIG"]).read_text())
-    config["preparation"] = {"profiles": {"python": {"description": "Isolated source build", "image": IMAGE}}}
-    config_path = isolated_dast.root / "org.yaml"
-    config_path.write_text(yaml.safe_dump(config))
-    isolated_dast.env["DAST_ORG_CONFIG"] = str(config_path)
-    for name, value in isolated_dast.env.items():
-        if name.startswith("DAST_"):
-            monkeypatch.setenv(name, value)
+    isolated_dast.overlay_org(preparation=PREPARATION)
+    isolated_dast.export_env(monkeypatch)
     runtime = isolated_dast.load_runtime()
     source = Path(runtime.layout.target_sources_dir) / "application"
     library = Path(runtime.layout.target_sources_dir) / "library"
@@ -125,9 +111,7 @@ def test_run_builds_pinned_repositories_and_submodule_instead_of_changed_working
         "required_checks": [{"id": "SOURCE", "skill": "auth", "scope": "application"}],
     })
     run_id = "pinned-source-build"
-    isolated_dast.run("workflow-bootstrap", run_id, "--target", "source-build", "--mode", "attended",
-                      "--connection", "direct", "--stand", "test", "--tier", "test", "--type", "deep",
-                      "--env-rules", "full")
+    isolated_dast.bootstrap(run_id, "source-build")
     isolated_dast.arm(run_id, "source-build", tier="test", env_rules="full")
     with Repo(library) as repository:
         (library / "shared.py").write_text("SHARED = 'new library'\n")
@@ -317,14 +301,14 @@ def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes
             executor.execute(
                 namespace,
                 build,
-                inputs=[(source, "/resources/source", "synthetic-source-v1")],
+                inputs=[PreparationInput(source, "/resources/source", "synthetic-source-v1")],
                 credentials=package_access,
                 guard=lambda: None,
             )
     built = executor.execute(
         namespace,
         build,
-        inputs=[(source, "/resources/source", "synthetic-source-v1")],
+        inputs=[PreparationInput(source, "/resources/source", "synthetic-source-v1")],
         credentials=package_access,
         guard=lambda: None,
     )
@@ -384,7 +368,7 @@ def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes
             },
         }
     )
-    inputs = [(artifact, "/resources/app.pyz", built.artifacts["app.pyz"])]
+    inputs = [PreparationInput(artifact, "/resources/app.pyz", built.artifacts["app.pyz"])]
     executor.prepare(namespace, provision, inputs=inputs, guard=lambda: None)
     changed_settings = settings.model_copy(update={"profiles": {
         "python": settings.profiles["python"].model_copy(update={"image": "unavailable-replacement-image"}),
@@ -420,8 +404,8 @@ def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes
     repeated = executor.execute(namespace, provision, inputs=inputs, credentials={}, guard=lambda: None)
     assert repeated == recovered
     with pytest.raises(ValueError, match="different recipe or input"):
-        executor.execute(namespace, provision, inputs=[(artifact, "/resources/app.pyz", "changed-artifact")],
-                         credentials={}, guard=lambda: None)
+        changed = [PreparationInput(artifact, "/resources/app.pyz", "changed-artifact")]
+        executor.execute(namespace, provision, inputs=changed, credentials={}, guard=lambda: None)
     with pytest.raises(ValueError, match="profile is not installed"):
         executor.execute(namespace, provision.model_copy(update={"key": "new-operation"}), inputs=inputs,
                          credentials={}, guard=lambda: None)
@@ -434,7 +418,7 @@ def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes
             "build": build.build.model_copy(update={"arguments": {"APPLICATION_BUILD": uuid.uuid4().hex}}),
         })
         failed = executor.execute(
-            namespace, failed_build, inputs=[(source, "/resources/source", "synthetic-source-v1")],
+            namespace, failed_build, inputs=[PreparationInput(source, "/resources/source", "synthetic-source-v1")],
             credentials=package_access, guard=lambda: None,
         )
         assert failed.state == OperationState.FAILED

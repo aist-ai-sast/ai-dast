@@ -10,7 +10,7 @@ from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.workflow_models import (
     AgentContractName,
-    JobExecutor,
+    JobOrigin,
     JobPurpose,
     JobStatus,
     WorkflowJob,
@@ -101,20 +101,23 @@ def _attempts_of(job):
 
 
 def _skill_growth_subjects(store, run_id):
-    """Return validated proposals only after their closing job has settled."""
+    """Return validated proposals once their closing job will not be handed out again.
+
+    Whatever its cleanup came to: a failed close stores its proposal through the same validation as a
+    completed one, and the proposal is backed by the run's findings, not by its cleanup. Waiting for a
+    retry that is still owed keeps the audit off a body that attempt may replace.
+    """
     if os.path.exists(run_folder.stop_sentinel_file(store.runs_dir, run_id)):
         return ()
     closer = next((job for job in store.ledger(run_id).jobs if job.job_id == SKILL_GROWTH_JOB), None)
-    if closer is None or closer.status != JobStatus.COMPLETED:
+    if closer is None or closer.handed_out_again:
         return ()
     try:
         proposals = skill_updates_mod.validate_proposals(
             runs_dir=store.runs_dir,
             project_root=store.project_root,
             run_id=run_id,
-            payload=kernel_mod.json_file_or_default(
-                run_folder.artifact_file(store.runs_dir, run_id, "skill-growth.json"), None
-            ),
+            payload=kernel_mod.json_file_or_default(run_folder.skill_growth_file(store.runs_dir, run_id), None),
         )
     except ValueError:
         # The closer's own required-output gate refuses the same artifact by the same rule, so the run
@@ -144,7 +147,7 @@ def _skill_audit_job(path):
         # a ruling that names another proposal, or a body that is empty, is refused there — and a path
         # check would hold for the file the round before it wrote.
         required_outputs=[],
-        origin=JobExecutor.ENGINE,
+        origin=JobOrigin.ENGINE,
         # Skill growth is work the run offers, not work it owes: a review that cannot settle holds its
         # subject back rather than holding the run open.
         required=False,
@@ -162,7 +165,7 @@ def _skill_revision_job(path):
         objective=f"Answer the audit's defects in the body this run proposes for {path}",
         inputs=[path],
         required_outputs=[],
-        origin=JobExecutor.ENGINE,
+        origin=JobOrigin.ENGINE,
         required=False,
         phase=SKILL_AUDIT_PHASE,
     )

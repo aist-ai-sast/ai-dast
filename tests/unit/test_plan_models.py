@@ -99,6 +99,28 @@ def test_a_blank_status_a_blank_phase_and_a_blank_version_read_as_the_state_they
     assert plan_models.RunState.model_validate({"version": 2}).version == 2
 
 
+def test_a_row_status_no_reader_has_an_arm_for_is_refused_where_it_is_written(isolated_dast):
+    """A row whose status is neither pending nor settled is launched by nothing and settled by nothing, so the
+    run that holds it can never finish. It is refused when the row is built and when a status is set in place,
+    as `plan-mark` and `check --check-id` do. A plan already on disk is read back by the rebuild's one tolerant
+    reader, which carries every row it can and decides the rest again.
+    """
+    from dastlib.run import plan_queries
+    from pydantic import ValidationError
+
+    plan_models = plan_models_mod
+
+    with pytest.raises(ValidationError):
+        plan_models.PlanRow.model_validate({"id": "X", "status": "skipped"})
+    row = plan_models.PlanRow.model_validate({"id": "X", "status": "running"})
+    with pytest.raises(ValidationError):
+        row.status = "Done"
+    assert row.status == "running"
+
+    stored = {"floor": [{"id": "A", "status": "done"}, {"id": "B", "status": "skipped"}]}
+    assert plan_queries.plan_status_map(stored) == {("floor", "A"): "done"}
+
+
 def test_the_on_disk_spelling_of_a_row_s_origin_is_from(isolated_dast):
     """Each field is written under its on-disk alias, held as a table of spellings that does not come from the code.
 

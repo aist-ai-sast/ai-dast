@@ -23,8 +23,10 @@ from dastlib import (
 from dastlib.domain import (
     host_scope as host_scope_mod,
     resolved_target_models as resolved_target_models_mod,
+    stand_models as stand_models_mod,
     target_context_models as target_context_models_mod,
 )
+from dastlib.domain.plan_models import RunType
 from dastlib.registry import targets as targets_mod
 from dastlib.registry.spec_models import AwsDiscovery, EnvironmentTier
 from dastlib.run import (
@@ -96,15 +98,17 @@ def resolve_run_id(explicit_run_id, *, stand, run_type, target_name):
 
 def decide_run_type(explicit_type, *, history_db):
     """Choose deep vs light based on explicit override or quarter history."""
-    if explicit_type in ("deep", "light"):
-        return explicit_type, "override"
+    if explicit_type in set(RunType):
+        return RunType(explicit_type), "override"
 
     today_value = datetime.date.today()
     current_quarter = kernel_mod.quarter(today_value)
     if history_db.exists():
         db_connection = history_db.connect()
         try:
-            deep_run_rows = db_connection.execute("SELECT run_date FROM runs WHERE run_type='deep'").fetchall()
+            deep_run_rows = db_connection.execute(
+                "SELECT run_date FROM runs WHERE run_type=?", (RunType.DEEP.value,)
+            ).fetchall()
         finally:
             db_connection.close()
 
@@ -114,9 +118,9 @@ def decide_run_type(explicit_type, *, history_db):
             except Exception:
                 continue
             if prior_run_date.year == today_value.year and kernel_mod.quarter(prior_run_date) == current_quarter:
-                return "light", "quarter-deep-exists"
+                return RunType.LIGHT, "quarter-deep-exists"
 
-    return "deep", "quarter-deep"
+    return RunType.DEEP, "quarter-deep"
 
 
 def aws_context_for_target(
@@ -176,18 +180,12 @@ def describe_aws_stands(spec, stands):
     rows = []
     for stand in stands:
         _profile, aws = aws_context_for_target(stand, discovery, block)
-        rows.append(
-            {
-                "stand": stand,
-                "version": aws.version or "unavailable",
-                "deployed_at": aws.started_at or "unavailable",
-                "suggested": False,
-            }
-        )
-    dated = [row for row in rows if row["deployed_at"] != "unavailable"]
-    if dated:
-        max(dated, key=lambda row: row["deployed_at"])["suggested"] = True
-    return rows
+        rows.append(stand_models_mod.StandOption.of(stand, version=aws.version, deployed_at=aws.started_at))
+    dated = [row for row in rows if row.deployed_at != stand_models_mod.UNMEASURED]
+    if not dated:
+        return rows
+    newest = max(dated, key=lambda row: row.deployed_at)
+    return [row.model_copy(update={"suggested": True}) if row is newest else row for row in rows]
 
 
 def capture_target_context(
@@ -441,7 +439,7 @@ def cmd_snapshot(args, *, settings, history_db, load_spec, load_valid_spec):
     os.makedirs(snapshot_dir, exist_ok=True)
 
     source_heads = snapshot_source_heads(target_spec, project_root=layout.instance_root, repos=settings.repos)
-    _write_json(os.path.join(snapshot_dir, "source-heads.json"), source_heads)
+    _write_json(run_folder.source_heads_file(layout.runs_dir, run_id), source_heads)
 
     mitigation_headers = snapshot_mitigation_headers(host_scope_mod.named_hosts(args.hosts))
     _write_json(os.path.join(snapshot_dir, "headers.json"), mitigation_headers)

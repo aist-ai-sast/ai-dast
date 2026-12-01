@@ -13,12 +13,16 @@ from typing import Any
 
 from dastlib import aist_export as aist_export_mod, kernel as kernel_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod
+from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import (
     EventLevel,
     FinalizationRecord,
+    JobSettlement,
     JobStatus,
+    LaunchMode,
     OperatorClassification,
     OperatorImpact,
+    SettlementOutcome,
     UnrecoverablePolicy,
     WorkflowOperation,
 )
@@ -106,7 +110,7 @@ def terminal_stage(store, run_id, handler_id, function, facts):
             {handler.callable_name: function},
             facts,
             performed,
-            mode="unattended",
+            mode=LaunchMode.UNATTENDED,
             load_spec=None,
         )
     except workflow_engine_mod.StageFailed:
@@ -147,11 +151,13 @@ def recover_terminal_publication(runtime, store, run_id):
         if recorded is None:
             return None
         if recorded is False:
-            store.requeue(
-                run_id,
-                row.job_id,
-                claim_token=row.claim_token if row.status == JobStatus.RUNNING else "",
-            )
+            # A publication that spent its retry bound is a person's; returning it would publish again.
+            if not row.spent_its_bound:
+                store.requeue(
+                    run_id,
+                    row.job_id,
+                    claim_token=row.claim_token if row.status == JobStatus.RUNNING else "",
+                )
             return None
         if row.status == JobStatus.FAILED:
             store.requeue(run_id, row.job_id)
@@ -160,12 +166,12 @@ def recover_terminal_publication(runtime, store, run_id):
             run_id,
             row.job_id,
             row.claim_token,
-            {
-                "outcome": "settled",
-                "outputs": ["phase-8-publish-postcondition"],
-                "ok": True,
-                "detail": "durable repository contains the exact publication tag",
-            },
+            JobSettlement(
+                outcome=SettlementOutcome.SETTLED,
+                outputs=[handlers_mod.HANDLERS_BY_ID[handlers_mod.PUBLISH_HANDLER_ID].postcondition_output],
+                ok=True,
+                detail="durable repository contains the exact publication tag",
+            ),
         )
     return None
 
@@ -179,8 +185,19 @@ def superseded_outcomes(runs_dir, run_id):
 
 
 def run_has_outgrown_verdict(store, run_id, recorded):
-    """Return whether completed work now supersedes a non-success terminal verdict."""
+    """Whether work completed since a non-success verdict was filed has made the run complete.
+
+    A run is refiled as what it became once: the refiling is itself filed, so only work completed after
+    the last filing can outgrow it again. Ordered by the ledger's own events, not by clocks, because the
+    verdict and the work that outgrows it can land within one second. A run whose ledger records no
+    filing is judged by its completion alone.
+    """
     if recorded is plan_models_mod.DastRunState.SUCCEEDED:
+        return False
+    events = store.ledger(run_id).events
+    filed = max((index for index, event in enumerate(events) if event.operation == WorkflowOperation.RUN_FILED),
+                default=None)
+    if filed is not None and not any(event.operation == WorkflowOperation.COMPLETED for event in events[filed + 1:]):
         return False
     return bool(store.status(run_id).completion.complete)
 
@@ -235,15 +252,15 @@ TERMINAL_OPERATIONS = {
     operation.key: operation
     for operation in (
         TerminalOperation(
-            TerminalOperationKey.COVERAGE, "phase-8-coverage", "record coverage", _IMPACT.COVERAGE),
+            TerminalOperationKey.COVERAGE, handlers_mod.COVERAGE_HANDLER_ID, "record coverage", _IMPACT.COVERAGE),
         TerminalOperation(
-            TerminalOperationKey.ENVELOPE, "phase-8-export", "assemble the AIST findings envelope",
+            TerminalOperationKey.ENVELOPE, handlers_mod.EXPORT_HANDLER_ID, "assemble the AIST findings envelope",
             _IMPACT.FINDINGS),
         TerminalOperation(
-            TerminalOperationKey.AUDIT, "phase-8-audit", "audit accumulated evidence and findings",
+            TerminalOperationKey.AUDIT, handlers_mod.AUDIT_HANDLER_ID, "audit accumulated evidence and findings",
             _IMPACT.AUDIT),
         TerminalOperation(
-            TerminalOperationKey.TEARDOWN, "phase-9-teardown", "release cleanup and connection resources",
+            TerminalOperationKey.TEARDOWN, handlers_mod.TEARDOWN_HANDLER_ID, "release cleanup and connection resources",
             _IMPACT.CLEANUP, _CLASSIFICATION.TEARDOWN),
         TerminalOperation(
             TerminalOperationKey.DURABILITY, handlers_mod.PUBLISH_HANDLER_ID,
@@ -339,7 +356,7 @@ class RunFinalizer:
 
     def _record_terminal_issue(self, action):
         try:
-            return self.store.record_operator_issue(self.run_id, action, phase="9")
+            return self.store.record_operator_issue(self.run_id, action, phase=RunPhase.TEARDOWN)
         except Exception as error:
             self.operator_actions_persisted = False
             with contextlib.suppress(Exception):
@@ -348,7 +365,7 @@ class RunFinalizer:
                     WorkflowOperation.TERMINAL_ISSUE_STORAGE_FAILED,
                     f"operator action could not be persisted: {type(error).__name__}",
                     level=EventLevel.ERROR,
-                    phase="9",
+                    phase=RunPhase.TEARDOWN,
                     once=True,
                 )
             return None
@@ -364,7 +381,7 @@ class RunFinalizer:
                     WorkflowOperation.TERMINAL_ISSUE_STORAGE_FAILED,
                     f"operator actions could not be read: {type(error).__name__}",
                     level=EventLevel.ERROR,
-                    phase="9",
+                    phase=RunPhase.TEARDOWN,
                     once=True,
                 )
             return ()
@@ -403,7 +420,9 @@ class RunFinalizer:
         teardown_mod.release_connection(
             self.runs_dir,
             self.run_id,
-            event=lambda operation, message: self.store.record_event(self.run_id, operation, message, phase="9"),
+            event=lambda operation, message: self.store.record_event(
+                self.run_id, operation, message, phase=RunPhase.TEARDOWN,
+            ),
         )
         # `release_connection` composes "the connection dropped AND cleanup was verified" and persists
         # it as the artifact's own `ok`. Recomputing it here from the same file is a second place for
@@ -431,7 +450,7 @@ class RunFinalizer:
             self.run_id,
             WorkflowOperation.STAGE_STARTED,
             f"Terminal finalization · {label} started",
-            phase="8",
+            phase=RunPhase.AUDIT,
         )
         started_at = time.monotonic()
         self.operations[key] = terminal_stage(
@@ -455,7 +474,7 @@ class RunFinalizer:
             event_name,
             f"Terminal finalization · {label} {'completed' if outcome.ok else outcome.detail}",
             level=level,
-            phase="8",
+            phase=RunPhase.AUDIT,
             duration_ms=max(int((time.monotonic() - started_at) * 1000), 1),
         )
         if outcome.ok or handlers_mod.HANDLERS_BY_ID[handler_id].on_unrecoverable is _UNAFFECTED:
@@ -523,8 +542,8 @@ class RunFinalizer:
                     if excluded
                     else "the integration envelope is short of the findings the run recorded"
                 ),
-                phase="8",
-                stage="phase-8-export",
+                phase=RunPhase.AUDIT,
+                stage=handlers_mod.EXPORT_HANDLER_ID,
                 authority_boundary="The finalizer cannot author a finding the run did not package",
             )
         )
@@ -611,6 +630,9 @@ class RunFinalizer:
             finalized_at=kernel_mod.now_iso(),
         )
         plan_state_mod.settle_completed_run(self.runs_dir, self.run_id, status=status, outcome=terminal)
+        self.store.record_event(
+            self.run_id, WorkflowOperation.RUN_FILED, f"run filed as {status}", phase=RunPhase.TEARDOWN,
+        )
         return self._record(
             status,
             terminal,

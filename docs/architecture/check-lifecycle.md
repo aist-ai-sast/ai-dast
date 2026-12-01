@@ -48,8 +48,13 @@ Three different failures, deliberately handled differently:
 |---|---|
 | The answer was refused for its own fault — it named a place that was not booked | The session is first [asked to correct it](system-overview.md#a-rejected-answer-earns-a-correction-turn-not-a-new-attempt) rather than replaced. If that does not repair it, asking again gives the same answer, so it stops after 3 tries |
 | The answer was refused because the place moved underneath it | Nothing the session could have done differently, so it does not count toward those 3 |
-| The session died with no answer at all | Retries with growing waits — 30s, 60s, 120s — up to 8 attempts |
-| The answer was fine, but writing it down failed | The answer was already stored, so only the write repeats; no second session is paid for |
+| The session died with no answer at all | Retries until 8 attempts have ended without an answer, refused ones included. A recorded failure waits longer each time — 30s, 60s, 120s — before the next try; a claim found abandoned is handed out again at once |
+| The answer was fine, but writing it down failed | The answer was already stored, so only the write repeats; no second session is paid for. The write is tried up to 8 times, waiting longer each time; after that the job fails with its answer kept |
+
+A check that reaches any of these limits stops being handed out and is left to a person: the engine
+records an operator action for it — at the write limit too — and a failure to record that action is
+logged as a rejected event on the run's ledger rather than undoing the stop. An attempt that did produce an answer counts toward neither session limit — [what a job's
+limits count](system-overview.md#what-a-jobs-limits-count).
 
 ## A session can raise a new question
 
@@ -63,10 +68,39 @@ it itself:
 
 The new work's id is a digest of the question *and of the check that raised it*, so one check
 raising the same lead twice makes one piece of work — two checks arriving at the same lead each keep
-their own. A
-lead the engine cannot accept — a skill it does not know, an asset outside the engagement — is kept
-with the reason, and the parent check still publishes its own verdict. An operator can correct the
-refused lead through [the work queue](work-queue.md), and it becomes real work.
+their own.
+
+Every agent session's brief lists the repositories the target declares. On a target whose source is
+split across several, a new check whose methodology requires the source checkout names the one it
+reads — `"repository": "<repository>"`, spelled as the target declares it. A question spanning two
+repositories is two checks. The new check reads that repository's checkout, and a finding it produces
+is filed under that repository in the report delivered to the integrator.
+
+### Which new checks are admitted
+
+One rule applies to every route by which an agent adds check work — a finished check's follow-up, a
+discovery lead, work added with `workflow-add-job`, and work carried over from an earlier run's
+backlog. The engine refuses work this run could never perform, by the same test that
+settles a plan row nobody can run:
+
+- the check names no methodology, or one the engine does not have;
+- the methodology requires an input this run cannot supply. For a methodology that requires the source
+  checkout, that is a check naming no repository on a target declaring several, or naming one the
+  target does not declare.
+
+A methodology file whose header cannot be read is not judged here. That defect is reported when the
+check's brief is built, as it is for a plan row, and it does not fail the result that proposed the
+check.
+
+A lead can also be refused for reasons outside this rule, such as an asset outside the engagement.
+Either way, a refused lead from a result or from the backlog is kept with the reason, and the parent
+check still publishes its own verdict; `workflow-add-job` answers with the refusal instead.
+
+An operator can correct a kept lead through [the work queue](work-queue.md), from the command line or
+the gateway, and it becomes real work. A correction is held to the test above, against the same values
+the run's plan was built with, so one this run could still never perform is refused with the reason.
+The repository is one of the fields the queue edits, so a lead refused for its repository is corrected
+by naming one the target declares.
 
 ## Why the same thing is not tested twice — and not wrongly skipped
 
@@ -77,3 +111,9 @@ that settled it.
 Those are hints for the agent, not a filter the engine applies. A shared account, file or label does
 not make two investigations the same question, and a missing hint does not prove nothing is there.
 The engine never drops work because it looks similar — only when it is the same question.
+
+If only part of a session's question is already settled, it investigates the rest. It lists each part another recorded
+verdict already owns, naming that verdict, and its own verdict answers only for what is left. An
+answer that names as owner a verdict the run has not recorded, or names itself, is refused. How the
+reports then divide the write-up is in [what a report
+contains](findings-and-evidence.md#what-a-report-contains).

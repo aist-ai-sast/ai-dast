@@ -19,12 +19,16 @@ from dastlib.registry.targets import TargetSpec
 from dastlib.run import skill_updates as skill_updates_mod
 from dastlib.workflow import engine as engine_mod, handlers as handlers_mod
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
-from dastlib.workflow.store import JobInvalid, WorkflowStore
+from dastlib.workflow.store import WorkflowStore
 
-from tests.conftest import prepare_registry_run as _prepare_registry_run, registry_runtime as _registry_runtime
+from tests.conftest import (
+    instance_layout,
+    prepare_registry_run as _prepare_registry_run,
+    registry_runtime as _registry_runtime,
+    write_unreachable_object_run,
+)
 from tests.unit.test_workflow_dispatcher import (
     _armed,
-    _store,
     _write_plan,
 )
 
@@ -106,7 +110,7 @@ def _tracker_run(tmp_path, *, mode="attended"):
     # A real scenario is resolved here, so the builder reaches the scenario-command seams a minimal
     # composition root leaves off.
     runtime.open_connection = lambda *_a, **_k: None
-    runtime.layout.target_specs_dir = str(tmp_path / "specs")
+    runtime.layout = instance_layout(tmp_path, target_specs_dir=tmp_path / "specs")
     runtime.settings.repos = {}
     _armed(runs_dir, run_id, spec.to_dict())
     (runs_dir / run_id / "work").mkdir(parents=True, exist_ok=True)
@@ -213,23 +217,39 @@ def test_the_publish_stage_tags_the_snapshot_with_this_run(monkeypatch, tmp_path
     assert seen["target"] == "twostand"
 
 
-def test_workflow_next_resolves_target_from_the_run_and_refuses_an_override(tmp_path):
+def test_workflow_next_resolves_target_from_the_run_and_refuses_an_override(monkeypatch, tmp_path, capsys):
+    """The sealed launch names the run's target; a `--target` naming another product is refused before
+    any stage runs, so a caller cannot drive one run's composition for a different target."""
     from dastlib.cli import registry as registry_mod
+    from dastlib.run import driver_authority
+
+    from tests.conftest import write_sealed_launch
 
     runtime = _registry_runtime(tmp_path)
     run_id = "2026-08-20_qa_deep_x"
     _prepare_registry_run(runtime, run_id)
-    run_dir = __import__("pathlib").Path(runtime.layout.runs_dir) / run_id
-    (run_dir / "work").mkdir()
-    (run_dir / "work" / "launch.json").write_text(
-        json.dumps({"run_id": run_id, "target": "durable-target"}), encoding="utf-8"
+    write_sealed_launch(runtime.layout.runs_dir, run_id, target="durable-target")
+    monkeypatch.setattr(
+        registry_mod.workflow_engine_mod,
+        "advance",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("stage executed")),
     )
-    store = _store(runtime.layout.runs_dir)
 
-    assert registry_mod._workflow_target(store, run_id) == "durable-target"
-    assert registry_mod._workflow_target(store, run_id, "durable-target") == "durable-target"
-    with pytest.raises(JobInvalid, match="differs from run target"):
-        registry_mod._workflow_target(store, run_id, "other-target")
+    lease = driver_authority.acquire(runtime.layout.project_root, run_id)
+    assert lease is not None
+    try:
+        status = registry_mod._run_workflow_next(
+            argparse.Namespace(
+                run_id=run_id, target="other-target", mode="attended", closing=False, json=True,
+                authority_fd=lease.fileno(),
+            ),
+            runtime,
+        )
+    finally:
+        lease.close()
+
+    assert status == 4
+    assert "differs from run target 'durable-target'" in capsys.readouterr().err
 
 
 def test_workflow_next_refuses_a_run_without_an_immutable_launch_mode(monkeypatch, tmp_path, capsys):
@@ -469,3 +489,61 @@ def test_every_existing_mechanical_stage_writes_its_output_to_aist_not_protocol_
     assert "selftest: selftest detail" in messages
     assert "selftest: selftest warning" in messages
     assert {event.level for event in events if event.message == "selftest: selftest warning"} == {"WARN"}
+
+
+def test_teardown_releases_a_run_whose_closer_could_not_reach_a_resource_and_tells_a_person(tmp_path):
+    """The closer touched nothing it could not reach, so the run's cleanup holds and teardown completes —
+    the run is delivered degraded, not failed — and the untouched resource is an operator action, which is
+    what the finalizer reads that degradation from."""
+    from dastlib import run_folder
+    from dastlib.cli import registry as registry_mod
+    from dastlib.domain.workflow_models import JobLedger, WorkflowJob
+    from dastlib.run import operator_actions as operator_actions_mod
+
+    runtime = _registry_runtime(tmp_path)
+    run_id = "2026-08-20_qa_deep_unreachable"
+    _prepare_registry_run(runtime, run_id)
+    runs_dir = runtime.layout.runs_dir
+    closer = engine_mod.SKILL_GROWTH_JOB
+    write_unreachable_object_run(runs_dir, run_id, outcome="unverified", owner_account="333333333333")
+    pathlib.Path(run_folder.workflow_jobs_file(runs_dir, run_id)).write_text(JobLedger(run_id=run_id, jobs=[
+        WorkflowJob(job_id=closer, attempt=1, phase="9", status="completed"),
+    ]).model_dump_json(), encoding="utf-8")
+    callables, facts = registry_mod._stage_callables(runtime, run_id, "acme-web")
+
+    status = callables["teardown"]()
+
+    assert (status, facts.teardown_complete) == (0, True)
+    issues = operator_actions_mod.records(runs_dir, run_id)
+    assert [(row["classification"], row["impact"], row["job_id"]) for row in issues] == [
+        ("authority_required", "cleanup", closer),
+    ]
+    assert "upload:object" in issues[0]["action_summary"]
+    # The organisation here declares no AWS profile, so the person is told which account needs access
+    # rather than sent to a login that cannot reach it.
+    assert "AWS account 333333333333, which no declared AWS profile is known to reach" in issues[0]["action_summary"]
+
+
+def test_teardown_hands_each_unreachable_resource_to_a_person_as_its_own_action(tmp_path):
+    """The closer describes every object in one unreachable bucket in the same words, so the resource is
+    the only thing telling the hand-offs apart. Folded into one action, every object after the first is
+    never handed to anyone and stays standing in an account nobody was told about."""
+    from dastlib import run_folder
+    from dastlib.cli import registry as registry_mod
+    from dastlib.domain.workflow_models import JobLedger, WorkflowJob
+    from dastlib.run import operator_actions as operator_actions_mod
+
+    runtime = _registry_runtime(tmp_path)
+    run_id = "2026-08-20_qa_deep_two_unreachable"
+    _prepare_registry_run(runtime, run_id)
+    runs_dir = runtime.layout.runs_dir
+    write_unreachable_object_run(runs_dir, run_id, outcome="unverified", objects=("first", "second"))
+    pathlib.Path(run_folder.workflow_jobs_file(runs_dir, run_id)).write_text(JobLedger(run_id=run_id, jobs=[
+        WorkflowJob(job_id=engine_mod.SKILL_GROWTH_JOB, attempt=1, phase="9", status="completed"),
+    ]).model_dump_json(), encoding="utf-8")
+    callables, facts = registry_mod._stage_callables(runtime, run_id, "acme-web")
+
+    assert (callables["teardown"](), facts.teardown_complete) == (0, True)
+    summaries = [row["action_summary"] for row in operator_actions_mod.records(runs_dir, run_id)]
+    assert len(summaries) == 2, summaries
+    assert ["upload:first" in summaries[0], "upload:second" in summaries[1]] == [True, True], summaries

@@ -75,6 +75,21 @@ class StandSelection:
             "fallback": self.fallback,
         }
 
+    @classmethod
+    def from_wire(cls, record, *, source_commits, trigger_resolution=None) -> StandSelection:
+        """The selection a `to_wire` record states. The record names its winner by id only, so the
+        commits the winner was selected for and the trigger resolution come from the caller, and the
+        exclusions, which the record does not carry, read back empty. Raises `KeyError` or `ValueError`
+        for a record that is not one `to_wire` wrote."""
+        return cls(
+            winner=StandCandidate(stand_id=str(record["stand_id"]), source_commits=dict(source_commits)),
+            relation=GitRelation(record["relation"]),
+            distance=record.get("distance"),
+            exclusions=(),
+            trigger_resolution=trigger_resolution,
+            fallback=record.get("fallback") or "",
+        )
+
 
 #: The keys `StandSelection.to_wire` produces; a reader of a recorded selection projects exactly them.
 SELECTION_WIRE_KEYS = ("stand_id", "relation", "distance", "fallback")

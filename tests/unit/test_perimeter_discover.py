@@ -146,7 +146,9 @@ def test_perimeter_discover_collects_route53_and_cluster_endpoints(monkeypatch, 
 
     def fake_run(cmd, **kwargs):
         if cmd[0] == "aws":
-            return _FakeCompletedProcess(stdout=json.dumps({"HostedZones": [{"Name": "route53-owned.example.com."}]}))
+            # The CLI applies the `--query` projection, so it answers with the zone names alone.
+            assert cmd[cmd.index("--query") + 1] == "HostedZones[].Name"
+            return _FakeCompletedProcess(stdout=json.dumps(["route53-owned.example.com."]))
         if cmd[0] == "curl":
             return _FakeCompletedProcess(stdout=json.dumps({"nodes": ["10.1.2.3", "cluster-node.example.net"]}))
         raise AssertionError(f"unexpected external tool invocation: {cmd}")

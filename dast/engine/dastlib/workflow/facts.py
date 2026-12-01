@@ -6,17 +6,22 @@ import os
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
-    check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
     prod_access_models as prod_access_models_mod,
     verdict_queues as verdict_queues_mod,
 )
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import VerdictStatus, is_derived_check_id
+from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import DerivedQueueName, LaunchMode
 from dastlib.findings import run_insights as run_insights_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import artifact_facts as artifact_facts_mod, runner_host as runner_host_mod
+from dastlib.run import (
+    artifact_facts as artifact_facts_mod,
+    run_state_store as run_state_store_mod,
+    runner_host as runner_host_mod,
+)
+from dastlib.scenarios.base import AuditRequirement, GateCondition
 from dastlib.store import sync_runtime as sync_runtime_mod
 from dastlib.workflow.stage_facts import ArtifactFacts, StageFacts
 
@@ -66,7 +71,21 @@ def initial(runs_dir, run_id, scenario=None):
         missing_account_refs=tuple(missing_account_refs(runs_dir, run_id)),
         needs_envelope=needs_envelope(runs_dir, run_id),
         report_tracker_required=report_tracker_required(runs_dir, run_id, scenario),
+        coverage_current=coverage_current(runs_dir, run_id),
     )
+
+
+def coverage_current(runs_dir, run_id):
+    """Whether the coverage stage last measured from exactly the analysed check ids this run holds now.
+
+    Projected, because a status seeds these facts too; a torn verdicts file reads as not current, and the
+    coverage stage that then runs refuses it by name.
+    """
+    # Imported here: `check_publication` reaches the store, which imports this module.
+    from dastlib.findings import check_publication
+
+    counted = tuple(run_state_store_mod.load_run_state(runs_dir, run_id).coverage_counted)
+    return counted == check_publication.projected_recorded_results(runs_dir, run_id).analysed_check_ids()
 
 
 def scenario_stage_ids(scenario, spec):
@@ -121,7 +140,7 @@ def has_dependencies(runs_dir, run_id):
 def needs_environment_preparation(runs_dir, run_id):
     """A full test run always prepares fixtures; declared dependencies also need their runbook."""
     rules = artifact_facts_mod.env_rules(runs_dir, run_id)
-    return rules == "full" or has_dependencies(runs_dir, run_id)
+    return rules == EnvRules.FULL or has_dependencies(runs_dir, run_id)
 
 
 def tracker_is_enabled(runs_dir, run_id):
@@ -160,26 +179,21 @@ def record_plan_rows(facts, runs_dir, run_id):
         kernel_mod.jload(run_folder.check_plan_file(runs_dir, run_id), {})
     )
     facts.plan_rows = len(plan.all_rows())
-    facts.floor_rows = len(plan.section_rows("floor"))
+    facts.floor_rows = len(plan.section_rows(plan_models_mod.PlanSection.FLOOR))
 
 
 #: Target capability required for a scenario audit requirement, when one exists.
-CAPABILITY_FOR_REQUIREMENT = {"prod_validation": "has_prod_tier"}
+CAPABILITY_FOR_REQUIREMENT = {AuditRequirement.PROD_VALIDATION: "has_prod_tier"}
 
 
-def requirement_met(scenario, requirement, *, spec):
+def requirement_met(scenario, requirement: AuditRequirement, *, spec):
     """Whether an audit requirement this scenario declares is actually met for this target.
 
     One evaluator for both things that branch on a requirement: whether a scenario step runs, and
     whether the run owes the derived queue that step feeds. Written twice, the two drift and the run
     mints work its own queue does not offer.
     """
-    requirements = scenario.audit_requirements()
-    if not hasattr(requirements, requirement):
-        raise ValueError(
-            f"{requirement!r} is not an audit requirement ({', '.join(sorted(vars(requirements)))})"
-        )
-    if not getattr(requirements, requirement):
+    if not getattr(scenario.audit_requirements(), requirement):
         return False
     capability = CAPABILITY_FOR_REQUIREMENT.get(requirement)
     if capability is None:
@@ -188,13 +202,8 @@ def requirement_met(scenario, requirement, *, spec):
 
 
 def step_applies(scenario, step, *, spec):
-    """Evaluate ``always`` or ``audit:<requirement>``; reject unknown requirements."""
-    if step.applies_when == "always":
-        return True
-    kind, _, requirement = step.applies_when.partition(":")
-    if kind != "audit":
-        return False
-    return requirement_met(scenario, requirement, spec=spec)
+    """Whether this run owes the step: always, or when the audit requirement it names is met."""
+    return not step.applies_when or requirement_met(scenario, step.applies_when, spec=spec)
 
 
 #: Immutable run artifact referenced as the engagement boundary.
@@ -247,15 +256,12 @@ def launch_mode(runs_dir, run_id) -> LaunchMode | None:
     mode: `dispatch.MODES` is keyed on every member of `LaunchMode`, so a run that is neither is one
     nothing admitted rather than one admitted differently.
     """
-    mode = _launch(runs_dir, run_id).mode
-    return LaunchMode(mode) if mode in tuple(LaunchMode) else None
+    return _launch(runs_dir, run_id).mode or None
 
 
 def degradation_caveats(runs_dir, run_id):
     """Operator-visible losses every later agent job must carry, from the gate outcome owner."""
-    state = plan_models_mod.RunState.model_validate(
-        kernel_mod.json_file_or_default(run_folder.run_state_file(runs_dir, run_id), {})
-    )
+    state = run_state_store_mod.load_run_state(runs_dir, run_id)
     caveats = []
     for row in state.degradations:
         if not row.gate:
@@ -300,75 +306,20 @@ def prod_access_unproven(runs_dir, run_id):
     return status not in (*prod_access_models_mod.PROVEN_REACHABLE, prod_access_models_mod.UNKNOWN)
 
 
-#: Closed vocabulary of facts a scenario step may gate on.
-GATE_CONDITIONS = {"prod_access_unproven": prod_access_unproven}
+#: The reader for each fact a scenario step may gate on, one per `GateCondition` member.
+GATE_CONDITIONS = {GateCondition.PROD_ACCESS_UNPROVEN: prod_access_unproven}
+
+if set(GATE_CONDITIONS) != set(GateCondition):
+    raise RuntimeError(
+        f"every gate condition needs one reader: {sorted(set(GATE_CONDITIONS) ^ set(GateCondition))}"
+    )
 
 
 def step_gate_required(runs_dir, run_id, step):
-    """Evaluate the step's named gate condition; reject unknown conditions."""
+    """Evaluate the step's gate condition; a step names only a declared one, refused at its declaration."""
     if not step.requires_gate_when:
         return True
-    reader = GATE_CONDITIONS.get(step.requires_gate_when)
-    if reader is None:
-        raise ValueError(
-            f"scenario step {step.id!r} gates on {step.requires_gate_when!r}, which is not one of "
-            f"{sorted(GATE_CONDITIONS)}"
-        )
-    return bool(reader(runs_dir, run_id))
-
-
-def step_settled(runs_dir, run_id, step, *, state=None, verdicts=None):
-    """Evaluate the closed completion vocabulary; reject unknown forms."""
-    kind, _, value = step.completion.partition(":")
-    if kind == "run-state":
-        current = (
-            state
-            if state is not None
-            else plan_models_mod.RunState.model_validate(
-                kernel_mod.jload(run_folder.run_state_file(runs_dir, run_id), {})
-            )
-        )
-        return bool(getattr(current, value, False))
-    if kind == "artifact":
-        path = run_folder.run_file(runs_dir, run_id, *value.split("/"))
-        if not os.path.exists(path):
-            return False
-        if value == "artifacts/recon-collection.json":
-            payload = kernel_mod.json_file_or_default(path, None)
-            return bool(
-                isinstance(payload, dict)
-                and isinstance(payload.get("hosts"), list)
-                and payload["hosts"]
-                and isinstance(payload.get("sources"), list)
-                and payload["sources"]
-                and payload.get("passive_only") is True
-            )
-        if value == "artifacts/prod-access.json":
-            # A pre-finding ``not-required`` measurement cannot settle later production work.
-            payload = kernel_mod.json_file_or_default(path, None)
-            measured = isinstance(payload, dict) and payload.get("status") != prod_access_models_mod.NOT_REQUIRED
-            # This branch alone needs the typed verdict projection; the other branch consumes raw rows.
-            return measured or not queue_candidates_for_run(
-                runs_dir,
-                run_id,
-                DerivedQueueName.PRODVAL,
-                check_result_models_mod.RecordedCheckResults.from_list(
-                    verdicts
-                    if verdicts is not None
-                    else kernel_mod.jload(run_folder.check_results_file(runs_dir, run_id), []),
-                ),
-            )
-        return True
-    if kind == "verdicts":
-        rows = (
-            verdicts if verdicts is not None else kernel_mod.jload(run_folder.check_results_file(runs_dir, run_id), [])
-        )
-        return any(
-            str(row.get("check_id") or "").startswith(value)
-            for row in (rows if isinstance(rows, list) else [])
-            if isinstance(row, dict)
-        )
-    raise ValueError(f"completion condition {step.completion!r} is not one this engine reads")
+    return bool(GATE_CONDITIONS[step.requires_gate_when](runs_dir, run_id))
 
 
 def queue_candidates(queue_name, rows, *, production_asset=""):
@@ -397,10 +348,10 @@ def queue_candidates(queue_name, rows, *, production_asset=""):
 def queue_candidates_for_run(runs_dir, run_id, queue_name, rows):
     """Resolve queue candidates against the run's immutable production asset.
 
-    Reads the armed spec tolerantly, because this projects what a run still owes: three of its callers
-    answer a status that must stay readable for a run interrupted mid-write, and the dispatcher refuses
-    a torn run before it drives any phase. The fourth is on the way to minting durable work and refuses
-    for itself in `queue_updates._validation_asset`, where the asset is stamped into the job.
+    Reads the armed spec tolerantly, because this projects what a run still owes, and a status must stay
+    readable for a run interrupted mid-write; the dispatcher refuses a torn run before it drives any
+    phase. Minting durable work from it refuses for itself in `queue_updates._validation_asset`, where
+    the asset is stamped into the job.
     """
     production_asset = ""
     if queue_name == DerivedQueueName.PRODVAL:

@@ -300,25 +300,25 @@ def regression_items(
         row_id = _regression_row_id(finding.check_id, finding.item, finding.recorded_on)
         age = rested.get(row_id)
         if asset and asset not in scoped:
-            status, rationale = plan_models_mod.OUT_OF_SCOPE, "asset is outside this run's selected scope"
+            status, rationale = plan_models_mod.PlanRowStatus.OUT_OF_SCOPE, "asset is outside this run's selected scope"
         elif row_id in unperformable:
             # Still planned and still visible, so the settler names it and the audit counts it — it
             # simply took no slot. Which of the two reasons applies is worth saying: an author can act
             # on work that registers no check, and only the prior run explains a plan that is gone.
-            status, rationale = plan_models_mod.PENDING, (
+            status, rationale = plan_models_mod.PlanRowStatus.PENDING, (
                 f"the plan of run {finding.run_id} no longer registers {finding.check_id}, "
                 "so the check that found this cannot be named" if finding.unregistered else ""
             )
         elif row_id in taken:
-            status, rationale = plan_models_mod.PENDING, ""
+            status, rationale = plan_models_mod.PlanRowStatus.PENDING, ""
         elif age is not None and age < cooldown_days:
             status, rationale = (
-                plan_models_mod.DEFERRED_ROTATION,
+                plan_models_mod.PlanRowStatus.DEFERRED_ROTATION,
                 (f"re-tested {age} day(s) ago; the regression cooldown is {cooldown_days}"),
             )
         else:
             status, rationale = (
-                plan_models_mod.DEFERRED_ROTATION,
+                plan_models_mod.PlanRowStatus.DEFERRED_ROTATION,
                 (f"due, but this run already took its {max_rows} oldest"),
             )
         planned.append(
@@ -333,7 +333,7 @@ def regression_items(
                 target=asset,
                 rationale=rationale,
                 status=status,
-                origin="regression",
+                origin=plan_models_mod.PlanRowOrigin.REGRESSION,
             )
         )
     return planned

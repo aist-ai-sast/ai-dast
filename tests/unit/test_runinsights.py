@@ -1,9 +1,8 @@
 import json
-from pathlib import Path
 
 from dastlib.findings import run_insights as run_insights_mod
-from dastlib.registry import targets as targets_mod
-from dastlib.scenarios.network import assets as assets_mod
+
+from tests.conftest import network_services_spec, write_asset_pool
 
 
 def _write_check_results_fixture(isolated_dast, run_id, check_results):
@@ -318,18 +317,6 @@ def test_option_equals_item_matches_the_recording_agent():
     assert run_insights_mod.verdict_agent_seqs("Broken auth chain", "", payload) == [3, 4]
 
 
-def _network_spec():
-    return targets_mod.TargetSpec.from_mapping(
-        {"name": "net-probe", "scenario_type": "network", "network_checks": [{"skill": "network-services"}]}
-    )
-
-
-def _write_pool(workspace_dir, assets):
-    path = Path(assets_mod.pool_file(str(workspace_dir)))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"all": list(assets)}), encoding="utf-8")
-
-
 def test_only_the_scenario_decides_which_asset_a_verdict_names(tmp_path):
     """The asset comes from the target's own scenario, so a scenario that places none gets none.
 
@@ -337,10 +324,12 @@ def test_only_the_scenario_decides_which_asset_a_verdict_names(tmp_path):
     module decided instead, a single-host target would hand back the host out of its own recorded URL and every
     verdict would be credited by any probe of the one host the run tests — the evidence gate, emptied.
     """
-    _write_pool(tmp_path, ["alias.example.invalid"])
+    write_asset_pool(tmp_path, ["alias.example.invalid"])
     rows = [("https://alias.example.invalid:8443/admin", ""), ("some-component", "")]
 
-    placed = run_insights_mod.verdict_assets(rows, target_spec=_network_spec(), workspace_dir=str(tmp_path))
+    placed = run_insights_mod.verdict_assets(
+        rows, target_spec=network_services_spec(name="net-probe"), workspace_dir=str(tmp_path)
+    )
     unplaced = run_insights_mod.verdict_assets(rows, target_spec=None, workspace_dir=str(tmp_path))
 
     # The URL reduces to its pooled host through the pool's own normaliser; the component names no asset.

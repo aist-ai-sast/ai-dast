@@ -27,6 +27,7 @@ from dastlib.gateway import (
     supervisor_settlement as settlement_mod,
     supervisor_stream as stream_mod,
 )
+from dastlib.integration_contract import IN_FLIGHT_STATES, DastRunState
 
 # One lock per target: two runs of the same target race on its stand state and pinned checkout.
 # Targets sharing a source mirror are held apart by `reserve_v2_run`, not by this file.
@@ -61,7 +62,7 @@ class _RunHandle:
         initial_log_lines=(),
         *,
         target=None,
-        status="running",
+        status: DastRunState = DastRunState.RUNNING,
         event_callback=None,
         terminal_callback=None,
         source_mirrors=frozenset(),
@@ -74,7 +75,7 @@ class _RunHandle:
         self.target = target
         #: Working trees this run claims; shared between targets, so they gate the reservation.
         self.source_mirrors = frozenset(source_mirrors)
-        self.status = status
+        self.status: DastRunState = status
         self.stop_requested = False
         self.event_callback = event_callback
         self.terminal_callback = terminal_callback
@@ -107,15 +108,11 @@ def _release_lock(fd):
         os.close(fd)
 
 
-#: The statuses that still occupy capacity. Finished/stopped/error handles stay in `_ACTIVE` so
-#: `/results` keeps resolving them after completion, and are not among these.
-IN_FLIGHT_STATUSES = frozenset({"accepted", "selecting", "running", "stop_requested"})
-
-
 def active_run_count():
-    """How many runs are still in flight."""
+    """How many runs are still in flight. A settled handle stays in `_ACTIVE` so `/results` keeps
+    resolving it, and is not counted."""
     with _ACTIVE_LOCK:
-        return sum(1 for handle in _ACTIVE.values() if handle.status in IN_FLIGHT_STATUSES)
+        return sum(1 for handle in _ACTIVE.values() if handle.status in IN_FLIGHT_STATES)
 
 
 def has_active_run():
@@ -202,13 +199,13 @@ def _reader_thread(handle, *, runs_dir, history_db, now, reports_dir=""):
         )
     finally:
         with handle.lock:
-            if handle.status in IN_FLIGHT_STATUSES:
-                handle.status = "error"
+            if handle.status in IN_FLIGHT_STATES:
+                handle.status = DastRunState.FAILED
         with _ACTIVE_LOCK:
             if handle.lock_fd is not None:
                 _release_lock(handle.lock_fd)
                 handle.lock_fd = None
-            # Keep the handle in _ACTIVE (finished/stopped/error) so `/results` and `/logs` still
+            # Keep the handle in _ACTIVE in its terminal state so `/results` and `/logs` still
             # resolve it after completion — only `has_active_run()`'s status filter excludes it
             # from the concurrency check, letting the NEXT run start.
 
@@ -223,7 +220,7 @@ def reserve_v2_run(run_id, *, integrator_public_id, target, history_dir, source_
     claimed = frozenset(str(mirror) for mirror in source_mirrors or ())
     with _ACTIVE_LOCK:
         for handle in _ACTIVE.values():
-            if handle.status not in {"accepted", "selecting", "running", "stop_requested"}:
+            if handle.status not in IN_FLIGHT_STATES:
                 continue
             if handle.target == target or (claimed & handle.source_mirrors):
                 raise RunLockHeld
@@ -234,7 +231,7 @@ def reserve_v2_run(run_id, *, integrator_public_id, target, history_dir, source_
             lock_fd,
             proc=None,
             target=target,
-            status="accepted",
+            status=DastRunState.ACCEPTED,
             source_mirrors=claimed,
         )
         _ACTIVE[run_id] = handle
@@ -299,7 +296,7 @@ def start_reserved_v2_run(
     spool.write_launch_request(runs_dir, run_id, target=target, created_at=created_at)
     with handle.lock:
         handle.proc = _HostRunRef(runs_dir, run_id)
-        handle.status = "running"
+        handle.status = DastRunState.RUNNING
         handle.event_callback = event_callback
         handle.terminal_callback = terminal_callback
     # No stop watchdog here: escalating a cooperative stop to SIGTERM belongs to the process that
@@ -318,7 +315,7 @@ def start_reserved_v2_run(
     return handle
 
 
-def fail_reserved_v2_run(run_id, *, status="failed"):
+def fail_reserved_v2_run(run_id, *, status=DastRunState.FAILED):
     handle = get_handle(run_id)
     if handle is None:
         return
@@ -340,10 +337,13 @@ def _reconcile_orphan(
     history_db,
     now,
     reports_dir="",
+    status=DastRunState.RUNNING,
+    terminal_callback=None,
 ):
-    """Rebuild one `_ACTIVE` entry for a run that was still `running` in `integration_runs` when
+    """Rebuild one `_ACTIVE` entry for a published run still in flight in `integration_runs` when
     this worker started — i.e. a previous worker published it and this process died before it
-    finished. If the runner has not recorded an exit status yet, `_reader_thread` resumes tailing
+    finished. `terminal_callback` settles it as the one its start installed would have. If the runner
+    has not recorded an exit status yet, `_reader_thread` resumes tailing
     the log file from the start (the SAME file it would read for a freshly-started run) — nothing
     is pre-read here, so there's exactly one reader of that file, never a duplicate-seed race. If
     the run already ended, there's no reader thread to do that read, so this replays the log
@@ -358,6 +358,8 @@ def _reconcile_orphan(
         lock_fd=None,
         proc=_HostRunRef(runs_dir, run_id),
         target=target,
+        status=status,
+        terminal_callback=terminal_callback,
     )
     handle.stop_requested = os.path.exists(run_folder.stop_sentinel_file(runs_dir, run_id))
 
@@ -382,7 +384,7 @@ def _reconcile_orphan(
 
     log_path = _run_log_path(runs_dir, run_id)
     if os.path.exists(log_path):
-        call_counter = {}
+        call_counter = stream_log_mod.StreamCounters()
         with open(log_path, encoding="utf-8", errors="replace") as fh:
             for raw_line in fh:
                 # No token reader on the replay path. A deferred phrase is resolved against the
@@ -403,29 +405,47 @@ def _reconcile_orphan(
                         functools.partial(stream_log_mod.session_job, runs_dir, run_id),
                     )
                 )
-    handle.status = stream_mod.final_status(handle)
+    handle.status = settlement_mod.settled_state(handle, runs_dir=runs_dir, logger=observability.get_logger())
     _ACTIVE[run_id] = handle
-    recovery_mod.update_status(history_db, run_id, handle.status, now=now())
+    settlement_mod.persist(handle, history_db=history_db, now=now)
 
 
-def reconcile_on_startup(*, runs_dir, history_dir, history_db, now, reports_dir=""):
-    """Call once at gateway startup (module import) to rebuild `_ACTIVE` from `integration_runs`
-    — see the module docstring for why this is needed. A no-op when no run was `running` in the
-    DB at the time this worker started (the common case, and the only case any existing test
-    exercises without seeding a DB row first)."""
+def reconcile_on_startup(
+    *, runs_dir, history_dir, history_db, now, reports_dir="", terminal_callback_for=None, fail_unreconcilable=None,
+):
+    """Call once at gateway startup to rebuild `_ACTIVE` from every run `integration_runs` still
+    holds in flight. A run the host runner was handed is reconciled, settled by
+    `terminal_callback_for(run_id)` when given. One it was never handed cannot finish, and one whose
+    stored row cannot be reconciled cannot be carried on; each is passed to
+    `fail_unreconcilable(run_id, reason)` rather than left holding capacity, and the next row is
+    reconciled regardless. A no-op when no run is in flight."""
+    logger = observability.get_logger()
     with _ACTIVE_LOCK:
-        for run_id, integrator_public_id, target in recovery_mod.running_rows(history_db):
-            if run_id not in _ACTIVE:
-                _reconcile_orphan(
-                    run_id,
-                    integrator_public_id,
-                    target,
-                    runs_dir=runs_dir,
-                    history_dir=history_dir,
-                    history_db=history_db,
-                    now=now,
-                    reports_dir=reports_dir,
-                )
+        for run_id, integrator_public_id, target, status in recovery_mod.in_flight_rows(history_db):
+            if run_id in _ACTIVE:
+                continue
+            if not os.path.exists(spool.launch_request_path(runs_dir, run_id)):
+                reason = "the gateway restarted before this run reached the host runner"
+            else:
+                try:
+                    _reconcile_orphan(
+                        run_id,
+                        integrator_public_id,
+                        target,
+                        runs_dir=runs_dir,
+                        history_dir=history_dir,
+                        history_db=history_db,
+                        now=now,
+                        reports_dir=reports_dir,
+                        status=DastRunState(status),
+                        terminal_callback=terminal_callback_for(run_id) if terminal_callback_for else None,
+                    )
+                    continue
+                except Exception as error:  # noqa: BLE001 - one unreadable row must not stop the gateway
+                    reason = f"the gateway could not reconcile this run after a restart: {type(error).__name__}"
+                    logger.error("run.reconcile.failed", run_id=run_id, error=f"{type(error).__name__}: {error}")
+            if fail_unreconcilable is not None:
+                fail_unreconcilable(run_id, reason)
 
 
 def _reset_for_tests():

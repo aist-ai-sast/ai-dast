@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 
 from pydantic import ValidationError
@@ -20,6 +19,7 @@ from dastlib.domain import (
     finding_models as finding_models_mod,
     plan_models as plan_models_mod,
 )
+from dastlib.domain.artifact_models import LeadStatus
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.findings import (
     authored_artifact_store as artifact_store_mod,
@@ -32,10 +32,11 @@ from dastlib.run import (
 )
 from dastlib.store import history_store as history_store_mod
 from dastlib.workflow import (
-    engine_jobs as engine_jobs_mod,
+    agent_check_admission as agent_check_admission_mod,
     result_identity as result_identity_mod,
     store as workflow_store_mod,
 )
+from dastlib.workflow.agent_input_models import PacketVerdict
 from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
     AgentResultRejected,
@@ -43,12 +44,9 @@ from dastlib.workflow.agent_result_models import (
     PreparedVerification,
 )
 from dastlib.workflow.agent_result_policy import (
-    AGENT_CHECK_PHASE,
     DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
 )
 from dastlib.workflow.agent_tool_growth import evidence_sequences as _evidence_sequences
-
-_PACKAGE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,127}$")
 
 
 def _verdict_seqs(verdict):
@@ -221,7 +219,7 @@ def _discovery_room(store, layout, spec, run_id, plan):
     )
 
 
-def _lead_to_backlog(target_name, row, run_id, redactor):
+def _lead_to_backlog(target_name, lead, run_id, redactor):
     """A pending discovery lead as a carried backlog row.
 
     Every stored text field goes through the redactor's whole-payload pass, not a hand-picked subset —
@@ -229,25 +227,26 @@ def _lead_to_backlog(target_name, row, run_id, redactor):
     the list forgets. The stable `check_id` is derived from the RAW lead so it survives redaction and
     still matches the verdict that reconciles the lead out on a later run.
     """
-    skill = str(row.get("skill") or "")
-    scope = str(row.get("scope") or "")
-    item = str(row.get("item") or "")
     safe = redactor.payload(
         {
-            "item": item,
-            "skill": skill,
-            "scope": scope,
-            "rationale": str(row.get("reason") or ""),
+            "item": lead.item,
+            "skill": lead.skill,
+            "scope": lead.scope,
+            "repository": lead.repository,
+            "rationale": lead.reason,
         }
     )
     return check_backlog_mod.BacklogRow(
         target=target_name,
-        check_id=check_backlog_mod.backlog_check_id(target_name, skill=skill, scope=scope, item=item),
+        check_id=check_backlog_mod.backlog_check_id(
+            target_name, skill=lead.skill, scope=lead.scope, item=lead.item, repository=lead.repository,
+        ),
         item=safe["item"],
         skill=safe["skill"],
         scope=safe["scope"],
+        repository=safe["repository"],
         rationale=safe["rationale"],
-        origin="discovery",
+        origin=check_backlog_mod.LeadOrigin.DISCOVERY,
         source_run=run_id,
         created_at=kernel_mod.now_iso(),
     )
@@ -274,42 +273,41 @@ def prepare_discovery(store, layout, run_id, job, discovery, redactor, *, additi
     # is nowhere to carry a lead to (the backlog is keyed by target), so leads are admitted rather than
     # marked deferred and then silently dropped. This is an abnormal state — the plan exists by Phase 6.
     room = _discovery_room(store, layout, spec, run_id, plan) if (spec is not None and target_name) else None
-    rows = []
+    leads = []
     jobs = []
     backlog = []
     rejected = []
     admitted = 0
-    for row in payload.get("new_checks") or []:
-        if row.get("status") != "pending":
-            rows.append(row)
+    # Each lead is kept as the agent authored it, with what the host decided of it written onto it.
+    for lead in discovery.new_checks:
+        if lead.status != LeadStatus.PENDING:
+            leads.append(lead)
             continue
-        child = engine_jobs_mod.check_job(
-            job_id="",
-            objective=row.get("reason") or f"Investigate discovery lead {row.get('item')}",
-            skill=row.get("skill") or "",
-            scope=[row.get("scope") or ""],
-            inputs=[row.get("item") or ""],
+        child = agent_check_admission_mod.proposed_check(
+            store,
             parent_job_id=job.job_id,
-            origin="agent",
-            phase=AGENT_CHECK_PHASE,
+            objective=lead.reason or f"Investigate discovery lead {lead.item}",
+            skill=lead.skill,
+            scope=[lead.scope],
+            inputs=[lead.item],
+            repository=lead.repository,
         )
-        child.job_id = store.agent_job_id(child.model_dump(mode="json", exclude_unset=True))
         admitted_child = store.prepare_proposal(run_id, child, additional_scope=additional_scope)
         if isinstance(admitted_child, RejectedProposal):
             rejected.append(admitted_child)
-            rows.append({**row, "check_id": child.job_id, "status": "admission-rejected"})
+            leads.append(lead.model_copy(update={"check_id": child.job_id, "status": LeadStatus.ADMISSION_REJECTED}))
             continue
         child = admitted_child
         if room is not None and admitted >= room:
             # Even a carried lead must be technically admissible; an invalid skill stays visible
             # as a repairable proposal instead of dying in the next run's dispatch.
-            backlog.append(_lead_to_backlog(target_name, row, run_id, redactor))
-            rows.append({**row, "status": plan_models_mod.DEFERRED_ROTATION})
+            backlog.append(_lead_to_backlog(target_name, lead, run_id, redactor))
+            leads.append(lead.model_copy(update={"status": LeadStatus.DEFERRED_ROTATION}))
             continue
         jobs.append(child)
-        rows.append({**row, "check_id": child.job_id})
+        leads.append(lead.model_copy(update={"check_id": child.job_id}))
         admitted += 1
-    payload["new_checks"] = rows
+    payload["new_checks"] = leads
     return PreparedDiscovery(
         artifact_models.DiscoveryArtifact.model_validate(payload), tuple(jobs), tuple(backlog), dropped, tuple(rejected)
     )
@@ -329,10 +327,7 @@ def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_inpu
     artifact = payload.verification
     if artifact.item != job.queue_item or (job.scope and artifact.target != job.scope[0]):
         raise AgentResultInvalid("verification identity differs from its exact source verdict")
-    mapping = {"CONFIRMED": "vuln", "FALSE-POSITIVE": "safe", "NEEDS-MORE": "inconclusive"}
-    rows = check_result_models.RecordedCheckResults.from_list(
-        kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
-    )
+    rows = check_publication_mod.recorded_results(runs_dir, run_id)
     try:
         source = rows.select(
             verdict_id=job.source_verdict_id, item=job.queue_item, target=job.scope[0] if job.scope else "",
@@ -342,15 +337,16 @@ def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_inpu
     if source is None or check_result_models.is_production_validation(source.check_id):
         raise AgentResultInvalid("verify needs one exact source verdict")
     packet = agent_execution_models.AgentExecutionInput.model_validate_json(prepared_input)
-    candidate = packet.prepared_context.get("candidate")
-    if not isinstance(candidate, dict):
-        raise AgentResultInvalid("verify needs its immutable prepared source verdict")
-    assigned = check_result_models.PublishedCheckResult.model_validate(candidate)
+    try:
+        assigned = PacketVerdict.model_validate(packet.prepared_context.get("candidate"))
+    except ValidationError as error:
+        raise AgentResultInvalid("verify needs its immutable prepared source verdict") from error
     if assigned.identity != source.identity:
         raise AgentResultRejected("verify source identity changed after the assignment")
-    expected_revision = int(candidate.get("result_revision", assigned.revision))
-    updated = source.model_copy(update={"status": mapping[payload.ruling]})
-    if payload.ruling == "CONFIRMED" and payload.decision is None:
+    expected_revision = assigned.result_revision
+    ruling = agent_execution_models.VerifyRuling(payload.ruling)
+    updated = source.model_copy(update={"status": ruling.verdict_status})
+    if ruling is agent_execution_models.VerifyRuling.CONFIRMED and payload.decision is None:
         raise AgentResultInvalid("CONFIRMED verification needs an authored decision")
     check_publication_mod.validate_check(runs_dir, run_id, updated, redactor=redactor)
     return PreparedVerification(
@@ -448,7 +444,7 @@ def validate_report(layout, run_id, job, payload, redactor, prepared_input):
     except Exception as error:
         raise AgentResultInvalid(f"prepared report input is unavailable: {error}") from error
     expected_kind = packet.prepared_context.get("report_kind")
-    if expected_kind not in {"curated", "inconclusive"}:
+    if expected_kind not in set(finding_models_mod.ReportKind):
         raise AgentResultInvalid("prepared report input has no valid report_kind")
     if payload.kind != expected_kind:
         raise AgentResultInvalid(f"report kind {payload.kind!r} does not match prepared source kind {expected_kind!r}")

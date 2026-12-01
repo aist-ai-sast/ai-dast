@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import pydantic
 
 from dastlib.domain.resolved_target_models import TargetCapabilities
+from dastlib.domain.target_context_models import EnvRules
 from dastlib.registry import spec_models
 from dastlib.registry.target_bundles import BundleReference
 from dastlib.source_archives import SourceArchive
@@ -43,6 +44,18 @@ def _declared_block(block, model, label):
     except pydantic.ValidationError as invalid:
         raise SpecDeclarationInvalid(spec_models.model_problems(invalid, label)) from invalid
 
+
+def _declared_rows(rows, model, label):
+    """Each row of one declared spec list as `model`; a row its model refuses refuses the list, by name.
+
+    The rows a list-shaped block holds, typed once here, so no reader takes a row's fields by key and a
+    misspelled one is refused rather than read as absent.
+    """
+    if not isinstance(rows, list):
+        raise SpecDeclarationInvalid([f"{label}: (root): expected a list of entries, got {type(rows).__name__}"])
+    return tuple(_declared_block(row, model, f"{label}[{index}]") for index, row in enumerate(rows))
+
+
 _ENVIRONMENT_METADATA_KEYS = frozenset(("default_tier", "aws_discovery", "host_path"))
 
 
@@ -68,6 +81,8 @@ class TargetSpec:
     schema_urls: dict = field(default_factory=dict)
     source_pin: list = field(default_factory=list)
     depends_on: list[dict] = field(default_factory=list)
+    #: The declared rows as written, so `to_dict` returns the spec unchanged; their fields are read through
+    #: `required_check_rows`, `explore_rows` and `auth_accounts`, never by key.
     required_checks: list[dict] = field(default_factory=list)
     explore: list[dict] = field(default_factory=list)
     network_checks: list[dict] = field(default_factory=list)
@@ -161,7 +176,7 @@ class TargetSpec:
             for name, block in (self.environments or {}).items()
             if name not in _ENVIRONMENT_METADATA_KEYS
             and isinstance(block, dict)
-            and block.get("rules") == "controlled-write"
+            and block.get("rules") == EnvRules.CONTROLLED_WRITE
         )
 
     def sanitized_auth_methods(self):
@@ -179,21 +194,29 @@ class TargetSpec:
             )
         return methods
 
+    def auth_accounts(self) -> tuple[spec_models.AuthAccount, ...]:
+        """Every declared `auth.accounts` row, typed; a row its model refuses raises `SpecDeclarationInvalid`."""
+        return _declared_rows(self.auth.get("accounts") or [], spec_models.AuthAccount, "auth.accounts")
+
+    def required_check_rows(self) -> tuple[spec_models.RequiredCheck, ...]:
+        """Every declared `required_checks` row, typed, refused by name as `auth_accounts` is."""
+        return _declared_rows(self.required_checks, spec_models.RequiredCheck, "required_checks")
+
+    def explore_rows(self) -> tuple[spec_models.ExploreCheck, ...]:
+        """Every declared `explore` row, typed, refused by name as `auth_accounts` is."""
+        return _declared_rows(self.explore, spec_models.ExploreCheck, "explore")
+
     def accounts_for_tier(self, tier):
         """The declared account rows a run of `tier` uses: those naming that tier, and those naming none."""
         wanted = str(tier or "")
-        return [
-            account
-            for account in (self.auth.get("accounts") or [])
-            if isinstance(account, dict) and account.get("ref") and str(account.get("tier") or "") in ("", wanted)
-        ]
+        return [account for account in self.auth_accounts() if account.ref and (account.tier or "") in ("", wanted)]
 
     def account_key(self, account, *, stand="", tier=""):
         """Resolve an explicit external-store reference, or the legacy scoped account name."""
-        if account.get("credential_ref"):
-            return str(account["credential_ref"])
-        ref = str(account.get("ref") or "")
-        if str(account.get("scope") or "") == "target":
+        if account.credential_ref:
+            return account.credential_ref
+        ref = account.ref
+        if account.scope == spec_models.AccountScope.TARGET:
             return ref
         environment = str(stand or "")
         if not environment and str(tier or "") and self.scannable_stand_ids(tier) == [str(tier)]:
@@ -206,9 +229,9 @@ class TargetSpec:
     def account_privileges(self, *, stand="", tier=""):
         """Map environment-qualified credential keys to explicitly declared privileges."""
         return {
-            key: str(account.get("privilege") or "")
+            key: str(account.privilege)
             for account in self.accounts_for_tier(tier)
-            if (key := self.account_key(account, stand=stand, tier=tier)) and str(account.get("privilege") or "")
+            if account.privilege and (key := self.account_key(account, stand=stand, tier=tier))
         }
 
     def account_keys(self, *, stand="", tier=""):
@@ -224,7 +247,7 @@ class TargetSpec:
         return {
             key
             for account in self.accounts_for_tier(tier)
-            if str(account.get("provisioning") or "") == "operator-supplied"
+            if account.provisioning == spec_models.AccountProvisioning.OPERATOR_SUPPLIED
             and (key := self.account_key(account, stand=stand, tier=tier))
         }
 
@@ -232,7 +255,7 @@ class TargetSpec:
         """Accounts the approved target requires before authenticated work can proceed."""
         return {
             key for account in self.accounts_for_tier(tier)
-            if account.get("required") and (key := self.account_key(account, stand=stand, tier=tier))
+            if account.required and (key := self.account_key(account, stand=stand, tier=tier))
         }
 
     def sanitized_dependencies(self):
@@ -243,10 +266,10 @@ class TargetSpec:
         return rows
 
     def required_check_ids(self):
-        return [row.get("id") for row in self.required_checks if isinstance(row, dict) and row.get("id")]
+        return [row.id for row in self.required_check_rows() if row.id]
 
     def explore_skills(self):
-        return [row.get("skill") for row in self.explore if isinstance(row, dict) and row.get("skill")]
+        return [row.skill for row in self.explore_rows() if row.skill]
 
     def network_check_skills(self):
         return [row.get("skill") for row in self.network_checks if isinstance(row, dict) and row.get("skill")]

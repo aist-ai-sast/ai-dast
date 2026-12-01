@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from jsonschema import Draft202012Validator
 
+from dastlib.domain.target_context_models import EnvRules
+
 
 def scaffold_target_spec(name, component_type="", product_family="", scenario_type="", *, integration=False):
     """Return a target skeleton without guessing its security worklist."""
@@ -17,7 +19,8 @@ def scaffold_target_spec(name, component_type="", product_family="", scenario_ty
         spec["scenario_type"] = scenario_type
     spec["environments"] = {
         "default_tier": "test",
-        "test": {"host": "https://REPLACE-ME.example", "rules": "full"},
+        # `.value`: this mapping is written by `yaml.safe_dump`, which refuses a `str` subclass.
+        "test": {"host": "https://REPLACE-ME.example", "rules": EnvRules.FULL.value},
     }
     # A placeholder account becomes a real provisioning precondition if it survives research.
     # The interview supplies actual methods and account references, just as it supplies checks.

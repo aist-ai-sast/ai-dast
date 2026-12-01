@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
 from dastlib.gateway import integrators
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.run import runner_operation
@@ -20,28 +19,24 @@ def live_worker(isolated_dast, *, preparation=None):
     isolated_dast.own_project()
     auth_directory = isolated_dast.root.parent / "claude-client"
     auth_directory.mkdir(mode=0o700, exist_ok=True)
-    config = yaml.safe_load(Path(isolated_dast.env["DAST_ORG_CONFIG"]).read_text())
-    config["onboarding_worker"] = {
-        "scan_cli": shutil.which("claude") or "claude",
-    }
-    config["claude"] = {
-        "backend": "acceptance",
-        "backends": {"acceptance": {
-            "auth_directory": str(auth_directory) if not os.environ.get("ANTHROPIC_BASE_URL") else "",
-            "base_url": os.environ.get("ANTHROPIC_BASE_URL") or None,
-            "model": os.environ["DAST_LIVE_MODEL"],
-            "provider": os.environ.get("DAST_LIVE_MODEL_PROVIDER", "ollama"),
-            "auth_token_env": os.environ.get("DAST_LIVE_AUTH_TOKEN_ENV", ""),
-        }},
+    sections = {
+        "onboarding_worker": {"scan_cli": shutil.which("claude") or "claude"},
+        "claude": {
+            "backend": "acceptance",
+            "backends": {"acceptance": {
+                "auth_directory": str(auth_directory) if not os.environ.get("ANTHROPIC_BASE_URL") else "",
+                "base_url": os.environ.get("ANTHROPIC_BASE_URL") or None,
+                "model": os.environ["DAST_LIVE_MODEL"],
+                "provider": os.environ.get("DAST_LIVE_MODEL_PROVIDER", "ollama"),
+                "auth_token_env": os.environ.get("DAST_LIVE_AUTH_TOKEN_ENV", ""),
+            }},
+        },
     }
     if preparation is not None:
-        config["preparation"] = preparation
         secrets = isolated_dast.root.parent / "host-secrets"
         secrets.mkdir(mode=0o700, exist_ok=True)
-        config["creds_path"] = str(secrets / "credentials.json")
-    config_path = isolated_dast.root / "live-model-org.yaml"
-    config_path.write_text(yaml.safe_dump(config))
-    isolated_dast.env["DAST_ORG_CONFIG"] = str(config_path)
+        sections.update(preparation=preparation, creds_path=str(secrets / "credentials.json"))
+    isolated_dast.overlay_org(**sections)
     runtime = isolated_dast.load_runtime()
     with runtime.open_connection() as connection:
         owner, _token, _changed = integrators.ensure(

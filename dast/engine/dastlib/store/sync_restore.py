@@ -6,6 +6,30 @@ import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict
+
+
+class RestoreStatus(StrEnum):
+    """What a canonical history restore came to, as its result's `status` reports it."""
+
+    RESTORED = "restored"
+    EMPTY = "empty"
+    PARTIAL = "partial"
+    SKIPPED = "skipped"
+
+
+class RestoreResult(BaseModel):
+    """What one canonical history restore came to, as Phase 1 checkpoints it. `degraded` marks a
+    restore that did not bring the durable snapshot back whole; `detail` says why."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ok: bool = True
+    status: RestoreStatus
+    degraded: bool
+    detail: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +48,7 @@ class RestoreOperations:
     gate_fail: Callable
 
 
-def cmd_restore(args=None, *, settings, history_db, operations: RestoreOperations):
+def cmd_restore(args=None, *, settings, history_db, operations: RestoreOperations) -> RestoreResult:
     require = operations.push_required()
     ready, message = operations.backup_ready(settings)
     if not ready:
@@ -33,7 +57,7 @@ def cmd_restore(args=None, *, settings, history_db, operations: RestoreOperation
             operations.gate_fail(
                 message.split("SKIPPED", 1)[-1].strip(" ()") or "restore could not reach the repository"
             )
-        return {"ok": True, "status": "skipped", "degraded": True, "detail": message}
+        return RestoreResult(status=RestoreStatus.SKIPPED, degraded=True, detail=message)
 
     live_run = operations.current_run_id(settings, args)
     live_verdicts = operations.recorded_verdict_count(settings, live_run)
@@ -56,12 +80,12 @@ def cmd_restore(args=None, *, settings, history_db, operations: RestoreOperation
     snapshot, error, tree_is_new = operations.latest_snapshot(settings)
     if tree_is_new:
         print("restore: nothing to restore —", error)
-        return {"ok": True, "status": "empty", "degraded": False, "detail": error}
+        return RestoreResult(status=RestoreStatus.EMPTY, degraded=False, detail=error)
     if snapshot is None:
         print("restore FAILED:", error)
         if require:
             operations.gate_fail(operations.classify_failure(settings, error))
-        return {"ok": True, "status": "skipped", "degraded": True, "detail": error}
+        return RestoreResult(status=RestoreStatus.SKIPPED, degraded=True, detail=error)
     print(f"durable snapshot: {snapshot.get('short_id', '?')} taken {snapshot.get('time', '?')}")
 
     backup_path = operations.backup_before_restore(settings)
@@ -76,12 +100,9 @@ def cmd_restore(args=None, *, settings, history_db, operations: RestoreOperation
         print("restore FAILED for:", ", ".join(failures))
         if require:
             operations.gate_fail("restore failed for " + ", ".join(failures))
-        return {
-            "ok": True,
-            "status": "partial",
-            "degraded": True,
-            "detail": "restore failed for " + ", ".join(failures),
-        }
+        return RestoreResult(
+            status=RestoreStatus.PARTIAL, degraded=True, detail="restore failed for " + ", ".join(failures),
+        )
     if not hydrate_run:
         operations.materialize_db(settings, history_db, live_run, live_verdicts)
-    return {"ok": True, "status": "restored", "degraded": False, "detail": ""}
+    return RestoreResult(status=RestoreStatus.RESTORED, degraded=False)

@@ -2,8 +2,17 @@
 
 import functools
 import time
+from enum import StrEnum
 
 from dastlib.gateway import stream_log as stream_log_mod
+
+
+class ProcessExit(StrEnum):
+    """How a supervised run's host process ended, before the engine's own lifecycle settles the run."""
+
+    FINISHED = "finished"
+    STOPPED = "stopped"
+    ERROR = "error"
 
 
 def tail_new_lines(path, process):
@@ -23,8 +32,8 @@ def tail_new_lines(path, process):
 def final_status(handle):
     """Derive the terminal status from the stop request and host exit status."""
     if handle.stop_requested:
-        return "stopped"
-    return "finished" if getattr(handle.proc, "returncode", None) == 0 else "error"
+        return ProcessExit.STOPPED
+    return ProcessExit.FINISHED if getattr(handle.proc, "returncode", None) == 0 else ProcessExit.ERROR
 
 
 def publish(handle, line):
@@ -39,7 +48,7 @@ def pump_live_stream(handle, *, runs_dir, log_path, logger):
     """Publish live workflow/activity/session lines and always clear rate-limit state."""
     from dastlib.observability import metrics as metrics_mod
 
-    call_counter = {}
+    call_counter = stream_log_mod.StreamCounters()
     started = last_heartbeat = time.monotonic()
     try:
         for raw_line in tail_new_lines(log_path, handle.proc):

@@ -41,54 +41,70 @@ class ECSTask(BaseModel):
 
 
 class AWSInventory:
-    def __init__(self, profile, *, guard=None):
+    """The engine's one way of calling the AWS CLI under a declared profile.
+
+    `run` and `timeout` exist for the callers that need them — a preflight answers in seconds rather
+    than at the hang backstop, and a test substitutes the CLI — so every caller shares the flags that
+    keep the CLI from waiting on a pager or a prompt.
+    """
+
+    def __init__(self, profile, *, guard=None, run=None, timeout=kernel.HANG_BACKSTOP_SECONDS):
         self.profile = profile
         self.guard = guard
+        self.run = run
+        self.timeout = timeout
         self.limitations = []
+        #: The CLI's own reason the last call failed — an expired login, an unknown profile, a denied role.
+        self.last_failure = ""
 
-    def query(self, service, operation, *, region="", parameters=None, projection="@"):
-        """Let AWS CLI own authentication and pagination; never interpret its text table."""
+    def _cli(self, *args):
+        """One `aws` command for this profile, or `None` when it did not complete."""
         if self.guard:
             self.guard()
-        command = [
-            "aws",
-            service,
-            operation,
-            "--profile",
-            self.profile,
-            "--output",
-            "json",
-            "--query",
-            projection,
-            "--no-cli-pager",
-            "--no-cli-auto-prompt",
-        ]
-        if region:
-            command.extend(("--region", region))
-        if parameters:
-            command.extend(("--cli-input-json", json.dumps(parameters)))
+        command = ["aws", *args, "--profile", self.profile, "--no-cli-pager", "--no-cli-auto-prompt"]
         try:
-            response = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=kernel.HANG_BACKSTOP_SECONDS,
-                check=False,
+            # Resolved at the call rather than bound as a default, so a substituted `subprocess.run` is
+            # the one that runs.
+            completed = (self.run or subprocess.run)(
+                command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=self.timeout, check=False,
             )
-            if response.returncode:
-                self.limitations.append(f"{service}.{operation} unavailable in {region or 'default region'}")
-                return None
-            return json.loads(response.stdout)
-        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-            self.limitations.append(f"{service}.{operation} returned no usable observation")
+        except (OSError, subprocess.SubprocessError) as error:
+            self.last_failure = f"the AWS CLI did not complete: {error}"
             return None
         finally:
             if self.guard:
                 self.guard()
+        if completed.returncode:
+            self.last_failure = kernel.one_line(completed.stderr or f"exit {completed.returncode}", 200)
+        return completed
+
+    def query(self, service, operation, *, region="", parameters=None, projection="@"):
+        """Let AWS CLI own authentication and pagination; never interpret its text table."""
+        arguments = [service, operation, "--output", "json", "--query", projection]
+        if region:
+            arguments.extend(("--region", region))
+        if parameters:
+            arguments.extend(("--cli-input-json", json.dumps(parameters)))
+        response = self._cli(*arguments)
+        if response is not None and response.returncode:
+            self.limitations.append(f"{service}.{operation} unavailable in {region or 'default region'}")
+            return None
+        try:
+            return json.loads(response.stdout) if response is not None else self._unusable(service, operation)
+        except json.JSONDecodeError:
+            self.last_failure = f"{service}.{operation} answered with something other than JSON"
+            return self._unusable(service, operation)
+
+    def _unusable(self, service, operation):
+        self.limitations.append(f"{service}.{operation} returned no usable observation")
 
     def account_id(self):
         return self.query("sts", "get-caller-identity", projection="Account") or ""
+
+    def configured(self, key):
+        """One setting of this profile's own configuration; needs no session."""
+        completed = self._cli("configure", "get", key)
+        return completed.stdout.strip() if completed is not None and not completed.returncode else ""
 
     def cluster_for_stand(self, stand, regions, cluster_glob):
         for region in regions:

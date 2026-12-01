@@ -89,11 +89,11 @@ def test_a_streamed_response_counts_once_at_its_final_output(tmp_path):
         activity=[{"ts": "2026-08-16T14:00:00", "agent": "main", "agent_type": ""}],
     )
 
-    total = token_usage_mod.collect(runs_dir, "run-a")["total"]
+    total = token_usage_mod.collect(runs_dir, "run-a").total
 
-    assert total["calls"] == 1
-    assert total["output"] == 900
-    assert total["cache_read"] == 5_000
+    assert total.calls == 1
+    assert total.output == 900
+    assert total.cache_read == 5_000
 
 
 def test_an_earlier_runs_calls_stay_out_of_a_later_runs_figures(tmp_path):
@@ -113,11 +113,11 @@ def test_an_earlier_runs_calls_stay_out_of_a_later_runs_figures(tmp_path):
         activity=[{"ts": "2026-08-16T18:00:00", "agent": "main", "agent_type": ""}],
     )
 
-    total = token_usage_mod.collect(runs_dir, "run-late")["total"]
+    total = token_usage_mod.collect(runs_dir, "run-late").total
 
-    assert total["calls"] == 1
-    assert total["output"] == 30
-    assert total["cache_read"] == 900
+    assert total.calls == 1
+    assert total.output == 30
+    assert total.cache_read == 900
 
 
 def test_each_call_is_attributed_to_the_phase_that_was_current(tmp_path):
@@ -144,10 +144,10 @@ def test_each_call_is_attributed_to_the_phase_that_was_current(tmp_path):
         handle.write(json.dumps({"at": "2026-08-16T10:00:00Z", "phase": "4"}) + "\n")
         handle.write(json.dumps({"at": "2026-08-16T12:00:00Z", "phase": "8"}) + "\n")
 
-    by_phase = token_usage_mod.collect(runs_dir, "run-p")["by_phase"]
+    by_phase = token_usage_mod.collect(runs_dir, "run-p").by_phase
 
-    assert by_phase["4"]["output"] == 10
-    assert by_phase["8"]["output"] == 20
+    assert by_phase["4"].output == 10
+    assert by_phase["8"].output == 20
 
 
 def test_every_job_session_contributes_to_whiteboxing_and_cost(tmp_path):
@@ -191,11 +191,11 @@ def test_every_job_session_contributes_to_whiteboxing_and_cost(tmp_path):
 
     usage = token_usage_mod.collect(str(runs_dir), run_id)
 
-    assert usage["total"]["calls"] == 2
-    assert usage["total"]["output"] == 300
-    assert usage["by_phase"]["6"]["calls"] == 1
-    assert usage["by_phase"]["7"]["calls"] == 1
-    assert {(row["job_id"], row["attempt"]) for row in usage["agents"]} == {
+    assert usage.total.calls == 2
+    assert usage.total.output == 300
+    assert usage.by_phase["6"].calls == 1
+    assert usage.by_phase["7"].calls == 1
+    assert {(row.job_id, row.attempt) for row in usage.agents} == {
         ("floor-authn", 1), ("verify-authn", 2),
     }
 
@@ -221,13 +221,13 @@ def test_one_shot_terminal_usage_is_counted_without_a_transcript(tmp_path):
 
     usage = token_usage_mod.collect(str(runs_dir), run_id)
 
-    assert usage["total"] == {
+    assert usage.total.model_dump() == {
         "input": 120, "output": 30, "cache_read": 400, "cache_creation": 10,
         "calls": 2, "thinking": 7,
     }
-    assert usage["by_phase"]["8"]["calls"] == 2
-    assert usage["by_agent_type"]["dast-report-writer"]["output"] == 30
-    assert usage["agents"][0]["job_id"] == "report-authn"
+    assert usage.by_phase["8"].calls == 2
+    assert usage.by_agent_type["dast-report-writer"].output == 30
+    assert usage.agents[0].job_id == "report-authn"
 
 
 def test_readable_transcript_wins_over_stored_terminal_usage(tmp_path):
@@ -252,9 +252,9 @@ def test_readable_transcript_wins_over_stored_terminal_usage(tmp_path):
 
     usage = token_usage_mod.collect(str(runs_dir), run_id)
 
-    assert usage["total"]["calls"] == 1
-    assert usage["total"]["output"] == 17
-    assert usage["total"]["input"] == 1
+    assert usage.total.calls == 1
+    assert usage.total.output == 17
+    assert usage.total.input == 1
 
 
 def _state_set(args, runs_dir):
@@ -335,13 +335,13 @@ def test_a_finished_run_says_which_step_cost_the_most(tmp_path, monkeypatch):
     runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-cost", [("4", 1), ("5", 5), ("6", 10), ("8", 1)])
     token_usage_mod.write(runs_dir, "run-cost")
 
-    by_phase = token_usage_mod.collect(runs_dir, "run-cost")["by_phase"]
+    by_phase = token_usage_mod.collect(runs_dir, "run-cost").by_phase
     costliest = max(by_phase, key=lambda phase: token_usage_mod.total_tokens(by_phase[phase]))
 
     assert costliest == "6"
-    assert by_phase["6"]["calls"] == 10
-    assert by_phase["5"]["calls"] == 5
-    assert by_phase["5"]["output"] == 500
+    assert by_phase["6"].calls == 10
+    assert by_phase["5"].calls == 5
+    assert by_phase["5"].output == 500
     # The same answer reaches the operator, who reads this run through the integrator rather than on
     # the host.
     published = aist_export_mod.compute_run_metadata("run-cost", runs_dir=runs_dir).token_usage
@@ -378,7 +378,7 @@ def test_a_step_that_ends_reports_its_own_cost_not_the_previous_steps(tmp_path, 
     # What the gateway reads to publish the step that just closed, through its own reader.
     closed = stream_log_mod.recorded_token_usage(runs_dir, "run-close")["last_closed_phase"]
 
-    spend = token_usage_mod.collect(runs_dir, "run-close")["by_phase"]
+    spend = token_usage_mod.collect(runs_dir, "run-close").by_phase
     assert closed["phase"] == "5"
     assert closed["calls"] == 6
     assert closed["name"] == plan_models_mod.PHASE_NAMES["5"]
@@ -431,7 +431,7 @@ def test_the_run_log_announces_a_closed_step_once(tmp_path, monkeypatch):
     """
     runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-log", [("4", 1), ("5", 4), ("6", 1)])
     reader = functools.partial(stream_log_mod.recorded_token_usage, runs_dir, "run-log")
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
 
     issue, result = _state_set_pair("run-log", "6")
     stream_log_mod.map_stream_line(issue, counter, None, reader)
@@ -450,7 +450,7 @@ def test_a_state_set_that_fails_says_so_rather_than_reporting_a_step(tmp_path, m
     """A command that did not complete cannot have closed a step; the operator is told it failed."""
     runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-fail", [("4", 1), ("5", 2)])
     reader = functools.partial(stream_log_mod.recorded_token_usage, runs_dir, "run-fail")
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
 
     issue, result = _state_set_pair("run-fail", "6", failed=True)
     stream_log_mod.map_stream_line(issue, counter, None, reader)
@@ -479,12 +479,13 @@ def test_a_subagents_spend_is_attributed_to_the_agent_type_that_spent_it(tmp_pat
                       "agent_type": "dast-check-runner"}) + "\n"
     )
 
-    by_agent = token_usage_mod.collect(runs_dir, "run-sub")["by_agent_type"]
+    report = token_usage_mod.collect(runs_dir, "run-sub")
+    by_agent = report.by_agent_type
 
-    assert by_agent["dast-check-runner"]["calls"] == 2
-    assert by_agent["dast-check-runner"]["output"] == 1000
-    assert by_agent["dast-check-runner"]["agents"] == 1
-    assert by_agent["orchestrator"]["calls"] == 2
+    assert by_agent["dast-check-runner"].calls == 2
+    assert by_agent["dast-check-runner"].output == 1000
+    assert report.agents_of_type("dast-check-runner") == 1
+    assert by_agent["orchestrator"].calls == 2
 
 
 def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path, monkeypatch):
@@ -508,11 +509,11 @@ def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path,
 
     # The figures, not just their labels: `_sized` renders a count, and a line reporting raw integers or
     # the wrong kind is what an operator would have to re-derive from the artifact.
-    total = token_usage_mod.collect(runs_dir, "run-spend")["total"]
+    total = token_usage_mod.collect(runs_dir, "run-spend").total
     assert lines[0] == (
-        f"[INFO] model spend: {total['calls']:,} calls, "
+        f"[INFO] model spend: {total.calls:,} calls, "
         f"{round(token_usage_mod.total_tokens(total) / 1e3):,}k tokens "
-        f"(output {total['output']:,}, thinking {total['thinking']:,})"
+        f"(output {total.output:,}, thinking {total.thinking:,})"
     )
     by_step, by_agent = lines[1], lines[2]
     assert by_step.startswith("[INFO] spend by step: ")
@@ -546,9 +547,9 @@ def test_two_transitions_in_one_second_keep_their_calls_apart(tmp_path, monkeypa
     _Clock.advance(1 / 600)
     _state_set(_state_set_args("run-fast", "5"), runs_dir)
 
-    by_phase = token_usage_mod.collect(runs_dir, "run-fast")["by_phase"]
+    by_phase = token_usage_mod.collect(runs_dir, "run-fast").by_phase
 
-    assert by_phase["4"]["calls"] == 1
+    assert by_phase["4"].calls == 1
     assert "5" not in by_phase
 
 
@@ -573,9 +574,9 @@ def test_the_first_phase_a_run_announces_is_recorded_even_when_it_moves_nothing(
         json.dumps({"ts": at, "agent": "main", "agent_type": ""}) + "\n"
     )
 
-    by_phase = token_usage_mod.collect(runs_dir, "run-first")["by_phase"]
+    by_phase = token_usage_mod.collect(runs_dir, "run-first").by_phase
 
-    assert by_phase["2"]["calls"] == 1
+    assert by_phase["2"].calls == 1
     assert "unattributed" not in by_phase
 
 
@@ -763,7 +764,7 @@ def _audit_pair(run_id):
 
 def economy_total(runs_dir, run_id):
     """Every token the run spent, which the per-check figure divides."""
-    return token_usage_mod.total_tokens(token_usage_mod.collect(runs_dir, run_id)["total"])
+    return token_usage_mod.total_tokens(token_usage_mod.collect(runs_dir, run_id).total)
 
 
 def test_a_contract_an_agent_opened_is_counted_and_the_work_it_was_spawned_to_do_is_not(tmp_path, monkeypatch):
@@ -800,14 +801,14 @@ def test_a_contract_an_agent_opened_is_counted_and_the_work_it_was_spawned_to_do
     # breakdown stays in the run's own record, because a file name is unbounded label cardinality.
     assert aist_export_mod.compute_run_metadata(
         "run-contract", runs_dir=runs_dir).token_usage["economy"]["contract_reads"] == 3
-    economy = token_usage_mod.collect(runs_dir, "run-contract")["economy"]
+    economy = token_usage_mod.collect(runs_dir, "run-contract").economy.model_dump(by_alias=True, exclude_unset=True)
     assert [(row["artifact"], row["reads"]) for row in economy["by_contract"]] == [
         ("dast-check-runner.md", 2), ("monthly-dast.md", 1),
     ]
     # The operator reads this in the run log, named, so they know which contract to fold into a spawn.
     reader = functools.partial(stream_log_mod.recorded_token_usage, runs_dir, "run-contract")
     issue, result = _audit_pair("run-contract")
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     stream_log_mod.map_stream_line(issue, counter, None, reader)
     published = _published_line(stream_log_mod.map_stream_line(result, counter, None, reader))
     assert "3 contract files opened rather than carried in a spawn" in published
@@ -852,7 +853,7 @@ def test_the_run_log_tells_the_operator_what_one_check_cost_and_what_inflated_it
 
     reader = functools.partial(stream_log_mod.recorded_token_usage, runs_dir, "run-econ")
     issue, result = _audit_pair("run-econ")
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     stream_log_mod.map_stream_line(issue, counter, None, reader)
     published = _published_line(stream_log_mod.map_stream_line(result, counter, None, reader))
 

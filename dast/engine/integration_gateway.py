@@ -73,7 +73,13 @@ from dastlib.domain.onboarding_models import (
 )
 from dastlib.domain.onboarding_resources import ResourceIntakeSettings, ResourceUploadQuery
 from dastlib.domain.plan_models import CHECK_STATUSES, PHASES, RUN_STEPS
-from dastlib.domain.queue_control_models import QueueMutation, QueuePage, QueueQuery, QueueReceiptView
+from dastlib.domain.queue_control_models import (
+    QueueAction,
+    QueueMutation,
+    QueuePage,
+    QueueQuery,
+    QueueReceiptView,
+)
 from dastlib.domain.queue_descriptor_models import QueueDescriptor
 from dastlib.gateway import (
     admission as admission_mod,
@@ -243,14 +249,7 @@ def _rebuild_run_registry():
     what this process opens, where a module-scope binding would hold one built at import for the life of
     the worker.
     """
-    runtime = RUNTIME.admission_runtime()
-    supervisor_mod.reconcile_on_startup(
-        runs_dir=runtime.layout.runs_dir,
-        history_dir=runtime.layout.history_dir,
-        history_db=runtime.history_db,
-        now=runtime.now,
-        reports_dir=runtime.layout.reports_dir,
-    )
+    admission_mod.reconcile_on_startup(RUNTIME.admission_runtime())
 
 
 
@@ -495,58 +494,60 @@ def run_queue_descriptor_v2(run_id):
     return responses.v2_call(read)
 
 
-@app.route(QUEUE_ADDRESSES["pause"].full_rule, methods=[QUEUE_ADDRESSES["pause"].method])
+@app.route(QUEUE_ADDRESSES[QueueAction.PAUSE].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.PAUSE].method])
 @app.doc(operation_id="pauseRunQueueV2", security="BearerAuth")
 @app.input(QueueMutation)
 @app.output(QueueReceiptView)
 @limiter.limit("10 per minute")
 def pause_queue_v2(run_id, json_data):
-    return _queue_mutation(run_id, "pause", json_data)
+    return _queue_mutation(run_id, QueueAction.PAUSE, json_data)
 
 
-@app.route(QUEUE_ADDRESSES["resume"].full_rule, methods=[QUEUE_ADDRESSES["resume"].method])
+@app.route(QUEUE_ADDRESSES[QueueAction.RESUME].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.RESUME].method])
 @app.doc(operation_id="resumeRunQueueV2", security="BearerAuth")
 @app.input(QueueMutation)
 @app.output(QueueReceiptView)
 @limiter.limit("10 per minute")
 def resume_queue_v2(run_id, hold_id, json_data):
-    return _queue_mutation(run_id, "resume", json_data, hold_id)
+    return _queue_mutation(run_id, QueueAction.RESUME, json_data, hold_id)
 
 
-@app.route(QUEUE_ADDRESSES["edit"].full_rule, methods=[QUEUE_ADDRESSES["edit"].method])
+@app.route(QUEUE_ADDRESSES[QueueAction.EDIT].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.EDIT].method])
 @app.doc(operation_id="editRunQueueV2", security="BearerAuth")
 @app.input(QueueMutation)
 @app.output(QueueReceiptView)
 @limiter.limit("10 per minute")
 def edit_queue_v2(run_id, item_id, json_data):
-    return _queue_mutation(run_id, "edit", json_data, item_id)
+    return _queue_mutation(run_id, QueueAction.EDIT, json_data, item_id)
 
 
-@app.route(QUEUE_ADDRESSES["cancel"].full_rule, methods=[QUEUE_ADDRESSES["cancel"].method])
+@app.route(QUEUE_ADDRESSES[QueueAction.CANCEL].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.CANCEL].method])
 @app.doc(operation_id="cancelRunQueueItemV2", security="BearerAuth")
 @app.input(QueueMutation)
 @app.output(QueueReceiptView)
 @limiter.limit("10 per minute")
 def cancel_queue_v2(run_id, item_id, json_data):
-    return _queue_mutation(run_id, "cancel", json_data, item_id)
+    return _queue_mutation(run_id, QueueAction.CANCEL, json_data, item_id)
 
 
-@app.route(QUEUE_ADDRESSES["delay"].full_rule, methods=[QUEUE_ADDRESSES["delay"].method])
+@app.route(QUEUE_ADDRESSES[QueueAction.DELAY].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.DELAY].method])
 @app.doc(operation_id="delayRunQueueItemV2", security="BearerAuth")
 @app.input(QueueMutation)
 @app.output(QueueReceiptView)
 @limiter.limit("10 per minute")
 def delay_queue_v2(run_id, item_id, json_data):
-    return _queue_mutation(run_id, "delay", json_data, item_id)
+    return _queue_mutation(run_id, QueueAction.DELAY, json_data, item_id)
 
 
-@app.route(QUEUE_ADDRESSES["annotate"].full_rule, methods=[QUEUE_ADDRESSES["annotate"].method])
+@app.route(
+    QUEUE_ADDRESSES[QueueAction.ANNOTATE].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.ANNOTATE].method]
+)
 @app.doc(operation_id="annotateRunV2", security="BearerAuth")
 @app.input(QueueMutation)
 @app.output(QueueReceiptView)
 @limiter.limit("10 per minute")
 def annotate_run_v2(run_id, json_data):
-    return _queue_mutation(run_id, "annotate", json_data)
+    return _queue_mutation(run_id, QueueAction.ANNOTATE, json_data)
 
 
 #: The reads that answer a conditional request, and what each one's entity tag tracks. One list, so

@@ -15,6 +15,7 @@ from dastlib.domain import (
     target_context_models as target_context_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.report_models import FindingDisplayStatus
 from dastlib.store.index_projections import (
     artifact_records_for_run,
     decision_rows_for_run,
@@ -468,12 +469,12 @@ def _rebuild_findings_projection(c, all_run_ids):
             if raw_status is None:
                 continue
             display_status = (
-                "open" if raw_status == VerdictStatus.VULN
-                else "fixed" if raw_status == VerdictStatus.SAFE
+                FindingDisplayStatus.OPEN if raw_status == VerdictStatus.VULN
+                else FindingDisplayStatus.FIXED if raw_status == VerdictStatus.SAFE
                 else raw_status
             )
-            if raw_status == VerdictStatus.VULN and previous_display_status == "fixed":
-                display_status = "regressed"
+            if raw_status == VerdictStatus.VULN and previous_display_status == FindingDisplayStatus.FIXED:
+                display_status = FindingDisplayStatus.REGRESSED
             c.execute(
                 "INSERT OR REPLACE INTO finding_status (finding_id, run_id, status, evidence) VALUES (?,?,?,?)",
                 (

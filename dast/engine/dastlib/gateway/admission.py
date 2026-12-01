@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -16,13 +17,13 @@ import jsonschema
 
 from dastlib import (
     aist_export as aist_export_mod,
-    kernel as kernel_mod,
     layout as layout_mod,
     observability,
     run_folder,
     secret_scrub as secret_scrub_mod,  # noqa: F401 -- compatibility facade for gateway callers
 )
-from dastlib.domain import check_result_models as check_result_models_mod
+from dastlib.domain.workflow_models import EventLevel
+from dastlib.findings import check_publication
 from dastlib.gateway import (
     execution_service as execution_service_mod,
     finalization_service as finalization_service_mod,
@@ -30,8 +31,10 @@ from dastlib.gateway import (
     stream_log as stream_log_mod,
     supervisor as supervisor_mod,
 )
+from dastlib.gateway.supervisor_stream import ProcessExit
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
+    IN_FLIGHT_STATES,
     ContractErrorCode,
     DastContractError,
     DastErrorEnvelope,
@@ -39,6 +42,7 @@ from dastlib.integration_contract import (
     DastStartAccepted,
     DastTerminalResult,
     DastTriggerResolution,
+    RunEventCode,
     optional_trigger_wire,
 )
 from dastlib.layout import ProjectLayout
@@ -47,16 +51,11 @@ from dastlib.registry import targets as targets_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.stand_selection import (
     LocalGitHistory,
+    StandSelection,
     ranked_selection,
 )
 from dastlib.store import history_store as history_store_mod
 
-ACTIVE_STATES = (
-    DastRunState.ACCEPTED.value,
-    DastRunState.SELECTING.value,
-    DastRunState.RUNNING.value,
-    DastRunState.STOP_REQUESTED.value,
-)
 MAX_LOG_LIMIT = 500
 MAX_REPORT_BYTES = 10 * 1024 * 1024
 # The columns an update may set live with the table's owning writer (`history_store`), which validates
@@ -98,7 +97,7 @@ class FinalizationRequest:
     correlation_id: str
     target_id: str
     selection: object
-    process_status: str
+    process_status: ProcessExit
     stand_resolution: StandResolution
 
 
@@ -219,8 +218,8 @@ def admit_run(runtime, *, integrator, command):
                 )
             return AdmissionResult(_accepted_from_row(existing), created=False)
         active_count = conn.execute(
-            "SELECT COUNT(*) FROM integration_runs WHERE status IN (?,?,?,?)",
-            ACTIVE_STATES,
+            f"SELECT COUNT(*) FROM integration_runs WHERE status IN ({','.join('?' * len(IN_FLIGHT_STATES))})",  # noqa: S608
+            tuple(state.value for state in IN_FLIGHT_STATES),
         ).fetchone()[0]
         if active_count >= runtime.max_concurrent_runs:
             conn.rollback()
@@ -264,14 +263,14 @@ def admit_run(runtime, *, integrator, command):
             run_id=run_id,
             correlation_id=command.correlation_id,
             now=now,
-            level="INFO",
-            code="RUN_ACCEPTED",
+            level=EventLevel.INFO,
+            code=RunEventCode.RUN_ACCEPTED,
             message="run admitted and provider capacity reserved",
         )
         conn.commit()
         observability.get_logger().bind(run_id=run_id).info(
             f"run.{DastRunState.ACCEPTED.value}",
-            code="RUN_ACCEPTED",
+            code=RunEventCode.RUN_ACCEPTED.value,
             target=command.target_id,
             integrator=integrator["token_public_id"],
             correlation_id=command.correlation_id,
@@ -325,7 +324,7 @@ def _set_state(runtime, run_id, correlation_id, state, *, code, message, **field
             run_id=run_id,
             correlation_id=correlation_id,
             now=runtime.now(),
-            level="ERROR" if state == DastRunState.FAILED else "INFO",
+            level=EventLevel.ERROR if state == DastRunState.FAILED else EventLevel.INFO,
             code=code,
             message=message,
         )
@@ -342,12 +341,10 @@ def _set_state(runtime, run_id, correlation_id, state, *, code, message, **field
 
 def _record_stream_event(runtime, run_id, correlation_id, line, redactor):
     """Publish a bounded supervisor line with its declared level and minted tokens redacted."""
-    level = next(
-        (name for name in stream_log_mod.LOG_LEVELS if line.startswith(f"[{name}]")), stream_log_mod.LOG_LEVELS[0]
-    )
+    level, text = stream_log_mod.parse_line(line)
     # Redacted before it is bounded: a token cut short of its end matches neither a stored digest nor an
     # exact value, so clipping first publishes the surviving fragment of a live secret.
-    message = redactor(line.split("]", 1)[-1].strip())[:4096]
+    message = redactor(text)[:4096]
     conn = runtime.history_db.connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -357,7 +354,7 @@ def _record_stream_event(runtime, run_id, correlation_id, line, redactor):
             correlation_id=correlation_id,
             now=runtime.now(),
             level=level,
-            code="SUPERVISOR_LOG",
+            code=RunEventCode.SUPERVISOR_LOG,
             message=message,
         )
         conn.commit()
@@ -586,9 +583,7 @@ def _read_report(
 
 def _terminal_message(runtime, run_id, state, report, failure):
     """Render terminal outcome, failure, verdict tally, and delivered-envelope finding count."""
-    tally = check_result_models_mod.RecordedCheckResults.from_list(
-        kernel_mod.json_file_or_default(run_folder.check_results_file(runtime.layout.runs_dir, run_id), [])
-    ).counts_by_status()
+    tally = check_publication.projected_recorded_results(runtime.layout.runs_dir, run_id).counts_by_status()
     parts = [f"run {state.value}"]
     if failure:
         parts.append(failure)
@@ -659,7 +654,7 @@ def _finalize_request(request: FinalizationRequest):
         run_id,
         correlation_id,
         projection.state,
-        code=projection.error_code.value if projection.error_code else "RUN_TERMINAL",
+        code=projection.error_code.value if projection.error_code else RunEventCode.RUN_TERMINAL.value,
         message=_terminal_message(
             runtime,
             run_id,
@@ -672,7 +667,7 @@ def _finalize_request(request: FinalizationRequest):
         error_code=projection.error_code.value if projection.error_code else None,
         error_detail=projection.failure if projection.error_code else None,
     )
-    return projection.state.value
+    return projection.state
 
 
 def _project_terminal_result(request: FinalizationRequest) -> TerminalProjection:
@@ -713,7 +708,61 @@ def _terminal_callback(
         )
     except Exception as error:
         _fail_run(runtime, run_id, correlation_id, error, release_capacity=False)
-        return DastRunState.FAILED.value
+        return DastRunState.FAILED
+
+
+def _stored_selection(row):
+    """The selection a run was started with, rebuilt from its row, and the authority that made it."""
+    record = json.loads(row["selection_json"]) if row["selection_json"] else {}
+    if record.get("mode") == StandResolution.NONE:
+        return StandResolution.NONE, record
+    if record.get("mode") == targets_mod.StandInventorySource.DYNAMIC:
+        return StandResolution.RESOLVED_LIVE, record
+    return StandResolution.GATEWAY_SELECTED, StandSelection.from_wire(
+        record,
+        source_commits=json.loads(row["source_commits_before_json"]) if row["source_commits_before_json"] else {},
+        trigger_resolution=_trigger_resolution_from_json(row["trigger_resolution_json"]),
+    )
+
+
+def _reconciled_terminal_callback(runtime, run_id):
+    """The terminal callback a restarted gateway gives a run a previous worker started: the one that
+    start installed, over the selection stored for it. None for a run with no stored selection to
+    finalize against, which then settles to the lifecycle its engine recorded."""
+    row = _run_snapshot(runtime, run_id)
+    if row is None or not row["selection_json"]:
+        return None
+    resolution, selection = _stored_selection(row)
+    return functools.partial(
+        _terminal_callback, runtime, run_id, row["correlation_id"], row["target"], selection,
+        stand_resolution=resolution,
+    )
+
+
+def _fail_unreconcilable(runtime, run_id, reason):
+    """Fail a run a restarted gateway cannot carry on with, saying why."""
+    row = _run_snapshot(runtime, run_id)
+    _fail_run(
+        runtime,
+        run_id,
+        row["correlation_id"] if row else "",
+        DastContractError(ContractErrorCode.INTERNAL_ERROR, reason),
+        release_capacity=False,
+    )
+
+
+def reconcile_on_startup(runtime):
+    """Rebuild the run registry from every run a previous worker left in flight, each settled by the
+    finalization its own start installed; a run never handed to the host runner is failed."""
+    supervisor_mod.reconcile_on_startup(
+        runs_dir=runtime.layout.runs_dir,
+        history_dir=runtime.layout.history_dir,
+        history_db=runtime.history_db,
+        now=runtime.now,
+        reports_dir=runtime.layout.reports_dir,
+        terminal_callback_for=functools.partial(_reconciled_terminal_callback, runtime),
+        fail_unreconcilable=functools.partial(_fail_unreconcilable, runtime),
+    )
 
 
 def _owned_row(history_db, *, integrator_id, run_id):

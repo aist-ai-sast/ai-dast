@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from enum import StrEnum
 
 # The separator the minimal callback puts between its header and the JSON result body.
 _SEPARATOR = " => "
@@ -24,15 +25,23 @@ class AnsibleResultError(Exception):
     """The output is not a shape this can read a result out of."""
 
 
+class SucceededStatus(StrEnum):
+    """The header statuses Ansible's minimal callback prints for a host whose module ran."""
+
+    SUCCESS = "SUCCESS"
+    CHANGED = "CHANGED"
+
+
 @dataclass(frozen=True)
 class HostResult:
     host: str
+    #: As printed: text, because Ansible owns the vocabulary and prints failure statuses not listed here.
     status: str
     result: dict
 
     @property
     def ok(self) -> bool:
-        return self.status in {"SUCCESS", "CHANGED"}
+        return self.status in set(SucceededStatus)
 
 
 def parse_adhoc_output(stdout: str) -> list[HostResult]:

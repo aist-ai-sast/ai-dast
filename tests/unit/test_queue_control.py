@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from dastlib.domain.queue_control_models import QueueAction
-from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, WorkflowJob
 from dastlib.integration_contract import DastRunState
 from dastlib.run import check_backlog
 from dastlib.secret_scrub import ProjectRedactor
@@ -15,7 +15,7 @@ from dastlib.store.db_schema import apply_schema
 from dastlib.store.history_store import HistoryDatabase, insert_integration_run
 from dastlib.workflow.store import JobConflict, JobInvalid, WorkflowStore
 
-from tests.conftest import TEST_SKILL_PROJECT, register_plan_rows, write_check_plan
+from tests.conftest import TEST_SKILL_PROJECT, instance_layout, register_plan_rows, write_check_plan
 
 
 @pytest.fixture
@@ -125,13 +125,9 @@ def test_registered_wait_retains_stand_and_resumes_once_with_real_process_error(
     decision = operations.next_action(store, run_id)
     assert decision.kind == "RUN_OPERATION" and decision.job_id == held.job_id
     assert operations.next_action(store, run_id) is None
-    layout = SimpleNamespace(project_root=str(tmp_path), runs_dir=store.runs_dir,
-                             target_sources_dir=str(tmp_path / "sources"),
-                             preparation_dir=str(tmp_path / "private-preparation"),
-                             source_read_boundary=(str(tmp_path / "sources"),),
-                             database_path=str(tmp_path / "history.db"))
     runner_operation.execute(
-        store, run_id, held.job_id, held.claim_token, attempt=held.attempt, layout=layout,
+        store, run_id, held.job_id, held.claim_token, attempt=held.attempt,
+        layout=instance_layout(tmp_path, runs_dir=store.runs_dir),
         sandbox_builder=lambda argv, **_kwargs: SimpleNamespace(command=tuple(argv)),
     )
     row = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
@@ -300,7 +296,7 @@ def test_a_lost_execution_is_recorded_on_its_job_and_the_run_keeps_going(queue):
     store, run_id = queue
     held = store.claim(run_id, "worker", job_id="research")
     store.fail(run_id, held.job_id, held.claim_token, {"detail": "lost process"},
-               execution_failure=True, execution_started=True)
+               cause=FailureCause(execution=ExecutionFailure(started=True)))
     store.requeue(run_id, held.job_id)
 
     failed = next(row for row in store.ledger(run_id).jobs if row.job_id == held.job_id)
@@ -334,9 +330,11 @@ def test_an_answer_that_cannot_be_written_ends_its_job_and_leaves_the_run_runnin
     """A local write that keeps failing is one job's end, not a run that waits for a repair.
 
     The accepted answer stays on record — it is what proves an answer existed and what a later run
-    reads — but nothing parks waiting for a person to fix a disk, because in an unattended run there
-    is no person to fix it.
+    reads — and nothing parks waiting for a person to fix a disk. The job is terminal and a person is
+    told, as at every retry bound, so the answer can be published by hand.
     """
+    from dastlib.run import operator_actions as operator_actions_mod
+
     store, run_id = queue
     held = store.claim(run_id, "worker", job_id="research")
     store.begin_agent_publication(
@@ -354,6 +352,9 @@ def test_an_answer_that_cannot_be_written_ends_its_job_and_leaves_the_run_runnin
     assert outcomes[-1] == "failed" and outcomes[:-1] == ["publication_pending"] * (attempts - 1)
     settled = store.ledger(run_id).jobs[0]
     assert settled.status == "failed", "spent retries settle the job rather than holding the run"
+    assert settled.retry.on_restart == "fail", "the job at its bound is handed out again"
+    told = operator_actions_mod.records(store.runs_dir, run_id)
+    assert [(row["job_id"], row["error"]) for row in told] == [(held.job_id, "read-only file system")]
     assert store.accepted_agent_result(run_id, held.job_id) is not None, "the answer itself is kept"
     assert not store.queue_blocked(run_id), "one job's unwritten answer does not stop the run"
 
@@ -388,11 +389,6 @@ def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_pa
     packet.write_text(json.dumps({"scenario": {"type": "source-driven"}}))
 
     masked = []
-    layout = SimpleNamespace(project_root=str(tmp_path), runs_dir=store.runs_dir,
-                             target_sources_dir=str(tmp_path / "source-target"),
-                             preparation_dir=str(tmp_path / "private-preparation"),
-                             source_read_boundary=(str(tmp_path / "source-target"),),
-                             database_path=str(tmp_path / "history.db"))
 
     def capture(argv, **kwargs):
         masked.append(tuple(kwargs.get("masked_paths") or ()))
@@ -400,10 +396,10 @@ def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_pa
 
     runner_operation.execute(
         store, run_id, held.job_id, held.claim_token, attempt=held.attempt,
-        layout=layout, sandbox_builder=capture,
+        layout=instance_layout(tmp_path, runs_dir=store.runs_dir), sandbox_builder=capture,
     )
 
-    assert masked == [(str(tmp_path / "source-target"), str(tmp_path / "private-preparation"))], \
+    assert masked == [(str(tmp_path / "source-target"), str(tmp_path / "workspace" / "preparation"))], \
         "the experiment runs with the mask its run's scenario declares, not one the packet names"
 
 
@@ -606,7 +602,7 @@ def test_each_row_advertises_exactly_what_the_command_path_accepts_for_it(afford
         "row-floor-FLOOR-1": ["operator_note"],
         "verify-1": ["operator_note"],
         "prodval-1": ["operator_note"],
-        "lead-0": ["objective", "skill", "scope", "operator_note"],
+        "lead-0": ["objective", "skill", "repository", "scope", "operator_note"],
         "research": ["objective", "scope", "operator_note"],
     }
     for item_id, writable in expected.items():
@@ -620,7 +616,7 @@ def test_each_row_advertises_exactly_what_the_command_path_accepts_for_it(afford
     # of 500 rows each carrying every check name does not fit the gateway's response limit.
     enum_fields = {field["name"]: field["values_from"]
                    for field in _action(rows["lead-0"], "edit")["fields"] if field["type"] == "enum"}
-    assert enum_fields == {"skill": "skill", "scope": "scope"}
+    assert enum_fields == {"skill": "skill", "repository": "repository", "scope": "scope"}
     assert store.enum_values(run_id)["skill"] == ("403bypass", "idor")
     assert ASSET in store.enum_values(run_id)["scope"]
 
@@ -633,7 +629,7 @@ def test_each_row_advertises_exactly_what_the_command_path_accepts_for_it(afford
 
     for item_id, writable in expected.items():
         changes = {name: {"operator_note": "Context an operator added", "skill": "idor",
-                          "scope": [ASSET]}.get(name, "Re-state the question")
+                          "repository": "backend", "scope": [ASSET]}.get(name, "Re-state the question")
                    for name in writable}
         store.control_queue(
             run_id, command(store, run_id, "edit", item_id=item_id, changes=changes), actor="operator",

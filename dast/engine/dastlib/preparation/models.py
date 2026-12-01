@@ -1,12 +1,32 @@
 """Execution requests describe work; installation profiles alone grant host capabilities."""
 
+from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from dastlib.domain.execution_state import OperationState
 from dastlib.domain.file_models import RelativeTextFiles
+
+
+@dataclass(frozen=True)
+class PreparationInput:
+    """One granted input a preparation mounts: the host path, where it appears inside, and its identity."""
+
+    source: Path
+    destination: str
+    identity: str
+
+
+@dataclass(frozen=True)
+class EvidenceFile:
+    """One verified file a completed preparation left: its name in the operation, where it is, its digest."""
+
+    name: str
+    path: Path
+    digest: str
 
 
 class PreparationPurpose(StrEnum):
@@ -17,12 +37,24 @@ class PreparationPurpose(StrEnum):
     CLEANUP = "cleanup"
 
 
+class DockerNetwork(StrEnum):
+    """The docker network modes a profile names. `HOST` and a `container:` namespace are refused."""
+
+    NONE = "none"
+    DEFAULT = "default"
+    HOST = "host"
+
+
+#: The prefix of a docker network mode that joins another container's namespace.
+CONTAINER_NAMESPACE_PREFIX = "container:"
+
+
 class ExecutionProfile(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     description: str
     image: str = Field(min_length=1)
-    network: str = "none"
+    network: str = DockerNetwork.NONE
     platform: str = ""
     user: str = ""
     devices: tuple[str, ...] = ()
@@ -31,12 +63,12 @@ class ExecutionProfile(BaseModel):
     pids_limit: int | None = Field(default=None, gt=0)
     maximum_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     builder: str = ""
-    build_network: Literal["none", "default"] = "none"
+    build_network: Literal[DockerNetwork.NONE, DockerNetwork.DEFAULT] = DockerNetwork.NONE
 
     @field_validator("network")
     @classmethod
     def _isolated_network(cls, value):
-        if not value or value == "host" or value.startswith("container:"):
+        if not value or value == DockerNetwork.HOST or value.startswith(CONTAINER_NAMESPACE_PREFIX):
             raise ValueError("preparation uses an isolated network, not a host or foreign container namespace")
         return value
 

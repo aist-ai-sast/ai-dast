@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from enum import StrEnum
 
 from dastlib.domain.domain_base import comma_values
 from dastlib.gateway import integrators as integrators_mod
@@ -11,6 +12,17 @@ try:
     import yaml
 except Exception:  # pragma: no cover - yaml is a hard dep in practice
     yaml = None
+
+
+class IntegratorAction(StrEnum):
+    """The `dast integrator` subcommands; the parser declares one subparser per member."""
+
+    REGISTER = "register"
+    LIST = "list"
+    SHOW_POLICY = "show-policy"
+    UPDATE = "update"
+    ROTATE = "rotate"
+    REVOKE = "revoke"
 
 
 def _load_policy_file(path):
@@ -132,18 +144,18 @@ def cmd_integrator(args, *, history_db, now):
     stamped_at = now()
     db_connection = history_db.connect()
     try:
-        action = args.iaction
-        if action == "register":
+        action = IntegratorAction(args.iaction)
+        if action is IntegratorAction.REGISTER:
             _register(db_connection, args, now=stamped_at)
-        elif action == "list":
+        elif action is IntegratorAction.LIST:
             _list(db_connection)
-        elif action == "show-policy":
+        elif action is IntegratorAction.SHOW_POLICY:
             _show_policy(db_connection, args)
-        elif action == "update":
+        elif action is IntegratorAction.UPDATE:
             _update(db_connection, args, now=stamped_at)
-        elif action == "rotate":
+        elif action is IntegratorAction.ROTATE:
             _rotate(db_connection, args, now=stamped_at)
-        elif action == "revoke":
+        elif action is IntegratorAction.REVOKE:
             _revoke(db_connection, args, now=stamped_at)
     finally:
         db_connection.close()

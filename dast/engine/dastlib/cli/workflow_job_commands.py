@@ -9,16 +9,23 @@ from dataclasses import dataclass
 
 import pydantic
 
-from dastlib.domain.workflow_models import SESSION_OPEN_JOB_STATUSES, JobStatus, RestartPolicy
+from dastlib.domain.agent_execution_models import AgentNewJob, AgentOutcome
+from dastlib.domain.workflow_models import (
+    SESSION_OPEN_JOB_STATUSES,
+    FailureCause,
+    JobExecutor,
+    JobFailure,
+    JobSettlement,
+    JobStatus,
+)
 from dastlib.run import repair as repair_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
+    agent_check_admission as agent_check_admission_mod,
     agent_result as agent_result_mod,
     engine as workflow_engine_mod,
-    engine_jobs as engine_jobs_mod,
     engine_models as workflow_engine_models_mod,
     facts as workflow_facts_mod,
-    handlers as workflow_handlers_mod,
     store as workflow_store_mod,
 )
 
@@ -87,8 +94,8 @@ def run_workflow_apply(args, runtime, *, services):
                 args.run_id,
                 row.job_id,
                 args.claim,
-                {"outcome": "failed", "detail": str(error)},
-                repeat_is_futile=True,
+                JobFailure(outcome=AgentOutcome.FAILED, detail=str(error)),
+                cause=FailureCause(futile=True),
             )
         except services.refusal_types as settle_error:
             return services.workflow_refusal("workflow-apply", args.run_id, settle_error)
@@ -114,32 +121,26 @@ def configure_workflow_retry_stage(parser):
 
 
 def run_workflow_retry_stage(args, runtime, *, services):
-    """Release a non-repeatable stage held by its crash-recovery policy."""
-    if not args.acknowledge_possible_prior_effect:
-        print(
-            "workflow-retry-stage: --acknowledge-possible-prior-effect is required",
-            file=sys.stderr,
-        )
-        return 3
-    handler = workflow_handlers_mod.HANDLERS_BY_ID.get(args.stage)
-    if not (
-        (handler is not None and handler.restart == RestartPolicy.FAIL)
-        or workflow_engine_mod.is_wave_barrier_id(args.stage)
-    ):
-        print(
-            f"workflow-retry-stage: {args.stage!r} is not a registered non-repeatable stage",
-            file=sys.stderr,
-        )
-        return 3
+    """Release a stage, wave barrier or scenario step the run holds, through `requeue`.
+
+    Two holds are released here: a non-repeatable stage recovery found interrupted, which needs the
+    operator's acknowledgement that its possible prior effect was checked, and an engine-run row that spent
+    its retry bound. The released row keeps its counts, so its next failure holds it again.
+    """
     store = services.workflow_store(runtime, writes=True)
     try:
         row = next(
             (job for job in store.ledger(args.run_id).jobs if job.job_id == args.stage),
             None,
         )
-        if row is None or row.status != JobStatus.FAILED or not row.restart_blocked:
+        if row is not None and row.status == JobStatus.FAILED and row.restart_blocked:
+            if not args.acknowledge_possible_prior_effect:
+                print("workflow-retry-stage: --acknowledge-possible-prior-effect is required", file=sys.stderr)
+                return 3
+        elif row is None or row.executor != JobExecutor.ENGINE or not row.spent_its_bound:
             raise workflow_store_mod.JobConflict(
-                f"stage {args.stage!r} is not held after an interrupted non-repeatable effect"
+                f"stage {args.stage!r} is neither held after an interrupted non-repeatable effect "
+                "nor at its retry bound"
             )
         retried = store.requeue(args.run_id, args.stage)
     except services.refusal_types as error:
@@ -201,18 +202,19 @@ def _job_result_payload(path):
         return json.load(handle)
 
 
-def _settle_job(args, runtime, *, name, settle, services):
+def _settle_job(args, runtime, *, name, result_model, settle, services):
+    """Read `--result` as `result_model` and settle the claim with it."""
     store = services.workflow_store(runtime, writes=True)
     if not args.claim:
         print(f"{name}: --claim is the token `workflow-next` handed out with this job", file=sys.stderr)
         return 3
     try:
-        payload = _job_result_payload(args.result)
+        result = result_model.model_validate(_job_result_payload(args.result))
     except (OSError, ValueError) as error:
         print(f"{name}: cannot read a result from {args.result}: {error}", file=sys.stderr)
         return 3
     try:
-        settle(store, args.run_id, args.job, args.claim, payload)
+        settle(store, args.run_id, args.job, args.claim, result)
     except services.refusal_types as error:
         return services.workflow_refusal(name, args.run_id, error)
     return None
@@ -223,9 +225,8 @@ def run_workflow_complete(args, runtime, *, services):
         args,
         runtime,
         name="workflow-complete",
-        settle=lambda store, run_id, job, claim, payload: store.complete(
-            run_id, job, claim, payload
-        ),
+        result_model=JobSettlement,
+        settle=lambda store, run_id, job, claim, settlement: store.complete(run_id, job, claim, settlement),
         services=services,
     )
 
@@ -235,9 +236,8 @@ def run_workflow_fail(args, runtime, *, services):
         args,
         runtime,
         name="workflow-fail",
-        settle=lambda store, run_id, job, claim, payload: store.fail(
-            run_id, job, claim, payload
-        ),
+        result_model=JobFailure,
+        settle=lambda store, run_id, job, claim, failure: store.fail(run_id, job, claim, failure),
         services=services,
     )
 
@@ -254,7 +254,11 @@ def _first_validation_message(error):
 
 
 def run_workflow_add_job(args, runtime, *, services):
-    """Validate and add one agent-authored check job."""
+    """Validate and add one agent-authored check job.
+
+    The work order is the shape a result's `new_jobs` entry has, and the job is built by the same
+    constructor, so one lead added here and proposed in a result is one job with one id.
+    """
     store = services.workflow_store(runtime, writes=True)
     try:
         payload = _job_result_payload(args.file)
@@ -264,28 +268,14 @@ def run_workflow_add_job(args, runtime, *, services):
     if not isinstance(payload, dict):
         print("workflow-add-job: a work order is a JSON object", file=sys.stderr)
         return 3
-    if args.parent:
-        payload["parent_job_id"] = args.parent
-    payload["origin"] = "agent"
-    declared_job_id = payload.pop("job_id", None)
     try:
-        candidate = engine_jobs_mod.check_job(
-            job_id="",
-            **payload,
+        # The run first: a work order for a run that does not exist is answered with that, not its shape.
+        store.require_run(args.run_id)
+        order = AgentNewJob.model_validate(payload)
+        candidate = agent_check_admission_mod.proposed_check(
+            store, parent_job_id=args.parent, objective=order.objective, skill=order.skill,
+            scope=order.scope, inputs=order.inputs, repository=order.repository,
         )
-        # Public identity hashes the caller's uncoerced declaration plus the command-owned executable
-        # fields. The canonical default verdict requirement is not caller-declared, so it is excluded.
-        candidate_payload = candidate.model_dump(mode="json", exclude_unset=True)
-        identity_payload = dict(payload)
-        if declared_job_id is not None:
-            identity_payload["job_id"] = declared_job_id
-        identity_payload.update(
-            {
-                field: candidate_payload[field]
-                for field in ("purpose", "agent_contract", "agent_execution_version")
-            }
-        )
-        candidate.job_id = store.agent_job_id(identity_payload)
         job = store.add_job(args.run_id, candidate)
     except services.refusal_types as error:
         return services.workflow_refusal("workflow-add-job", args.run_id, error)

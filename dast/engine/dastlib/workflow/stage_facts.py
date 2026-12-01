@@ -45,6 +45,9 @@ class ArtifactFacts:
     #: Whether this run's report work owes a tracker record. Derived like its neighbours, from the
     #: scenario's audit requirements and the armed spec, so a refresh takes it again with them.
     report_tracker_required: bool = False
+    #: Whether the coverage stage last measured from the analysed check ids the run holds now. A check
+    #: reaching a verdict after it — work an agent or the operator added late in the run — makes it stale.
+    coverage_current: bool = True
 
 
 @dataclasses.dataclass(slots=True)

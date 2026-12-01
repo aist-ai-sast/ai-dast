@@ -10,17 +10,32 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
     artifact_models as artifact_models_mod,
     runbook_artifact_models as runbook_models_mod,
 )
+from dastlib.domain.artifact_models import CleanupDisposition
 from dastlib.domain.execution_state import OperationState
-from dastlib.domain.workflow_models import JobLedger
-from dastlib.run import artifact_facts as artifact_facts_mod, connection as connection_mod
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.target_context_models import EnvRules
+from dastlib.domain.workflow_models import JobLedger, WorkflowOperation
+from dastlib.run import (
+    activity_writer as activity_writer_mod,
+    artifact_facts as artifact_facts_mod,
+    connection as connection_mod,
+)
+
+#: What a Phase-9 closing job must leave, as the run-relative names its job declares and
+#: `closer_output_validators` judges: the cleanup record, then the skill-growth proposals.
+CLOSER_OUTPUTS = (
+    run_folder.artifact_name(run_folder.cleanup_file),
+    run_folder.artifact_name(run_folder.skill_growth_file),
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +51,10 @@ class CleanupOutcome(BaseModel):
     resource: str
     ok: bool
     detail: str
+    #: A proven `unverified` row: the cleanup holds, and the resource is a person's to settle.
+    owes_operator: bool = False
+    #: The provider account the closer observed owning the resource, carried for that person.
+    owner_account: str = ""
 
 
 @dataclass(frozen=True)
@@ -43,6 +62,11 @@ class CleanupVerification:
     ok: bool
     outcomes: tuple[CleanupOutcome, ...]
     left_standing: tuple[str, ...]
+
+    @property
+    def owed_to_operator(self) -> tuple[CleanupOutcome, ...]:
+        """The run-owned resources this cleanup holds without having removed: its `unverified` rows."""
+        return tuple(row for row in self.outcomes if row.owes_operator)
 
 
 def record_agent_artifacts(*, runs_dir, project_root, run_id, job_id, attempt, input_path, redactor):
@@ -97,7 +121,7 @@ def validate_close_result(context, payload):
     }
     validate_agent_artifacts(**_close_job(context), supplied=supplied)
     if payload.cleanup.complete:
-        verification = _verify_cleanup(
+        verification = verify_cleanup(
             context.layout.runs_dir, context.run_id, context.job.env_rules,
             job_id=context.job_id, attempt=context.job.attempt, raw=supplied["cleanup"],
         )
@@ -125,10 +149,7 @@ def store_agent_artifacts(*, runs_dir, project_root, run_id, job_id, attempt, su
         redactor=redactor,
     )
     kernel_mod.jdump(run_folder.cleanup_file(runs_dir, run_id), prepared.cleanup_payload)
-    kernel_mod.jdump(
-        run_folder.artifact_file(runs_dir, run_id, "skill-growth.json"),
-        prepared.skill_growth,
-    )
+    kernel_mod.jdump(run_folder.skill_growth_file(runs_dir, run_id), prepared.skill_growth)
     return {"run_id": run_id, "job_id": job_id, "attempt": attempt, "recorded": True}
 
 
@@ -141,14 +162,12 @@ def validate_agent_artifacts(*, runs_dir, project_root, run_id, job_id, attempt,
     skill_growth = payload.get("skill_growth")
     if not isinstance(cleanup, dict) or not isinstance(skill_growth, dict):
         raise ValueError("Phase 9 result needs cleanup and skill_growth objects")
-    if (
-        cleanup.get("version") != 1
-        or cleanup.get("run_id") != run_id
-        or cleanup.get("job_id") != job_id
-        or cleanup.get("attempt") != attempt
-    ):
-        raise ValueError("cleanup identity does not match this Phase 9 job attempt")
-    cleanup_artifact = artifact_models_mod.CleanupArtifact.model_validate(cleanup)
+    cleanup_artifact, unreadable = _parsed_artifact(cleanup)
+    if cleanup_artifact is None:
+        raise ValueError(unreadable)
+    mismatched = _identity_failures(cleanup_artifact, run_id=run_id, job_id=job_id, attempt=attempt)
+    if mismatched:
+        raise ValueError("cleanup identity does not match this Phase 9 job attempt: " + "; ".join(mismatched))
     from dastlib.run import skill_updates as skill_updates_mod
 
     skill_updates_mod.validate_proposals(
@@ -174,61 +193,58 @@ def _declared_resources(runbook):
 
 
 def _activity_sequences(runs_dir, run_id):
+    """Each activity-log row by its sequence number, as the job attempt that produced it."""
     sequences = {}
     try:
         for row, _line in kernel_mod.jsonl_rows(run_folder.activity_log_file(runs_dir, run_id)):
             if row is not None and str(row.get("seq") or "").isdigit():
-                sequences[int(row["seq"])] = row
+                sequences[int(row["seq"])] = activity_writer_mod.ActivityEvidence.of(row)
     except OSError:
         pass
     return sequences
 
 
-def _artifact_outcomes(raw, *, run_id, job_id, attempt):
-    outcomes = []
+def _parsed_artifact(raw):
+    """The cleanup artifact `raw` holds, or `None` with why it holds none."""
     if not isinstance(raw, dict) or not raw:
-        return [
-            CleanupOutcome(
-                resource="cleanup-artifact",
-                ok=False,
-                detail="Phase 9 agent did not write artifacts/cleanup.json",
-            )
-        ]
+        return None, f"Phase 9 agent did not write {CLOSER_OUTPUTS[0]}"
+    try:
+        return artifact_models_mod.CleanupArtifact.model_validate(raw), ""
+    except ValidationError as error:
+        reasons = "; ".join(f"{'.'.join(map(str, row['loc'])) or 'cleanup'}: {row['msg']}" for row in error.errors())
+        return None, f"cleanup artifact is not a cleanup record: {reasons}"
+
+
+def _identity_failures(artifact, *, run_id, job_id, attempt):
+    """Each way a cleanup artifact is not the one this Phase-9 job attempt wrote."""
     checks = (
-        (raw.get("version") == 1, "cleanup artifact version must be exactly 1"),
-        (raw.get("run_id") == run_id, f"cleanup artifact belongs to {raw.get('run_id')!r}, not this run"),
-        (raw.get("job_id") == job_id, f"cleanup artifact belongs to job {raw.get('job_id')!r}, not {job_id!r}"),
-        (raw.get("attempt") == attempt, f"cleanup artifact belongs to attempt {raw.get('attempt')!r}, not {attempt}"),
-        (raw.get("complete") is True, "Phase 9 agent did not mark cleanup complete"),
+        (artifact.version == 1, "cleanup artifact version must be exactly 1"),
+        (artifact.run_id == run_id, f"cleanup artifact belongs to {artifact.run_id!r}, not this run"),
+        (artifact.job_id == job_id, f"cleanup artifact belongs to job {artifact.job_id!r}, not {job_id!r}"),
+        (artifact.attempt == attempt, f"cleanup artifact belongs to attempt {artifact.attempt!r}, not {attempt}"),
     )
-    outcomes.extend(
-        CleanupOutcome(resource="cleanup-artifact", ok=False, detail=detail) for valid, detail in checks if not valid
-    )
-    raw_rows = raw.get("resources")
-    if not isinstance(raw_rows, list) or any(not isinstance(row, dict) for row in raw_rows):
-        outcomes.append(
-            CleanupOutcome(
-                resource="cleanup-artifact",
-                ok=False,
-                detail="cleanup resources must be a list of structured rows",
-            )
-        )
-    else:
-        names = [str(row.get("resource") or "") for row in raw_rows]
-        if any(not name for name in names) or len(names) != len(set(names)):
-            outcomes.append(
-                CleanupOutcome(
-                    resource="cleanup-artifact",
-                    ok=False,
-                    detail="cleanup resource names must be non-empty and unique",
-                )
-            )
-    return outcomes
+    return [detail for valid, detail in checks if not valid]
+
+
+def _artifact_outcomes(artifact, unreadable, *, run_id, job_id, attempt):
+    if artifact is None:
+        return [CleanupOutcome(resource="cleanup-artifact", ok=False, detail=unreadable)]
+    failures = _identity_failures(artifact, run_id=run_id, job_id=job_id, attempt=attempt)
+    if not artifact.complete:
+        failures.append("cleanup is incomplete: a resource has no outcome or its removal failed")
+    return [CleanupOutcome(resource="cleanup-artifact", ok=False, detail=detail) for detail in failures]
 
 
 def _created_resource_outcome(resource, owner, row, evidence, *, env_rules, job_id, attempt, delegated):
-    if env_rules != "full":
-        ok = bool(row and row.outcome == "left-standing" and row.created_this_run)
+    """Whether one run-created resource's closing record holds under this run's tier rules.
+
+    Under `full` it holds as `cleaned` — removed, its ownership re-verified first — or as `unverified`:
+    not removed, because no access could remove it or prove its state, or its run marker did not verify,
+    so its ownership need not be re-verified. Either way the row must name the ledger's exact id and cite
+    this Phase-9 attempt's own evidence — for `unverified`, the access tried, a refused removal included.
+    """
+    if env_rules != EnvRules.FULL:
+        ok = bool(row and row.outcome == CleanupDisposition.LEFT_STANDING and row.created_this_run)
         detail = row.detail if row else "run-created resource has no non-destructive closing record"
         return CleanupOutcome(resource=resource, ok=ok, detail=detail)
     if row is None:
@@ -239,10 +255,13 @@ def _created_resource_outcome(resource, owner, row, evidence, *, env_rules, job_
         failures.append("resource id does not match the runbook ledger")
     if not row.created_this_run:
         failures.append("resource is not marked created by this run")
-    if not row.ownership_verified:
+    if row.outcome == CleanupDisposition.CLEANED and not row.ownership_verified:
         failures.append("ownership was not re-verified")
-    if row.outcome != "cleaned":
-        failures.append("outcome is not cleaned")
+    if row.outcome not in (CleanupDisposition.CLEANED, CleanupDisposition.UNVERIFIED):
+        failures.append("outcome is neither cleaned nor unverified")
+    if row.outcome == CleanupDisposition.UNVERIFIED and not row.detail.strip():
+        # The person this resource is handed to acts on that sentence; without it they are told nothing.
+        failures.append("an unverified resource does not say what blocked the closer")
     if not cited:
         failures.append("no activity evidence is cited")
     elif not cited <= set(evidence):
@@ -251,9 +270,9 @@ def _created_resource_outcome(resource, owner, row, evidence, *, env_rules, job_
         foreign = [
             seq
             for seq in sorted(cited)
-            if evidence[seq].get("job_id") != job_id
-            or evidence[seq].get("attempt") != delegated.get(seq, attempt)
-            or str(evidence[seq].get("phase") or "") != "9"
+            if evidence[seq].job_id != job_id
+            or evidence[seq].attempt != delegated.get(seq, attempt)
+            or evidence[seq].phase != RunPhase.TEARDOWN
         ]
         if foreign:
             failures.append(
@@ -264,17 +283,20 @@ def _created_resource_outcome(resource, owner, row, evidence, *, env_rules, job_
         resource=resource,
         ok=not failures,
         detail=row.detail if not failures else "invalid cleanup proof: " + "; ".join(failures),
+        owes_operator=not failures and row.outcome == CleanupDisposition.UNVERIFIED,
+        owner_account=row.owner_account,
     )
 
 
-def _verify_cleanup(runs_dir, run_id, env_rules, *, job_id, attempt, raw=None) -> CleanupVerification:
+def verify_cleanup(runs_dir, run_id, env_rules, *, job_id, attempt, raw=None) -> CleanupVerification:
+    """Verify one closing job attempt's cleanup: the stored artifact, or `raw` before it is stored."""
     runbook = _runbook(runs_dir, run_id)
     declared = _declared_resources(runbook)
     expected = _expected_resources(runbook)
     if raw is None:
         raw = kernel_mod.json_file_or_default(run_folder.cleanup_file(runs_dir, run_id), {})
-    artifact = artifact_models_mod.CleanupArtifact.model_validate(raw if isinstance(raw, dict) else {})
-    recorded = {row.resource: row for row in artifact.resources if row.resource}
+    artifact, unreadable = _parsed_artifact(raw)
+    recorded = {row.resource: row for row in artifact.resources} if artifact is not None else {}
     evidence = _activity_sequences(runs_dir, run_id)
     ledger = JobLedger.model_validate(kernel_mod.json_file_or_default(
         run_folder.workflow_jobs_file(runs_dir, run_id), {},
@@ -286,7 +308,7 @@ def _verify_cleanup(runs_dir, run_id, env_rules, *, job_id, attempt, raw=None) -
         if operation.state == OperationState.COMPLETED and operation.evidence_seq
         and operation.attempt <= attempt
     }
-    outcomes = _artifact_outcomes(raw, run_id=run_id, job_id=job_id, attempt=attempt)
+    outcomes = _artifact_outcomes(artifact, unreadable, run_id=run_id, job_id=job_id, attempt=attempt)
 
     for resource in sorted(set(recorded) - set(declared)):
         row = recorded[resource]
@@ -302,7 +324,7 @@ def _verify_cleanup(runs_dir, run_id, env_rules, *, job_id, attempt, raw=None) -
         if owner.created_this_run:
             continue
         row = recorded.get(resource)
-        ok = bool(row and not row.created_this_run and row.outcome == "not-created")
+        ok = bool(row and not row.created_this_run and row.outcome == CleanupDisposition.NOT_CREATED)
         outcomes.append(
             CleanupOutcome(
                 resource=resource,
@@ -326,30 +348,64 @@ def _verify_cleanup(runs_dir, run_id, env_rules, *, job_id, attempt, raw=None) -
             )
         )
 
-    cleanup_ok = bool(raw) and raw.get("complete") is True and all(row.ok for row in outcomes)
-    valid_by_resource = {row.resource: row.ok for row in outcomes if row.resource in expected}
+    cleanup_ok = artifact is not None and artifact.complete and all(row.ok for row in outcomes)
+    removed = {row.resource for row in outcomes if row.resource in expected and row.ok and not row.owes_operator}
     left_standing = (
         list(expected)
-        if env_rules != "full"
-        else [resource for resource in expected if not valid_by_resource.get(resource, False)]
+        if env_rules != EnvRules.FULL
+        else [resource for resource in expected if resource not in removed]
     )
     return CleanupVerification(cleanup_ok, tuple(outcomes), tuple(left_standing))
 
 
-def verify_cleanup(runs_dir, run_id, env_rules, *, job_id, attempt):
-    """Return the established tuple form of Phase-9 cleanup verification."""
-    verification = _verify_cleanup(
-        runs_dir,
-        run_id,
-        env_rules,
-        job_id=job_id,
-        attempt=attempt,
-    )
-    return (
-        verification.ok,
-        [outcome.model_dump() for outcome in verification.outcomes],
-        list(verification.left_standing),
-    )
+def closer_output_validators(runs_dir, project_root):
+    """The ledger's check of each artifact a Phase-9 closing job must leave, keyed by its run path.
+
+    Both stated here, because the closer leaves both and a store composed anywhere is handed the same
+    pair: cleanup is verified by this module, skill growth by `skill_updates`.
+    """
+
+    def cleanup_holds(run_id, job, _path):
+        return verify_cleanup(runs_dir, run_id, job.env_rules, job_id=job.job_id, attempt=job.attempt).ok
+
+    def skill_growth_holds(run_id, _job, path):
+        from dastlib.run import skill_updates as skill_updates_mod
+
+        try:
+            skill_updates_mod.validate_proposals(
+                runs_dir=runs_dir,
+                project_root=project_root,
+                run_id=run_id,
+                payload=kernel_mod.json_file_or_default(path, None),
+            )
+        except (OSError, ValueError):
+            return False
+        return True
+
+    return dict(zip(CLOSER_OUTPUTS, (cleanup_holds, skill_growth_holds), strict=True))
+
+
+class TeardownRecord(BaseModel):
+    """The one teardown artifact a run keeps: what its cleanup verification found, and its connection."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    run_id: str = ""
+    #: Empty on a record only the terminal connection release wrote, which verified no cleanup.
+    env_rules: EnvRules | Literal[""] = ""
+    #: The connection dropped AND the cleanup verified: what "this run is torn down" means.
+    ok: bool = False
+    connection: connection_mod.ConnectionChange | None = None
+    cleanup_verified: bool = False
+    cleanup: list[CleanupOutcome] = []
+    left_standing: list[str] = []
+    recorded_at: str = ""
+
+
+def _record(runs_dir, run_id):
+    """The stored teardown record, or an empty one when none is readable."""
+    payload = kernel_mod.json_file_or_default(run_folder.teardown_file(runs_dir, run_id), {})
+    return TeardownRecord.model_validate(payload if isinstance(payload, dict) else {})
 
 
 def settled(runs_dir, run_id):
@@ -359,80 +415,72 @@ def settled(runs_dir, run_id):
     stage asks it to decide whether it has anything left to do; read apart, the two can answer
     differently about the same file.
     """
-    payload = kernel_mod.json_file_or_default(run_folder.teardown_file(runs_dir, run_id), {})
-    return isinstance(payload, dict) and payload.get("ok") is True
+    return _record(runs_dir, run_id).ok
 
 
-def close_down(runs_dir, run_id, *, job_id, attempt, event=None):
+def _drop_connection(mode):
+    """Release the run's connection, an unknown mode answering as a release that did not happen."""
+    try:
+        return connection_mod.drop_connection(mode)
+    except connection_mod.UnknownConnectionMode as unknown:
+        return connection_mod.unchanged(mode, str(unknown))
+
+
+def _announce(event, ok, message):
+    event(WorkflowOperation.STAGE_COMPLETED if ok else WorkflowOperation.STAGE_FAILED, message)
+
+
+def close_down(runs_dir, run_id, *, job_id, attempt, event=None, owe=None):
     """Validate agent cleanup, disconnect, and persist the one final teardown artifact.
 
     The caller names the closing job and attempt whose evidence is verified, because only the caller
-    holds the ledger that says which one closed this run.
+    holds the ledger that says which one closed this run. `owe` is handed each run-owned resource the
+    cleanup holds without having removed, which is what a person is then asked to settle — before the
+    teardown is recorded, because a recorded teardown is never revisited: an `owe` that raises leaves
+    the stage to run again rather than a settled run that told nobody.
     """
     mode = artifact_facts_mod.connection_mode(runs_dir, run_id)
     env_rules = artifact_facts_mod.env_rules(runs_dir, run_id)
-    cleanup_ok, cleanup, left_standing = verify_cleanup(runs_dir, run_id, env_rules, job_id=job_id, attempt=attempt)
-    if cleanup_ok:
-        try:
-            dropped = connection_mod.drop_connection(mode)
-        except connection_mod.UnknownConnectionMode as unknown:
-            dropped = {"mode": mode, "ok": False, "detail": str(unknown)}
-    else:
-        dropped = {
-            "mode": mode,
-            "ok": False,
-            "detail": "connection retained until Phase 9 cleanup is independently verified",
-        }
-    ok = bool(dropped.get("ok")) and cleanup_ok
-    result = {
-        "run_id": run_id,
-        "env_rules": env_rules,
-        "ok": ok,
-        "connection": dropped,
-        "cleanup_verified": cleanup_ok,
-        "cleanup": cleanup,
-        "left_standing": left_standing,
-        "recorded_at": kernel_mod.now_iso(),
-    }
-    kernel_mod.jdump(run_folder.teardown_file(runs_dir, run_id), result)
+    verification = verify_cleanup(runs_dir, run_id, env_rules, job_id=job_id, attempt=attempt)
+    cleanup_ok = verification.ok
+    if owe is not None and cleanup_ok:
+        for outcome in verification.owed_to_operator:
+            owe(outcome)
+    dropped = _drop_connection(mode) if cleanup_ok else connection_mod.unchanged(
+        mode, "connection retained until Phase 9 cleanup is independently verified",
+    )
+    record = TeardownRecord(
+        run_id=run_id,
+        env_rules=env_rules,
+        ok=dropped.ok and cleanup_ok,
+        connection=dropped,
+        cleanup_verified=cleanup_ok,
+        cleanup=list(verification.outcomes),
+        left_standing=list(verification.left_standing),
+        recorded_at=kernel_mod.now_iso(),
+    )
+    kernel_mod.jdump(run_folder.teardown_file(runs_dir, run_id), record.model_dump(mode="json"))
     if event is not None:
-        for row in cleanup:
-            event(
-                "stage-completed" if row["ok"] else "stage-failed",
-                f"cleanup verification {row['resource']}: {row['detail']}",
-            )
-        event(
-            "stage-completed" if dropped.get("ok") else "stage-failed",
-            dropped.get("detail") or mode,
-        )
-    return result
+        for outcome in verification.outcomes:
+            _announce(event, outcome.ok, f"cleanup verification {outcome.resource}: {outcome.detail}")
+        _announce(event, dropped.ok, dropped.detail or mode)
+    return record
 
 
 def release_connection(runs_dir, run_id, *, event=None):
     """Terminal fallback: release host networking even when product cleanup remains incomplete."""
-    path = run_folder.teardown_file(runs_dir, run_id)
-    existing = kernel_mod.json_file_or_default(path, {})
-    existing = existing if isinstance(existing, dict) else {}
-    prior = existing.get("connection") if isinstance(existing.get("connection"), dict) else {}
-    if prior.get("ok"):
-        return prior
+    existing = _record(runs_dir, run_id)
+    if existing.connection is not None and existing.connection.ok:
+        return existing.connection
     mode = artifact_facts_mod.connection_mode(runs_dir, run_id)
-    try:
-        dropped = connection_mod.drop_connection(mode)
-    except connection_mod.UnknownConnectionMode as unknown:
-        dropped = {"mode": mode, "ok": False, "detail": str(unknown)}
-    existing.update(
-        {
-            "run_id": run_id,
-            "ok": bool(dropped.get("ok")) and bool(existing.get("cleanup_verified")),
-            "connection": dropped,
-            "recorded_at": kernel_mod.now_iso(),
-        }
-    )
-    kernel_mod.jdump(path, existing)
+    dropped = _drop_connection(mode)
+    record = existing.model_copy(update={
+        "run_id": run_id,
+        "ok": dropped.ok and existing.cleanup_verified,
+        "connection": dropped,
+        "recorded_at": kernel_mod.now_iso(),
+    })
+    kernel_mod.jdump(run_folder.teardown_file(runs_dir, run_id), record.model_dump(mode="json"))
     if event is not None:
-        event(
-            "stage-completed" if dropped.get("ok") else "stage-failed",
-            "terminal connection release: " + str(dropped.get("detail") or mode),
-        )
+        _announce(event, dropped.ok, "terminal connection release: " + (dropped.detail or mode))
     return dropped

@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import os
-import re
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import agent_execution_models
+from dastlib.domain.agent_execution_models import ToolOutcome, is_package_name
 from dastlib.run import host_toolchain as host_toolchain_mod
+from dastlib.workflow.agent_input_context import is_unread
 from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
     PreparedToolGrowth,
     PreparedToolHistory,
 )
-
-_PACKAGE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,127}$")
 
 
 def close_tool_estate(layout, decision):
@@ -30,7 +29,14 @@ def close_tool_estate(layout, decision):
     if not isinstance(artifacts, list) or not artifacts:
         return ()
     try:
-        return host_toolchain_mod.assess_tool_growth(layout.project_root, artifacts)
+        return host_toolchain_mod.assess_tool_growth(
+            layout.project_root,
+            [
+                agent_execution_models.AgentToolGrowthArtifact.model_validate(artifact)
+                for artifact in artifacts
+                if not is_unread(artifact)
+            ],
+        )
     except ValueError as error:
         raise AgentResultInvalid(f"tool-growth estate assessment failed: {error}") from error
 
@@ -71,7 +77,7 @@ def prepare_tool_growth(layout, decision, job, result):
             f"{job.job_id}.json",
         ),
         repeated_missing=any(
-            row.outcome == "named-not-supplied" and (row.binary, row.package) in history.by_identity
+            row.outcome == ToolOutcome.NAMED_NOT_SUPPLIED and (row.binary, row.package) in history.by_identity
             for row in artifact.tools
         ),
     )
@@ -86,7 +92,7 @@ def _validate_rows(layout, result, artifact):
         raise AgentResultInvalid("tool_growth may name each package and binary only once")
     if any(not row.binary.strip() or not row.needed_for.strip() for row in artifact.tools):
         raise AgentResultInvalid("tool_growth rows need an exact binary and purpose")
-    if any(not _PACKAGE.fullmatch(row.package) for row in artifact.tools):
+    if any(not is_package_name(row.package) for row in artifact.tools):
         raise AgentResultInvalid("tool_growth accepts distro package names only")
     available = evidence_sequences(layout.runs_dir, result.run_id)
     if any(not row.evidence_seqs or not set(row.evidence_seqs) <= available for row in artifact.tools):
@@ -121,20 +127,22 @@ def _validate_transition(result, artifact, history):
         new_requests = [
             row
             for row in artifact.tools
-            if row.outcome == "named-not-supplied" and (row.binary, row.package) not in history.by_identity
+            if row.outcome == ToolOutcome.NAMED_NOT_SUPPLIED and (row.binary, row.package) not in history.by_identity
         ]
         if requested != {row.package for row in new_requests} or any(row.package_version for row in new_requests):
             raise AgentResultInvalid("host_packages must exactly match new named-not-supplied tool_growth rows")
     for row in artifact.tools:
         before = history.by_identity.get((row.binary, row.package))
-        if row.outcome == "installed":
+        if row.outcome == ToolOutcome.INSTALLED:
             if before is None or not row.package_version.strip():
                 raise AgentResultInvalid("installed tool_growth needs prior request and exact package version")
-        elif row.outcome == "named-not-supplied" and not requested and before is None:
+        elif row.outcome == ToolOutcome.NAMED_NOT_SUPPLIED and not requested and before is None:
             raise AgentResultInvalid("named-not-supplied without a host request must update a prior tool row")
-        elif row.outcome == "named-not-supplied" and before is not None and row.package in requested:
+        elif row.outcome == ToolOutcome.NAMED_NOT_SUPPLIED and before is not None and row.package in requested:
             raise AgentResultInvalid("a previously requested host package cannot be requested again")
-        elif row.outcome == "not-attempted-on-tier" and (requested or row.package_version or before is not None):
+        elif row.outcome == ToolOutcome.NOT_ATTEMPTED_ON_TIER and (
+            requested or row.package_version or before is not None
+        ):
             raise AgentResultInvalid("not-attempted-on-tier is a new no-install observation, not a request or update")
 
 

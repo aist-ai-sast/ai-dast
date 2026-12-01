@@ -3,6 +3,9 @@
 import json
 import sys
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
 
 from dastlib.domain.onboarding_models import OnboardingState, TaskAccess
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceKind, ResourceUploadCommand
@@ -13,61 +16,95 @@ from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.session_pool import SessionPool
 
 
+class OnboardingAction(StrEnum):
+    """The `dast onboarding` subcommands; `_SUBCOMMANDS` declares and runs one per member."""
+
+    PUBLISH_PENDING = "publish-pending"
+    WORK = "work"
+    ATTACH = "attach"
+    GRANT = "grant"
+
+
+@dataclass(frozen=True, slots=True)
+class _Subcommand:
+    help: str
+    run: Callable
+    #: Declares the subcommand's own arguments; `None` for one that takes none.
+    configure: Callable | None = None
+
+
 def configure_onboarding(parser):
     commands = parser.add_subparsers(dest="onboarding_action", required=True)
-    commands.add_parser("publish-pending", help="resume approved publications; no investigation or approval is implied")
-    worker = commands.add_parser("work", help="process research turns and approved publications")
-    worker.add_argument("--once", action="store_true", help="process one research turn and current publications")
-    attach = commands.add_parser("attach", help="attach a host-provided file to an authorized conversation")
-    attach.add_argument("task_id")
-    attach.add_argument("--owner", required=True)
-    attach.add_argument("--request-id", required=True)
-    attach.add_argument("--expected-revision", required=True, type=int)
-    attach.add_argument("--file", required=True)
-    attach.add_argument("--name", required=True)
-    attach.add_argument("--kind", required=True, choices=list(ResourceKind))
-    attach.add_argument("--provenance", default="")
-    attach.add_argument("--replaces", default="", help="replace an attachment in this conversation")
-    grant = commands.add_parser(
-        "grant", help="replace this task's host-authorized access with TaskAccess JSON from stdin"
-    )
-    grant.add_argument("task_id")
-    grant.add_argument("--owner", required=True)
-    grant.add_argument("--request-id", required=True)
-    grant.add_argument("--expected-revision", required=True, type=int)
+    for action in OnboardingAction:
+        subcommand = _SUBCOMMANDS[action]
+        child = commands.add_parser(action, help=subcommand.help)
+        if subcommand.configure is not None:
+            subcommand.configure(child)
 
 
 def run_onboarding(args, runtime):
-    if args.onboarding_action == "work":
-        return _work(args, runtime)
+    return _SUBCOMMANDS[OnboardingAction(args.onboarding_action)].run(args, runtime)
+
+
+def _task_arguments(parser):
+    """What every change to one task names: the task, its owner, and the revision it was read at."""
+    parser.add_argument("task_id")
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--request-id", required=True)
+    parser.add_argument("--expected-revision", required=True, type=int)
+
+
+def _attach_arguments(parser):
+    _task_arguments(parser)
+    parser.add_argument("--file", required=True)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--kind", required=True, choices=list(ResourceKind))
+    parser.add_argument("--provenance", default="")
+    parser.add_argument("--replaces", default="", help="replace an attachment in this conversation")
+
+
+def _work_arguments(parser):
+    parser.add_argument("--once", action="store_true", help="process one research turn and current publications")
+
+
+def _check_owner(args, runtime):
+    with runtime.open_connection() as connection:
+        check_onboarding_access(connection, integrator_id=int(args.owner), now=runtime.now())
+
+
+def _grant(args, runtime):
     publisher = publisher_for_runtime(runtime)
-    if args.onboarding_action == "grant":
-        with runtime.open_connection() as connection:
-            check_onboarding_access(connection, integrator_id=int(args.owner), now=runtime.now())
-        access = TaskAccess.model_validate_json(sys.stdin.read())
-        task = publisher.store.grant_access(
-            args.owner, args.task_id, args.request_id, expected_revision=args.expected_revision, access=access
-        )
-        print(json.dumps({"task_id": task.id, "revision": task.revision}))
-        return 0
-    if args.onboarding_action == "attach":
-        with runtime.open_connection() as connection:
-            check_onboarding_access(connection, integrator_id=int(args.owner), now=runtime.now())
-        with open(args.file, "rb") as stream:
-            resource, task = ResourceStore(publisher.store).attach(
-                args.owner,
-                args.task_id,
-                ResourceUploadCommand(
-                    request_id=args.request_id,
-                    expected_revision=args.expected_revision,
-                    values=ResourceInput(
-                        name=args.name, kind=args.kind, provenance=args.provenance, replaces=args.replaces
-                    ),
+    _check_owner(args, runtime)
+    access = TaskAccess.model_validate_json(sys.stdin.read())
+    task = publisher.store.grant_access(
+        args.owner, args.task_id, args.request_id, expected_revision=args.expected_revision, access=access
+    )
+    print(json.dumps({"task_id": task.id, "revision": task.revision}))
+    return 0
+
+
+def _attach(args, runtime):
+    publisher = publisher_for_runtime(runtime)
+    _check_owner(args, runtime)
+    with open(args.file, "rb") as stream:
+        resource, task = ResourceStore(publisher.store).attach(
+            args.owner,
+            args.task_id,
+            ResourceUploadCommand(
+                request_id=args.request_id,
+                expected_revision=args.expected_revision,
+                values=ResourceInput(
+                    name=args.name, kind=args.kind, provenance=args.provenance, replaces=args.replaces
                 ),
-                stream=stream,
-            )
-        print(json.dumps({"resource": resource.model_dump(mode="json"), "task_id": task.id, "revision": task.revision}))
-        return 0
+            ),
+            stream=stream,
+        )
+    print(json.dumps({"resource": resource.model_dump(mode="json"), "task_id": task.id, "revision": task.revision}))
+    return 0
+
+
+def _publish_pending(_args, runtime):
+    publisher = publisher_for_runtime(runtime)
     results = []
     for task in publisher.pending():
         result = publisher.publish(task.owner, task.id)
@@ -98,3 +135,17 @@ def _work(args, runtime):
         finally:
             worker.stopping.set()
     return 0
+
+
+_SUBCOMMANDS = {
+    OnboardingAction.PUBLISH_PENDING: _Subcommand(
+        "resume approved publications; no investigation or approval is implied", _publish_pending
+    ),
+    OnboardingAction.WORK: _Subcommand("process research turns and approved publications", _work, _work_arguments),
+    OnboardingAction.ATTACH: _Subcommand(
+        "attach a host-provided file to an authorized conversation", _attach, _attach_arguments
+    ),
+    OnboardingAction.GRANT: _Subcommand(
+        "replace this task's host-authorized access with TaskAccess JSON from stdin", _grant, _task_arguments
+    ),
+}

@@ -59,6 +59,23 @@ class CheckPublication:
     finding_key: str
 
 
+def _refuse_unrecorded_owners(check_record, recorded_results):
+    """A ceded subject names its owner by another verdict this run recorded with a verdict status, as the
+    `ceded` field states. An owner that is `not-tested` claims nothing, so the subject would be left to no one.
+    """
+    owners = check_result_models_mod.VERDICT_STATUSES
+    refused = []
+    for row in check_record.ceded:
+        owner = recorded_results.select(verdict_id=row.owner_verdict_id) if row.owner_verdict_id else None
+        if owner is None or row.owner_verdict_id == check_record.identity or owner.status not in owners:
+            refused.append(row.owner_verdict_id)
+    if refused:
+        raise ValueError(
+            "a ceded subject names an owner this run has not recorded as another verdict with status "
+            + ", ".join(owners) + ": " + ", ".join(refused)
+        )
+
+
 def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, load_json):
     check_record = check_result_models_mod.RecordedCheckResult.model_validate(check_record)
     check_record = check_result_models_mod.RecordedCheckResult.model_validate(
@@ -100,6 +117,7 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
         raise ValueError(f"check_id {check_id!r} does not name check work")
     if mismatch == result_identity_mod.RegisteredCheckMismatch.TARGET:
         raise ValueError(f"target does not match registered work {check_id!r}")
+    _refuse_unrecorded_owners(check_record, recorded_results)
     same_item_elsewhere = tuple(
         row for row in recorded_results.rows if row.item == check_record.item and row.target != check_record.target
     )
@@ -208,14 +226,7 @@ def record_checks(
         for publication in publications:
             plan_state_mod.mark_row_done_by_check_id_unlocked(runs_dir, run_id, publication.record.check_id)
 
-    return tuple(
-        (
-            publication.record,
-            list(publication.superseded),
-            list(publication.same_item_elsewhere),
-        )
-        for publication in publications
-    )
+    return tuple(publications)
 
 
 def _require_result_array(payload):

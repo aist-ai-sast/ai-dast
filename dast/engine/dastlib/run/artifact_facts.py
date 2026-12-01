@@ -4,6 +4,7 @@ from pydantic import ValidationError
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain.launch_models import WorkflowLaunch
+from dastlib.domain.policy import ConnectionMode
 
 
 def tracker_is_enabled(runs_dir, run_id):
@@ -65,4 +66,4 @@ def connection_mode(runs_dir, run_id):
     from here rather than spelling the fallback out twice.
     """
     baseline = run_folder.meta(runs_dir, run_id)
-    return str(baseline.get("connection") or launch(runs_dir, run_id).connection or "direct")
+    return str(baseline.get("connection") or launch(runs_dir, run_id).connection or ConnectionMode.DIRECT)

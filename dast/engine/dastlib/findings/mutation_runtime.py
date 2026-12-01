@@ -180,7 +180,8 @@ def cmd_check(args, *, runs_dir, history_dir, project_root, database_path):
     redactor = secret_scrub_mod.project_redactor(project_root, database_path)
     check_record = _check_result_record(args, redactor)
     try:
-        _recorded, superseded, same_item_elsewhere = record_check(runs_dir, run_id, check_record, redactor=redactor)
+        published = record_check(runs_dir, run_id, check_record, redactor=redactor)
+        superseded, same_item_elsewhere = published.superseded, published.same_item_elsewhere
     except ValueError as error:
         print(f"check: {error}", file=sys.stderr)
         return 3

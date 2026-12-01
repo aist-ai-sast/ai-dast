@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
+from typing import Any
 
 from dastlib import (
     layout as layout_mod,
@@ -21,7 +23,7 @@ from dastlib.domain.workflow_models import (
     answerable_attempts,
     handouts_of,
 )
-from dastlib.findings import check_publication
+from dastlib.findings import check_publication, run_insights as run_insights_mod
 from dastlib.run import (
     repair as repair_mod,
     skill_updates as skill_updates_mod,
@@ -52,16 +54,20 @@ from dastlib.workflow.agent_input_context import (
     _tool_growth_projection,
     _tracker_projection,
     check_overlap,
+    is_unread,
     select_plan_rows,
 )
 from dastlib.workflow.agent_input_models import (
     AccountContext,
     AgentInputBuildError,
+    CededToReportedVerdict,
     ChangeContext,
     CheckContext,
     CloseContext,
+    DecisionEvidence,
     DiscoveryContext,
     EnvironmentContext,
+    PacketVerdict,
     ProdvalContext,
     ProjectionData,
     ReconContext,
@@ -71,6 +77,7 @@ from dastlib.workflow.agent_input_models import (
     RunbookInstructions,
     SkillAuditContext,
     SkillRevisionContext,
+    VerdictEvidence,
     VerifyContext,
 )
 
@@ -104,7 +111,7 @@ def project_account(p, job):
     setup = p.target_spec.auth.get("setup")
     by_key = {
         p.target_spec.account_key(row, stand=stand, tier=tier): {
-            key: value for key, value in row.items()
+            key: value for key, value in row.model_dump(mode="json", exclude_unset=True).items()
             if key in {"ref", "credential_ref", "tier", "scope", "method", "role", "privilege",
                        "required", "provisioning", "description", "note"}
         }
@@ -209,15 +216,15 @@ def project_change(p, job):
 
 def project_check(p, job):
     runbook = _runbook_payload(p)
-    if not isinstance(runbook, dict) or runbook.get("status") in ("absent", "degraded"):
+    if not isinstance(runbook, dict) or is_unread(runbook):
         raise AgentInputBuildError("check requires the current prepared runbook")
     if job.plan_rows:
         rows = select_plan_rows(p.json(run_folder.check_plan_file(p.runs_dir, p.run_id), required=True), job)
-        assignment = {"plan_rows": rows}
-        skills = tuple(dict.fromkeys(str(row.get("skill") or "") for row in rows))
+        assignment = {"plan_rows": [row.model_dump(by_alias=True, exclude_unset=True) for row in rows]}
+        skills = tuple(dict.fromkeys(row.skill for row in rows))
         targets = job.check_targets(rows)
         repository = _job_repository(rows)
-        job_terms = (*job.inputs, *job.scope, *(row.get("item") or "" for row in rows))
+        job_terms = (*job.inputs, *job.scope, *(row.item for row in rows))
     else:
         if not job.inputs or len(job.scope) != 1 or not str(job.skill).strip():
             raise AgentInputBuildError(
@@ -227,7 +234,7 @@ def project_check(p, job):
         assignment = {"child_item": {"item": job.objective, "skill": job.skill, "asset": job.scope[0]}}
         skills = (job.skill,)
         targets = job.check_targets([])
-        repository = ""
+        repository = job.repository
         job_terms = (*job.inputs, *job.scope)
     exact_terms = (*job_terms, *skills)
     # One asset, because the invocations below bind every skill's arguments to this asset's values. A
@@ -321,16 +328,23 @@ def project_discovery(p, job):
     )
 
 
-def _candidate_context(p, job, *, include_prod=False):
+@dataclasses.dataclass(frozen=True)
+class _Candidate:
+    """The recorded verdict a verification, production validation or report is about, and what decided it."""
+
+    verdict: check_result_models.PublishedCheckResult
+    decision: Any
+    evidence: list
+
+    def packet(self, *, without=()):
+        """The verdict as the job's packet shows it."""
+        return PacketVerdict.of(self.verdict, without=without)
+
+
+def _candidate_context(p, job):
     verdict = _select_result(p.json(run_folder.check_results_file(p.runs_dir, p.run_id), required=True), job)
-    evidence = _evidence_for(p, verdict)
     decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
-    key = check_result_models.PublishedCheckResult.model_validate(verdict).identity
-    context = {"candidate": verdict, "decision": decisions.get(key), "evidence": evidence}
-    if include_prod:
-        context["prod_access"] = p.json(run_folder.prod_access_file(p.runs_dir, p.run_id), required=True)
-        context["validation_asset"] = job.validation_asset
-    return context
+    return _Candidate(verdict=verdict, decision=decisions.get(verdict.identity), evidence=_evidence_for(p, verdict))
 
 
 def project_verify(p, job):
@@ -339,11 +353,8 @@ def project_verify(p, job):
     return ProjectionData(
         VerifyContext(
             prepared_resources=_prepared_resources(runbook),
-            candidate=candidate["candidate"],
-            decision_evidence={
-                "decision": candidate["decision"],
-                "evidence": candidate["evidence"],
-            },
+            candidate=candidate.packet(),
+            decision_evidence=DecisionEvidence(decision=candidate.decision, evidence=candidate.evidence),
             tracker=_tracker_projection(
                 p.json(run_folder.known_issues_file(p.runs_dir, p.run_id)),
                 terms=(job.queue_item, *job.scope),
@@ -358,16 +369,13 @@ def project_verify(p, job):
 
 def project_prodval(p, job):
     runbook = _runbook_payload(p)
-    candidate = _candidate_context(p, job, include_prod=True)
+    candidate = _candidate_context(p, job)
     return ProjectionData(
         ProdvalContext(
             prepared_resources=_prepared_resources(runbook),
-            source_verdict_evidence={
-                "verdict": candidate["candidate"],
-                "evidence": candidate["evidence"],
-            },
-            prod_access=candidate["prod_access"],
-            validation_asset=str(candidate["validation_asset"]),
+            source_verdict_evidence=VerdictEvidence(verdict=candidate.packet(), evidence=candidate.evidence),
+            prod_access=p.json(run_folder.prod_access_file(p.runs_dir, p.run_id), required=True),
+            validation_asset=str(job.validation_asset),
         )
     )
 
@@ -382,14 +390,16 @@ def _verification_for(p, job):
     except OSError as error:
         raise AgentInputBuildError(f"verification directory is unreadable: {error}") from error
     matches = []
-    verdicts = p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
+    results = check_result_models.RecordedCheckResults.from_list(
+        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
+    )
     for name in names:
         payload = p.json(os.path.join(verify_dir, name))
         if (
             isinstance(payload, dict)
             and VerificationArtifact.model_validate(payload).matches(
                 item=job.queue_item, target=job.scope[0] if job.scope else "",
-                source_verdict_id=job.source_verdict_id, verdict_rows=verdicts,
+                source_verdict_id=job.source_verdict_id, results=results,
             )
         ):
             matches.append(payload)
@@ -399,8 +409,8 @@ def _verification_for(p, job):
 
 
 def project_report(p, job):
-    context = _candidate_context(p, job)
-    status = str(context["candidate"].get("status") or "")
+    candidate = _candidate_context(p, job)
+    status = candidate.verdict.status
     report_kind = {
         check_result_models.VerdictStatus.VULN: finding_models_mod.ReportKind.CURATED,
         check_result_models.VerdictStatus.INCONCLUSIVE: finding_models_mod.ReportKind.INCONCLUSIVE,
@@ -410,18 +420,39 @@ def project_report(p, job):
     return ProjectionData(
         ReportContext(
             report_kind=report_kind,
-            verdict=context["candidate"],
+            verdict=candidate.packet(without={"ceded"}),
             verification=(
                 _verification_for(p, job) if report_kind == finding_models_mod.ReportKind.CURATED else None
             ),
-            decision_trace=context["decision"],
-            cited_evidence=context["evidence"],
+            decision_trace=candidate.decision,
+            cited_evidence=candidate.evidence,
             tracker=_tracker_projection(
                 p.json(run_folder.known_issues_file(p.runs_dir, p.run_id)),
                 terms=(job.queue_item, *job.scope),
             ),
+            ceded_subjects=_reported_owners(p, candidate.verdict.ceded),
         )
     )
+
+
+def _reported_owners(p, ceded_subjects):
+    """The subjects a verdict ceded whose owner is itself reported.
+
+    Decided here, when the report is written, by the rule that decides which verdicts are reported: an
+    owner downgraded after the cede is no longer reported, and the subject then stays with the verdict
+    that examined it rather than leaving the run with no report of it at all.
+    """
+    rows = check_result_models.RecordedCheckResults.from_list(
+        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
+    )
+    owned = []
+    for ceded in ceded_subjects:
+        owner = rows.select(verdict_id=ceded.owner_verdict_id) if ceded.owner_verdict_id else None
+        if owner is not None and run_insights_mod.qualifies_for_report(
+            owner.status, owner.check_id, owner.hypothesis, owner.reasoning, item=owner.item
+        ):
+            owned.append(CededToReportedVerdict(ceded=ceded, owner_item=owner.item))
+    return tuple(owned)
 
 
 def project_close(p, job):
@@ -454,7 +485,7 @@ def _proposal_under_audit(p, job):
     two readers of one artifact are how they come to be given different bodies.
     """
     proposed_path = str(job.inputs[0]) if job.inputs else ""
-    growth = p.json(run_folder.artifact_file(p.runs_dir, p.run_id, "skill-growth.json"), required=True)
+    growth = p.json(run_folder.skill_growth_file(p.runs_dir, p.run_id), required=True)
     proposals = growth.get("proposals") if isinstance(growth, dict) else None
     named = [
         row
@@ -553,18 +584,18 @@ def project_repair(p, job):
     decision_keys = {str(row.key or "") for row in getattr(job, "repair_decision_keys", ()) if row.key}
     if "decisions.json" in destinations:
         decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
-        verdicts = p.json(run_folder.check_results_file(p.runs_dir, p.run_id), required=True)
+        verdicts = check_result_models.RecordedCheckResults.from_list(
+            p.json(run_folder.check_results_file(p.runs_dir, p.run_id), required=True)
+        )
         exact = [
             row
-            for row in verdicts
-            if isinstance(row, dict)
-            and (
-                check_result_models.PublishedCheckResult.model_validate(row).identity in decision_keys
-                or f"{row.get('target')}|{row.get('item')}" in decision_keys
-                or str(row.get("item") or "") in decision_keys
-            )
+            for row in verdicts.rows
+            if row.identity in decision_keys or f"{row.target}|{row.item}" in decision_keys or row.item in decision_keys
         ]
-        sources.append({"ref": "decisions.json", "current": decisions, "source_verdicts": exact})
+        sources.append({
+            "ref": "decisions.json", "current": decisions,
+            "source_verdicts": [row.model_dump(mode="json", exclude_unset=True) for row in exact],
+        })
         for verdict in exact:
             evidence.extend(_evidence_for(p, verdict))
     for destination in destinations:

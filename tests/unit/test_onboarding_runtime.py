@@ -27,11 +27,7 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
 ):
     isolated_dast.own_project()
     if aws_profile is None:
-        org = yaml.safe_load(Path(isolated_dast.env["DAST_ORG_CONFIG"]).read_text())
-        org.pop("aws", None)
-        org_path = tmp_path / "org-without-aws.yaml"
-        org_path.write_text(yaml.safe_dump(org))
-        isolated_dast.env["DAST_ORG_CONFIG"] = str(org_path)
+        isolated_dast.overlay_org(drop=("aws",))
     runtime = isolated_dast.load_runtime()
     publisher = publisher_for_runtime(runtime)
     draft = tmp_path / "draft"

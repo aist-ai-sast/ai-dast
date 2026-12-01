@@ -30,6 +30,7 @@ from dastlib.onboarding.runtime import (
     validate_binding_publication,
 )
 from dastlib.onboarding.store import OnboardingConflict
+from dastlib.registry.spec_models import SECTION_FIELDS
 from dastlib.registry.target_bundles import BundleInvalid, dependency_runbook_targets
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.scenarios.registry import scenario_type_for
@@ -217,12 +218,12 @@ class OnboardingWorker:
                     component_type=payload["component_type"],
                 )
             )
-            for category, field in (("floor", "required_checks"), ("explore", "explore")):
-                for check in payload.get(field) or []:
+            for section, spec_field in SECTION_FIELDS.items():
+                for check in payload.get(spec_field) or []:
                     checks.append(
                         ProposalCheck(
                             target=manifest.target,
-                            category=category,
+                            category=section,
                             id=check.get("id", ""),
                             skill=check["skill"],
                             scope=check.get("scope", ""),

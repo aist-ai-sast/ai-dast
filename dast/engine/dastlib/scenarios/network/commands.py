@@ -8,6 +8,8 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import asdict, dataclass
+from enum import StrEnum
 
 from dastlib import kernel as kernel_mod
 from dastlib.recon import internet_view as internet_view_mod
@@ -31,8 +33,38 @@ cmd_perimeter_external_view = external_view_mod.cmd_perimeter_external_view
 _CHECKHOST_API = "https://check-host.net"
 
 
+class ProbeState(StrEnum):
+    """What one external checking node reported for a TCP connect."""
+
+    CONNECTED = "connected"
+    REFUSED = "refused"
+    TIMEOUT = "timeout"
+    NO_ANSWER = "no-answer"
+
+
+@dataclass(frozen=True, slots=True)
+class NodeProbe:
+    """One checking node's answer: where it sits, what its connect did, and the round trip it measured."""
+
+    country: str
+    state: ProbeState = ProbeState.NO_ANSWER
+    rtt: float | None = None
+
+
+def _node_probe(country, value):
+    """Read one node's raw check-host answer: a list whose first entry holds `time` or `error`."""
+    answer = value[0] if isinstance(value, list) and value and isinstance(value[0], dict) else {}
+    if "time" in answer:
+        return NodeProbe(country, ProbeState.CONNECTED, answer.get("time"))
+    if "error" in answer:
+        return NodeProbe(
+            country, ProbeState.TIMEOUT if "time" in str(answer["error"]).lower() else ProbeState.REFUSED
+        )
+    return NodeProbe(country)
+
+
 def _checkhost_tcp(host, port, nodes, timeout, poll_interval):
-    """Ask public checking nodes to TCP-connect to host:port. Returns (per-country outcome, meta)."""
+    """Ask public checking nodes to TCP-connect to host:port. Returns (`NodeProbe` per node, meta)."""
     target = f"{host}:{port}"
     request = urllib.request.Request(
         f"{_CHECKHOST_API}/check-tcp?" + urllib.parse.urlencode({"host": target, "max_nodes": nodes}),
@@ -62,16 +94,7 @@ def _checkhost_tcp(host, port, nodes, timeout, poll_interval):
         if results and all(value is not None for value in results.values()):
             break
 
-    outcome = {}
-    for node, value in (results or {}).items():
-        entry = {"country": node_names.get(node, node), "state": "no-answer", "rtt": None}
-        if isinstance(value, list) and value and isinstance(value[0], dict):
-            if "time" in value[0]:
-                entry["state"] = "connected"
-                entry["rtt"] = value[0].get("time")
-            elif "error" in value[0]:
-                entry["state"] = "timeout" if "time" in str(value[0]["error"]).lower() else "refused"
-        outcome[node] = entry
+    outcome = {node: _node_probe(node_names.get(node, node), value) for node, value in (results or {}).items()}
     return outcome, {"request_id": request_id, "report_url": f"{_CHECKHOST_API}/check-report/{request_id}"}
 
 
@@ -103,13 +126,15 @@ def cmd_perimeter_reachable(a, _context=None):
     # connect to BOTH is answering from an upstream that accepts everything, and its vote on the
     # real port carries no information.
     control, control_meta = _checkhost_tcp(a.host, a.control_port, a.nodes, a.timeout, a.poll_interval)
-    liars = {node for node, entry in (control or {}).items() if entry["state"] == "connected"}
+    liars = {node for node, probe in (control or {}).items() if probe.state == ProbeState.CONNECTED}
 
-    connected = [e["country"] for n, e in outcome.items() if e["state"] == "connected" and n not in liars]
-    discarded = sorted({outcome[n]["country"] for n in liars if n in outcome and outcome[n]["state"] == "connected"})
-    refused = [e["country"] for n, e in outcome.items() if e["state"] == "refused"]
-    timed_out = [e["country"] for n, e in outcome.items() if e["state"] == "timeout"]
-    no_answer = [e["country"] for n, e in outcome.items() if e["state"] == "no-answer"]
+    connected = [p.country for n, p in outcome.items() if p.state == ProbeState.CONNECTED and n not in liars]
+    discarded = sorted(
+        {outcome[n].country for n in liars if n in outcome and outcome[n].state == ProbeState.CONNECTED}
+    )
+    refused = [p.country for p in outcome.values() if p.state == ProbeState.REFUSED]
+    timed_out = [p.country for p in outcome.values() if p.state == ProbeState.TIMEOUT]
+    no_answer = [p.country for p in outcome.values() if p.state == ProbeState.NO_ANSWER]
     reported = len(connected) + len(refused) + len(timed_out) + len(discarded)
 
     summary = {
@@ -123,7 +148,7 @@ def cmd_perimeter_reachable(a, _context=None):
         "timed_out": sorted(timed_out),
         "no_answer": sorted(no_answer),
         "min_nodes": a.min_nodes,
-        "per_node": outcome,
+        "per_node": {node: asdict(probe) for node, probe in outcome.items()},
     }
     if a.json_out:
         print(json.dumps(summary, indent=1))

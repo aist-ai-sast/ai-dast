@@ -20,6 +20,9 @@ from dastlib.registry import targets as targets_mod
 from dastlib.run import plan_state as plan_state_mod
 from dastlib.scenarios import registry as scenarios_registry
 from dastlib.scenarios.network import assets as assets_mod
+from dastlib.workflow import facts as facts_mod
+
+from tests.conftest import network_services_spec as _network_spec
 
 #: A perimeter whose numbers all differ, so a consumer reading the wrong field is visible.
 _POOL = [f"h{index}.example.com" for index in range(17)]
@@ -36,15 +39,6 @@ _RECORD = {
     "analysed_names": ["b-example-com", "c-example-com"],
     "beyond_plan_names": ["c-example-com"],
 }
-
-
-def _network_spec():
-    return targets_mod.TargetSpec.from_mapping(
-        {
-            "scenario_type": "network",
-            "network_checks": [{"skill": "network-services"}],
-        }
-    )
 
 
 def _write_perimeter(workspace_dir, pool=True, view=True, ledger=True):
@@ -164,7 +158,7 @@ def test_the_integrator_log_line_reports_the_coverage_once_the_command_has_writt
     runs_dir = str(tmp_path / "runs")
     run_id = "f" * 32
     reader = functools.partial(stream_log_mod.recorded_coverage, runs_dir, run_id)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     issue = json.dumps(
         {
             "type": "assistant",
@@ -222,7 +216,7 @@ def test_the_gateway_publishes_no_name_it_cannot_vouch_for():
 
 def test_a_failed_recording_names_the_step_rather_than_a_record_it_did_not_write():
     """The deferred phrase reports what the command wrote, so a failure must not resolve it."""
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     issue = json.dumps(
         {
             "type": "assistant",
@@ -360,6 +354,41 @@ def test_the_command_succeeds_and_records_nothing_for_a_scenario_that_counts_no_
     assert status == 0
     assert "counts no surface" in capsys.readouterr().out
     assert "coverage" not in json.loads(Path(run_folder.run_state_file(runs_dir, run_id)).read_text())
+
+
+def test_a_measurement_holds_until_a_verdict_it_did_not_count_is_recorded(isolated_dast):
+    """What tells a later dispatch whether to measure again — including for a scenario that counts no
+    surface, whose record stays empty. Without it the stage cannot tell an answer that still holds from one
+    that does not, and either repeats on every dispatch or misses a verdict recorded after it."""
+    runs_dir = isolated_dast.load_runtime().layout.runs_dir
+    run_id = "e" * 32
+    _write_run_state(runs_dir, run_id)
+    results = Path(run_folder.check_results_file(runs_dir, run_id))
+    results.write_text(json.dumps([{"check_id": "AUTH-1", "status": "safe"}]), encoding="utf-8")
+    measure = functools.partial(
+        plan_state_mod.cmd_record_coverage,
+        argparse.Namespace(run_id=run_id),
+        runs_dir=runs_dir,
+        load_spec=lambda _name: targets_mod.TargetSpec.from_mapping({"scenario_type": "blackbox"}),
+        operator_workspace_dir="/nonexistent",
+    )
+
+    def current():
+        # Through the facts a dispatch refreshes from, which is where the coverage stage reads it.
+        return facts_mod.initial(runs_dir, run_id).coverage_current
+
+    def record(row):
+        results.write_text(json.dumps([*json.loads(results.read_text(encoding="utf-8")), row]), encoding="utf-8")
+
+    before = current()
+    measure()
+    after = current()
+    record({"check_id": "UPLOAD-1", "status": "not-tested"})
+    untested = current()
+    record({"check_id": "IDOR-1", "status": "vuln"})
+    moved = current()
+
+    assert (before, after, untested, moved) == (False, True, True, False)
 
 
 def test_a_partial_record_survives_the_snapshot_that_rewrites_the_run_state(isolated_dast):

@@ -15,7 +15,7 @@ from dastlib.domain import (
     check_result_models,
     verify_artifact_models,
 )
-from dastlib.domain.workflow_models import RejectedProposal, WorkflowJob
+from dastlib.domain.workflow_models import JobSettlement, JobStatus, RejectedProposal, ScopeRelation, WorkflowJob
 from dastlib.run import check_backlog as check_backlog_mod
 
 
@@ -45,14 +45,8 @@ class HeldAgentDecision(BaseModel):
 
 
 @dataclass(frozen=True)
-class PreparedScopeRelation:
-    relation: agent_execution_models.AgentScopeRelation
-    accepted_because: str
-
-
-@dataclass(frozen=True)
 class PreparedCommonPublications:
-    relations: tuple[PreparedScopeRelation, ...] = ()
+    relations: tuple[ScopeRelation, ...] = ()
     jobs: tuple[WorkflowJob, ...] = ()
     rejected: tuple[RejectedProposal, ...] = ()
 
@@ -108,8 +102,11 @@ class ResultApplicationContext:
 
 @dataclass(frozen=True)
 class AppliedContractResult:
-    status: str = "completed"
-    settlement: Mapping[str, Any] = field(default_factory=dict)
+    """What a contract's applicator settled: the job's status, and the settlement fields only it states,
+    which the application adds to the fields every completed agent job records."""
+
+    status: JobStatus = JobStatus.COMPLETED
+    settlement: JobSettlement = field(default_factory=JobSettlement)
 
 
 @dataclass(frozen=True)

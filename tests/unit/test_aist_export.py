@@ -10,6 +10,8 @@ from dastlib.integration_contract import DastRunState
 from dastlib.run import repair as repair_mod
 from dastlib.workflow.stage_facts import StageFacts
 
+from tests.conftest import completed_check_job, register_plan_rows, write_check_plan
+
 
 def test_projection_validation_accepts_the_publishable_shape_and_names_each_invalid_field(isolated_dast):
     aist_export = aist_export_mod
@@ -96,16 +98,7 @@ def _write_curated_report(
 
 
 def _write_registered_check(run_dir, *, check_id, item, target):
-    plan_dir = run_dir / "plan"
-    plan_dir.mkdir(parents=True, exist_ok=True)
-    (plan_dir / "check-plan.json").write_text(json.dumps({
-        "floor": [{
-            "id": check_id,
-            "from": "test-floor",
-            "item": item,
-            "target": target,
-        }],
-    }), encoding="utf-8")
+    register_plan_rows(run_dir, check_id, item=item, target=target, origin="test-floor")
 
 
 def test_assemble_finding_builds_deep_link_and_tags(isolated_dast):
@@ -290,17 +283,10 @@ def test_same_item_on_two_assets_keeps_two_reports_and_two_aist_findings(isolate
         }
         for index, asset in enumerate(assets, start=1)
     ]), encoding="utf-8")
-    plan_dir = run_dir / "plan"
-    plan_dir.mkdir(parents=True, exist_ok=True)
-    (plan_dir / "check-plan.json").write_text(json.dumps({"floor": [
-        {
-            "id": f"BOLA-{index}",
-            "from": "test-floor",
-            "item": item,
-            "target": asset,
-        }
+    write_check_plan(run_dir, [
+        {"id": f"BOLA-{index}", "origin": "test-floor", "item": item, "target": asset}
         for index, asset in enumerate(assets, start=1)
-    ]}), encoding="utf-8")
+    ])
 
     isolated_dast.run("export-findings", "run-two-assets", "--format", "generic-aist")
     envelope = json.loads((run_dir / "generic-aist-report.json").read_text(encoding="utf-8"))
@@ -690,14 +676,10 @@ def test_a_value_the_platform_cannot_store_excludes_only_its_own_finding_and_aut
         }
         for index, item in enumerate(("Storable finding", "Unstorable finding"))
     ]), encoding="utf-8")
-    plan_dir = run_dir / "plan"
-    plan_dir.mkdir(parents=True, exist_ok=True)
-    (plan_dir / "check-plan.json").write_text(json.dumps({
-        "floor": [
-            {"id": f"CHECK-{index}", "from": "test-floor", "item": item, "target": "api.example.test"}
-            for index, item in enumerate(("Storable finding", "Unstorable finding"))
-        ],
-    }), encoding="utf-8")
+    write_check_plan(run_dir, [
+        {"id": f"CHECK-{index}", "origin": "test-floor", "item": item, "target": "api.example.test"}
+        for index, item in enumerate(("Storable finding", "Unstorable finding"))
+    ])
 
     isolated_dast.run("export-findings", "run-1", "--format", "generic-aist", check=False)
 
@@ -959,25 +941,27 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
         "SRC-UI": ("portal", "Toy preview omits HTML escaping"),
         "LABEL": ("", "Label reader omits an ownership comparison"),
     }
-    (run_dir / "plan" / "check-plan.json").write_text(
-        json.dumps({
-            "floor": [
-                {"id": check_id, "from": "test-floor", "item": item, "target": "test1.example.test",
-                 **({"repository": repository} if repository else {})}
-                for check_id, (repository, item) in rows.items()
-            ],
-        }),
-        encoding="utf-8",
+    write_check_plan(run_dir, [
+        {"id": check_id, "origin": "test-floor", "item": item, "target": "test1.example.test",
+         **({"repository": repository} if repository else {})}
+        for check_id, (repository, item) in rows.items()
+    ])
+    # A follow-up an agent proposed, registered as ledger work rather than a plan row, naming its repository.
+    follow_up = ("agent-follow-up", "portal", "Toy preview trusts a client-supplied owner")
+    completed_check_job(
+        run_dir.parent, "run-two-repos", check_id=follow_up[0], asset="test1.example.test", item=follow_up[2],
+        skill="source-review", origin="agent", repository=follow_up[1],
     )
+    verdicts = {**rows, follow_up[0]: follow_up[1:]}
     (run_dir / "check_results.json").write_text(
         json.dumps([
             {"status": "vuln", "reasoning": "confirmed", "check_id": check_id, "item": item,
              "target": "test1.example.test"}
-            for check_id, (_repository, item) in rows.items()
+            for check_id, (_repository, item) in verdicts.items()
         ]),
         encoding="utf-8",
     )
-    for _check_id, (_repository, item) in rows.items():
+    for _check_id, (_repository, item) in verdicts.items():
         _write_curated_report(
             isolated_dast, "acme-cloud", "run-two-repos", item, asset="test1.example.test",
             payload={
@@ -1006,13 +990,14 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     assert titles["core"] == [
         "Label reader omits an ownership comparison", "Toy store discloses another user's bookmark",
     ]
-    assert titles["portal"] == ["Toy preview omits HTML escaping"]
+    # The agent's follow-up is published under the repository it named, through the same resolver.
+    assert titles["portal"] == ["Toy preview omits HTML escaping", "Toy preview trusts a client-supplied owner"]
     assert all("repository" not in finding for section in envelope["results"] for finding in section["findings"])
     assert aist_export_mod.validate_report(envelope).valid
 
     # Every consumer of a delivered report reads it through one accessor, and each is driven with the
     # sectioned shape here, because reading `findings` off it answers "no findings" for a run that
-    # found three — a wrong answer that no flat-shape test can catch.
+    # found four — a wrong answer that no flat-shape test can catch.
     from dastlib.findings import audit_runtime as audit_runtime_mod
     from dastlib.gateway import admission as admission_mod
     from dastlib.workflow import finalization as finalization_mod
@@ -1020,13 +1005,13 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     applies, ok, reason = audit_runtime_mod._validate_aist_envelope(envelope)
     assert (applies, ok, reason) == (True, True, ""), reason
     assert aist_export_mod.envelope_findings(envelope) is not None
-    assert len(aist_export_mod.envelope_findings(envelope)) == 3
+    assert len(aist_export_mod.envelope_findings(envelope)) == 4
 
     runtime = types.SimpleNamespace(layout=types.SimpleNamespace(runs_dir=str(isolated_dast.history_dir / "runs")))
     message = admission_mod._terminal_message(
         runtime, "run-two-repos", DastRunState.SUCCEEDED, envelope, ""
     )
-    assert "3 findings reported" in message
+    assert "4 findings reported" in message
 
     # The delivery gate itself, on the file the export wrote: a sectioned report is admitted rather
     # than refused REPORT_INVALID, which is what decides whether the run delivers anything at all.
@@ -1068,7 +1053,7 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     with open(run_dir / "generic-aist-report.json", encoding="utf-8") as handle:
         degraded = json.load(handle)
     assert "results" not in degraded
-    assert len(degraded["findings"]) == 3
+    assert len(degraded["findings"]) == 4
     assert degraded["dast_run_metadata"]["delivery_quality"] == "degraded"
     assert aist_export_mod.validate_report(degraded).valid
 

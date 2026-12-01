@@ -1,6 +1,22 @@
 """Docker response fields consumed by the shared preparation executor."""
 
+from enum import StrEnum
+
 from pydantic import AliasPath, BaseModel, ConfigDict, Field
+
+
+class ContainerStatus(StrEnum):
+    """The docker `State.Status` values the executor acts on by name: it starts a created container and
+    settles an ended one by its exit code. A container in any other status is polled until it ends or
+    the operation deadline kills it and settles the receipt as uncertain."""
+
+    CREATED = "created"
+    EXITED = "exited"
+    DEAD = "dead"
+
+
+#: The statuses in which a container's process has ended and its exit code is final.
+ENDED_STATUSES = frozenset((ContainerStatus.EXITED, ContainerStatus.DEAD))
 
 
 class ObjectInspection(BaseModel):

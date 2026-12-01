@@ -128,6 +128,10 @@ class FindingEndpoint(ArtifactModel):
     fragment: EndpointFragment = ""
 
 
+#: How long a finding's `lede` may be: room for two or three sentences, and no more.
+LEDE_MAX_CHARS = 600
+
+
 class BaseFinding(ArtifactModel):
     """Fields shared by the two primary finding shapes and their AIST projection."""
 
@@ -139,6 +143,14 @@ class BaseFinding(ArtifactModel):
         guidance="One line naming the defect and where it is.",
     ) = ""
     asset: Text = ""
+    #: The human report's summary and nothing else: it is not published, because the importing platform
+    #: reads the whole account from `summary` and has no field for a lede.
+    lede: Text = Field(
+        default="",
+        max_length=LEDE_MAX_CHARS,
+        description="Two or three sentences a triager reads first: what the defect is, where it is, and why it "
+        "matters. Its own sentences, not the opening of `summary`, which keeps the full account.",
+    )
     summary: published(
         Text,
         name="description",

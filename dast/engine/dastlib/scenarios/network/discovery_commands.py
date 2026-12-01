@@ -8,13 +8,14 @@ import shutil
 import types
 
 from dastlib import kernel as kernel_mod
-from dastlib.scenarios.base import GateRequest
+from dastlib.run import snapshot_aws as snapshot_aws_mod
+from dastlib.scenarios.base import GateRequest, gate_named
 from dastlib.scenarios.network import (
     assets as assets_mod,
     discovery_confluence as confluence_mod,
     discovery_tools as tools_mod,
 )
-from dastlib.scenarios.network.discovery_models import SourceOutcome, SourceRecord
+from dastlib.scenarios.network.discovery_models import SourceOutcome, SourceRecord, SourceUse
 
 
 def cmd_perimeter_assets(a, context):
@@ -80,10 +81,10 @@ class _SourceRecord:
         print(f"{self._PREFIX}: {source}: starting" + (f" — {detail}" if detail else ""))
 
     def used(self, source, detail):
-        self._record(source, "used", detail)
+        self._record(source, SourceUse.USED, detail)
 
     def skipped(self, source, detail):
-        self._record(source, "skipped", detail)
+        self._record(source, SourceUse.SKIPPED, detail)
 
     def _record(self, source, status, detail):
         self.entries.append(SourceOutcome(source=source, status=status, detail=detail))
@@ -91,7 +92,7 @@ class _SourceRecord:
 
     @property
     def skipped_sources(self):
-        return [entry.source for entry in self.entries if entry.status == "skipped"]
+        return [entry.source for entry in self.entries if entry.status == SourceUse.SKIPPED]
 
     @property
     def skipped_reasons(self):
@@ -124,34 +125,31 @@ def cmd_perimeter_discover(a, context):
     route53_profile = cfg.get("route53_profile")
     if route53_profile:
         sources.starting("route53", f"profile {route53_profile}")
-        result = tools_mod.run_external_tool(
-            ["aws", "route53", "list-hosted-zones", "--profile", route53_profile, "--output", "json"]
-        )
-        if result is not None and result.returncode == 0:
-            try:
-                zones = json.loads(result.stdout).get("HostedZones", [])
-                seed_domains.extend(zone.get("Name", "") for zone in zones)
-                sources.used("route53", f"{len(zones)} hosted zone(s) from profile {route53_profile}")
-            except (ValueError, AttributeError) as err:
-                sources.skipped("route53", f"the hosted-zone listing could not be parsed: {err}")
+        inventory = snapshot_aws_mod.AWSInventory(route53_profile)
+        zones = inventory.query("route53", "list-hosted-zones", projection="HostedZones[].Name")
+        if isinstance(zones, list):
+            seed_domains.extend(str(zone or "") for zone in zones)
+            sources.used("route53", f"{len(zones)} hosted zone(s) from profile {route53_profile}")
         else:
-            detail = (
-                f"exit {result.returncode}"
-                if result is not None
-                else "the AWS CLI is unavailable or the call did not complete"
-            )
+            detail = inventory.last_failure or "the AWS CLI answered with no hosted-zone listing"
             # In a workflow run Route53 is a declared conditional gate, not an invisible best-effort
             # omission. A standalone collector has no run ledger and only records the partial source.
             context_run_id = str(getattr(context, "run_id", "") or "")
             context_runs_dir = str(getattr(context, "runs_dir", "") or "")
             if context_run_id and context_runs_dir:
+                # Imported here: the scenario module imports this one to register its commands.
+                from dastlib.scenarios.network import scenario as network_scenario_mod
+
+                gate = gate_named(
+                    network_scenario_mod.gates(), "route53-asset-source-login", network_scenario_mod.scenario_type,
+                )
                 settled = context.runtime_services().answered_gates(
                     context_runs_dir,
                     context_run_id,
                 )
-                if "network:route53-asset-source-login" not in settled:
+                if gate.name not in settled:
                     raise GateRequest(
-                        "network:route53-asset-source-login",
+                        gate.name,
                         detail=f"Route53 asset source for profile {route53_profile} failed: {detail}",
                     )
             sources.skipped("route53", f"list-hosted-zones failed: {detail}")

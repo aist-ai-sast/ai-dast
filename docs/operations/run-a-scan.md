@@ -181,8 +181,8 @@ A stop is **asked, not guaranteed**.
 - Once the runner sees the request at the top of a dispatch pass it hands out no further investigative
   jobs, lets active processes wind down, then asks the workflow only for its closing assignment.
 - That closing process is deliberately **not** stopped by the sentinel already on disk: it gets the
-  bounded cleanup authority and records what it could release. Incomplete cleanup → the closing
-  assignment is retried.
+  bounded cleanup authority and closes exactly as at the end of any run — see [what the run cleans up,
+  and what it hands to you](#what-the-run-cleans-up-and-what-it-hands-to-you).
 - After a completed closing result, mechanical teardown verifies it and disconnects; the finalizer
   records the stopped outcome. Earlier pending checks are not performed merely to reach teardown.
 - A process that does not stop within the grace period is signalled, and the caller's event stream
@@ -197,6 +197,64 @@ A stop is **asked, not guaranteed**.
 | no driver is active | the request is recorded; nothing exists to escalate it until driving resumes |
 | the sentinel is already there when dispatch begins, run has no footprint | no agent process is started |
 | …and work from that run already exists | the recorded state is resumed, straight to the closing assignment, under the same exception |
+
+## What the run cleans up, and what it hands to you
+
+Every run ends with a closing assignment, a stopped run included. It releases what the run created on
+the stand. It may remove a resource only when the run's own record says this run created it, and only
+after re-checking that resource's ownership marker. Removal happens only on a tier whose rules allow
+it (`full`); on any other tier everything the run created stays where it is.
+
+Each resource the run recorded ends with one outcome:
+
+| Outcome | What it means | What follows |
+|---|---|---|
+| `cleaned` | removed, its ownership re-checked first and its absence verified | nothing |
+| `not-created` | it existed before the run, and was left unchanged | nothing |
+| `left-standing` | kept, because the tier's rules forbid removing it | nothing |
+| `unverified` | created by this run, but the access available to this run cannot remove it (read-only access, or a removal the provider refused for permission), cannot prove its state, or finds its run marker missing or not this run's, so nothing was removed. The closing session must say what blocked it; an `unverified` outcome that does not is refused, and the cleanup fails | it becomes an operator action for you, and the run ends `completed_with_degradation` unless something else fails it |
+| `failed` | a removal was attempted and the resource's absence is not verified — still there, the removal errored for any reason other than a permission refusal, or its result is unknown | cleanup is incomplete: the closing assignment is retried within [its limits](../architecture/system-overview.md#what-a-jobs-limits-count), and a run whose cleanup never completes fails |
+
+The closing assignment can report itself `completed` only when every resource has an outcome and none
+is `failed`. A complete cleanup does not oblige it to: a close may still fail for another reason its
+contract names, such as a tool it must ask the host for. A stopped run ends `stopped` whatever its
+cleanup reached.
+
+An `unverified` resource does not hold the run up. The closing assignment completes, teardown
+releases the connection, and the run is delivered with its findings. It is still marked degraded,
+because something the run created may still be standing.
+
+Each `unverified` resource becomes an operator action of its own. Teardown records those actions
+before it records itself as done; if recording one fails, teardown fails and runs again, so the run is
+never recorded as torn down while a resource it left has not been handed to you. The action reads
+
+```
+Remove, or confirm the absence of, run-created resource <resource>
+```
+
+and, for a cloud resource whose owning account the closing session observed, adds the access that
+reaches it. The engine works that out itself from the AWS profiles your organisation configuration
+declares, when it records the action. It names a declared profile only when that profile is known to
+reach the account: its current session answers as that account, or, with no session, its own
+configuration names that account — which only an SSO profile does. Otherwise it names the account:
+
+```
+…, with a session for declared AWS profile <profile> (account <account>)
+…, with a credential for AWS account <account>, which no declared AWS profile is known to reach
+```
+
+When more than one declared profile reaches the account, the first form names each of them. For an
+SSO profile named without a current session, [log in again](aws-access.md#the-interactive-path) before
+removing the resource or confirming it is gone. The second form means whoever holds access to that
+account settles it. If the declared profiles cannot be read at all, the action names the account and
+says that the profiles could not be read, with the reason.
+
+Operator actions are kept in `dast/runtime/runs/<run id>/artifacts/operator-actions.json` and
+announced among the run's workflow events as they are recorded.
+
+What `unverified` does not cover: the outcome is the closing session's own account. The engine checks
+that it names the recorded resource and cites activity recorded by this closing attempt — the access
+it tried. It cannot prove that nothing else was tried against the resource.
 
 ## Afterwards
 

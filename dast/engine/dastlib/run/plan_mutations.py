@@ -12,7 +12,6 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.domain import (
-    check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
     policy as policy_mod,
 )
@@ -50,7 +49,7 @@ def mark_row_done_by_check_id_unlocked(runs_dir, run_id, check_id):
     matched_row = next((row for row in plan.all_rows() if row.id == check_id), None)
     if not matched_row:
         return False
-    matched_row.status = "done"
+    matched_row.status = plan_models_mod.PlanRowStatus.DONE
     matched_row.updated_at = kernel_mod.now_iso()
     lifecycle_mod.atomic_store(plan_path, plan.model_dump(by_alias=True, exclude_unset=True))
     return True
@@ -76,8 +75,8 @@ def cmd_plan_mark(a, *, runs_dir):
 
 #: The one place the ledger's job vocabulary meets the plan's row vocabulary.
 _SETTLED_ROW_STATUS = {
-    JobStatus.CANCELLED: plan_models_mod.OPERATOR_CANCELLED,
-    JobStatus.DELAYED: plan_models_mod.OPERATOR_DELAYED,
+    JobStatus.CANCELLED: plan_models_mod.PlanRowStatus.OPERATOR_CANCELLED,
+    JobStatus.DELAYED: plan_models_mod.PlanRowStatus.OPERATOR_DELAYED,
 }
 
 
@@ -209,27 +208,20 @@ def record_coverage(run_id, *, runs_dir, load_spec, operator_workspace_dir):
     """Record this run's surface coverage and return it, `COUNTS_NO_SURFACE`, or `None` for a bad target.
 
     Separate from the command so a caller checking a postcondition learns which of the two zero-record
-    outcomes it got, which no exit status and no artifact distinguishes.
+    outcomes it got, which no exit status and no artifact distinguishes. Either way the analysed check ids
+    it measured from are recorded, which is what tells a later dispatch whether the answer still holds.
     """
     target_name = run_folder.meta(runs_dir, run_id).get("target") or ""
     target_spec = load_spec(target_name)
     if target_spec is None:
         return None
     scenario = scenarios_registry.resolve(scenario_type(target_spec))
-    rows = kernel_mod.jload(run_folder.check_results_file(runs_dir, run_id), []) or []
-    # Only a row that reached a verdict counts as analysed. `not-tested` makes no claim — the audit counts
-    # and prints it apart from verdicts for that reason — so counting it would report an endpoint the run
-    # explicitly did not test as checked, overstating coverage exactly where a run went badly.
-    check_ids = [
-        str(row.get("check_id") or "")
-        for row in rows
-        if isinstance(row, dict)
-        and row.get("check_id")
-        and str(row.get("status") or "").strip().lower() in check_result_models_mod.VERDICT_STATUSES
-    ]
+    # Imported here: `check_publication` imports `plan_state`, which re-exports this module.
+    from dastlib.findings import check_publication
+
+    # Refusing: what is measured here is written into the run state as this run's coverage.
+    check_ids = check_publication.recorded_results(runs_dir, run_id).analysed_check_ids()
     record = scenario.coverage(target_spec, workspace_dir=operator_workspace_dir, check_ids=check_ids)
-    if record is None:
-        return COUNTS_NO_SURFACE
     state_path = run_folder.run_state_file(runs_dir, run_id)
     with lifecycle_mod.transaction(runs_dir, run_id):
         run_state = load_run_state(
@@ -238,10 +230,12 @@ def record_coverage(run_id, *, runs_dir, load_spec, operator_workspace_dir):
             target_name=target_name,
             state=lifecycle_mod.load_json(state_path, initial_run_state(run_id, target=target_name)),
         )
-        run_state.coverage = record
+        if record is not None:
+            run_state.coverage = record
+        run_state.coverage_counted = list(check_ids)
         run_state.updated_at = kernel_mod.now_iso()
         lifecycle_mod.atomic_store(state_path, run_state.model_dump(by_alias=True, exclude_unset=True))
-    return record
+    return COUNTS_NO_SURFACE if record is None else record
 
 
 def cmd_record_coverage(a, *, runs_dir, load_spec, operator_workspace_dir):

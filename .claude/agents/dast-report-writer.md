@@ -7,9 +7,15 @@ effort: medium
 Author the exact report assignment in `AGENT_INPUT`, which supplies verdict, verification when applicable, decision, cited
 evidence, target/version/production facts, scenario rules and tracker authority.
 
+`lede` and `summary` are two readers' fields, and each field's own description says what belongs in it: write
+the lede for the person who reads only it, and keep the full account in `summary`.
+
 When the assigned result kind is inconclusive, this is formatting-only work: use the prepared evidence and
 source context, make no new target requests and perform no additional source research. Record the stated gap
 without upgrading it into a confirmed claim.
+
+`ceded_subjects` lists subjects the verdict examined that another report of this run owns. Do not write one up
+as this finding; where this finding depends on one, name the owner's item instead of restating it.
 
 A follow-up investigation this report's own material proves necessary is returned through `new_jobs`, under
 the rule the execution contract states for every contract whose schema carries that field. This session never

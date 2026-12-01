@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dastlib import kernel as kernel_mod
+from dastlib.domain.triage_models import SeedStatus, StatusKind
 
 SEED_STATUSES = [
-    ("not_reviewed", "Not reviewed", "#64748b", 0, 1, "plain"),
-    ("duplicate", "Duplicate", "#8a94a6", 1, 0, "duplicate"),
-    ("false_positive", "False positive", "#5b6b7f", 2, 0, "plain"),
-    ("risk_accepted", "Risk accepted", "#c79100", 3, 0, "plain"),
-    ("action_item", "Action item created", "#1f9d55", 4, 0, "jira"),
+    (SeedStatus.NOT_REVIEWED, "Not reviewed", "#64748b", 0, 1, StatusKind.PLAIN),
+    (SeedStatus.DUPLICATE, "Duplicate", "#8a94a6", 1, 0, StatusKind.DUPLICATE),
+    (SeedStatus.FALSE_POSITIVE, "False positive", "#5b6b7f", 2, 0, StatusKind.PLAIN),
+    (SeedStatus.RISK_ACCEPTED, "Risk accepted", "#c79100", 3, 0, StatusKind.PLAIN),
+    (SeedStatus.ACTION_ITEM, "Action item created", "#1f9d55", 4, 0, StatusKind.JIRA),
 ]
 
 DISPOSITION_CARRY = "carry-dispositions-to-sidecar-uids"

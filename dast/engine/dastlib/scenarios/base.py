@@ -5,14 +5,15 @@ from __future__ import annotations
 import argparse
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
 from dastlib.domain import host_scope as host_scope_mod
-from dastlib.domain.plan_models import PHASES, SurfaceCoverage
+from dastlib.domain.plan_models import PHASES, RunPhase, SurfaceCoverage
+from dastlib.domain.workflow_models import AgentContractName, DerivedQueueName, EventLevel, JobPurpose
 
 #: The key an admitted context carries a launch's scenario inputs under. Named here because the
 #: workflow writes it and a scenario reads it, and a key each spells for itself reads as "no inputs
@@ -25,6 +26,22 @@ class GateTag(StrEnum):
 
     OPERATOR_INPUT = "operator-input"
     ENGINE_ENFORCED = "engine-enforced"
+
+
+class GateCondition(StrEnum):
+    """The run facts a scenario step may make its gate conditional on; `facts` reads each one."""
+
+    PROD_ACCESS_UNPROVEN = "prod_access_unproven"
+
+
+def _member(vocabulary, value, refusal):
+    """`value` as a member of `vocabulary`, or blank for blank; anything else is `refusal`."""
+    if not value:
+        return ""
+    try:
+        return vocabulary(value)
+    except ValueError:
+        raise ValueError(refusal) from None
 
 
 @dataclass(frozen=True)
@@ -40,7 +57,7 @@ class ScenarioGate:
     # Value gates record an answer; other operator gates record a degradation.
     takes_value: bool = False
     # Blank means the concrete scenario step requests the gate when needed.
-    before_phase: str = ""
+    before_phase: RunPhase | Literal[""] = ""
 
     def __post_init__(self):
         object.__setattr__(self, "tag", GateTag(self.tag))
@@ -54,8 +71,10 @@ class ScenarioGate:
                 f"operator-input gate {self.name!r} names no autonomous_policy setting, so an unattended run of "
                 "this scenario could neither ask it nor settle it"
             )
-        if self.before_phase and self.before_phase not in PHASES:
-            raise ValueError(f"gate {self.name!r} binds before phase {self.before_phase!r}, not one of {PHASES}")
+        object.__setattr__(self, "before_phase", _member(
+            RunPhase, self.before_phase,
+            f"gate {self.name!r} binds before phase {self.before_phase!r}, not one of {PHASES}",
+        ))
 
     def qualified(self, scenario_type):
         """This gate under the id a run records and an operator answers, which carries its scenario.
@@ -90,13 +109,15 @@ def gate_named(gates, name, scenario_type):
 class ScenarioPhase:
     """A scenario addition to a shared phase and its contract section."""
 
-    adds_to: str
+    adds_to: RunPhase
     name: str
     where: str
 
     def __post_init__(self):
-        if self.adds_to not in PHASES:
-            raise ValueError(f"phase addition {self.name!r} names phase {self.adds_to!r}, not one of {PHASES}")
+        refusal = f"phase addition {self.name!r} names phase {self.adds_to!r}, not one of {PHASES}"
+        object.__setattr__(self, "adds_to", _member(RunPhase, self.adds_to, refusal))
+        if not self.adds_to:
+            raise ValueError(refusal)
 
 
 @dataclass(frozen=True)
@@ -176,7 +197,6 @@ class FloorRow:
     id: str
     skill: str
     scope: str = ""
-    origin: str = ""
     target: str = ""
     work_unit: str = ""
 
@@ -200,6 +220,20 @@ class AuditRequirements:
     #: Require tracker linkage for attended runs when a tracker is configured.
     tracker_record: bool = False
     notes: tuple[str, ...] = field(default_factory=tuple)
+
+
+class AuditRequirement(StrEnum):
+    """One obligation `AuditRequirements` declares, by its field name: what a scenario step or a derived
+    queue can be conditional on."""
+
+    PROD_VALIDATION = "prod_validation"
+    EVIDENCE_BACKED_VERDICTS = "evidence_backed_verdicts"
+    ASSETS_NAMED = "assets_named"
+    TRACKER_RECORD = "tracker_record"
+
+
+if {row.name for row in fields(AuditRequirements) if row.type == "bool"} != set(AuditRequirement):
+    raise RuntimeError("every boolean field of AuditRequirements is one AuditRequirement member")
 
 
 @dataclass(frozen=True)
@@ -243,6 +277,11 @@ class ScenarioCommandContext:
         if self.services is None:
             raise RuntimeError("scenario runtime services were not supplied by the composition root")
         return self.services
+
+    def emit(self, operation, message, level=EventLevel.INFO):
+        """Record one workflow event through `event`, or nothing for a context that carries none."""
+        if self.event is not None:
+            self.event(operation, message, level)
 
 
 @dataclass(frozen=True)
@@ -313,35 +352,61 @@ def asset_is_within(asset, permitted):
 
 @dataclass(frozen=True)
 class ScenarioStep:
-    """Executable scenario work with one executor, a completion fact, and optional gate/applicability."""
+    """Executable scenario work with one executor, optional gate and applicability, and one way to settle.
+
+    A step settles by its completion fact, or — a step that requests a derived queue, which states none —
+    when that queue owes the run nothing, which the queue's owner answers.
+    """
 
     id: str
-    phase: str
-    completion: str
+    phase: RunPhase
+    completion: str = ""
     objective: str = ""
     #: Durable research inputs produced by mechanical prerequisites.
     inputs: tuple[str, ...] = ()
     handler_id: str = ""
-    seed_agent_job: str = ""
+    #: The purpose of the agent job this step seeds; blank for a step another executor performs.
+    seed_agent_job: JobPurpose | Literal[""] = ""
     #: Required for an investigative step; selects a closed execution contract without interpreting purpose.
-    agent_contract: str = ""
-    requests_queue: str = ""
+    agent_contract: AgentContractName | Literal[""] = ""
+    requests_queue: DerivedQueueName | Literal[""] = ""
     #: Opaque scenario-owned mutual-exclusion key for target state this agent step can mutate or observe.
     concurrency_key: str = ""
     requires_gate: str = ""
     #: Fact enabling ``requires_gate``; blank requests the gate unconditionally.
-    requires_gate_when: str = ""
-    applies_when: str = "always"
+    requires_gate_when: GateCondition | Literal[""] = ""
+    #: The audit requirement that must hold for this run to owe the step; blank means every run owes it.
+    applies_when: AuditRequirement | Literal[""] = ""
     #: Core mechanical stages this scenario step consumes.
     requires_stages: tuple[str, ...] = ()
 
     def __post_init__(self):
-        if self.phase not in PHASES:
-            raise ValueError(f"scenario step {self.id!r} names phase {self.phase!r}, not one of {PHASES}")
+        # Dataclass annotations do not enforce a vocabulary at runtime, so each closed field is coerced to its
+        # member here: a misspelled declaration is refused at import rather than at the dispatch reaching it.
+        refusal = f"scenario step {self.id!r} names phase {self.phase!r}, not one of {PHASES}"
+        object.__setattr__(self, "phase", _member(RunPhase, self.phase, refusal))
+        if not self.phase:
+            raise ValueError(refusal)
+        for name, vocabulary in (
+            ("seed_agent_job", JobPurpose),
+            ("agent_contract", AgentContractName),
+            ("requests_queue", DerivedQueueName),
+            ("requires_gate_when", GateCondition),
+            ("applies_when", AuditRequirement),
+        ):
+            value = getattr(self, name)
+            object.__setattr__(self, name, _member(
+                vocabulary, value,
+                f"scenario step {self.id!r} names {name} {value!r}, not one of {[str(row) for row in vocabulary]}",
+            ))
         executors = tuple(filter(None, (self.handler_id, self.seed_agent_job, self.requests_queue)))
         if len(executors) != 1:
             raise ValueError(
                 f"scenario step {self.id!r} declares exactly one of handler_id, seed_agent_job and requests_queue"
+            )
+        if bool(self.completion) == bool(self.requests_queue):
+            raise ValueError(
+                f"scenario step {self.id!r} states a completion exactly when it requests no derived queue"
             )
         if self.requires_gate_when and not self.requires_gate:
             raise ValueError(f"scenario step {self.id!r} names a gate condition but no gate for it to decide")

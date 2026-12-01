@@ -61,7 +61,10 @@ def _skill_reference_problems(payload, resolve_check_skill):
     # a dedup query owes none, which its own model decides, so the tracker section is the one that
     # tolerates a blank here. The three others declare work, and a blank there would settle the row
     # `cannot-perform` at plan time and drop it from the floor the audit holds the run to.
-    sections = [(name, payload.get(name) or [], True) for name in ("required_checks", "explore", "network_checks")]
+    sections = [
+        (name, payload.get(name) or [], True)
+        for name in (*spec_models.SECTION_FIELDS.values(), "network_checks")
+    ]
     # A `tracker:` that is not a mapping is a spec defect the model reports; reading it for queries here
     # would raise instead, and this function runs on the raw payload whether or not the model validated.
     tracker = payload.get("tracker")

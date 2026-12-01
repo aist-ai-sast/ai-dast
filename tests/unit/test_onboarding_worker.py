@@ -230,9 +230,7 @@ def test_onboarding_reuses_granted_source_checkouts_and_publishes_existing_locat
     assert not (Path(spec.bundle.directory) / "app.py").exists()
     # A fresh ordinary run resolves the published mapping after research scratch is gone.
     run_id = "published-source-handoff"
-    isolated_dast.run("workflow-bootstrap", run_id, "--target", "researched", "--mode", "attended",
-                      "--connection", "direct", "--stand", "test", "--tier", "test", "--type", "deep",
-                      "--env-rules", "full")
+    isolated_dast.bootstrap(run_id, "researched")
     run_directory = isolated_dast.arm(run_id, "researched", tier="test", env_rules="full")
     assert isolated_dast.read_json(run_directory / "snapshot/source-heads.json") == commits
 
@@ -268,9 +266,7 @@ def test_archive_publication_survives_intake_removal_and_feeds_a_fresh_source_ru
     assert spec.source_archives()["application"].sha256 == attachment.digest
     assert not scenarios.launch_requirements_for(spec.to_dict()).requires_repository()
     run_id = "published-archive-handoff"
-    isolated_dast.run("workflow-bootstrap", run_id, "--target", "researched", "--mode", "attended",
-                      "--connection", "direct", "--stand", "test", "--tier", "test", "--type", "deep",
-                      "--env-rules", "full")
+    isolated_dast.bootstrap(run_id, "researched")
     run = isolated_dast.arm(run_id, "researched", tier="test", env_rules="full")
     context = isolated_dast.read_json(run / "snapshot/target-context.json")
     assert context["sources"][0]["archive"]["sha256"] == attachment.digest
@@ -325,9 +321,7 @@ def test_published_dependency_setup_and_helpers_survive_changes_to_the_existing_
     (dependency / "setup.md").write_text("Changed instructions after publication")
     (scripts / "value.txt").write_text("new dependency version")
     run_id = "published-dependency-handoff"
-    isolated_dast.run("workflow-bootstrap", run_id, "--target", "researched", "--mode", "attended",
-                      "--connection", "direct", "--stand", "test", "--tier", "test", "--type", "deep",
-                      "--env-rules", "full")
+    isolated_dast.bootstrap(run_id, "researched")
     isolated_dast.arm(run_id, "researched", tier="test", env_rules="full")
     projection = agent_input_context._Projection(
         runs_dir=worker.runtime.layout.runs_dir, run_id=run_id,
@@ -421,6 +415,42 @@ def test_unaccepted_draft_fails_without_activation(isolated_dast, defect):
     assert worker.runtime.load_spec("researched") is None
 
 
+def test_a_completed_preparation_hands_research_its_output_and_its_log_as_what_each_is(isolated_dast):
+    """Research reads what a recipe built as a mounted file. The output must arrive as an artifact and the
+    log as a document, each under the digest of the bytes the recipe left: an output mounted as a document
+    is read as notes, and a digest of anything else lets research cite a file that is not the one it read.
+    """
+    import hashlib
+
+    from dastlib.domain.onboarding_resources import ResourceKind
+    from dastlib.onboarding.access import task_storage_key
+    from dastlib.preparation.executor import operation_directory
+
+    worker, task, _owner = _task(isolated_dast, Researcher({"decision": "continue", "message": "m", "notes": "n"}))
+    built, log = b"prepared application bundle\n", b"build finished\n"
+    receipt = PreparationReceipt(
+        key="build-app", digest="request-digest", purpose="build", description="Build the application",
+        profile="python", image_id="image-1", container="container-1", state="completed", exit_code=0,
+        artifacts={"app.tar": hashlib.sha256(built).hexdigest()},
+    )
+    directory = operation_directory(worker.preparation.executor.root, task_storage_key(task), receipt.key)
+    (directory / "output").mkdir(parents=True)
+    (directory / "output" / "app.tar").write_bytes(built)
+    (directory / "evidence.log").write_bytes(log)
+
+    mounts = worker.preparation.evidence_mounts(task.model_copy(update={"preparation": [receipt]}))
+
+    by_name = {mount.resource.name: mount for mount in mounts}
+    assert sorted(by_name) == ["app.tar", "evidence.log"]
+    output, evidence = by_name["app.tar"], by_name["evidence.log"]
+    assert (output.resource.kind, output.resource.digest) == (ResourceKind.ARTIFACT, hashlib.sha256(built).hexdigest())
+    assert (evidence.resource.kind, evidence.resource.digest) == (
+        ResourceKind.DOCUMENT, hashlib.sha256(log).hexdigest())
+    assert output.source == directory / "output" / "app.tar"
+    assert output.destination.startswith("/resources/") and output.destination.endswith("/app.tar")
+    assert output.resource.size == len(built)
+
+
 def test_deferred_account_contract_reaches_phase_one_without_inventing_credentials(isolated_dast):
     from dastlib.domain.workflow_models import WorkflowJob
     from dastlib.workflow.agent_input_context import _Projection
@@ -445,8 +475,7 @@ def test_deferred_account_contract_reaches_phase_one_without_inventing_credentia
                          proposal_digest=proposed.proposal_digest)
     assert worker.publisher.publish(task.owner, task.id).state == OnboardingState.PUBLISHED
     spec = worker.runtime.load_valid_spec("researched")
-    isolated_dast.run("workflow-bootstrap", "account-handoff", "--target", "researched", "--mode", "attended",
-                      "--tier", "test", "--stand", "test", "--type", "deep")
+    isolated_dast.bootstrap("account-handoff", "researched")
     projection = _Projection(
         runs_dir=worker.runtime.layout.runs_dir, run_id="account-handoff",
         project_root=worker.runtime.layout.project_root, reports_dir="", boundary=(), target_spec=spec,

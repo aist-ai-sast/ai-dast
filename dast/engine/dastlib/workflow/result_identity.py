@@ -16,6 +16,13 @@ from dastlib.domain import (
 from dastlib.domain.workflow_models import VERDICT_AUTHORING_CONTRACTS, AgentContractName, JobStatus
 
 
+def _recorded_results(runs_dir, run_id):
+    """`check_publication.recorded_results`, imported here because that module imports this one."""
+    from dastlib.findings import check_publication
+
+    return check_publication.recorded_results(runs_dir, run_id)
+
+
 class RegisteredWorkKind(StrEnum):
     """Which of the two registers a verdict's `check_id` was found in."""
 
@@ -94,10 +101,13 @@ def registered_check_source(runs_dir, run_id, check_id, *, load_json=None):
                     item=job.objective,
                     assets=tuple(job.scope),
                     skill=job.skill,
-                    # A ledger job carries no repository: an agent raises work against an asset, not
-                    # against a checkout, and a job that reads source was minted from a plan row.
-                    repository="",
-                    definition=["work", job.agent_contract, job.objective, job.skill, list(job.inputs)],
+                    repository=job.repository,
+                    # The repository is part of the question once named — the same question about another
+                    # repository is other work — and absent otherwise, so work naming none keeps its key.
+                    definition=[
+                        "work", job.agent_contract, job.objective, job.skill, list(job.inputs),
+                        *([job.repository] if job.repository else []),
+                    ],
                 )
             )
     unique = {(row.kind, row.origin, row.id): row for row in matches}
@@ -189,9 +199,7 @@ def owned_result_slots(runs_dir, run_id, job, *, results=None, load_json=None):
 
 def assigned_result_slots(runs_dir, run_id, job):
     """Reserve exact result identities and revisions in the immutable host handout."""
-    results = check_result_models.RecordedCheckResults.from_list(
-        kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
-    )
+    results = _recorded_results(runs_dir, run_id)
     slots = []
     for check_id, asset in owned_result_slots(runs_dir, run_id, job, results=results):
         existing = [row for row in results.rows if row.check_id == check_id and row.target == asset]
@@ -228,9 +236,7 @@ def expected_result_check_ids(runs_dir, run_id, job, *, results=None):
     per job; left out, they are read here.
     """
     if validates_production(job):
-        sources = results if results is not None else check_result_models.RecordedCheckResults.from_list(
-            kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
-        )
+        sources = results if results is not None else _recorded_results(runs_dir, run_id)
         if job.source_verdict_id:
             source = sources.select(verdict_id=job.source_verdict_id)
             return ([check_result_models.production_validation_id(source.check_id)]
@@ -243,7 +249,7 @@ def expected_result_check_ids(runs_dir, run_id, job, *, results=None):
             and (not job.scope or row.target == job.scope[0])
             and not check_result_models.is_production_validation(row.check_id)
         ]
-    if job.origin == workflow_models_mod.AGENT_ORIGIN:
+    if job.origin == workflow_models_mod.JobOrigin.AGENT:
         return [job.job_id]
     return list(job.inputs)
 
@@ -253,14 +259,12 @@ def missing_published_results(runs_dir, run_id):
     ledger = workflow_models_mod.JobLedger.model_validate(
         kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {})
     )
-    results = check_result_models.RecordedCheckResults.from_list(
-        kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
-    )
+    results = _recorded_results(runs_dir, run_id)
     missing = []
     for job in ledger.jobs:
         if job.status != JobStatus.COMPLETED or job.agent_contract not in VERDICT_AUTHORING_CONTRACTS:
             continue
-        for check_id in expected_result_check_ids(runs_dir, run_id, job):
+        for check_id in expected_result_check_ids(runs_dir, run_id, job, results=results):
             assets = (job.validation_asset,) if validates_production(job) else job.scope
             if not any(row.check_id == check_id and (not assets or row.target in assets) for row in results.rows):
                 missing.append(check_id)

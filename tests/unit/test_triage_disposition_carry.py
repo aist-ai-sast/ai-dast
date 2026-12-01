@@ -181,7 +181,7 @@ def test_a_severity_the_writer_did_not_grade_is_not_ranked_as_one(tmp_path: Path
             json.dumps({"title": "A finding", "severity": {"label": label}, "source_item": "item"}),
             encoding="utf-8",
         )
-        _title, severity, _source = triage.read_finding_sidecar(str(sidecar))
+        severity = triage.board_severity(triage.read_finding_sidecar(str(sidecar)))
         assert severity == expected, f"{label!r} was read as {severity!r}, expected {expected!r}"
 
 
@@ -222,7 +222,7 @@ def test_one_unreadable_sidecar_degrades_its_own_row_and_not_the_board_rebuild(t
     for body in ("{", "[]"):
         sidecar = tmp_path / "finding.json"
         sidecar.write_text(body, encoding="utf-8")
-        assert triage.read_finding_sidecar(str(sidecar)) == ("", "", ""), body
+        assert triage.read_finding_sidecar(str(sidecar)) is None, body
 
     # Usable in part — the title survives and only the malformed field is lost, which is the better outcome and
     # is asserted so a later change cannot quietly widen the first case over this one. `impact: 5` belongs here
@@ -239,7 +239,8 @@ def test_one_unreadable_sidecar_degrades_its_own_row_and_not_the_board_rebuild(t
     ):
         sidecar = tmp_path / "finding.json"
         sidecar.write_text(body, encoding="utf-8")
-        assert triage.read_finding_sidecar(str(sidecar)) == ("x", "", ""), body
+        stored = triage.read_finding_sidecar(str(sidecar))
+        assert (stored.title, triage.board_severity(stored), stored.source_item) == ("x", "", ""), body
 
 
 def test_a_stale_severity_in_a_filename_never_outranks_the_writers_grade(tmp_path: Path):

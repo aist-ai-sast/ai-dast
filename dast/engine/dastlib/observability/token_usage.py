@@ -12,12 +12,16 @@ import json
 import os
 import shlex
 
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
 from dastlib import kernel as kernel_mod, message_blocks, run_folder
 from dastlib.domain import plan_models as plan_models_mod, spend_models as spend_models_mod
 from dastlib.run import lifecycle as lifecycle_mod, session_registry as session_registry_mod
 
 #: The four figures the platform reports per call; priced separately, so kept separate.
 TOKEN_KINDS = ("input", "output", "cache_read", "cache_creation")
+#: The `by_phase` bucket, and its name, for a call no phase timeline entry covers.
+UNATTRIBUTED_PHASE = "unattributed"
 
 
 def _epoch(stamp):
@@ -122,18 +126,85 @@ def _timeline(runs_dir, run_id):
     return sorted(rows)
 
 
-def _empty():
-    return session_registry_mod.SessionUsage().model_dump(mode="json")
+class AgentSpend(BaseModel):
+    """One session's row of `agents`: who spent, stored flat beside the usage counts it spent."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    agent: str = ""
+    agent_type: str = ""
+    session_id: str = ""
+    job_id: str = ""
+    attempt: int = 0
+    usage: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _counts_beside_labels(cls, value):
+        value = value if isinstance(value, dict) else {}
+        return {**value, "usage": session_registry_mod.SessionUsage.model_validate(value)}
+
+    def to_payload(self):
+        """The stored row: the labels, then the usage counts beside them."""
+        return {
+            "agent": self.agent,
+            "agent_type": self.agent_type,
+            "session_id": self.session_id,
+            "job_id": self.job_id,
+            "attempt": self.attempt,
+            **self.usage.model_dump(mode="json"),
+        }
 
 
-def _add(bucket, call):
-    combined = session_registry_mod.SessionUsage.model_validate(bucket).plus(call.usage)
-    bucket.update(combined.model_dump(mode="json"))
+class TokenUsageReport(BaseModel):
+    """`token-usage.json` as a reader asks it: what `collect` measured and `write` stored."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    run_id: str = ""
+    total: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
+    #: Spend per phase the run was in, in the order the phases first spent.
+    by_phase: dict[str, session_registry_mod.SessionUsage] = Field(default_factory=dict)
+    #: Spend per kind of agent, in the order the kinds first spent.
+    by_agent_type: dict[str, session_registry_mod.SessionUsage] = Field(default_factory=dict)
+    agents: list[AgentSpend] = Field(default_factory=list)
+    economy: spend_models_mod.RunEconomy = Field(default_factory=spend_models_mod.RunEconomy)
+
+    @classmethod
+    def of(cls, payload):
+        """The report a stored payload states; anything but a mapping states no spend."""
+        return cls.model_validate(payload if isinstance(payload, dict) else {})
+
+    @staticmethod
+    def phase_label(phase):
+        """The name a `by_phase` key is published under."""
+        return plan_models_mod.phase_name(phase) if phase != UNATTRIBUTED_PHASE else UNATTRIBUTED_PHASE
+
+    def agents_of_type(self, agent_type):
+        """How many sessions of one agent type spent."""
+        return sum(1 for row in self.agents if row.agent_type == agent_type)
+
+    def to_payload(self):
+        """`token-usage.json`'s body: each bucket's counts with its phase name or its session count."""
+        return {
+            "run_id": self.run_id,
+            "total": self.total.model_dump(mode="json"),
+            "by_phase": {
+                phase: {**usage.model_dump(mode="json"), "name": self.phase_label(phase)}
+                for phase, usage in self.by_phase.items()
+            },
+            "by_agent_type": {
+                agent_type: {**usage.model_dump(mode="json"), "agents": self.agents_of_type(agent_type)}
+                for agent_type, usage in self.by_agent_type.items()
+            },
+            "agents": [row.to_payload() for row in self.agents],
+            "economy": self.economy.model_dump(by_alias=True, exclude_unset=True),
+        }
 
 
-def total_tokens(bucket):
+def total_tokens(usage):
     """Every kind added together — the one figure that compares two steps at a glance."""
-    return sum(int(bucket.get(kind, 0)) for kind in TOKEN_KINDS)
+    return sum(getattr(usage, kind) for kind in TOKEN_KINDS)
 
 
 #: A shell loop that re-checks something until it appears: one of these words, and the whole of
@@ -241,8 +312,10 @@ def economy(runs_dir, run_id, spent):
     read has checks and no spend, and without `tokens` a reader cannot tell that from a run that cost
     nothing; both would publish `0 tokens/check`.
     """
-    rows = kernel_mod.jload(run_folder.check_results_file(runs_dir, run_id), []) or []
-    checks = len(rows) if isinstance(rows, list) else 0
+    # Imported here: `check_publication` reaches `plan_mutations`, which imports this module.
+    from dastlib.findings import check_publication
+
+    checks = len(check_publication.projected_recorded_results(runs_dir, run_id).rows)
     waits = 0
     commands = 0
     artifact_reads = collections.Counter()
@@ -290,21 +363,15 @@ def collect(runs_dir, run_id):
 
     A run with neither a readable transcript nor stored one-shot usage yields the same shape with zeros.
     """
-    payload = {
-        "run_id": run_id,
-        "total": _empty(),
-        "by_phase": {},
-        "by_agent_type": {},
-        "agents": [],
-    }
+    nothing = session_registry_mod.SessionUsage()
+    total, by_phase, by_agent_type, agents = nothing, {}, {}, []
     sources = tuple(
         row
         for row in session_registry_mod.records(runs_dir, run_id)
         if (os.path.isfile(str(row.transcript or "")) or bool(row.usage and row.usage.observed()))
     )
     if not sources:
-        payload["economy"] = economy(runs_dir, run_id, 0).model_dump(by_alias=True, exclude_unset=True)
-        return payload
+        return TokenUsageReport(run_id=run_id, economy=economy(runs_dir, run_id, 0))
 
     types, first, last = _agent_types(runs_dir, run_id)
     timeline = _timeline(runs_dir, run_id)
@@ -337,56 +404,55 @@ def collect(runs_dir, run_id):
             or types.get(recorded_agent)
             or ("unattributed-job" if source.job_id else "orchestrator")
         )
-        bucket = _empty()
+        spent = nothing
         for call in calls:
             # A job/child transcript belongs wholly to one run. An attended orchestrator session may drive
             # more than one run, so only its activity-backed window is admitted.
             if not exclusive and not (window and window[0] <= call.at <= window[1]):
                 continue
-            _add(bucket, call)
-            _add(payload["total"], call)
-            phase = str(source.phase or "") or _phase_at(timeline, call.at)
-            _add(payload["by_phase"].setdefault(phase or "unattributed", _empty()), call)
-            _add(payload["by_agent_type"].setdefault(agent_type or "unknown", _empty()), call)
-        if bucket["calls"]:
-            payload["agents"].append(
-                {
-                    "agent": agent_id,
-                    "agent_type": agent_type,
-                    "session_id": session_id,
-                    "job_id": str(source.job_id or ""),
-                    "attempt": int(source.attempt or 0),
-                    **bucket,
-                }
-            )
-    payload["agents"].sort(key=lambda row: -row["cache_read"])
-    payload["economy"] = economy(runs_dir, run_id, total_tokens(payload["total"])).model_dump(
-        by_alias=True, exclude_unset=True
+            spent = spent.plus(call.usage)
+            total = total.plus(call.usage)
+            phase = str(source.phase or "") or _phase_at(timeline, call.at) or UNATTRIBUTED_PHASE
+            by_phase[phase] = by_phase.get(phase, nothing).plus(call.usage)
+            kind = agent_type or "unknown"
+            by_agent_type[kind] = by_agent_type.get(kind, nothing).plus(call.usage)
+        if spent.calls:
+            agents.append(AgentSpend.model_validate({
+                "agent": agent_id,
+                "agent_type": agent_type,
+                "session_id": session_id,
+                "job_id": str(source.job_id or ""),
+                "attempt": int(source.attempt or 0),
+                **spent.model_dump(),
+            }))
+    agents.sort(key=lambda row: -row.usage.cache_read)
+    return TokenUsageReport(
+        run_id=run_id,
+        total=total,
+        by_phase=by_phase,
+        by_agent_type=by_agent_type,
+        agents=agents,
+        economy=economy(runs_dir, run_id, total_tokens(total)),
     )
-    for phase, bucket in payload["by_phase"].items():
-        bucket["name"] = plan_models_mod.phase_name(phase) if phase != "unattributed" else "unattributed"
-    for agent_type, bucket in payload["by_agent_type"].items():
-        bucket["agents"] = sum(1 for row in payload["agents"] if row["agent_type"] == agent_type)
-    return payload
 
 
-def closed_phase_summary(payload, phase, *, at=""):
+def closed_phase_summary(report, phase, *, at=""):
     """What `phase` cost, or `{}` when it spent nothing. `share_percent` is of the run so far.
 
     `at` identifies the transition that closed the phase. A reader publishes a record once and
     suppresses the same `at` afterwards: the record outlives its transition in the stored artifact,
     and every later read would otherwise re-announce a step that closed long ago.
     """
-    bucket = (payload.get("by_phase") or {}).get(str(phase))
-    if not isinstance(bucket, dict) or not bucket.get("calls"):
+    usage = report.by_phase.get(str(phase))
+    if usage is None or not usage.calls:
         return {}
-    spent = total_tokens(bucket)
-    so_far = total_tokens(payload.get("total") or {})
+    spent = total_tokens(usage)
+    so_far = total_tokens(report.total)
     return {
         "phase": str(phase),
         "name": plan_models_mod.phase_name(phase),
         "at": str(at),
-        "calls": int(bucket["calls"]),
+        "calls": usage.calls,
         "tokens": spent,
         "share_percent": round(100 * spent / so_far) if so_far else 0,
     }
@@ -403,9 +469,9 @@ def write(runs_dir, run_id, *, closed_phase=None, closed_at=""):
     try:
 
         def update(stored):
-            payload = dict(collected)
+            payload = collected.to_payload()
             if closed_phase is not None:
-                payload["last_closed_phase"] = closed_phase_summary(payload, closed_phase, at=closed_at)
+                payload["last_closed_phase"] = closed_phase_summary(collected, closed_phase, at=closed_at)
             elif isinstance(stored, dict) and stored.get("last_closed_phase"):
                 # A refresh must not discard a transition the gateway has yet to publish.
                 payload["last_closed_phase"] = stored["last_closed_phase"]
@@ -414,7 +480,7 @@ def write(runs_dir, run_id, *, closed_phase=None, closed_at=""):
         payload = lifecycle_mod.mutate_json(runs_dir, run_id, path, {}, update)
     except OSError as exc:
         # A run another account owns still reports its figures; only the stored copy is lost.
-        payload = dict(collected)
+        payload = collected.to_payload()
         payload["stored"] = f"not written: {exc.strerror or exc}"
     return payload
 

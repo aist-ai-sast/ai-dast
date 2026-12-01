@@ -105,7 +105,7 @@ class WorkflowOperationMixin:
             operation = OwnedOperation(operation_id=uuid.uuid4().hex, attempt=attempt, request=request,
                                        requested_at=self.now())
             job.operations.append(operation)
-            job.status, job.updated_at = "waiting", self.now()
+            job.status, job.updated_at = JobStatus.WAITING, self.now()
             self._record_transition(ledger, WorkflowOperation.OPERATION_WAIT, job)
             self._write_ledger(run_id, ledger)
             return operation
@@ -151,7 +151,7 @@ class WorkflowOperationMixin:
             if job.disposition:
                 self._write_ledger(run_id, ledger)
                 return self.acknowledge_stopped(run_id, job_id, claim_token)
-            job.status, job.updated_at = "pending", self.now()
+            job.status, job.updated_at = JobStatus.PENDING, self.now()
             job.claim_token = job.claimed_by = job.claimed_at = ""
             self._record_transition(ledger, WorkflowOperation.OPERATION_COMPLETED, job)
             self._write_ledger(run_id, ledger)

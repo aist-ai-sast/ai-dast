@@ -60,13 +60,10 @@ def _read_boundary(layout, run_id):
     a tree the session can write, and a boundary a process could widen for itself is not one. A
     boundary that cannot be resolved raises, so the experiment does not run wide open.
     """
+    from dastlib.registry import targets
     from dastlib.scenarios import registry
 
-    spec = kernel.json_file_or_default(
-        run_folder.workflow_launch_spec_file(layout.runs_dir, run_id), None
-    )
-    if not isinstance(spec, dict) or not spec:
-        raise ValueError(f"run {run_id!r} has no immutable workflow target spec to resolve a read boundary from")
+    spec = targets.launch_spec(layout.runs_dir, run_id).to_dict()
     masked = (
         *registry.resolve(registry.scenario_type_for(spec)).read_boundary(layout), layout.preparation_dir,
     )

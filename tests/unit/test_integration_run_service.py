@@ -9,12 +9,14 @@ from dastlib import aist_export, host_run_spool as spool, layout as layout_mod, 
 from dastlib.domain import plan_models
 from dastlib.gateway import admission, integrators, supervisor as run_supervisor
 from dastlib.integration_contract import (
+    CONTRACT_VERSION,
     ContractErrorCode,
     DastContractError,
     DastRunState,
     DastStartCommand,
     DastTrigger,
     DastTriggerResolution,
+    RunEventCode,
 )
 from dastlib.registry import targets as targets_mod
 from dastlib.run import plan_state
@@ -1178,6 +1180,116 @@ def test_a_standless_run_finalizes_without_demanding_source_commits(isolated_das
     )
     assert terminal["dast_run_metadata"]["source_commits"] == {}
     assert terminal["selection"]["mode"] == "none"
+
+
+def _handed_to_the_runner(runtime, run_id, correlation_id, selection, *, state=DastRunState.RUNNING):
+    """Record a run's stand selection and its hand-off to the host runner, as `execution_service` does."""
+    admission._set_state(
+        runtime, run_id, correlation_id, DastRunState.SELECTING,
+        code=RunEventCode.STAND_SELECTED, message="eligible stand selected",
+        selection_json=json.dumps(selection.to_wire(), sort_keys=True),
+        trigger_resolution_json=json.dumps(selection.trigger_resolution.to_wire(), sort_keys=True),
+        source_commits_before_json=json.dumps(selection.winner.source_commits, sort_keys=True),
+    )
+    spool.write_launch_request(
+        runtime.layout.runs_dir, run_id, target="acme-backend", created_at="2026-07-25T00:00:00Z",
+    )
+    admission._set_state(runtime, run_id, correlation_id, state, code=RunEventCode.RUN_STARTED, message="started")
+
+
+def test_a_run_that_finished_while_the_gateway_was_down_delivers_its_result_after_the_restart(
+        isolated_dast, monkeypatch):
+    """The worker that started a run died; the runner finished it. The restarted gateway must settle it
+    the way the dead worker's finalization would have — the terminal result written — or `/results`
+    answers "not terminal, retry" for a run whose `/status` already says it is over, forever."""
+    runtime, integrator, run_id, selection = _admitted_run(isolated_dast, monkeypatch)
+    admission_runtime = _runtime(runtime)
+    _handed_to_the_runner(admission_runtime, run_id, "pipeline-1", selection)
+    runs_dir = runtime.layout.runs_dir
+    os.makedirs(run_folder.snapshot_dir(runs_dir, run_id), exist_ok=True)
+    with open(run_folder.resolved_target_file(runs_dir, run_id), "w", encoding="utf-8") as handle:
+        json.dump({"target_name": "acme-backend", "repository_keys": ["acme-backend"]}, handle)
+    with open(run_folder.run_file(runs_dir, run_id, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
+        json.dump({"findings": [], "dast_run_metadata": {"source_commits": {"acme-backend": SHA}}}, handle)
+    _write_terminal_outcome(runtime, run_id)
+    spool.write_exit_status(runs_dir, run_id, 0)
+    run_supervisor._reset_for_tests()
+
+    admission.reconcile_on_startup(admission_runtime)
+
+    result = admission.get_terminal_result(admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+    assert result["status"] == "succeeded"
+    assert result["selection"]["stand_id"] == selection.winner.stand_id
+    assert result["trigger_resolution"] == selection.trigger_resolution.to_wire()
+
+
+def test_a_stored_run_the_restart_cannot_read_fails_alone_and_the_rest_are_reconciled(isolated_dast, monkeypatch):
+    """Reconcile runs as the gateway starts. A stored selection no reader understands must cost that run,
+    failed with its result written, and not the gateway's start or the other runs waiting behind it."""
+    runtime, integrator, unreadable, selection = _admitted_run(isolated_dast, monkeypatch)
+    admission_runtime = _runtime(runtime)
+    runs_dir = runtime.layout.runs_dir
+    _handed_to_the_runner(admission_runtime, unreadable, "pipeline-1", selection)
+    admission._set_state(
+        admission_runtime, unreadable, "pipeline-1", DastRunState.RUNNING, code=RunEventCode.RUN_STARTED,
+        message="started", selection_json=json.dumps({"stand_id": "qa", "relation": "sideways"}),
+    )
+    spool.write_exit_status(runs_dir, unreadable, 0)
+    readable = "d" * 32
+    conn = runtime.open_connection()
+    history_store.insert_integration_run(
+        conn, readable, integrator_public_id=integrator["token_public_id"], integrator_id=integrator["id"],
+        target="acme-backend", tier="test", depth="light", status="accepted", contract_version=CONTRACT_VERSION,
+        correlation_id="pipeline-2", created_at="2026-07-25T00:00:00Z", updated_at="2026-07-25T00:00:00Z",
+    )
+    conn.commit()
+    conn.close()
+    _handed_to_the_runner(admission_runtime, readable, "pipeline-2", selection)
+    os.makedirs(run_folder.snapshot_dir(runs_dir, readable), exist_ok=True)
+    with open(run_folder.resolved_target_file(runs_dir, readable), "w", encoding="utf-8") as handle:
+        json.dump({"target_name": "acme-backend", "repository_keys": ["acme-backend"]}, handle)
+    with open(run_folder.run_file(runs_dir, readable, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
+        json.dump({"findings": [], "dast_run_metadata": {"source_commits": {"acme-backend": SHA}}}, handle)
+    _write_terminal_outcome(runtime, readable)
+    spool.write_exit_status(runs_dir, readable, 0)
+    run_supervisor._reset_for_tests()
+
+    admission.reconcile_on_startup(admission_runtime)
+
+    failed = admission.get_run_status(admission_runtime.history_db, integrator_id=integrator["id"], run_id=unreadable)
+    assert failed.status is DastRunState.FAILED and failed.result_ready
+    assert failed.error_code is ContractErrorCode.INTERNAL_ERROR
+    delivered = admission.get_terminal_result(
+        admission_runtime.history_db, integrator_id=integrator["id"], run_id=readable,
+    )
+    assert delivered["status"] == "succeeded"
+
+
+def test_a_restart_leaves_no_run_holding_capacity_it_can_never_give_back(isolated_dast, monkeypatch):
+    """Capacity is counted over every run `integration_runs` holds in flight. After a restart, a run the
+    dead worker admitted but never handed to the runner will never finish, and a stopped run is still in
+    flight until it settles; left as they were, each holds a slot for good."""
+    runtime, integrator, unpublished, selection = _admitted_run(isolated_dast, monkeypatch)
+    admission_runtime = _runtime(runtime)
+    stopped = "c" * 32
+    conn = runtime.open_connection()
+    history_store.insert_integration_run(
+        conn, stopped, integrator_public_id=integrator["token_public_id"], integrator_id=integrator["id"],
+        target="acme-backend", tier="test", depth="light", status="accepted", contract_version=CONTRACT_VERSION,
+        correlation_id="pipeline-2", created_at="2026-07-25T00:00:00Z", updated_at="2026-07-25T00:00:00Z",
+    )
+    conn.commit()
+    conn.close()
+    _handed_to_the_runner(admission_runtime, stopped, "pipeline-2", selection, state=DastRunState.STOP_REQUESTED)
+    spool.write_exit_status(runtime.layout.runs_dir, stopped, 1)
+    run_supervisor._reset_for_tests()
+
+    admission.reconcile_on_startup(admission_runtime)
+
+    for run_id in (unpublished, stopped):
+        status = admission.get_run_status(admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+        assert status.status.terminal and status.result_ready, (run_id, status.status)
+    assert run_supervisor.active_run_count() == 0
 
 
 def test_trigger_resolution_from_json_tolerates_the_dynamic_marker(isolated_dast):

@@ -8,14 +8,15 @@ import uuid
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain.workflow_models import (
+    EventLevel,
     RejectedProposal,
-    ScopeRelation,
     ScopeRelations,
     WorkflowEvent,
     WorkflowJob,
+    WorkflowOperation,
 )
 from dastlib.scenarios import base as scenarios_base_mod
-from dastlib.workflow import facts as facts_mod
+from dastlib.workflow import facts as facts_mod, store_transitions as store_transitions_mod
 from dastlib.workflow.errors import JobBudgetExceeded, JobConflict, JobInvalid
 
 
@@ -64,7 +65,8 @@ class ScopePublisher:
         for row in additions:
             ledger.rejected_proposals.append(row)
             ledger.events.append(WorkflowEvent(
-                event_id=uuid.uuid4().hex, timestamp=self.now(), level="WARN", operation="admission-rejected",
+                event_id=uuid.uuid4().hex, timestamp=self.now(), level=EventLevel.WARN,
+                operation=WorkflowOperation.ADMISSION_REJECTED,
                 job_id=row.proposal.job_id, phase=row.proposal.phase,
                 message=self.short(self.redact(f"lead retained, not admitted: {row.reason}"), 900),
             ))
@@ -76,13 +78,12 @@ class ScopePublisher:
     def _add_relations(self, stored, relations):
         known_assets = {row.asset for row in stored.relations}
         added = []
-        for relation, accepted_because in relations:
-            candidate = ScopeRelation.model_validate(relation)
+        for relation in relations:
+            candidate = relation.model_copy()
             if not str(candidate.asset or "").strip():
                 raise JobInvalid("a scope relation names the asset it admits")
             if candidate.asset in known_assets:
                 continue
-            candidate.accepted_because = str(accepted_because or "")
             candidate.recorded_at = self.now()
             stored.relations.append(candidate)
             known_assets.add(candidate.asset)
@@ -96,7 +97,7 @@ class ScopePublisher:
             candidate = WorkflowJob.model_validate(
                 value.model_dump(by_alias=True, exclude_unset=True) if isinstance(value, WorkflowJob) else value
             )
-            self._grant_authority(candidate, granted)
+            store_transitions_mod.grant_authority(candidate, granted)
             self._validate_scope(candidate, admitted)
             existing = next((row for row in ledger.jobs if row.job_id == candidate.job_id), None)
             if existing is not None:
@@ -110,25 +111,15 @@ class ScopePublisher:
                 continue
             candidate.updated_at = self.now()
             ledger.jobs.append(candidate)
-            self.record_transition(ledger, "added", candidate)
+            self.record_transition(ledger, WorkflowOperation.ADDED, candidate)
             added.append(candidate)
         return added, rejected
 
     @staticmethod
-    def _grant_authority(candidate, granted):
-        for field, granted_value in granted.items():
-            declared = getattr(candidate, field, "")
-            if declared and declared != granted_value:
-                raise JobInvalid(
-                    f"job {candidate.job_id!r} declares {field}={declared!r}; this run grants {granted_value!r}"
-                )
-            setattr(candidate, field, granted_value)
-
-    @staticmethod
     def _validate_scope(candidate, admitted):
         for asset in candidate.scope:
-            accepted, because = scenarios_base_mod.host_is_within(asset, admitted)
-            if not accepted and asset not in admitted:
+            accepted, because = scenarios_base_mod.asset_is_within(asset, admitted)
+            if not accepted:
                 raise JobInvalid(f"job {candidate.job_id!r} scopes {asset!r}, which this run may not reach: {because}")
 
     def _record_relation_events(self, ledger, added_relations):
@@ -145,8 +136,8 @@ class ScopePublisher:
                 WorkflowEvent(
                     event_id=uuid.uuid4().hex,
                     timestamp=self.now(),
-                    level="INFO",
-                    operation="scope-admitted",
+                    level=EventLevel.INFO,
+                    operation=WorkflowOperation.SCOPE_ADMITTED,
                     message=message,
                     job_id=relation.parent_job_id,
                     phase=parent.phase if parent is not None else "",

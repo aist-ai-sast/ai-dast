@@ -81,6 +81,7 @@ class WorkflowStore(WorkflowPersistenceMixin, WorkflowTransitionsMixin, Workflow
         redactor=None,
         required_output_validators=None,
         authority_validator=None,
+        performability=None,
         layout=None,
     ):
         self.runs_dir = os.path.abspath(runs_dir)
@@ -105,6 +106,10 @@ class WorkflowStore(WorkflowPersistenceMixin, WorkflowTransitionsMixin, Workflow
             environment_runbook_validator=self.validate_environment_runbook,
         )
         self._authority_validator = authority_validator
+        # Whether the run could ever perform check work an agent proposed. Injected rather than built here
+        # so the ledger stays independent of planning. Every route that admits such work composes its
+        # store through `application.workflow_store`, which always injects it.
+        self._performability = performability
         self._queue_updater = QueueUpdater(
             self.runs_dir,
             write_result=self._write_result,
@@ -134,7 +139,13 @@ class WorkflowStore(WorkflowPersistenceMixin, WorkflowTransitionsMixin, Workflow
             required_jobs_open=self._required_jobs_open,
             required_jobs_failed=self._required_jobs_failed,
             blocked_recoveries=self._blocked_recoveries,
+            queue_settled=self._queue_updater.settled,
+            step_settled=self._required_output_verifier.step_settled,
         )
+
+    def step_settled(self, run_id, step):
+        """Whether a scenario step's completion holds, judged by the rule its job's declared output is."""
+        return self._required_output_verifier.step_settled(run_id, step)
 
     def _require_redactor(self):
         if self._redactor is None:

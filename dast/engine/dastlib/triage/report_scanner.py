@@ -276,30 +276,32 @@ def sidecar_path_for(report_path):
 
 
 def read_finding_sidecar(sidecar_path):
-    """The curated finding stored beside a rendered report: `(title, severity, source_item)`.
+    """The finding stored beside a rendered report, or `None` when there is none to read.
 
     Decoded by `finding_sidecar`, which owns the payload's two shapes and the grade vocabulary, so the
     board, the integrator's run log and `/metrics` cannot report different grades for one report.
 
-    What the board adds is its own display rule: it ranks on `GRADED_SEVERITIES`, so a grade outside that
-    set — `Info`, an unrecognised label, an absent one — is blank here, which already means ungraded,
-    rather than ranking with the blanks while displaying as a grade.
-
-    Empty strings when the sidecar is absent or unreadable, which is a real case — reports predating the
-    sidecar have none — and the caller falls back to `report_meta` for those. One bad artifact degrades its
-    own row: a raise would abort the whole board rebuild and take the disposition carry with it.
+    `None` when the sidecar is absent or unreadable, which is a real case — reports predating the sidecar
+    have none — and the caller falls back to `report_meta` for those. One bad artifact degrades its own
+    row: a raise would abort the whole board rebuild and take the disposition carry with it.
     """
     if not os.path.isfile(sidecar_path):
-        return "", "", ""
-    row = finding_sidecar.read(sidecar_path)
-    if not row.readable:
+        return None
+    stored = finding_sidecar.read(sidecar_path)
+    if not stored.readable:
         print(f"triage: {sidecar_path} is unreadable; falling back to the rendered report")
-        return "", "", ""
-    return (
-        row.title,
-        row.grade if row.grade in GRADED_SEVERITIES else "",
-        row.source_item,
-    )
+        return None
+    return stored
+
+
+def board_severity(stored):
+    """The grade the board ranks a stored finding by, or "" for none.
+
+    The board ranks on `GRADED_SEVERITIES`, so a grade outside that set — `Info`, an unrecognised label,
+    an absent one — is blank here, which already means ungraded, rather than ranking with the blanks while
+    displaying as a grade.
+    """
+    return stored.grade if stored is not None and stored.grade in GRADED_SEVERITIES else ""
 
 
 def ignored_report(filename):
@@ -325,14 +327,13 @@ def _scanned_finding_report(reports_dir, root_path, filename, carry_pending=True
     path_parts = relative_path.split(os.sep)
     program = "/".join(path_parts[:-1]) if len(path_parts) > 1 else "misc"
     sidecar_path = sidecar_path_for(os.path.join(root_path, filename))
-    sidecar_title, sidecar_severity, source_item = read_finding_sidecar(sidecar_path)
-    identity = finding_sidecar.read(sidecar_path)
+    stored = read_finding_sidecar(sidecar_path)
     scraped_title, scraped_severity = report_meta(os.path.join(root_path, filename), filename)
 
-    title = sidecar_title or scraped_title
+    title = (stored.title if stored else "") or scraped_title
     # The filename still contributes a severity for a report with no sidecar, where it is the only
     # graded value there is. It does not override one the writer stated.
-    severity = sidecar_severity or sev_of(filename) or scraped_severity
+    severity = board_severity(stored) or sev_of(filename) or scraped_severity
 
     normalized_title = norm_title(title)
     # Legacy keys are needed only while the one-shot carry remains open.
@@ -344,9 +345,9 @@ def _scanned_finding_report(reports_dir, root_path, filename, carry_pending=True
         relative_path=relative_path,
         filename=filename,
         normalized_title=normalized_title,
-        source_item=source_item,
-        source_verdict_id=identity.source_verdict_id,
-        finding_key=identity.finding_key,
+        source_item=stored.source_item if stored else "",
+        source_verdict_id=stored.source_verdict_id if stored else "",
+        finding_key=stored.finding_key if stored else "",
         legacy_normalized_title=(legacy_normalized_title if legacy_normalized_title != normalized_title else ""),
     )
 

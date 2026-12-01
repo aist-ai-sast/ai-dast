@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from dastlib import run_folder
+from dastlib import kernel, run_folder
 from dastlib.cli import registry as cli_registry_mod
 from dastlib.domain.workflow_models import AgentContractName, JobStatus, WorkflowJob
 
@@ -216,7 +216,7 @@ def test_ntlm_read_includes_late_capture_without_exporting_hashes(monkeypatch, t
     job = WorkflowJob(job_id="job-1", status=status, claimed_at="2026-09-01T10:00:00Z",
                       updated_at="2026-09-01T11:00:00Z")
     monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime: _store([job]))
-    monkeypatch.setattr(cli_registry_mod.kernel_mod, "now_iso", lambda: "2026-09-02T12:00:00Z")
+    monkeypatch.setattr(kernel, "now_iso", lambda: "2026-09-02T12:00:00Z")
     monkeypatch.setattr(cli_registry_mod.org_config_mod, "load_org_config", lambda root: {})
     transport = {"host": "relay.invalid", "user": "svc", "key": "/dev/null",
                  "root": str(tmp_path), "ntlm_logs": str(tmp_path / "logs")}

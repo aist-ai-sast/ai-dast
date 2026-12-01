@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import collections
 import os
-import re
-import shlex
 from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,7 +29,7 @@ from dastlib.domain.check_result_models import (
     prod_status_of_rows,
     production_answer_address,
 )
-from dastlib.reporting.command_display import is_engine_executable
+from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 from dastlib.triage import board as triage_mod
 from dastlib.workflow import result_identity as result_identity_mod
@@ -65,11 +63,9 @@ def floor_check_ids(runs_dir, run_id, target_name, *, load_spec):
         # the budget did not defer. An empty result here means the run genuinely owes no floor verdict
         # (everything was deferred), which is not the same as never having planned.
         return [
-            str(row.get("id"))
-            for row in floor_section
-            if isinstance(row, dict)
-            and row.get("id")
-            and str(row.get("status") or "") not in plan_models_mod.SETTLED_PLAN_ROW_STATUSES
+            row.id
+            for row in plan_models_mod.CheckPlan.model_validate(plan_payload).floor
+            if row.id and row.status not in plan_models_mod.SETTLED_PLAN_ROW_STATUSES
         ]
     target_spec = load_spec(target_name) if target_name else None
     return target_spec.required_check_ids() if target_spec else []
@@ -127,7 +123,7 @@ def agent_raised_verdict_count(runs_dir, run_id):
                         runs_dir, run_id, row.check_id, load_json=lifecycle_mod.load_json
                     )
                 )
-                and source.origin == workflow_models_mod.AGENT_ORIGIN
+                and source.origin == workflow_models_mod.JobOrigin.AGENT
             )
         )
 
@@ -138,9 +134,7 @@ def exploration_metrics(db_connection, run_id, target_name, *, runs_dir, load_sp
     required_check_ids = floor_check_ids(runs_dir, run_id, target_name, load_spec=load_spec)
     exploration_skills = target_spec.explore_skills() if target_spec else []
     covered_check_ids = recorded_check_ids(db_connection, run_id)
-
-    def exploration_check_id(skill_name):
-        return "XPL-" + skill_name
+    exploration_check_id = plan_models_mod.explore_row_id
 
     completed_floor_checks = [check_id for check_id in required_check_ids if check_id in covered_check_ids]
     untouched_exploration_skills = [
@@ -285,73 +279,15 @@ def prod_validation(db_connection, run_id, *, production_asset=""):
     )
 
 
-def _command_arguments(command):
-    # Newline is a separator here, so a `\`-continuation must be joined before lexing: posix shlex eats the
-    # backslash and the bare newline left behind would cut a wrapped `dast check` before its `--item`.
-    # The join is unquoted and approximate: it rewrites a backslash-newline inside a single-quoted value, which
-    # the shell keeps, and joins with a space where the shell joins with nothing. Both mangle an argument rather
-    # than invent one, so such a row goes unattributed by this path instead of matching the wrong verdict.
-    try:
-        lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars=";&|\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        return list(lexer)
-    except ValueError:
-        return []
-
-
-def _command_segments(arguments):
-    segments = []
-    current = []
-    for argument in arguments:
-        if argument and all(character in ";&|\n" for character in argument):
-            if current:
-                segments.append(current)
-                current = []
-            continue
-        current.append(argument)
-    if current:
-        segments.append(current)
-    return segments
-
-
-def _engine_in_segment(arguments):
-    index = 0
-    while index < len(arguments):
-        name, separator, _value = arguments[index].partition("=")
-        if not separator or not name.isidentifier():
-            break
-        index += 1
-    if index >= len(arguments):
-        return "", []
-    executable = os.path.basename(arguments[index]).removesuffix(".py")
-    if executable in {"python", "python3"}:
-        index += 1
-        if index >= len(arguments):
-            return "", []
-        executable = os.path.basename(arguments[index]).removesuffix(".py")
-    if not is_engine_executable(executable) or index + 1 >= len(arguments):
-        return "", []
-    return arguments[index + 1], arguments[index + 2 :]
-
-
-def _engine_invocations(command):
-    invocations = []
-    for segment in _command_segments(_command_arguments(command)):
-        subcommand, arguments = _engine_in_segment(segment)
-        if subcommand:
-            invocations.append((subcommand, arguments))
-    return invocations
-
-
 def _engine_check_argument_lists(command):
     """The arguments of every `dast check` in one logged command, in the order they appear.
 
     Several, routinely: an agent records a whole asset's verdicts in one Bash call, and reading only the
     first leaves every later verdict in that call unattributable to the agent that took it.
     """
-    return [arguments for subcommand, arguments in _engine_invocations(command) if subcommand == "check"]
+    return [
+        arguments for subcommand, arguments in engine_invocations(command) if subcommand == EngineSubcommand.CHECK
+    ]
 
 
 def _option(arguments, name, *, multiword=False):
@@ -389,8 +325,8 @@ def agent_index(runs_dir, run_id):
             command = activity_row.get("command", "")
             if sequence_number is not None:
                 sequence_to_agent[sequence_number] = agent_id
-            invocations = _engine_invocations(command)
-            if any(subcommand == "check" for subcommand, _arguments in invocations):
+            invocations = engine_invocations(command)
+            if any(subcommand == EngineSubcommand.CHECK for subcommand, _arguments in invocations):
                 agent_check_commands.append((agent_id, command))
             elif not invocations and sequence_number is not None:
                 agent_probe_sequences.setdefault(agent_id, []).append(sequence_number)
@@ -497,18 +433,8 @@ def verdict_recording_agent(item, check_id, agent_index_payload):
 
 def verdict_agent_seqs(item, check_id, agent_index_payload):
     """Return probe sequences for the agent that recorded the verdict."""
-    if not agent_index_payload.get("has_agent"):
-        return []
-    matched_agent = next(
-        (
-            agent_id
-            for agent_id, command in agent_index_payload["checkcalls"]
-            for arguments in _engine_check_argument_lists(command)
-            if item and _option(arguments, "--item", multiword=True) == item
-        ),
-        None,
-    )
-    return agent_index_payload["agent_probes"].get(matched_agent, []) if matched_agent else []
+    recorder = verdict_recording_agent(item, check_id, agent_index_payload)
+    return agent_index_payload["agent_probes"].get(recorder, []) if recorder else []
 
 
 def agent_labels(agent_index_payload):
@@ -564,7 +490,7 @@ def distinct_vulnerability_count(verdicts):
     return len(token_clusters)
 
 
-def finding_report_href(reports_dir, program, run_id, item, target="", *, verdict_id="", verdict_rows=()):
+def finding_report_href(reports_dir, program, run_id, item, target="", *, verdict_id="", results=None):
     """Return the exact item's report, using target only when the item spans assets."""
     report_dir = report_tree.program_dir(reports_dir, program)
     if not os.path.isdir(report_dir):
@@ -574,20 +500,16 @@ def finding_report_href(reports_dir, program, run_id, item, target="", *, verdic
             row
             for row in finding_sidecar_mod.for_result_identity(
                 finding_sidecar_mod.for_run(reports_dir, run_id), item=item, target=target,
-                verdict_id=verdict_id, verdict_rows=verdict_rows,
+                verdict_id=verdict_id, results=results,
             )
-            if os.path.isfile(os.path.join(report_dir, f"{row.base}.html"))
+            if os.path.isfile(report_tree.finding_report(reports_dir, program, row.base))
         ]
         if len(matches) == 1:
             return f"../../{program}/{matches[0].base}.html"
         if verdict_id:
             return ""
-    slug = re.sub(r"[^a-z0-9]+", "-", (item or "").lower()).strip("-")[:60]
-    for base_name in (
-        f"{run_id}_{slug}",
-        f"{run_id}_{slug}{report_tree.INCONCLUSIVE_SUFFIX}",
-        f"_auto_{run_id}_{slug}",
-    ):
+    prefix = report_tree.finding_base_prefix(run_id, item)
+    for base_name in (prefix, f"{prefix}{report_tree.INCONCLUSIVE_SUFFIX}", f"_auto_{prefix}"):
         if os.path.exists(report_tree.finding_report(reports_dir, program, base_name)):
             return f"../../{program}/{base_name}.html"
     # The board owns the legacy filename classification shared by report readers.
@@ -602,12 +524,10 @@ def finding_report_href(reports_dir, program, run_id, item, target="", *, verdic
     best_filename = ""
     for filename in candidates:
         report_path = os.path.join(report_dir, filename)
-        sidecar_title, _sidecar_severity, source_item = triage_mod.read_finding_sidecar(
-            triage_mod.sidecar_path_for(report_path)
-        )
-        if wanted_item and source_item.strip() == wanted_item:
+        stored = triage_mod.read_finding_sidecar(triage_mod.sidecar_path_for(report_path))
+        if stored and wanted_item and stored.source_item.strip() == wanted_item:
             return f"../../{program}/{filename}"
-        title = sidecar_title or triage_mod.report_meta(report_path, filename)[0]
+        title = (stored.title if stored else "") or triage_mod.report_meta(report_path, filename)[0]
         overlap = len(wanted_tokens & set(triage_mod.norm_title(title).split()))
         if overlap > best_overlap:
             best_overlap = overlap

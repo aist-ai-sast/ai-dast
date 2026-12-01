@@ -117,4 +117,4 @@ def test_raising_the_run_connection_waits_for_a_slow_handshake(monkeypatch, refu
     monkeypatch.setitem(connection_mod.COMMANDS, "protonvpn",
                         {"up": ("git", "--version"), "down": ()})
 
-    assert connection_mod.raise_connection("protonvpn")["ok"] is True
+    assert connection_mod.raise_connection("protonvpn").ok is True

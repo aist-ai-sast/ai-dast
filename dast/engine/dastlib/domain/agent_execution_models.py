@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
@@ -18,6 +19,8 @@ from dastlib.domain import (
     workflow_models,
 )
 from dastlib.domain.operation_models import DelegatedOperationRequest, OwnedOperation
+from dastlib.domain.target_context_models import EnvRules
+from dastlib.domain.workflow_models import AgentOutcome  # declared beside the job results that record it
 from dastlib.preparation.models import ExecutionProfile
 
 
@@ -38,18 +41,6 @@ class AgentValidationRequirement(_ClosedModel):
     id: str
     objective: str
     required: bool = True
-
-
-class AgentOutcome(StrEnum):
-    """How one agent session ended.
-
-    `WAITING` is not terminal: the session registers an experiment for the host to run and is
-    continued once with its result. The other two settle the attempt.
-    """
-
-    COMPLETED = "completed"
-    FAILED = "failed"
-    WAITING = "waiting"
 
 
 #: Outcomes that settle an attempt. A contract that cannot delegate an experiment offers only these.
@@ -84,12 +75,13 @@ class AgentAssignment(_ClosedModel):
 
 class AgentAuthority(_ClosedModel):
     engagement_boundary: str = ""
-    env_rules: Literal["read-only", "controlled-write", "full", ""] = ""
+    #: Every tier a run may be armed against; `off-limits` is a tier no work order carries.
+    env_rules: Literal[EnvRules.READ_ONLY, EnvRules.CONTROLLED_WRITE, EnvRules.FULL, ""] = ""
     degradation_caveats: list[str] = Field(default_factory=list)
 
 
 class AgentLaunchPolicy(_ClosedModel):
-    mode: Literal["attended", "unattended", ""] = ""
+    mode: Literal[workflow_models.LaunchMode.ATTENDED, workflow_models.LaunchMode.UNATTENDED, ""] = ""
     contract: str = ""
     autonomous_policy: dict[str, Any] = Field(default_factory=dict)
 
@@ -115,6 +107,10 @@ class AgentTarget(_ClosedModel):
     target_id: str
     tier: str = ""
     resolved: dict[str, Any] = Field(default_factory=dict)
+    #: The source repositories the target declares, by the name a proposed check's `repository` uses. On
+    #: the target rather than in one contract's context, because every contract that proposes check work
+    #: names one from it.
+    source_repositories: list[str] = Field(default_factory=list)
 
 
 class AgentResultContract(_ClosedModel):
@@ -122,12 +118,36 @@ class AgentResultContract(_ClosedModel):
     required_evidence: bool = True
 
 
+class ToolOutcome(StrEnum):
+    """What one tool a session needed came to: installed, missing from the host, or barred by the tier."""
+
+    INSTALLED = "installed"
+    NAMED_NOT_SUPPLIED = "named-not-supplied"
+    NOT_ATTEMPTED_ON_TIER = "not-attempted-on-tier"
+
+
+class ToolInstaller(StrEnum):
+    """The installers a tool row may name; the host's grant permits signed APT only."""
+
+    APT = "apt"
+
+
+_PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]{0,127}")
+
+
+def is_package_name(value) -> bool:
+    """Whether `value` is a distro package name in Debian package-name syntax, bounded — the one form a
+    result may request, a tool row may report and the host may install."""
+    return isinstance(value, str) and bool(_PACKAGE_NAME.fullmatch(value))
+
+
 class AgentToolGrowthRow(_ClosedModel):
     binary: str
     package: str
     package_version: str = ""
-    installer: Literal["apt"] = "apt"
-    outcome: Literal["installed", "named-not-supplied", "not-attempted-on-tier"]
+    installer: Literal[ToolInstaller.APT] = ToolInstaller.APT
+    #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
+    outcome: Literal[ToolOutcome.INSTALLED, ToolOutcome.NAMED_NOT_SUPPLIED, ToolOutcome.NOT_ATTEMPTED_ON_TIER]
     needed_for: str
     evidence_seqs: list[int] = Field(default_factory=list)
 
@@ -160,9 +180,18 @@ class AgentExecutionInput(_ClosedModel):
     result_contract: AgentResultContract
 
 
+class RequirementOutcome(StrEnum):
+    """What an agent observed of one assigned validation requirement."""
+
+    PASSED = "passed"
+    FAILED = "failed"
+    NOT_OBSERVED = "not-observed"
+
+
 class ValidationOutcome(_ClosedModel):
     id: str
-    outcome: Literal["passed", "failed", "not-observed"]
+    #: Members as a `Literal` rather than the enum itself, so the result schema states the values inline.
+    outcome: Literal[RequirementOutcome.PASSED, RequirementOutcome.FAILED, RequirementOutcome.NOT_OBSERVED]
     detail: str = ""
 
 
@@ -173,6 +202,9 @@ class AgentNewJob(_ClosedModel):
     scope: list[str] = Field(min_length=1, max_length=1)
     inputs: list[str] = Field(
         min_length=1, description="Source references for this investigation, not result identities.",
+    )
+    repository: str = Field(
+        default="", description="The one of `target.source_repositories` a source-reading check reads.",
     )
 
     @model_validator(mode="after")
@@ -191,9 +223,17 @@ class AgentScopeRelation(_ClosedModel):
     evidence_seqs: list[int] = Field(min_length=1)
 
 
+class AccountStatus(StrEnum):
+    """Whether a provisioning session left one assigned account usable."""
+
+    AVAILABLE = "available"
+    FAILED = "failed"
+
+
 class AccountProvisionResult(_ClosedModel):
     ref: str
-    status: Literal["available", "failed"]
+    #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
+    status: Literal[AccountStatus.AVAILABLE, AccountStatus.FAILED]
     detail: str = ""
     evidence_seqs: list[int] = Field(default_factory=list)
 
@@ -227,10 +267,40 @@ class CheckPayload(_ClosedModel):
 class DiscoveryPayload(_ClosedModel):
     discovery: artifact_models.DiscoveryArtifact
 
+    @model_validator(mode="after")
+    def _leads_carry_a_status_the_agent_may_write(self):
+        """A lead's status decides whether it becomes a check, so one outside the vocabulary is refused
+        rather than kept as a row nothing admits, settles or rejects."""
+        written = artifact_models.LeadStatus.agent_written()
+        wrong = sorted({str(lead.status) for lead in self.discovery.new_checks if lead.status not in written})
+        if wrong:
+            raise ValueError(
+                f"new_checks status must be one of {[status.value for status in written]}, got {wrong}"
+            )
+        return self
+
+
+class VerifyRuling(StrEnum):
+    """An independent verifier's ruling on one candidate verdict, and the verdict status it settles."""
+
+    CONFIRMED = "CONFIRMED"
+    FALSE_POSITIVE = "FALSE-POSITIVE"
+    NEEDS_MORE = "NEEDS-MORE"
+
+    @property
+    def verdict_status(self) -> check_result_models.VerdictStatus:
+        statuses = check_result_models.VerdictStatus
+        return {
+            VerifyRuling.CONFIRMED: statuses.VULN,
+            VerifyRuling.FALSE_POSITIVE: statuses.SAFE,
+            VerifyRuling.NEEDS_MORE: statuses.INCONCLUSIVE,
+        }[self]
+
 
 class VerifyPayload(_ClosedModel):
     verification: verify_artifact_models.VerificationArtifact
-    ruling: Literal["CONFIRMED", "FALSE-POSITIVE", "NEEDS-MORE"]
+    #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
+    ruling: Literal[VerifyRuling.CONFIRMED, VerifyRuling.FALSE_POSITIVE, VerifyRuling.NEEDS_MORE]
     decision: analysis_models.DecisionTrace | None = None
 
 
@@ -271,6 +341,15 @@ class ClosePayload(_ClosedModel):
     skill_growth: SkillGrowthArtifact
 
 
+class SkillAuditVerdict(StrEnum):
+    """What a skill-growth proposal's audit came to. `UNAUDITED` is the engine's answer when no ruling
+    reached the proposal; an auditor rules only `ACCEPT` or `REJECT`."""
+
+    ACCEPT = "accept"
+    REJECT = "reject"
+    UNAUDITED = "unaudited"
+
+
 class SkillAuditDefect(_ClosedModel):
     """One defect the rubric found in the proposed body, and the change that answers it.
 
@@ -302,15 +381,16 @@ class SkillAuditPayload(_ClosedModel):
     """
 
     path: str
-    verdict: Literal["accept", "reject"]
+    #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
+    verdict: Literal[SkillAuditVerdict.ACCEPT, SkillAuditVerdict.REJECT]
     reason: str
     defects: list[SkillAuditDefect] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _a_rejection_names_what_it_found(self):
-        if self.verdict == "reject" and not self.defects:
+        if self.verdict == SkillAuditVerdict.REJECT and not self.defects:
             raise ValueError("a rejected proposal names the defects that rejected it")
-        if self.verdict == "accept" and self.defects:
+        if self.verdict == SkillAuditVerdict.ACCEPT and self.defects:
             raise ValueError("an accepted proposal carries no defects: fix them or reject it")
         if not self.reason.strip():
             raise ValueError("a skill-audit ruling needs its reason")
@@ -318,31 +398,13 @@ class SkillAuditPayload(_ClosedModel):
 
 
 class SuccessfulRepairResult(_ClosedModel):
-    outcome: Literal["settled"]
+    outcome: Literal[workflow_models.SettlementOutcome.SETTLED]
     outputs: list[str]
     repair_publications: list[workflow_models.RepairPublication] = Field(min_length=1)
 
 
-class RepairTerminalIssue(_ClosedModel):
-    #: A repair agent may claim only part of the operator vocabulary — stated as members of it, so a
-    #: renamed or removed one fails at import rather than at a run's terminal issue.
-    classification: Literal[
-        workflow_models.OperatorClassification.ENGINE_DEFECT,
-        workflow_models.OperatorClassification.CONTRACT_DEFECT,
-    ]
-    impact: Literal[
-        workflow_models.OperatorImpact.AUDIT,
-        workflow_models.OperatorImpact.DELIVERY,
-        workflow_models.OperatorImpact.FINDINGS,
-        workflow_models.OperatorImpact.SOURCE,
-    ]
-    error: str
-    action: str
-    authority_boundary: str
-
-
 class FailedRepairResult(_ClosedModel):
-    repair_terminal_issue: RepairTerminalIssue
+    repair_terminal_issue: workflow_models.RepairTerminalIssue
 
 
 class RepairPayload(_ClosedModel):
@@ -395,17 +457,17 @@ class _AgentExecutionResult(_ClosedModel):
 
     @model_validator(mode="after")
     def _failed_is_empty(self):
-        if self.outcome == "waiting":
+        if self.outcome == AgentOutcome.WAITING:
             if self.operation is None or self.payload not in ({}, EmptyPayload()):
                 raise ValueError("waiting needs one operation and an empty domain payload")
             if self.new_jobs or self.scope_relations or self.host_packages or self.tool_growth:
                 raise ValueError("waiting registers an operation, not a domain publication")
         elif self.operation is not None:
             raise ValueError("only waiting can register an operation")
-        if self.outcome == "failed" and not self.detail.strip():
+        if self.outcome == AgentOutcome.FAILED and not self.detail.strip():
             raise ValueError("a failed result needs non-empty detail")
         if (
-            self.outcome == "failed"
+            self.outcome == AgentOutcome.FAILED
             and not self.allow_failed_payload
             and self.payload not in ({}, EmptyPayload())
         ):
@@ -464,8 +526,11 @@ class CloseResult(_AgentExecutionResult):
             return self
         if not isinstance(self.payload, ClosePayload):
             raise ValueError("close result always needs its cleanup and skill-growth payload")
-        if self.payload.cleanup.complete != (self.outcome == "completed"):
-            raise ValueError("close outcome must match cleanup.complete")
+        # One direction only: a close may fail for a reason its cleanup does not show — a tool it must ask
+        # the host for, the execution contract's other refusals — so complete cleanup does not force
+        # `completed`; incomplete cleanup does forbid it.
+        if self.outcome == AgentOutcome.COMPLETED and not self.payload.cleanup.complete:
+            raise ValueError("a close is `completed` only when every resource has an outcome and none is `failed`")
         return self
 
 
@@ -504,11 +569,11 @@ class RepairResult(_AgentExecutionResult):
     @model_validator(mode="after")
     def _repair_payload_matches_outcome(self):
         successful = isinstance(self.payload.repair_result, SuccessfulRepairResult)
-        if successful != (self.outcome == "completed"):
+        if successful != (self.outcome == AgentOutcome.COMPLETED):
             raise ValueError("repair payload must match the envelope outcome")
         if isinstance(self.payload.repair_result, EmptyPayload) and (
             not self.tool_growth
-            or any(row.outcome != "not-attempted-on-tier" for row in self.tool_growth.tools)
+            or any(row.outcome != ToolOutcome.NOT_ATTEMPTED_ON_TIER for row in self.tool_growth.tools)
         ):
             raise ValueError(
                 "empty failed repair payload is reserved for a typed not-attempted tool-growth result"

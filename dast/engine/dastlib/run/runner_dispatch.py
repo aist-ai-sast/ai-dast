@@ -9,7 +9,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from dastlib.domain.workflow_models import OperatorClassification, OperatorImpact
+from pydantic import ValidationError
+
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.workflow_models import LaunchMode, OperatorClassification, OperatorImpact
 from dastlib.run.runner_models import (
     PreparedJobDecision,
     RecoveredJobClaim,
@@ -96,7 +99,7 @@ def drive_workflow_run(
     services: WorkflowRunServices,
 ) -> int | dict:
     """Drive one run through bootstrap, dispatch, and terminal hand-back."""
-    if request.mode not in {"attended", "unattended"}:
+    if request.mode not in set(LaunchMode):
         raise ValueError(f"unsupported immutable workflow mode {request.mode!r}")
     services.bind_run(request.run_id)
     logger.info(
@@ -144,7 +147,7 @@ def _stop_before_start(
         "run %s: stop requested before it started; nothing is dispatched",
         request.run_id,
     )
-    if request.mode == "attended":
+    if request.mode == LaunchMode.ATTENDED:
         return services.terminal_outcome_status(request.scan_run_dir)
     return services.settle_workflow_run(
         request.runs_root,
@@ -162,18 +165,22 @@ def _bootstrap(
     services: WorkflowRunServices,
 ) -> int | dict | None:
     arguments = ["workflow-bootstrap", request.run_id]
-    if request.mode == "unattended":
+    if request.mode == LaunchMode.UNATTENDED:
         arguments.extend(["--target", request.target, "--mode", request.mode])
     status, decision = services.engine_json(
         request.project_root,
         [*arguments, "--json"],
         run=request.engine_run,
     )
-    if status == 0 and isinstance(decision, dict) and decision.get("kind") == "READY":
+    try:
+        outcome = engine_models.BootstrapOutcome.model_validate(decision)
+    except ValidationError:
+        outcome = None
+    if status == 0 and outcome is not None and outcome.kind is engine_models.BootstrapKind.READY:
         return None
-    if request.mode == "attended" and status == 0 and isinstance(decision, dict):
+    if request.mode == LaunchMode.ATTENDED and status == 0 and isinstance(decision, dict):
         return decision
-    reasons = "; ".join(decision.get("reasons", ())) if isinstance(decision, dict) else ""
+    reasons = "; ".join(outcome.reasons) if outcome is not None else ""
     logger.error(
         "run %s: its mechanical bootstrap did not become READY (exit %s)%s",
         request.run_id,
@@ -188,12 +195,12 @@ def _bootstrap(
             impact=OperatorImpact.COVERAGE,
             action="Resolve the recorded bootstrap refusal before starting another autonomous run",
             error=reasons or f"workflow bootstrap exited {status}",
-            phase="0",
+            phase=RunPhase.SPEC,
             stage="workflow-bootstrap",
             run=request.engine_run,
         )
         _close_run(request, services)
-    if request.mode == "attended":
+    if request.mode == LaunchMode.ATTENDED:
         return services.terminal_outcome_status(request.scan_run_dir)
     return services.settle_workflow_run(
         request.runs_root,
@@ -381,7 +388,7 @@ def _handle_wait_gate(
     if pool.active:
         _reap_completions(request, services, pool)
         return _CONTINUE
-    if request.mode == "attended":
+    if request.mode == LaunchMode.ATTENDED:
         return _Step(_Action.RETURN, decision)
     reasons = "; ".join(decision.get("reasons", ()))
     logger.error("run %s: blocked on a gate — %s", request.run_id, reasons)
@@ -472,7 +479,7 @@ def _handle_run_agent(
             run=request.engine_run,
         )
         return _STOP
-    if request.mode == "attended":
+    if request.mode == LaunchMode.ATTENDED:
         logger.info(
             "run %s: handing job %s (phase %s) to the operator's session",
             request.run_id,
@@ -534,7 +541,7 @@ def _handle_other(
     if pool.active:
         _reap_completions(request, services, pool)
         return _CONTINUE
-    if request.mode == "attended":
+    if request.mode == LaunchMode.ATTENDED:
         return _Step(_Action.RETURN, decision)
     if decision.get("wait_reason") in engine_models.TRANSIENT_WAIT_REASONS:
         threading.Event().wait(max(request.poll_seconds, 0.01))
@@ -626,7 +633,7 @@ def _close_and_settle(
 ) -> int | dict:
     stopped = services.stop_requested(request.spool_dir)
     _close_run(request, services, stopped=stopped)
-    if request.mode == "attended":
+    if request.mode == LaunchMode.ATTENDED:
         return services.terminal_outcome_status(request.scan_run_dir)
     return services.settle_workflow_run(
         request.runs_root,

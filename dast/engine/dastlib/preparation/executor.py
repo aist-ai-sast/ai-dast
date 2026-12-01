@@ -15,7 +15,13 @@ from dastlib.credentials_store import CredentialChanges, apply_credentials
 from dastlib.domain.execution_state import OperationState
 from dastlib.preparation.buildkit import BuildKit
 from dastlib.preparation.container import ContainerExecutor
-from dastlib.preparation.models import PreparationIntent, PreparationReceipt, PreparationRequest, PreparationSettings
+from dastlib.preparation.models import (
+    EvidenceFile,
+    PreparationIntent,
+    PreparationReceipt,
+    PreparationRequest,
+    PreparationSettings,
+)
 
 
 def operation_directory(root: Path, namespace: str, key: str) -> Path:
@@ -73,7 +79,7 @@ class PreparationExecutor:
             raise ValueError("recipe contains a credential value; request a credential reference")
 
     def _intent(self, directory, namespace, request, inputs, credential_targets):
-        identities = {name: identity for _path, name, identity in inputs}
+        identities = {granted.destination: granted.identity for granted in inputs}
         path = directory / "intent.json"
         if path.exists():
             intent = PreparationIntent.model_validate(_regular_json(path))
@@ -99,7 +105,7 @@ class PreparationExecutor:
             evidence = directory / name
             if evidence.is_file():
                 with evidence.open("rb") as source:
-                    yield name, evidence, hashlib.file_digest(source, "sha256").hexdigest()
+                    yield EvidenceFile(name, evidence, hashlib.file_digest(source, "sha256").hexdigest())
         for name, digest in receipt.artifacts.items():
             path = directory / "output" / name
             if path.is_symlink() or not path.resolve().is_relative_to(directory / "output"):
@@ -107,7 +113,7 @@ class PreparationExecutor:
             with path.open("rb") as source:
                 if hashlib.file_digest(source, "sha256").hexdigest() != digest:
                     raise ValueError("prepared artifact content changed")
-            yield f"output/{name}", path, digest
+            yield EvidenceFile(f"output/{name}", path, digest)
 
     def interrupt(self, namespace, request, *, guard):
         with self._held_operation(namespace, request.key, guard=guard) as directory:
@@ -214,7 +220,7 @@ class PreparationExecutor:
                         request,
                         profile,
                         directory=directory,
-                        inputs=[(path, name) for path, name, _identity in inputs],
+                        inputs=inputs,
                     )
                 receipt = receipt.model_copy(update={"state": OperationState.ISSUED})
                 save(receipt)

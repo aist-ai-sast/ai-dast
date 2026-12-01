@@ -8,7 +8,9 @@ from dastlib import run_folder
 from dastlib.domain import (
     runbook_artifact_models as runbook_models_mod,
 )
+from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import (
+    JobOrigin,
     ScopeRelation,
     ScopeRelations,
 )
@@ -67,7 +69,7 @@ class WorkflowScopeMixin:
     #: Origins the engine itself mints: a plan row, a scenario step, a queue item, a stage. Their scope is
     #: whatever the run was armed with and the plan already resolved, so re-judging it here would refuse a
     #: run for the target it was armed against.
-    _ENGINE_ORIGINS = frozenset(("engine", "floor", "scenario"))
+    _ENGINE_ORIGINS = frozenset((JobOrigin.ENGINE, JobOrigin.FLOOR, JobOrigin.SCENARIO))
 
     def _within_engagement(self, run_id, job, *, force=False, additional_scope=()):
         """Refuse an AGENT-added job whose scope names an asset this run is not permitted to reach.
@@ -96,9 +98,7 @@ class WorkflowScopeMixin:
         """Record one related asset through the same publication owner used by typed results."""
         candidate = relation if isinstance(relation, ScopeRelation) else ScopeRelation.model_validate(relation)
         self.add_scope_relations_and_jobs(
-            run_id,
-            ((candidate.model_dump(by_alias=True, exclude_unset=True), accepted_because),),
-            (),
+            run_id, (candidate.model_copy(update={"accepted_because": accepted_because}),), (),
         )
         stored = ScopeRelations.model_validate(
             _json_if_present(run_folder.workflow_scope_relations_file(self.runs_dir, run_id), {}) or {}
@@ -110,7 +110,8 @@ class WorkflowScopeMixin:
         )
 
     def add_scope_relations_and_jobs(self, run_id, relations, jobs, *, rejected=()):
-        """Publish one result's admitted relations and child work under the lifecycle lock.
+        """Publish one result's admitted relations (`ScopeRelation`s, each saying why it was accepted) and
+        child work under the lifecycle lock.
 
         The applicator has already validated the complete result. This owner repeats the ledger checks at
         the write boundary and writes one workflow revision, so a child on a newly admitted asset cannot
@@ -193,7 +194,7 @@ class WorkflowScopeMixin:
         resources = [row.resource for row in artifact.created_resources]
         if any(not resource for resource in resources) or len(resources) != len(set(resources)):
             return "created_resources must have nonempty, distinct resource identities"
-        if job.env_rules == "full":
+        if job.env_rules == EnvRules.FULL:
             if not artifact.created_resources:
                 return "created_resources must record the prepared or reused resources"
             for index, row in enumerate(artifact.created_resources):
@@ -223,7 +224,7 @@ class WorkflowScopeMixin:
         run_id,
         updates,
         *,
-        origin="agent",
+        origin=JobOrigin.AGENT,
         report_tracker_required=False,
         target="",
         source_verdict_id="",

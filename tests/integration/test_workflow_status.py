@@ -161,7 +161,7 @@ def test_required_dynamic_child_keeps_a_terminal_legacy_run_open(isolated_dast, 
         ),
     )
     parent_claim = store.claim(RUN, "agent", job_id=parent.job_id)
-    store.complete(RUN, parent.job_id, parent_claim.claim_token, {"verdict": "lead found"})
+    store.complete(RUN, parent.job_id, parent_claim.claim_token, {"outcome": "settled", "detail": "lead found"})
     store.add_job(
         RUN,
         WorkflowJob(
@@ -331,10 +331,9 @@ def test_a_degraded_gate_is_reported_without_holding_the_run_open(isolated_dast,
 
     status = WorkflowStore(_runs(isolated_dast)).status(RUN)
 
-    assert [(row.gate, row.outcome, row.detail) for row in status.gates] == [
-        (DEGRADABLE_GATE, "degraded", "no production account was supplied")
+    assert [(row.gate, row.detail) for row in status.gates] == [
+        (DEGRADABLE_GATE, "no production account was supplied")
     ]
-    assert status.completion.open_applicable_gates == 0
     assert status.completion.complete is True
 
 
@@ -706,7 +705,6 @@ def _settled_result(isolated_dast, run_id, decision):
                     "run_id": run_id,
                     "job_id": decision["job_id"],
                     "attempt": decision["attempt"],
-                    "complete": True,
                     "resources": [],
                 }
             ),
@@ -861,15 +859,14 @@ def test_attended_workflow_add_job_keeps_its_public_identity_and_executable_cont
         accepted_because="boundary for an attended child check",
     )
     work_order = run_dir / "attended-check.json"
+    # The shape a result's `new_jobs` entry has: the command builds the job that entry would.
     work_order.write_text(
         json.dumps(
             {
-                "job_id": "caller-choice",
                 "objective": "Investigate delegated access",
                 "skill": "auth",
                 "inputs": ["delegated access"],
                 "scope": ["qa.example.test"],
-                "required_outputs": ["artifact:lead-note.json"],
             }
         ),
         encoding="utf-8",
@@ -882,7 +879,9 @@ def test_attended_workflow_add_job_keeps_its_public_identity_and_executable_cont
     # Pinned, not derived: computing the expectation through the same identity code would let a change
     # to that code bless itself. This id is the one an operator sees and a later run's handoff matches
     # on, so changing it is a public-identity change that owes a migration, not a refactor.
-    assert created["job_id"] == "agent-19aac84767293437fd72ab27"
+    # Re-pinned when this command began deriving the id as a result's `new_jobs` entry derives it, so one
+    # lead reaching the run by both routes is one job.
+    assert created["job_id"] == "agent-f84a3398facf464d86eb5416"
     assert created["status"] == "pending"
     assert json.loads(repeated.stdout) == json.loads(first.stdout)
     jobs = [
@@ -895,7 +894,41 @@ def test_attended_workflow_add_job_keeps_its_public_identity_and_executable_cont
     assert jobs[0].purpose == "check"
     assert jobs[0].agent_contract == "check"
     assert jobs[0].agent_execution_version == AGENT_EXECUTION_VERSION
-    assert jobs[0].required_outputs == ["artifact:lead-note.json", "verdicts:inputs"]
+    assert jobs[0].required_outputs == ["verdicts:inputs"]
+
+
+@pytest.mark.integration
+def test_a_lead_proposed_before_plan_build_becomes_work_once_the_plan_is_built(isolated_dast):
+    """Recon, preparation and change analysis propose check work before the run knows what it can
+    perform. Such a lead is retained with that reason rather than admitted unjudged, and `plan-build`
+    — the step that learns it — offers it again, so it becomes work without anyone restating it."""
+    from dastlib.domain.workflow_models import RejectedProposal
+    from dastlib.workflow import agent_check_admission, application
+
+    isolated_dast.run("init")
+    isolated_dast.add_target(TARGET, SPEC)
+    isolated_dast.run(
+        "snapshot", "--run-id", RUN, "--type", "deep", "--stand", "qa", "--target", TARGET,
+        "--tier", "qa", "--env-rules", "controlled-write", "--hosts", "",
+    )
+    runtime = isolated_dast.load_runtime()
+    store = application.workflow_store(
+        runtime.layout, load_spec=runtime.load_spec, redactor=ProjectRedactor((), ()), validate_authority=False,
+    )
+    store.ensure_ledger(RUN)
+    lead = agent_check_admission.proposed_check(
+        store, parent_job_id="", objective="Investigate delegated access", skill="auth", scope=[HOST],
+        inputs=["delegated access"],
+    )
+    retained = store.prepare_proposal(RUN, lead)
+    assert isinstance(retained, RejectedProposal) and "plan-time values" in retained.reason
+    store.add_scope_relations_and_jobs(RUN, [], [], rejected=[retained])
+
+    isolated_dast.run("plan-build", RUN)
+
+    ledger = store.ledger(RUN)
+    assert [job.job_id for job in ledger.jobs if job.job_id == lead.job_id] == [lead.job_id]
+    assert [row.admitted_job_id for row in ledger.rejected_proposals] == [lead.job_id]
 
 
 @pytest.mark.integration
@@ -980,6 +1013,7 @@ def test_workflow_job_answers_with_the_work_order_and_the_claim_the_session_need
         "repair_destinations",
         "repair_scope",
         "repair_source",
+        "repository",
         "required",
         "required_outputs",
         "result_ref",
@@ -1016,7 +1050,7 @@ def test_workflow_job_answers_with_the_work_order_and_the_claim_the_session_need
     assert running["claim_token"] == claim.claim_token
     assert running["attempt"] == 1
 
-    store.complete(RUN, "lead-1", claim.claim_token, {"outcome": "done", "verdict": "safe"})
+    store.complete(RUN, "lead-1", claim.claim_token, {"outcome": "completed", "outputs": ["verdict"]})
     settled = json.loads(isolated_dast.run("workflow-job", RUN, "--job", "lead-1", "--json").stdout)
 
     assert set(settled) == expected_keys

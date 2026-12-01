@@ -21,7 +21,7 @@ from dastlib.workflow import (
     skill_arguments as skill_arguments_mod,
 )
 
-from tests.conftest import TEST_CHECKS, TEST_SKILL_PROJECT
+from tests.conftest import TEST_CHECKS, TEST_SKILL_PROJECT, instance_layout
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -97,12 +97,12 @@ def test_budget_worklist_defers_floor_overflow_oldest_floor_first():
     plan_state_mod._budget_worklist(floor, explore, [], [], target_spec=spec, parameters={}, org_default=None)
 
     kept = {row.id for row in floor if row.status == "pending"}
-    deferred_floor = {row.id for row in floor if row.status == plan_models_mod.DEFERRED_ROTATION}
+    deferred_floor = {row.id for row in floor if row.status == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION}
     # Never-tested and oldest kept; the two most-recent deferred.
     assert kept == {"F-new", "F-old", "F-mid"}
     assert deferred_floor == {"F-recent1", "F-recent2"}
     # The whole discretionary tail is deferred once the floor consumed the budget.
-    assert all(row.status == plan_models_mod.DEFERRED_ROTATION for row in explore)
+    assert all(row.status == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION for row in explore)
 
 
 # ---- the audit's accountable floor ------------------------------------------
@@ -119,8 +119,8 @@ def test_floor_check_ids_excludes_budget_deferred_floor(tmp_path):
                 "floor": [
                     {"id": "F-1", "status": "pending"},
                     {"id": "F-2", "status": "done"},
-                    {"id": "F-3", "status": plan_models_mod.DEFERRED_ROTATION},
-                    {"id": "F-4", "status": plan_models_mod.OUT_OF_SCOPE},
+                    {"id": "F-3", "status": plan_models_mod.PlanRowStatus.DEFERRED_ROTATION},
+                    {"id": "F-4", "status": plan_models_mod.PlanRowStatus.OUT_OF_SCOPE},
                 ],
             }
         )
@@ -231,13 +231,13 @@ def test_discovery_room_counts_the_floor_against_the_budget(tmp_path):
             "floor": [{"id": f"F-{i}", "status": "pending"} for i in range(3)],
             "explore": [
                 {"id": "XPL-a", "status": "pending"},
-                {"id": "XPL-b", "status": plan_models_mod.DEFERRED_ROTATION},
+                {"id": "XPL-b", "status": plan_models_mod.PlanRowStatus.DEFERRED_ROTATION},
             ],
             "change_driven": [],
         }
     )
     spec = targets_mod.TargetSpec.from_mapping({"checks": {"max_per_run": 5}})
-    layout = SimpleNamespace(runs_dir=str(tmp_path / "runs"), project_root=str(tmp_path))
+    layout = instance_layout(tmp_path)
     store = SimpleNamespace(
         ledger=lambda _run_id: SimpleNamespace(
             jobs=[
@@ -309,12 +309,7 @@ def test_discovery_leads_beyond_budget_spill_to_the_backlog_redacted(tmp_path):
             }
         )
     )
-    layout = SimpleNamespace(
-        runs_dir=str(tmp_path / "runs"),
-        target_specs_dir=str(_network_spec_dir(tmp_path, max_per_run=2)),
-        project_root=str(tmp_path),
-        database_path=history.path,
-    )
+    layout = instance_layout(tmp_path, target_specs_dir=_network_spec_dir(tmp_path, max_per_run=2))
     skills = tmp_path / ".claude/commands/checks"
     skills.mkdir(parents=True)
     for name in ("ssrf", "idor"):
@@ -337,6 +332,7 @@ def test_discovery_leads_beyond_budget_spill_to_the_backlog_redacted(tmp_path):
                     "item": "lead two",
                     "skill": "idor",
                     "scope": "api.example.com",
+                    "repository": "shared",
                     "reason": "object ref",
                     "status": "pending",
                 },
@@ -352,11 +348,18 @@ def test_discovery_leads_beyond_budget_spill_to_the_backlog_redacted(tmp_path):
     # Nothing launched this run — the budget was already spent by the floor.
     assert prepared.jobs == ()
     assert len(prepared.backlog) == 2
+    # A lead that reads one repository of several is carried with it, under an id of its own: drained
+    # without it, the next run could bind no checkout and would settle the row it owes.
+    carried = next(row for row in prepared.backlog if row.skill.endswith("idor"))
+    assert carried.repository.endswith("shared")
+    assert carried.check_id == check_backlog_mod.backlog_check_id(
+        "probe-estate", skill="idor", scope="api.example.com", item="lead two", repository="shared",
+    ) != check_backlog_mod.backlog_check_id("probe-estate", skill="idor", scope="api.example.com", item="lead two")
     # The lead's free text was routed through the redactor before it reached durable storage.
     assert {row.item for row in prepared.backlog} == {"[R]lead one", "[R]lead two"}
     # The discovery artifact records the leads as deferred, not as launched checks.
     assert all(
-        row["status"] == plan_models_mod.DEFERRED_ROTATION
+        row["status"] == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
         for row in prepared.artifact.model_dump(by_alias=True, exclude_unset=True)["new_checks"]
     )
 
@@ -364,6 +367,56 @@ def test_discovery_leads_beyond_budget_spill_to_the_backlog_redacted(tmp_path):
     agent_result_evidence_mod.apply_discovery(layout, run_id, prepared, redactor)
     remaining = check_backlog_mod.drain(history, "probe-estate")
     assert {row.item for row in remaining} == {"[R]lead one", "[R]lead two"}
+
+
+def test_an_admitted_discovery_lead_is_minted_reading_the_repository_it_names(tmp_path):
+    """The admitted half of a discovery lead's repository: on a target declaring two repositories, the
+    lead naming one is minted as a check carrying it, which is what binds its source checkout; the lead
+    naming none could bind no checkout, so the store composed for result application refuses it."""
+    from dastlib.domain import artifact_models
+    from dastlib.domain.workflow_models import WorkflowJob
+    from dastlib.secret_scrub import ProjectRedactor
+    from dastlib.workflow import application as application_mod
+
+    run_id = "2026-09-05_qa_deep_source"
+    (tmp_path / "runs" / run_id / "plan").mkdir(parents=True)
+    # No target in the plan, so no budget is resolved: every admissible lead is admitted this run.
+    (tmp_path / "runs" / run_id / "plan" / "check-plan.json").write_text(json.dumps({"floor": []}))
+    layout = instance_layout(tmp_path)
+    for repository in ("compute", "shared"):
+        (tmp_path / "source-target" / repository / ".git").mkdir(parents=True)
+    checks = tmp_path / ".claude" / "commands" / "checks"
+    checks.mkdir(parents=True)
+    (checks / "source-review.md").write_text(
+        "---\nname: source-review\narguments: [target_url, source_root]\n---\nrg -n x \"$source_root\"\n",
+        encoding="utf-8",
+    )
+    plan_state_mod.bind_plan_values(layout.runs_dir, run_id, layout, targets_mod.TargetSpec.from_mapping({
+        "name": "source", "sources": [{"repo": "compute", "path": "handler"}, {"repo": "shared", "path": "nx"}],
+    }))
+    store = application_mod.workflow_store(
+        layout, load_spec=lambda _name: None, redactor=ProjectRedactor((), ()), validate_authority=False,
+    )
+    store.ensure_ledger(run_id)
+    parent = store.add_job(run_id, WorkflowJob(
+        job_id="phase-6-discovery", phase="6", agent_contract="discovery", agent_execution_version=1,
+    ))
+    lead = {"skill": "source-review", "scope": "api.example.com", "reason": "claims are not verified",
+            "status": "pending"}
+    discovery = artifact_models.DiscoveryArtifact.model_validate({"new_checks": [
+        {**lead, "item": "jwt branch in the shared library", "repository": "shared"},
+        {**lead, "item": "the same branch, repository unnamed"},
+    ]})
+
+    prepared = agent_result_evidence_mod.prepare_discovery(
+        store, layout, run_id, parent, discovery, _MarkingRedactor(), additional_scope=("api.example.com",),
+    )
+
+    assert [(job.skill, job.inputs, job.repository) for job in prepared.jobs] == [
+        ("source-review", ["jwt branch in the shared library"], "shared"),
+    ]
+    assert [row.proposal.inputs for row in prepared.rejected] == [["the same branch, repository unnamed"]]
+    assert "more than one repository (compute, shared)" in prepared.rejected[0].reason
 
 
 def test_cmd_plan_build_drains_owed_leads_into_the_explore_section(tmp_path):
@@ -377,6 +430,9 @@ def test_cmd_plan_build_drains_owed_leads_into_the_explore_section(tmp_path):
         scope="api.example.com",
         source_run="r0",
         created_at="2026-09-01T00:00:00Z",
+        # A lead about one repository of several: the plan row the next run drains it into has to name it,
+        # or on such a target the row reads source from no checkout and is settled cannot-perform.
+        repository="shared",
     )
     check_backlog_mod.append(history, [owed])
 
@@ -386,12 +442,7 @@ def test_cmd_plan_build_drains_owed_leads_into_the_explore_section(tmp_path):
     (runs_dir / run_id / "snapshot" / "baseline.json").write_text(
         json.dumps({"run_id": run_id, "target": target, "run_date": "2026-09-05"})
     )
-    layout = SimpleNamespace(
-        runs_dir=str(runs_dir),
-        operator_workspace_dir=str(tmp_path / "workspace"),
-        project_root=str(TEST_SKILL_PROJECT),
-        instance_root=str(tmp_path),
-    )
+    layout = instance_layout(tmp_path, runs_dir=runs_dir, project_root=TEST_SKILL_PROJECT)
     spec = targets_mod.TargetSpec.from_mapping(
         {
             "name": target,
@@ -415,3 +466,4 @@ def test_cmd_plan_build_drains_owed_leads_into_the_explore_section(tmp_path):
     explore_ids = [row["id"] for row in plan["explore"]]
     # The owed lead is drained in and leads the explore section (it carries its stable id for reconcile).
     assert explore_ids and explore_ids[0] == "BKL-owed"
+    assert plan["explore"][0]["repository"] == "shared"

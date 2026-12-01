@@ -5,17 +5,19 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, AliasChoices, BeforeValidator, Field, model_validator
+from pydantic import AfterValidator, AliasChoices, BeforeValidator, Field, StrictInt, WithJsonSchema, model_validator
 
+from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import (
     ArtifactModel,
     Bullets,
-    Count,
     EvidenceSeqs,
     Flag,
     Rows,
     Text,
 )
+from dastlib.domain.plan_models import PlanRowStatus
+from dastlib.domain.queue_control_models import QueueRowStatus
 
 
 class TrackerSyncStatus(StrEnum):
@@ -96,12 +98,47 @@ class DiscoveryCveCheck(Evidenced):
     reason: Text = ""
 
 
+class LeadStatus(StrEnum):
+    """The status of one discovery lead, a `new_checks` row.
+
+    Each member is spelled by the vocabulary that owns the same outcome: a lead the host should admit
+    as a check is pending like a plan row, a lead settled by measurement carries its verdict, and a
+    pending lead the host could not admit carries what its queue or its plan says of it.
+    """
+
+    PENDING = PlanRowStatus.PENDING.value
+    SAFE = VerdictStatus.SAFE.value
+    VULN = VerdictStatus.VULN.value
+    INCONCLUSIVE = VerdictStatus.INCONCLUSIVE.value
+    NOT_TESTED = VerdictStatus.NOT_TESTED.value
+    ADMISSION_REJECTED = QueueRowStatus.PROPOSAL_RETAINED.value
+    DEFERRED_ROTATION = PlanRowStatus.DEFERRED_ROTATION.value
+
+    @classmethod
+    def agent_written(cls) -> tuple[LeadStatus, ...]:
+        """The statuses a discovery result may give a lead; the others are the host's to write."""
+        return (cls.PENDING, cls.SAFE, cls.VULN, cls.INCONCLUSIVE, cls.NOT_TESTED)
+
+
+#: A lead's status as an artifact holds it: a `LeadStatus` member, or the text a stored artifact recorded
+#: outside that vocabulary, kept so the run stays readable. A discovery result is refused for the second kind
+#: (`agent_execution_models.DiscoveryPayload`), and the schema an author is given offers only what it may write.
+RecordedLeadStatus = Annotated[
+    LeadStatus | Text,
+    Field(union_mode="left_to_right"),
+    WithJsonSchema({"type": "string", "enum": [status.value for status in LeadStatus.agent_written()]}),
+]
+
+
 class DiscoveryCheck(Evidenced):
     item: Text = _named_by("item", "check_id", fallback="item")
-    status: Text = ""
+    status: RecordedLeadStatus = ""
     check_id: Text = ""
     skill: Text = ""
     scope: Text = ""
+    repository: Text = Field(
+        default="", description="The one of `target.source_repositories` a source-reading lead reads.",
+    )
     reason: Text = ""
 
 
@@ -226,6 +263,34 @@ class ReconArtifact(ArtifactModel):
     evidence_files: Bullets = []
     next_hypotheses: Bullets = []
 
+    def research_shortfall(self) -> str:
+        """Why this artifact is not research a run may stand on, or `""` when it is.
+
+        Asked where the artifact is published and where a job declaring it is settled, so the two
+        cannot disagree about whether an empty file is research.
+        """
+        if not self.target:
+            return "recon.target is required"
+        if not (self.observations or self.candidate_surfaces or self.anomalies):
+            return "recon must record observations, candidate_surfaces or anomalies; an empty file is not research"
+        return ""
+
+
+class CleanupDisposition(StrEnum):
+    """What the Phase-9 closer did with one ledger resource. The one vocabulary every reader of a cleanup
+    result asks — the closer's result, its verification at teardown, and what a person is told."""
+
+    CLEANED = "cleaned"
+    NOT_CREATED = "not-created"
+    LEFT_STANDING = "left-standing"
+    UNVERIFIED = "unverified"
+    FAILED = "failed"
+
+    @property
+    def may_remain(self) -> bool:
+        """Whether the resource may still exist after this outcome."""
+        return self in (CleanupDisposition.LEFT_STANDING, CleanupDisposition.UNVERIFIED, CleanupDisposition.FAILED)
+
 
 class CleanupResource(ArtifactModel):
     """One run-owned resource and the Phase-9 agent's evidenced cleanup outcome."""
@@ -236,21 +301,53 @@ class CleanupResource(ArtifactModel):
     created_this_run: Flag = False
     ownership_verified: Flag = False
     action: Text = ""
-    outcome: Literal["cleaned", "not-created", "left-standing", "failed", ""] = Field(
-        default="", description="cleaned: run-owned resource removed and absence verified; not-created: "
-        "pre-existing resource left unchanged; left-standing: retained under the tier policy; "
-        "failed: required cleanup could not be verified. Empty is not a completed cleanup outcome.",
+    outcome: CleanupDisposition | Literal[""] = Field(
+        default="", description="cleaned: run-owned resource removed and its absence verified. "
+        "not-created: pre-existing resource left unchanged. "
+        "left-standing: retained because the tier's rules forbid destructive cleanup. "
+        "unverified: run-owned resource NOT removed, because the access available to this run cannot remove "
+        "it (read-only access, or a removal the provider refused for permission), cannot prove its state, or "
+        "finds its run marker missing or not this run's — nothing was removed; a person settles it. "
+        "failed: a removal was attempted and the resource's absence is not verified — still present, the "
+        "removal errored for any reason other than a permission refusal, or its result is unknown. "
+        "Empty is not a completed cleanup outcome.",
+    )
+    owner_account: Text = Field(
+        default="", description="For a cloud resource, the provider account that owns it (an AWS account id), "
+        "as observed rather than assumed. The host names the access a person needs from it.",
     )
     detail: Text = ""
     evidence_seqs: EvidenceSeqs = []
 
 
 class CleanupArtifact(ArtifactModel):
-    """Product-independent handoff from cleanup research to deterministic final teardown."""
+    """Product-independent handoff from cleanup research to deterministic final teardown.
 
-    version: Count = 1
+    Its identity is exact rather than tolerant: `version` and `attempt` must be the numbers themselves,
+    because teardown verifies it was written by one closing job attempt and a coerced value would let
+    another attempt's artifact pass as this one. A closer may leave `version` out; it is then this one.
+    """
+
+    version: StrictInt = 1
     run_id: Text = ""
     job_id: Text = ""
-    attempt: Count = 0
-    complete: Flag = False
-    resources: Rows[CleanupResource] = []
+    attempt: StrictInt = 0
+    #: Every row kept, not the tolerant `Rows`: a row it would drop is one the ledger then reads as
+    #: having no outcome, which is a different failure from the one the closer made.
+    resources: list[CleanupResource] = []
+
+    @model_validator(mode="after")
+    def _each_resource_named_once(self):
+        names = [row.resource for row in self.resources]
+        if any(not name for name in names) or len(names) != len(set(names)):
+            raise ValueError("cleanup resource names must be non-empty and unique")
+        return self
+
+    @property
+    def complete(self) -> bool:
+        """Every ledger resource reached an outcome and no removal failed.
+
+        Derived rather than authored: stated beside the rows, it is a second answer to the same question
+        and the two can disagree.
+        """
+        return all(row.outcome and row.outcome != CleanupDisposition.FAILED for row in self.resources)

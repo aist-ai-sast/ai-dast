@@ -7,7 +7,11 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from dastlib import kernel as kernel_mod, run_folder, secret_scrub as secret_scrub_mod
+from dastlib import secret_scrub as secret_scrub_mod
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.policy import CONNECTION_MODES
+from dastlib.domain.target_context_models import EnvRules
+from dastlib.domain.workflow_models import EventLevel, WorkflowOperation
 from dastlib.registry import targets as targets_mod
 from dastlib.run import operator_actions as operator_actions_mod, teardown as teardown_mod
 from dastlib.workflow import (
@@ -15,6 +19,7 @@ from dastlib.workflow import (
     gates as workflow_gates_mod,
     store as workflow_store_mod,
 )
+from dastlib.workflow.engine_models import BootstrapKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,13 +70,15 @@ def run_workflow_release_connection(args, runtime, *, services):
         result = teardown_mod.release_connection(
             runtime.layout.runs_dir,
             args.run_id,
-            event=lambda operation, message: store.record_event(args.run_id, operation, message, phase="9"),
+            event=lambda operation, message: store.record_event(
+                args.run_id, operation, message, phase=RunPhase.TEARDOWN,
+            ),
         )
     except (OSError, ValueError) as error:
         print(f"workflow-release-connection: {error}", file=sys.stderr)
         return 4
-    print(json.dumps(result, sort_keys=True) if args.json else str(result.get("detail") or ""))
-    return 0 if result.get("ok") else 4
+    print(json.dumps(result.model_dump(mode="json"), sort_keys=True) if args.json else result.detail)
+    return 0 if result.ok else 4
 
 
 def configure_workflow_status(parser):
@@ -113,9 +120,9 @@ def configure_workflow_bootstrap(parser):
     parser.add_argument("--stand", default="")
     parser.add_argument("--type", default="")
     parser.add_argument("--tier", default="")
-    parser.add_argument("--env-rules", dest="env_rules", default="")
+    parser.add_argument("--env-rules", dest="env_rules", default="", choices=[rules.value for rules in EnvRules])
     parser.add_argument("--hosts", default="")
-    parser.add_argument("--connection", default="")
+    parser.add_argument("--connection", default="", choices=CONNECTION_MODES)
     parser.add_argument("--note", default="")
     parser.add_argument("--scope", default="")
     parser.add_argument("--scope-file", dest="scope_is_file", action="store_true")
@@ -175,7 +182,7 @@ def run_workflow_bootstrap(args, runtime, *, services):
         )
         print(f"workflow-bootstrap: {refusal}", file=sys.stderr)
         return refusal.exit_code
-    if outcome.kind != "READY":
+    if outcome.kind is not BootstrapKind.READY:
         record_bootstrap_outcome(
             runtime,
             outcome.run_id or args.run_id,
@@ -198,10 +205,10 @@ def record_bootstrap_outcome(runtime, run_id, message, *, services):
     services.publish_run_event(
         services.workflow_store(runtime, writes=True),
         run_id,
-        "bootstrap-outcome",
+        WorkflowOperation.BOOTSTRAP_OUTCOME,
         message,
-        level="ERROR",
-        phase="0",
+        level=EventLevel.ERROR,
+        phase=RunPhase.SPEC,
     )
 
 
@@ -253,10 +260,10 @@ def finalize_run_identity(runtime, run_id, *, services):
         target_name = str(services.workflow_store(runtime).status(run_id).target_name or "")
     except services.query_refusal_types:
         target_name = ""
-    payload = kernel_mod.json_file_or_default(
-        run_folder.workflow_launch_spec_file(runtime.layout.runs_dir, run_id), None
-    )
-    spec = targets_mod.TargetSpec.from_mapping(payload) if isinstance(payload, dict) and payload else None
+    try:
+        spec = targets_mod.launch_spec(runtime.layout.runs_dir, run_id)
+    except targets_mod.LaunchSpecUnavailable:
+        spec = None
     return target_name, spec
 
 

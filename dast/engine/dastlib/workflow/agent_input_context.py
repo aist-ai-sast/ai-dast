@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from pydantic import ValidationError
+
 from dastlib import (
     kernel as kernel_mod,
     layout as layout_mod,
@@ -26,16 +28,34 @@ from dastlib.domain.workflow_models import (
     JobPurpose,
     may_have_external_side_effects,
 )
+from dastlib.run.activity_writer import ActivityEvidence
 from dastlib.source_archives import archive_path, materialize_source_archive
-from dastlib.workflow import skill_arguments
+from dastlib.workflow import job_refusals as job_refusals_mod, skill_arguments
 from dastlib.workflow.agent_input_models import (
     AgentInputBuildError,
+    ArtifactReadState,
     AuthProjection,
     CheckOverlap,
+    PacketVerdict,
     PreparedResources,
     RecoveryActivity,
     RecoveryContext,
+    UnreadSection,
 )
+
+
+def unread(state: ArtifactReadState, detail="") -> dict:
+    """A section a read could not fill, in the packet's own form: the context field it fills is JSON."""
+    return UnreadSection(status=state, detail=detail).model_dump(mode="json")
+
+
+def is_unread(section) -> bool:
+    """Whether a prepared section is a read that projected no artifact."""
+    try:
+        UnreadSection.model_validate(section)
+    except ValidationError:
+        return False
+    return True
 
 
 def _normal_boundary(paths) -> tuple[str, ...]:
@@ -69,7 +89,7 @@ def _readable_source_checkouts(projection, *, job_id: str) -> dict[str, str]:
     for repo, path in layout_mod.target_source_checkouts(
         projection.instance_root,
         projection.target_spec.repos,
-        skill_arguments.source_repository_names(projection.target_spec),
+        projection.target_spec.source_repository_names(),
     ).items():
         try:
             readable[repo] = _assert_readable(path, projection.boundary) if path else ""
@@ -120,11 +140,11 @@ class _Projection:
         except FileNotFoundError:
             if required:
                 raise AgentInputBuildError(f"required prepared artifact is absent: {path}") from None
-            return {"status": "absent"} if default is None else default
+            return unread(ArtifactReadState.ABSENT) if default is None else default
         except (OSError, ValueError) as error:
             if required:
                 raise AgentInputBuildError(f"required prepared artifact is invalid: {path}: {error}") from error
-            return {"status": "degraded", "detail": str(error)}
+            return unread(ArtifactReadState.DEGRADED, str(error))
         relative = os.path.relpath(checked, run_folder.run_dir(self.runs_dir, self.run_id))
         self.hashes[relative] = "sha256:" + hashlib.sha256(raw).hexdigest()
         return payload
@@ -161,14 +181,11 @@ class _Projection:
 
 
 def select_plan_rows(plan_payload, job):
+    """The plan rows a job is assigned, exactly the ids it names."""
     plan = plan_models.CheckPlan.model_validate(plan_payload if isinstance(plan_payload, dict) else {})
     wanted = tuple(job.plan_rows)
-    matches = [
-        row.model_dump(by_alias=True, exclude_unset=True)
-        for row in plan.all_rows()
-        if row.id in wanted
-    ]
-    if wanted and {row.get("id") for row in matches} != set(wanted):
+    matches = [row for row in plan.all_rows() if row.id in wanted]
+    if wanted and {row.id for row in matches} != set(wanted):
         raise AgentInputBuildError(f"plan rows do not contain exact assignment ids {list(wanted)!r}")
     return matches
 
@@ -179,7 +196,7 @@ def _job_repository(rows):
     A job binds one source checkout, so rows naming two repositories are refused here rather than
     resolved by order — the same reason the job is refused for naming two assets.
     """
-    named = tuple(dict.fromkeys(str(row.get("repository") or "") for row in rows if row.get("repository")))
+    named = tuple(dict.fromkeys(row.repository for row in rows if row.repository))
     if len(named) > 1:
         raise AgentInputBuildError(f"a check job reads one repository; got {list(named)!r}")
     return named[0] if named else ""
@@ -203,21 +220,12 @@ def _select_result(rows, job):
         raise AgentInputBuildError(
             f"candidate selection needs one exact ({exact_target!r}, {exact_item!r}) result, got none"
         )
-    return _current_verdict(selected.model_dump(mode="json", exclude_unset=True))
-
-
-def _current_verdict(row):
-    """Keep the current evidence in agent context, not the host's complete revision history."""
-    parsed = check_result_models.PublishedCheckResult.model_validate(row)
-    return {
-        **{key: value for key, value in row.items() if key != "publication"},
-        "verdict_id": parsed.identity,
-        "result_revision": parsed.revision,
-    }
+    return selected
 
 
 def _evidence_for(projection, verdict):
-    wanted = set(check_result_models.cited_evidence_seqs(verdict.get("evidence_seqs")))
+    """The activity rows and captured content a recorded verdict cites."""
+    wanted = set(check_result_models.cited_evidence_seqs(verdict.evidence_seqs))
     activity_path = run_folder.activity_log_file(projection.runs_dir, projection.run_id)
     _assert_readable(activity_path, projection.boundary)
     rows = []
@@ -253,11 +261,10 @@ def _recovery_context(projection, job):
     activity = []
     try:
         for row, _line in kernel_mod.jsonl_rows(activity_path):
-            if (
-                row is None
-                or row.get("job_id") != job.job_id
-                or int(row.get("attempt") or 0) != previous_attempt
-            ):
+            if row is None:
+                continue
+            producer = ActivityEvidence.of(row)
+            if (producer.job_id, producer.attempt) != (job.job_id, previous_attempt):
                 continue
             activity.append(
                 RecoveryActivity(
@@ -288,8 +295,8 @@ def _prior_refusals(projection, job):
     path = run_folder.workflow_refusals_file(projection.runs_dir, projection.run_id, job.job_id)
     _assert_readable(path, projection.boundary)
     try:
-        return run_folder.read_job_refusals(projection.runs_dir, projection.run_id, job.job_id)
-    except OSError as error:
+        return job_refusals_mod.read(projection.runs_dir, projection.run_id, job.job_id)
+    except job_refusals_mod.RefusalLogUnreadable as error:
         raise AgentInputBuildError(f"prior attempt refusals are unreadable: {error}") from error
 
 
@@ -349,16 +356,16 @@ def _findings_only(rows):
     `not-tested` row contributes nothing to it and costs its whole reasoning text to carry.
     """
     return tuple(
-        _current_verdict(row)
-        for row in (rows if isinstance(rows, list) else ())
-        if isinstance(row, dict) and row.get("status") in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE)
+        PacketVerdict.of(row)
+        for row in check_result_models.RecordedCheckResults.from_list(rows).rows
+        if row.status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE)
     )
 
 
 def _tracker_projection(payload, *, terms=()):
     """Return only tracker issues whose owned identities equal this job's item, key or asset."""
     if not isinstance(payload, dict):
-        return {"status": "absent", "issues": []}
+        return unread(ArtifactReadState.ABSENT) | {"issues": []}
     wanted = {str(term).strip().casefold() for term in terms if str(term).strip()}
     selected = []
     for issue in payload.get("issues") or ():
@@ -390,8 +397,8 @@ def _exact_artifact_projection(payload, *, terms=(), sections=()):
     this projection deterministic; it does not ask Python to interpret security prose.
     """
     if not isinstance(payload, dict):
-        return {"status": "absent"}
-    if payload.get("status") in {"absent", "degraded"}:
+        return unread(ArtifactReadState.ABSENT)
+    if is_unread(payload):
         return payload
     wanted = {str(value) for value in terms if str(value)}
     projected = {
@@ -463,7 +470,7 @@ def _tool_growth_projection(projection):
     except FileNotFoundError:
         return ()
     except OSError as error:
-        return ({"status": "degraded", "detail": str(error)},)
+        return (unread(ArtifactReadState.DEGRADED, str(error)),)
     rows = []
     for entry in entries:
         if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False) and not entry.is_symlink():

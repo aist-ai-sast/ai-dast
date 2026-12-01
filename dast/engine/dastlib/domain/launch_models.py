@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import BeforeValidator
 
 from dastlib.domain.domain_base import ArtifactModel, Count, Flag, Loose, Mapping, Rows, Text, Texts
+from dastlib.domain.stand_models import StandOption
+from dastlib.domain.workflow_models import LaunchMode
+
+
+def _known_mode(value: Any) -> Any:
+    """A recorded launch mode this engine knows, or `""` for any other value."""
+    return value if isinstance(value, str) and value in tuple(LaunchMode) else ""
 
 
 class LaunchFloor(ArtifactModel):
@@ -49,7 +58,7 @@ class RunPreparation(ArtifactModel):
     explore: LaunchExploration = LaunchExploration()
     auth: LaunchAuthentication = LaunchAuthentication()
     operator_gates: Rows[OperatorGate] = []
-    stand_options: Loose = []
+    stand_options: Rows[StandOption] = []
 
 
 class LaunchInvocation(ArtifactModel):
@@ -77,7 +86,10 @@ class WorkflowLaunch(ArtifactModel):
     run_id: Text = ""
     target: Text = ""
     scenario_type: Text = ""
-    mode: Text = ""
+    #: A member, or `""` — the field's own default — for a record naming no mode this engine knows, which
+    #: costs that value and nothing else. `""` rather than `None`, so a record re-written from this model
+    #: keeps the bytes it was read from.
+    mode: Annotated[LaunchMode | Literal[""], BeforeValidator(_known_mode)] = ""
     prepared: RunPreparation = RunPreparation()
     connection: Text = ""
     invocation: LaunchInvocation = LaunchInvocation()
@@ -90,7 +102,7 @@ class WorkflowLaunch(ArtifactModel):
     phase_0_prepared_at: Text = ""
     created_at: Text = ""
     scenario_inputs: Mapping = {}
-    stand_options: Loose = []
+    stand_options: Rows[StandOption] = []
     operator_objectives: Loose = []
     operator_validation_requirements: Loose = []
 

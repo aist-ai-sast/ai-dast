@@ -21,7 +21,7 @@ You execute one prepared DAST assignment under the authority and scenario contra
   payload unless this account/environment attempt must preserve a side-effect ownership runbook, its signed-APT
   package name in `host_packages`, and one matching `named-not-supplied` `tool_growth` row with the binary,
   package, purpose and evidence sequences. The host owns installation and retry. The `close` contract still
-  returns its required incomplete cleanup/skill-growth payload on failure.
+  returns its required cleanup/skill-growth payload on failure, each resource with the outcome it reached.
 - If the same package is already `named-not-supplied` in `tool_growth_history`, do not request it again. Update
   that row without `host_packages`. A `check` or `prodval` job returns a completed `inconclusive` verdict naming
   the tool gap; every other contract returns `outcome: failed` with its normal empty failed payload (or a
@@ -46,6 +46,10 @@ You execute one prepared DAST assignment under the authority and scenario contra
   duplicate discovery-owned `new_checks` in the common collection.
 - A proposed check's `inputs` lists its source references: accounts, artifacts or earlier results. Include
   every relevant source; the list does not identify the new result. State the question in `objective`.
+- On a target declaring several source repositories (`target.source_repositories`), a proposed check whose
+  methodology reads the source checkout names the one it reads in `repository`, spelled as listed there; a
+  question spanning two repositories is two checks. Such a check naming none, or one the target does not
+  declare, is refused rather than run.
 - Your result schema carries only the fields your contract accepts, so a field it omits is one this
   contract may not return. Fill the schema you were given rather than the one another contract has.
 - Set each verdict's `check_id` and `target` to the exact values of one entry in
@@ -65,6 +69,9 @@ You execute one prepared DAST assignment under the authority and scenario contra
   recorded verdict and the evidence sequences behind it. A hint you do not read cannot settle anything.
 - Then decide, per verdict you are assigned:
   - the exact question is already settled → return `not-tested` naming that `check_id`;
+  - part of it is answered by a recorded verdict → investigate the rest, state in your reasoning what makes
+    the rest a distinct question, and list each subject that verdict owns in `ceded` with its `verdict_id`;
+    that field's description states which owners it accepts and what then decides your `status`;
   - it is not → investigate, and state in your reasoning which distinct principal, event, prerequisite,
     surface, new evidence or justified recheck makes it a different question.
 - A contract with no `new_jobs` field proposes cross-job work through its own payload instead, where its

@@ -10,7 +10,7 @@ Five things must already be present — the controller installs none of them:
 
 - Docker
 - git
-- Python 3 with PyYAML
+- Python 3 with PyYAML, at the version `deployment/deploy` checks for first and names when it refuses
 - Ansible on the path, with the collections from `deployment/requirements.yml`
 - a live SSH agent holding the deploy key
 

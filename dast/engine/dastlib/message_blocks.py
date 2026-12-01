@@ -49,6 +49,25 @@ class ResultSubtype(StrEnum):
     SUCCESS = "success"
 
 
+class TaskType(StrEnum):
+    """The `task_started` task type this engine reports: a subagent the session fanned out."""
+
+    LOCAL_AGENT = "local_agent"
+
+
+class TaskStatus(StrEnum):
+    """The `task_notification` status that needs no report: the task's own narration covers it."""
+
+    COMPLETED = "completed"
+
+
+class RateLimitStatus(StrEnum):
+    """The `rate_limit_info` statuses that still permit calls; any other one restricts them."""
+
+    ALLOWED = "allowed"
+    ALLOWED_WARNING = "allowed_warning"
+
+
 class ToolName(StrEnum):
     """The platform tool names this engine decides on. Only the ones a decision keys on are named:
     whether a block is a Bash call settles whether it enters the activity trail at all, which is the

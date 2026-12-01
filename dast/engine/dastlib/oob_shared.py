@@ -4,7 +4,15 @@ import fcntl
 import hashlib
 import os
 import sys
+from enum import Enum
 from pathlib import Path
+
+
+class SharedAction(str, Enum):  # noqa: UP042 - runs on the relay's own python3, which may predate StrEnum
+    """What a staging owner asks of one shared file."""
+
+    STAGE = "stage"
+    RELEASE = "release"
 
 
 def digest(path):
@@ -20,7 +28,7 @@ def shared_file(action, root, owner, public, upload=""):
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         if owner.is_symlink() or public.is_symlink():
             raise ValueError("shared staging paths must not be symlinks")
-        if action == "stage":
+        if action == SharedAction.STAGE:
             upload = Path(upload)
             public.parent.mkdir(parents=True, exist_ok=True)
             if public.exists() and digest(public) == digest(upload):
@@ -34,7 +42,7 @@ def shared_file(action, root, owner, public, upload=""):
                 os.link(owner, upload)
                 os.replace(upload, public)
             return ""
-        if action != "release":
+        if action != SharedAction.RELEASE:
             raise ValueError("unknown shared staging action")
         if not owner.exists():
             return ""

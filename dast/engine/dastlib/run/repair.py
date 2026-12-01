@@ -16,13 +16,15 @@ import shutil
 import stat
 from dataclasses import dataclass
 
+from pydantic import ValidationError
+
 from dastlib import finding_sidecar as finding_sidecar_mod, kernel as kernel_mod, report_tree, run_folder
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     finding_models as finding_models_mod,
     workflow_models as workflow_models_mod,
 )
-from dastlib.domain.workflow_models import JobStatus, WorkflowOperation
+from dastlib.domain.workflow_models import ABSENT_DESTINATION, JobStatus, WorkflowOperation
 from dastlib.findings import (
     authored_artifact_store as artifact_store_mod,
     check_publication as check_publication_mod,
@@ -65,11 +67,13 @@ class RepairSandbox:
 
 
 def _sha256(path: str) -> str:
-    digest = hashlib.sha256()
     with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _destination_hash(path: str) -> str:
+    """A destination's content hash, or `ABSENT_DESTINATION` for one that does not exist yet."""
+    return _sha256(path) if os.path.isfile(path) else ABSENT_DESTINATION
 
 
 def _json_object(path: str) -> tuple[dict, str]:
@@ -90,11 +94,6 @@ RepairPublication = workflow_models_mod.RepairPublication
 def validate_result_manifest(result) -> tuple[RepairPublication, ...]:
     """Validate the agent-to-engine half of repair publication before the job may settle."""
     return workflow_models_mod.validate_repair_publications(result)
-
-
-def validate_terminal_issue(result) -> dict | None:
-    """Return a typed out-of-authority diagnosis, or none for an ordinarily retryable failure."""
-    return workflow_models_mod.validate_repair_terminal_issue(result)
 
 
 def validate_staged_candidates(store, run_id, job, attempt, result) -> tuple[RepairPublication, ...]:
@@ -222,13 +221,13 @@ def _commit_decision_repair(store, run_id, job, row, stage, redactor):
         trace = traces.get(str(identity.key))
         if trace is None or not trace.is_adequate_for_finding():
             raise RepairPublicationError(f"decision repair did not supply an adequate trace for {identity.key!r}")
-    before_hash = _sha256(destination) if os.path.isfile(destination) else "absent"
+    before_hash = _destination_hash(destination)
     prepared = DecisionRepairCandidate(
         publication=row,
         destination=destination,
         traces=traces,
         before_sha256=before_hash,
-        before_text=kernel_mod.read_text(destination) if before_hash != "absent" else "",
+        before_text=kernel_mod.read_text(destination) if before_hash != ABSENT_DESTINATION else "",
     )
     with lifecycle_mod.transaction(store.runs_dir, run_id):
         for identity in required:
@@ -600,11 +599,11 @@ def _prepare_primary_publications(
         except ValueError as error:
             raise RepairPublicationError(f"repair candidate has no resolvable finding identity: {error}") from error
         after_text = finding_sidecar_mod.published_text(finding)
-        before_hash = _sha256(destination) if os.path.isfile(destination) else "absent"
+        before_hash = _destination_hash(destination)
         after_hash = hashlib.sha256(after_text.encode("utf-8")).hexdigest()
         if before_hash != row.before_sha256 and before_hash != after_hash:
             raise RepairPublicationError(f"destination {row.destination!r} changed after the repair inspected it")
-        before_text = kernel_mod.read_text(destination) if before_hash != "absent" else ""
+        before_text = kernel_mod.read_text(destination) if before_hash != ABSENT_DESTINATION else ""
         prepared.append(
             PreparedRepairPublication(
                 row,
@@ -631,7 +630,7 @@ def _publish_primary_publications(
     with lifecycle_mod.transaction(store.runs_dir, run_id):
         for candidate in prepared:
             row = candidate.publication
-            current_hash = _sha256(candidate.destination) if os.path.isfile(candidate.destination) else "absent"
+            current_hash = _destination_hash(candidate.destination)
             if current_hash not in {row.before_sha256, candidate.after_sha256}:
                 raise RepairPublicationError(f"destination {row.destination!r} changed before atomic publication")
             if not callable(publish_primary):
@@ -733,21 +732,24 @@ def record_terminal_diagnosis(store, run_id: str, job_id: str, attempt: int) -> 
     if os.path.commonpath((run_root, os.path.realpath(error_path))) != run_root:
         raise RepairPublicationError("repair error_ref escaped its run")
     result, _text = _json_object(error_path)
-    issue = validate_terminal_issue(result)
+    try:
+        issue = workflow_models_mod.JobFailure.model_validate(result).repair_terminal_issue
+    except ValidationError as error:
+        raise RepairPublicationError(f"repair failure record is not a job failure: {error}") from error
     if issue is None:
         return {"recorded": False, "reason": "repair failure is retryable"}
     row = store.record_operator_issue(
         run_id,
         operator_actions_mod.OperatorAction(
-            classification=issue["classification"],
-            impact=issue["impact"],
-            action_summary=issue["action"],
-            error=issue["error"],
+            classification=issue.classification,
+            impact=issue.impact,
+            action_summary=issue.action,
+            error=issue.error,
             phase=job.phase,
             stage="repair-diagnosis",
             job_id=job.job_id,
             evidence_refs=(job.error_ref,),
-            authority_boundary=issue["authority_boundary"],
+            authority_boundary=issue.authority_boundary,
         ),
         phase=job.phase,
     )

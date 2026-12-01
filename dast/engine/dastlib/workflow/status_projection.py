@@ -5,15 +5,15 @@ from __future__ import annotations
 import os
 
 from dastlib import finding_sidecar, run_folder
-from dastlib.domain import check_result_models, plan_models as plan_models_mod, queue_control_models
+from dastlib.domain import check_result_models, plan_models as plan_models_mod
+from dastlib.domain.queue_control_models import QueueState
 from dastlib.domain.workflow_models import (
     UNCOVERED_JOB_STATUSES,
     FindingSummary,
-    GateOutcome,
-    JobStatus,
     PlanSummary,
     TokenSummary,
     VerdictSummary,
+    WorkflowProgress,
     WorkflowStatus,
 )
 from dastlib.findings import check_publication
@@ -23,8 +23,7 @@ from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import completion as completion_mod, facts as facts_mod, queue_projection
 from dastlib.workflow.errors import WorkflowRunInvalid
 
-_SETTLED = frozenset(("done", *plan_models_mod.SETTLED_PLAN_ROW_STATUSES))
-_OPEN_GATE_OUTCOMES = frozenset(("open", "pending", "requested", "waiting"))
+_SETTLED = frozenset((plan_models_mod.PlanRowStatus.DONE, *plan_models_mod.SETTLED_PLAN_ROW_STATUSES))
 
 
 class StatusProjector:
@@ -42,6 +41,8 @@ class StatusProjector:
         required_jobs_open,
         required_jobs_failed,
         blocked_recoveries,
+        queue_settled,
+        step_settled,
     ):
         self.runs_dir = runs_dir
         self.reports_dir = reports_dir
@@ -51,6 +52,8 @@ class StatusProjector:
         self.ledger_from_payload = ledger_from_payload
         self.required_jobs_open = required_jobs_open
         self.required_jobs_failed = required_jobs_failed
+        self.queue_settled = queue_settled
+        self.step_settled = step_settled
         self.blocked_recoveries = blocked_recoveries
 
     def status(self, run_id):
@@ -68,7 +71,7 @@ class StatusProjector:
         plan = plan_models_mod.CheckPlan.model_validate(raw_plan)
         plan_summary = _plan_summary(plan)
         verdicts = _verdict_summary(raw_verdicts)
-        gates = _gate_outcomes(state)
+        gates = state.degradations
         ledger = self.ledger_from_payload(run_id, consistent.get("ledger"))
         scenario_type, target_name = self._run_identity(
             armed_spec,
@@ -90,25 +93,24 @@ class StatusProjector:
                     ledger,
                 )
             ),
-            open_applicable_gates=sum(row.outcome in _OPEN_GATE_OUTCOMES for row in gates),
             checkpoint_recorded=state.phase == plan_models_mod.PHASES[-1],
             required_jobs_failed=self.required_jobs_failed(ledger),
             blocked_recoveries=self.blocked_recoveries(run_id, ledger),
             required_jobs_uncovered=sum(job.required and job.status in UNCOVERED_JOB_STATUSES for job in ledger.jobs),
-            # Only an operator pause is an undischarged obligation: the engine mints no holds of
-            # its own any more, and one left in an older ledger is released by `queue resume` like
-            # any other, so counting it here would block a run on an obligation already met.
-            active_holds=sum(
-                hold.kind == queue_control_models.HoldKind.OPERATOR and not hold.released_at
-                for hold in ledger.holds
-            ),
+            # Only an operator pause is an undischarged obligation: a hold of another kind stops nothing,
+            # so counting it here would block a run on an obligation already met.
+            active_holds=len(ledger.standing_operator_pauses),
         )
-        outcome = "complete" if completion.complete else ("blocked" if plan_summary.blocked else "running")
+        outcome = (
+            WorkflowProgress.COMPLETE if completion.complete
+            else WorkflowProgress.BLOCKED if plan_summary.blocked
+            else WorkflowProgress.RUNNING
+        )
         # Asked of the queue's own answer rather than of the hold count: completion counts every
         # undischarged hold, including one that belongs to a single job, while what an operator reads
         # as the run's state must mean only that an operator stopped it.
         paused = queue_projection.queue_state(ledger)
-        if paused != "active":
+        if paused != QueueState.ACTIVE:
             outcome = paused
         return WorkflowStatus(
             version=1,
@@ -183,39 +185,17 @@ class StatusProjector:
             try:
                 if not facts_mod.step_applies(scenario, step, spec=spec):
                     continue
-                settled = self._step_settled(run_id, step, state, raw_verdicts, recorded, ledger)
+                settled = self._settled(run_id, step, state, recorded, ledger)
             except ValueError as error:
                 raise WorkflowRunInvalid(f"{run_id}: scenario {scenario_type}: {error}") from error
             if not settled:
                 return False
         return True
 
-    def _step_settled(self, run_id, step, state, raw_verdicts, recorded, ledger):
-        if not step.requests_queue:
-            return facts_mod.step_settled(
-                self.runs_dir,
-                run_id,
-                step,
-                state=state,
-                verdicts=raw_verdicts,
-            )
-        candidates = set(
-            facts_mod.queue_candidates_for_run(
-                self.runs_dir,
-                run_id,
-                step.requests_queue,
-                recorded,
-            )
-        )
-        queue_jobs = [job for job in ledger.jobs if job.queue_name == step.requests_queue]
-        represented = {
-            (job.queue_item, job.scope[0] if len(job.scope) == 1 else "") for job in queue_jobs if job.queue_item
-        }
-        represented_unscoped = {item for item, target in represented if not target}
-        return all(
-            candidate.item in represented_unscoped or (candidate.item, candidate.target) in represented
-            for candidate in candidates
-        ) and all(job.status in (JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.DELAYED) for job in queue_jobs)
+    def _settled(self, run_id, step, state, recorded, ledger):
+        if step.requests_queue:
+            return self.queue_settled(run_id, ledger, step.requests_queue, results=recorded)
+        return self.step_settled(run_id, step, state=state, results=recorded)
 
 
 def _plan_summary(plan):
@@ -238,19 +218,14 @@ def _verdict_summary(payload):
     )
 
 
-def _gate_outcomes(state):
-    return [GateOutcome(gate=row.gate, outcome="degraded", detail=row.detail) for row in state.degradations]
-
-
 def _token_summary(payload):
-    payload = payload if isinstance(payload, dict) else {}
-    total = payload.get("total") if isinstance(payload.get("total"), dict) else {}
-    figures = {kind: int(total.get(kind) or 0) for kind in token_usage_mod.TOKEN_KINDS}
+    report = token_usage_mod.TokenUsageReport.of(payload)
+    figures = {kind: getattr(report.total, kind) for kind in token_usage_mod.TOKEN_KINDS}
     return TokenSummary(
-        sessions=len(payload.get("agents") or []),
-        calls=total.get("calls") or 0,
-        thinking=total.get("thinking") or 0,
-        total=token_usage_mod.total_tokens(figures),
+        sessions=len(report.agents),
+        calls=report.total.calls,
+        thinking=report.total.thinking,
+        total=token_usage_mod.total_tokens(report.total),
         **figures,
     )
 

@@ -10,16 +10,15 @@ import json
 from pathlib import Path
 
 import pytest
-from dastlib import run_folder
 from dastlib.domain import check_result_models as check_result_models_mod
 from dastlib.domain.agent_execution_models import ReconResult
-from dastlib.domain.workflow_models import JobLedger, WorkflowJob
+from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.findings import check_publication, run_insights
 from dastlib.secret_scrub import ProjectRedactor
-from dastlib.workflow.result_identity import missing_published_results, registered_check_sources
+from dastlib.workflow.result_identity import finding_key, missing_published_results, registered_check_sources
 from pydantic import ValidationError
 
-from tests.conftest import register_plan_rows
+from tests.conftest import completed_check_job, register_plan_rows, result_identity
 
 
 def _run(tmp_path, run_id="2026-06-24_local_deep_fixture", *, check_id="AUTH-7", skill="", target=""):
@@ -83,21 +82,6 @@ def test_the_holder_of_the_slot_publishes_its_own_correction(tmp_path):
     assert [row["status"] for row in stored] == ["vuln"]
 
 
-def _completed_check_job(runs_dir, run_id, *, check_id, asset, skill="", origin=""):
-    """A job the run finished and recorded a verdict for — the ledger shape the detector reads."""
-    ledger = JobLedger(
-        run_id=run_id,
-        jobs=[WorkflowJob(
-            job_id=check_id, agent_contract="check", agent_execution_version=1, phase="6",
-            purpose="check", scope=[asset], inputs=[check_id], status="completed",
-            skill=skill, origin=origin,
-        )],
-    )
-    path = Path(run_folder.workflow_jobs_file(runs_dir, run_id))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(ledger.model_dump_json(), encoding="utf-8")
-
-
 def test_a_verdict_that_vanished_from_the_record_is_named_rather_than_read_as_covered(tmp_path):
     """A finished check whose verdict is no longer in the record is lost work, not clean work.
 
@@ -106,7 +90,7 @@ def test_a_verdict_that_vanished_from_the_record_is_named_rather_than_read_as_co
     """
     runs_dir, run_id = _run(tmp_path)
     _publish(runs_dir, run_id, _verdict(status="vuln"), expected_revision=0)
-    _completed_check_job(runs_dir, run_id, check_id="AUTH-7", asset="qa.example")
+    completed_check_job(runs_dir, run_id, check_id="AUTH-7", asset="qa.example")
     assert missing_published_results(runs_dir, run_id) == ()
 
     (tmp_path / "runs" / run_id / "check_results.json").write_text("[]", encoding="utf-8")
@@ -122,7 +106,7 @@ def test_the_check_behind_a_verdict_resolves_for_both_kinds_of_registered_work(t
     planner uses.
     """
     runs_dir, run_id = _run(tmp_path, check_id="NET-app-cors", skill="cors", target="app.example")
-    _completed_check_job(
+    completed_check_job(
         runs_dir, run_id, check_id="agent-5e2b3be9", asset="app.example", skill="idor", origin="agent",
     )
 
@@ -137,6 +121,27 @@ def test_the_check_behind_a_verdict_resolves_for_both_kinds_of_registered_work(t
     ]
 
 
+def test_the_same_question_about_two_repositories_is_two_findings_and_one_naming_none_keeps_its_key(tmp_path):
+    """The key is what carries a finding's triage across runs. Two repositories asked the same question are
+    two findings, or the answer about one is filed against the other; and agent work that names no
+    repository, which is every finding recorded before repositories were named, keeps the key it was
+    filed under, or every prior triage decision is orphaned at once.
+    """
+    runs = tmp_path / "runs"
+    keys = {}
+    for repository in ("core", "portal", ""):
+        run_id = f"run-{repository or 'unnamed'}"
+        completed_check_job(
+            runs, run_id, check_id="agent-5e2b3be9", asset="app.example", item="Object reference",
+            skill="idor", origin="agent", repository=repository,
+        )
+        (source,) = registered_check_sources(str(runs), [(run_id, "agent-5e2b3be9")])
+        keys[repository] = finding_key(source, "app.example")
+
+    assert keys["core"] != keys["portal"]
+    assert keys[""] == "dast-finding-81889c6c8815962ba736dff54d766dc16624ed67f5233a9e670851fd83272823"
+
+
 def test_work_an_agent_raised_beyond_the_plan_is_counted_as_such(tmp_path):
     """Two operator-facing numbers are this count — the audit's beyond-floor line and the report's
     `novel` — and both answer "did this run go past what it was told to do". A count stuck at zero
@@ -144,7 +149,7 @@ def test_work_an_agent_raised_beyond_the_plan_is_counted_as_such(tmp_path):
     signal the programme steers on.
     """
     runs_dir, run_id = _run(tmp_path, check_id="NET-app-cors", skill="cors", target="app.example")
-    _completed_check_job(
+    completed_check_job(
         runs_dir, run_id, check_id="agent-5e2b3be9", asset="app.example", skill="idor", origin="agent",
     )
     Path(runs_dir, run_id, "check_results.json").write_text(json.dumps([
@@ -175,3 +180,85 @@ def test_a_waiting_result_may_not_also_publish_and_a_settling_one_may_not_delega
             **base, "outcome": "failed", "detail": "the stand refused", "payload": {},
             "operation": experiment,
         })
+
+
+def _report_context_for_a_ceding_verdict(tmp_path, owner_status):
+    """Two verdicts of one run: one owns a subject, the other examined it too and ceded it."""
+    from dastlib.workflow import (
+        agent_input_context as agent_input_context_mod,
+        agent_input_projection as agent_input_projection_mod,
+    )
+
+    runs_dir, run_id = _run(tmp_path)
+    register_plan_rows(Path(runs_dir) / run_id, "CRYPTO", "RANDOM")
+    owner = _publish(runs_dir, run_id, _verdict(
+        check_id="CRYPTO", item="credential blob generator", status="inconclusive",
+        reasoning="the generator is a clock-seeded process-global stream",
+    ), expected_revision=0)[0].record
+    _publish(runs_dir, run_id, _verdict(
+        check_id="RANDOM", item="identifier randomness", status="inconclusive",
+        reasoning="object identifiers are v4; the token nonce source is unreadable from here",
+        ceded=[{"subject": "the credential blob generator", "owner_verdict_id": owner.identity}],
+    ), expected_revision=0)
+    if owner_status != "inconclusive":
+        _publish(runs_dir, run_id, _verdict(check_id="CRYPTO", item="credential blob generator",
+                                            status=owner_status), expected_revision=1)
+    projection = agent_input_context_mod._Projection(
+        runs_dir=runs_dir, run_id=run_id, project_root=str(tmp_path), reports_dir="", boundary=(),
+        target_spec=None,
+    )
+    job = WorkflowJob(job_id="report-random", agent_contract="report", queue_name="report",
+                      queue_item="identifier randomness", scope=["qa.example"])
+    return agent_input_projection_mod.project_report(projection, job).context
+
+
+def test_a_report_leaves_a_ceded_subject_to_the_report_of_the_verdict_that_owns_it(tmp_path):
+    """The verdict that examined a subject another verdict owns says so as a field, not in prose, so its
+    report does not file the same defect twice. When the owner is later cleared and no longer reported,
+    the cede no longer holds and the subject stays with the verdict that examined it."""
+    owned = _report_context_for_a_ceding_verdict(tmp_path / "owned", owner_status="inconclusive")
+    cleared = _report_context_for_a_ceding_verdict(tmp_path / "cleared", owner_status="safe")
+
+    assert [(row.ceded.subject, row.owner_item) for row in owned.ceded_subjects] == [
+        ("the credential blob generator", "credential blob generator"),
+    ]
+    assert "ceded" not in owned.verdict.model_dump(mode="json")
+    assert cleared.ceded_subjects == ()
+
+
+def test_a_verdict_cannot_cede_a_subject_to_a_verdict_that_claims_nothing(tmp_path):
+    """An owner recorded `not-tested` makes no claim about the subject, so a cede to it would leave the
+    subject answered by no verdict and written up by no report."""
+    runs_dir, run_id = _run(tmp_path)
+    register_plan_rows(Path(runs_dir) / run_id, "CRYPTO", "RANDOM")
+    owner = _publish(runs_dir, run_id, _verdict(
+        check_id="CRYPTO", item="credential blob generator", status="not-tested",
+        reasoning="the generator's host was unreachable",
+    ), expected_revision=0)[0].record
+
+    with pytest.raises(ValueError, match="has not recorded"):
+        _publish(runs_dir, run_id, _verdict(
+            check_id="RANDOM", item="identifier randomness", status="inconclusive",
+            ceded=[{"subject": "the credential blob generator", "owner_verdict_id": owner.identity}],
+        ), expected_revision=0)
+
+
+@pytest.mark.parametrize("owner", ["no-such-verdict", "itself"])
+def test_a_verdict_cedes_only_to_another_verdict_the_run_recorded(tmp_path, owner):
+    """A subject ceded to no recorded verdict, or to the verdict ceding it, is a subject no report writes.
+
+    A verdict cedes to itself only when it is revised: its earlier revision is then a recorded verdict
+    under the same identity, so that is the case the self-cede rule has to hold on its own.
+    """
+    runs_dir, run_id = _run(tmp_path, check_id="RANDOM")
+    verdict = _verdict(check_id="RANDOM")
+    revision = 0
+    if owner == "itself":
+        _publish(runs_dir, run_id, verdict, expected_revision=0)
+        owner_id, revision = result_identity(verdict), 1
+    else:
+        owner_id = owner
+
+    with pytest.raises(ValueError, match="has not recorded"):
+        _publish(runs_dir, run_id, {**verdict, "ceded": [{"subject": "a generator", "owner_verdict_id": owner_id}]},
+                 expected_revision=revision)

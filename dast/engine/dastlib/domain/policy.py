@@ -9,17 +9,34 @@ on the registration side.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from dastlib import kernel as kernel_mod, run_folder
 
+
+class ConnectionMode(StrEnum):
+    """How a run reaches its target: the answer to the `connection` gate, which `run.connection` raises.
+
+    Here rather than beside the commands that raise each mode, because the registration vocabulary
+    below is foundation that the run layer builds on, never the reverse.
+    """
+
+    DIRECT = "direct"
+    PROTONVPN = "protonvpn"
+    TOR = "tor"
+
+
+#: Each mode as the text a person types, a policy registers and a gate answer stores.
+CONNECTION_MODES = tuple(mode.value for mode in ConnectionMode)
+
 # Each policy key maps to its sub-schema: {field: {allowed_value, ...}}. A run resolves every
 # key deterministically from this fixed vocabulary — no free-text gate answers.
 POLICY_SCHEMA = {
     "connection": {
-        "mode": {"direct", "protonvpn", "tor"},
+        "mode": set(CONNECTION_MODES),
         "on_failure": {"abort", "degrade-direct"},
     },
     "stand_confirmation": {
@@ -52,7 +69,7 @@ POLICY_SCHEMA = {
 # Conservative fallback: every ambiguous/unavailable path aborts or is disallowed outright.
 # A `register` call must supply a full policy; this is only the merge base for omitted keys.
 DEFAULT_POLICY = {
-    "connection": {"mode": "direct", "on_failure": "abort"},
+    "connection": {"mode": ConnectionMode.DIRECT.value, "on_failure": "abort"},
     "stand_confirmation": {"mode": "authorized"},
     "source_remote_auth": {"on_failure": "abort"},
     "source_pin": {"on_failure": "abort"},

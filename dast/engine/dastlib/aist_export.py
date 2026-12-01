@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from enum import StrEnum
 
 from dastlib import (
     finding_sidecar,
@@ -71,10 +72,6 @@ _PRIMARY_REPAIR_CODES = frozenset(
 )
 
 
-def _slug(item):
-    return re.sub(r"[^a-z0-9]+", "-", (item or "").lower()).strip("-")[:60]
-
-
 def unique_id_from_tool(check_id, item, target):
     """Return stable item identity, with target only separating a real cross-asset collision."""
     if not str(check_id or "").strip():
@@ -86,7 +83,7 @@ def unique_id_from_tool(check_id, item, target):
     if not exact_target.strip():
         raise ValueError("finding target must be nonblank")
     digest = hashlib.sha256(f"{exact_item}\0{exact_target}".encode()).hexdigest()[:16]
-    return f"dast-{_slug(exact_item)}-{digest}"
+    return f"dast-{report_tree.report_slug(exact_item)}-{digest}"
 
 
 def repairable_primary_finding_destinations(runs_dir, run_id, reports_dir=""):
@@ -281,28 +278,16 @@ def declared_repository_keys(runs_dir, run_id):
     return tuple(str(key) for key in keys or () if str(key).strip())
 
 
-def _repository_by_check_id(runs_dir, run_id):
-    """Each plan row's declared repository, keyed by the check id its verdict records."""
-    plan = plan_models_mod.CheckPlan.model_validate(
-        kernel_mod.jload(run_folder.check_plan_file(runs_dir, run_id), {}) or {}
-    )
-    return {
-        row.id: row.repository
-        for row in plan.all_rows()
-        if row.id and row.repository
-    }
+def _finding_repository(provenance, *, repository_keys):
+    """Which repository a finding is published under: the work it came from names it, else the primary key.
 
-
-def _finding_repository(check_id, *, declared_by_check_id, repository_keys):
-    """Which repository a finding is published under: its row's answer, else the primary key.
-
-    A row naming a repository the target does not declare is published under the primary key rather
-    than under a key the consuming platform would refuse, which would cost the whole report.
+    The work is whatever registered the verdict — a plan row or check work an agent proposed. A
+    repository the target does not declare is published under the primary key rather than under a key
+    the consuming platform would refuse, which would cost the whole report.
     """
     if not repository_keys:
         return ""
-    named = declared_by_check_id.get(check_id, "")
-    return named if named in repository_keys else repository_keys[0]
+    return provenance.repository if provenance.repository in repository_keys else repository_keys[0]
 
 
 def _repository_sections(findings, *, repository_keys, run_metadata):
@@ -321,13 +306,6 @@ def _repository_sections(findings, *, repository_keys, run_metadata):
             section["version"] = version
         sections.append(section)
     return sections
-
-
-def _read_json_if_exists(path):
-    if not os.path.exists(path):
-        return None
-    with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
 
 
 def _first_last_activity_ts(runs_dir, run_id):
@@ -364,36 +342,29 @@ def publishable_label(value):
     return isinstance(value, str) and bool(_SPEND_LABEL.fullmatch(value))
 
 
-def _counts(bucket, *, extra=()):
-    """A spend bucket as plain integers, plus the named string fields that match `_SPEND_LABEL`."""
-    row = {key: int(value) for key, value in bucket.items() if isinstance(value, int)}
-    for key in extra:
-        value = bucket.get(key)
-        if publishable_label(value):
-            row[key] = value
-    return row
-
-
 def _published_token_usage(runs_dir, run_id):
     """Collect current spend and admit externally supplied labels by shape."""
-    stored = token_usage_mod.collect(runs_dir, run_id)
-    if not isinstance(stored, dict):
+    report = token_usage_mod.collect(runs_dir, run_id)
+    if not report.total.calls:
         return {}
-    total = stored.get("total")
-    if not isinstance(total, dict) or not total.get("calls"):
-        return {}
-    published = {"total": _counts(total)}
-    for key, extra in (("by_phase", ("name",)), ("by_agent_type", ())):
-        section = stored.get(key)
-        if isinstance(section, dict):
-            published[key] = {
-                name: _counts(bucket, extra=extra)
-                for name, bucket in section.items()
-                if isinstance(bucket, dict) and publishable_label(name)
-            }
+    published = {
+        "total": report.total.model_dump(mode="json"),
+        "by_phase": {
+            phase: {**usage.model_dump(mode="json"), **(
+                {"name": report.phase_label(phase)} if publishable_label(report.phase_label(phase)) else {}
+            )}
+            for phase, usage in report.by_phase.items()
+            if publishable_label(phase)
+        },
+        "by_agent_type": {
+            agent_type: {**usage.model_dump(mode="json"), "agents": report.agents_of_type(agent_type)}
+            for agent_type, usage in report.by_agent_type.items()
+            if publishable_label(agent_type)
+        },
+    }
     # Counted integers the engine authored, so no label admission applies. Which measures travel is
     # `PUBLISHED_MEASURES`; neither `by_*` breakdown is among them, and the run's own audit names those.
-    economy = spend_models_mod.RunEconomy.model_validate(stored.get("economy"))
+    economy = report.economy
     if economy.measured():
         published["economy"] = {measure: getattr(economy, measure) for measure in spend_models_mod.PUBLISHED_MEASURES}
     return published
@@ -401,11 +372,11 @@ def _published_token_usage(runs_dir, run_id):
 
 def compute_run_metadata(run_id, *, runs_dir, redactor=None):
     """Build metadata, redacting coverage values and shape-validating spend keys."""
-    resolved_target = _read_json_if_exists(run_folder.resolved_target_file(runs_dir, run_id)) or {}
-    source_heads = _read_json_if_exists(run_folder.run_file(runs_dir, run_id, "snapshot", "source-heads.json")) or {}
-    launch = _read_json_if_exists(run_folder.workflow_launch_file(runs_dir, run_id)) or {}
+    resolved_target = kernel_mod.json_if_present(run_folder.resolved_target_file(runs_dir, run_id), {}) or {}
+    source_heads = kernel_mod.json_if_present(run_folder.source_heads_file(runs_dir, run_id), {}) or {}
+    launch = kernel_mod.json_if_present(run_folder.workflow_launch_file(runs_dir, run_id), {}) or {}
     scan_started, scan_finished = _first_last_activity_ts(runs_dir, run_id)
-    run_state = _read_json_if_exists(run_folder.run_state_file(runs_dir, run_id)) or {}
+    run_state = kernel_mod.json_if_present(run_folder.run_state_file(runs_dir, run_id), {}) or {}
     if scan_finished is None:
         scan_finished = run_state.get("updated_at")
     coverage = plan_models_mod.SurfaceCoverage.of(run_state.get("coverage"))
@@ -459,12 +430,10 @@ def _validation_code(error):
     return "FINDING_INVALID"
 
 
-def _qualifying_verdicts(runs_dir, run_id):
-    # The refusing half: the envelope this feeds is what the integrator receives, so a verdict file
-    # present and unreadable stops the export by name rather than shipping it as a run that found none.
+def _qualifying_verdicts(results):
     return [
         row
-        for row in check_publication_mod.recorded_results(runs_dir, run_id).rows
+        for row in results.rows
         if run_insights_mod.qualifies_for_report(row.status, row.check_id, row.hypothesis, row.reasoning, item=row.item)
     ]
 
@@ -474,19 +443,19 @@ def _curated_sources(reports_dir, run_id):
     return finding_sidecar.for_run(reports_dir, run_id)
 
 
-def _source_for_verdict(sources, verdict, *, run_id, verdict_rows=()):
+def _source_for_verdict(sources, verdict, *, run_id, results=None):
     matches = finding_sidecar.for_result_identity(
         sources,
         item=verdict.item,
         target=verdict.target,
         verdict_id=verdict.identity,
-        verdict_rows=verdict_rows,
+        results=results,
     )
     if len(matches) == 1:
         return matches[0], None
     if len(matches) > 1:
         return None, "CURATED_REPORT_AMBIGUOUS"
-    expected_prefix = f"{run_id}_{_slug(verdict.item)}"
+    expected_prefix = report_tree.finding_base_prefix(run_id, verdict.item)
     malformed = [source for source in sources if not source.readable and source.base.startswith(expected_prefix)]
     if len(malformed) == 1:
         return None, "CURATED_REPORT_INVALID"
@@ -565,9 +534,9 @@ def _project_curated_finding(finding, verdict, source, *, triage_host, redactor)
 
 
 def _assemble_curated_verdict(
-    verdict, *, sources, run_id, runs_dir, reports_dir, triage_host, redactor, verdict_rows=()
+    verdict, provenance, *, sources, run_id, reports_dir, triage_host, redactor, results
 ):
-    provenance = result_identity_mod.registered_check_source(runs_dir, run_id, verdict.check_id)
+    """One qualifying verdict as a published finding, given the registered work it came from."""
     provenance_error = result_identity_mod.registered_check_mismatch(
         provenance,
         asset=verdict.target,
@@ -578,7 +547,7 @@ def _assemble_curated_verdict(
             "CHECK_PROVENANCE_INVALID",
             errors=("check provenance is missing or does not match the exact verdict item/target",),
         )
-    source, source_error = _source_for_verdict(sources, verdict, run_id=run_id, verdict_rows=verdict_rows)
+    source, source_error = _source_for_verdict(sources, verdict, run_id=run_id, results=results)
     if source_error:
         return _invalid_curated_verdict(verdict, source_error, errors=(source_error.lower(),))
     html_path = report_tree.finding_report(reports_dir, source.program, source.base)
@@ -621,30 +590,24 @@ def _assemble_curated_findings(
     findings = []
     exclusions = []
     errors = []
-    verdict_rows = kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
-    declared_by_check_id = _repository_by_check_id(runs_dir, run_id)
-    for verdict in _qualifying_verdicts(runs_dir, run_id):
+    # The refusing reader, once: the envelope this feeds is what the integrator receives, so a verdict file
+    # present and unreadable stops the export by name rather than shipping it as a run that found none.
+    results = check_publication_mod.recorded_results(runs_dir, run_id)
+    read = result_identity_mod.memoizing_json_reader()
+    for verdict in _qualifying_verdicts(results):
+        provenance = result_identity_mod.registered_check_source(runs_dir, run_id, verdict.check_id, load_json=read)
         result = _assemble_curated_verdict(
             verdict,
+            provenance,
             sources=sources,
             run_id=run_id,
-            runs_dir=runs_dir,
             reports_dir=reports_dir,
             triage_host=triage_host,
             redactor=redactor,
-            verdict_rows=verdict_rows,
+            results=results,
         )
         if result.finding is not None:
-            findings.append(
-                (
-                    _finding_repository(
-                        verdict.check_id,
-                        declared_by_check_id=declared_by_check_id,
-                        repository_keys=repository_keys,
-                    ),
-                    result.finding,
-                )
-            )
+            findings.append((_finding_repository(provenance, repository_keys=repository_keys), result.finding))
         if result.exclusion is not None:
             exclusions.append(result.exclusion)
         errors.extend(result.errors)
@@ -674,8 +637,8 @@ def assemble_curated_envelope(
     errors = list(assembly.errors)
     run_metadata = compute_run_metadata(run_id, runs_dir=runs_dir, redactor=redactor)
     if excluded:
-        run_metadata.delivery_quality = "partial"
-        run_metadata.audit_state = "incomplete"
+        run_metadata.delivery_quality = plan_models_mod.DeliveryQuality.PARTIAL
+        run_metadata.audit_state = plan_models_mod.AuditState.INCOMPLETE
         run_metadata.findings_complete = False
         run_metadata.excluded_findings = excluded
         run_metadata.excluded_findings_total = len(excluded)
@@ -706,8 +669,8 @@ def assemble_curated_envelope(
         if sections and run_metadata.delivery_quality is None:
             # The quality fields travel as one group, so naming the degradation means answering all
             # three. `unavailable` is what this boundary knows about the audit, which runs after it.
-            run_metadata.delivery_quality = "degraded"
-            run_metadata.audit_state = "unavailable"
+            run_metadata.delivery_quality = plan_models_mod.DeliveryQuality.DEGRADED
+            run_metadata.audit_state = plan_models_mod.AuditState.UNAVAILABLE
             run_metadata.findings_complete = True
         envelope["findings"] = [finding for _repository, finding in assembled_findings]
         version = run_metadata.version_string()
@@ -779,8 +742,14 @@ def cmd_report_format(args, *, settings):
     return 0
 
 
+class ExportFormat(StrEnum):
+    """The envelope formats `export-findings` writes."""
+
+    GENERIC_AIST = "generic-aist"
+
+
 def cmd_export_findings(args, *, settings):
-    if args.format != "generic-aist":
+    if args.format not in set(ExportFormat):
         print(f"unknown export format {args.format!r}", file=sys.stderr)
         sys.exit(2)
 

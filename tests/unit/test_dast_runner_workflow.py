@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from dastlib import host_run_spool as spool, run_folder, scan_launch
+from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.plan_models import TerminalOutcome
 from dastlib.run import gateway_spool, plan_state, runner_one_shot, session_registry
 
@@ -768,7 +769,7 @@ def test_attended_adapter_only_validates_authority_and_enters_the_shared_driver(
     monkeypatch.setattr(
         runner.launch_authority_mod,
         "validate",
-        lambda *_a, **_k: {"run_id": attended_run_id, "target": TARGET, "mode": "attended"},
+        lambda *_a, **_k: WorkflowLaunch(run_id=attended_run_id, target=TARGET, mode="attended"),
     )
     monkeypatch.setattr(runner, "_live_sessions_for_run", lambda *_a, **_k: ())
     entered = {}
@@ -809,7 +810,7 @@ def test_attended_adapter_prints_the_terminal_outcome_when_the_shared_driver_fin
     monkeypatch.setattr(
         runner.launch_authority_mod,
         "validate",
-        lambda *_a, **_k: {"run_id": RUN_ID, "target": TARGET, "mode": "attended"},
+        lambda *_a, **_k: WorkflowLaunch(run_id=RUN_ID, target=TARGET, mode="attended"),
     )
     monkeypatch.setattr(runner, "_live_sessions_for_run", lambda *_a, **_k: ())
     monkeypatch.setattr(runner, "_execute_workflow_run", lambda **_kwargs: 0)
@@ -1604,7 +1605,7 @@ def _real_claimed_check(runner, project_root, *, env_rules="read-only"):
         ),
     )
     claim = store.claim(RUN_ID, "runner", job_id="row-floor-AUTH-1")
-    handout = check_handout(runs_dir, RUN_ID, claim)
+    handout = check_handout(runs_dir, RUN_ID, claim).model_dump_json()
     evidence = run_dir / "evidence" / "auto"
     evidence.mkdir(parents=True)
     (evidence / "0001.txt").write_text("login rejected\n", encoding="utf-8")
@@ -1805,7 +1806,7 @@ def test_a_refused_result_is_repaired_in_its_own_session_rather_than_re_run_from
 
     settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
     assert settled.status == "completed", "the repaired result was not applied"
-    assert settled.attempt == claim.attempt, "the repair consumed an attempt of the retry budget"
+    assert settled.attempt == claim.attempt, "the repair was handed out as a new attempt instead of resuming its own"
     assert len(launched) == 2, "the refusal did not reach the session that produced it"
     assert "--resume" in launched[1] and "--session-id" not in launched[1]
     # Identical but for that one flag: a changed system prefix would rewrite the cache the repair reuses.
@@ -2435,7 +2436,7 @@ def test_an_attended_attach_leaves_the_claim_the_operator_holds_running(spool_ro
         monkeypatch.setattr(
             runner.launch_authority_mod,
             "validate",
-            lambda *_a, **_k: {"run_id": RUN_ID, "target": TARGET, "mode": "attended"},
+            lambda *_a, **_k: WorkflowLaunch(run_id=RUN_ID, target=TARGET, mode="attended"),
         )
         monkeypatch.setattr(runner, "_live_sessions_for_run", lambda *_a, **_k: ())
         monkeypatch.setattr(runner, "_supervise_adopted_sessions", lambda **kwargs: supervised.append(kwargs))

@@ -57,6 +57,11 @@ def _run_report_href(reports_dir, run_id, out_dir):
     return os.path.relpath(report_tree.run_index(reports_dir, run_id), out_dir)
 
 
+def _paragraphs(text):
+    """A prose field as the paragraphs its author separated with a blank line."""
+    return [paragraph for paragraph in str(text or "").split("\n\n") if paragraph.strip()]
+
+
 def render_finding(db_connection, run_id, finding_payload, out_dir, *, layout):
     """Render a confirmed finding's report."""
     finding = (
@@ -71,6 +76,7 @@ def render_finding(db_connection, run_id, finding_payload, out_dir, *, layout):
         finding=finding,
         severity_label=severity_label,
         severity_class=_GRADE_CLASSES.get(finding.authored_grade.lower(), _UNGRADED_CLASS),
+        summary_paragraphs=_paragraphs(finding.summary),
         steps=_logged_steps(db_connection, run_id, layout.runs_dir, finding.steps),
         run_report_href=_run_report_href(layout.reports_dir, run_id, out_dir),
     )
@@ -89,7 +95,8 @@ def render_inconclusive_finding(db_connection, run_id, finding_payload, out_dir,
         finding=finding,
         run_id=run_id,
         severity_class=_GRADE_CLASSES.get(finding.authored_grade.lower(), _UNGRADED_CLASS),
-        why_paragraphs=[paragraph for paragraph in finding.why_not_confirmed.split("\n\n") if paragraph.strip()],
+        summary_paragraphs=_paragraphs(finding.summary),
+        why_paragraphs=_paragraphs(finding.why_not_confirmed),
         setup_steps=_logged_steps(db_connection, run_id, layout.runs_dir, finding.setup_steps),
         repro_steps=_logged_steps(db_connection, run_id, layout.runs_dir, finding.repro_steps),
         run_report_href=_run_report_href(layout.reports_dir, run_id, out_dir),

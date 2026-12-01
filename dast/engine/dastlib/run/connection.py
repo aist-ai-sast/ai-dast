@@ -10,15 +10,33 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
 
 from dastlib import kernel as kernel_mod
+from dastlib.domain.policy import CONNECTION_MODES, ConnectionMode
 
-#: The commands each mode is raised and dropped with. A mode absent from here is refused rather than
-#: treated as `direct`: silently continuing would test the target from the operator's own address.
+
+class ConnectionDirection(StrEnum):
+    """Which half of a run's connection a command performs."""
+
+    UP = "up"
+    DOWN = "down"
+
+
+#: The commands each mode is raised and dropped with, for every `ConnectionMode`.
 COMMANDS = {
-    "direct": {"up": (), "down": ()},
-    "protonvpn": {"up": ("protonvpn", "connect"), "down": ("protonvpn", "disconnect")},
-    "tor": {"up": ("sudo", "torghostng", "-s"), "down": ("sudo", "torghostng", "-x")},
+    ConnectionMode.DIRECT: {ConnectionDirection.UP: (), ConnectionDirection.DOWN: ()},
+    ConnectionMode.PROTONVPN: {
+        ConnectionDirection.UP: ("protonvpn", "connect"),
+        ConnectionDirection.DOWN: ("protonvpn", "disconnect"),
+    },
+    ConnectionMode.TOR: {
+        ConnectionDirection.UP: ("sudo", "torghostng", "-s"),
+        ConnectionDirection.DOWN: ("sudo", "torghostng", "-x"),
+    },
 }
 
 TIMEOUT_SECONDS = kernel_mod.HANG_BACKSTOP_SECONDS
@@ -26,6 +44,24 @@ TIMEOUT_SECONDS = kernel_mod.HANG_BACKSTOP_SECONDS
 
 class UnknownConnectionMode(ValueError):
     """The mode is not one this engine can raise or drop."""
+
+
+class ConnectionChange(BaseModel):
+    """What raising or dropping a run's connection did. `ok: False` is a blocker, never a quiet fall back."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: Empty only for a mode this engine does not know, which `detail` then names.
+    mode: ConnectionMode | Literal[""]
+    ok: bool
+    detail: str = ""
+    #: The command run, when the mode has one; `direct` raises and drops nothing.
+    command: str = ""
+
+
+def unchanged(mode, detail) -> ConnectionChange:
+    """A connection this host did not raise or drop, and why, recorded under the mode named if it is known."""
+    return ConnectionChange(mode=mode if mode in CONNECTION_MODES else "", ok=False, detail=detail)
 
 
 def _run(command):
@@ -40,23 +76,25 @@ def _run(command):
 
 
 def _act(mode, direction):
-    mode = str(mode or "direct")
-    if mode not in COMMANDS:
-        raise UnknownConnectionMode(
-            f"connection mode {mode!r} is not one of {sorted(COMMANDS)}"
-        )
+    """Perform one half of `mode`. An empty mode is `direct`; a mode this engine does not know is refused
+    rather than treated as `direct`, because continuing would test the target from the operator's own
+    address."""
+    try:
+        mode = ConnectionMode(mode or ConnectionMode.DIRECT)
+    except ValueError as unknown:
+        raise UnknownConnectionMode(f"connection mode {mode!r} is not one of {list(CONNECTION_MODES)}") from unknown
     command = COMMANDS[mode][direction]
     if not command:
-        return {"mode": mode, "ok": True, "detail": "direct: nothing to raise or drop"}
+        return ConnectionChange(mode=mode, ok=True, detail=f"{mode}: nothing to raise or drop")
     ok, detail = _run(command)
-    return {"mode": mode, "ok": ok, "command": " ".join(command), "detail": detail}
+    return ConnectionChange(mode=mode, ok=ok, command=" ".join(command), detail=detail)
 
 
-def raise_connection(mode):
-    """Bring the run's connection up. `ok: False` is a blocker, never a quiet fall back to direct."""
-    return _act(mode, "up")
+def raise_connection(mode) -> ConnectionChange:
+    """Bring the run's connection up."""
+    return _act(mode, ConnectionDirection.UP)
 
 
-def drop_connection(mode):
+def drop_connection(mode) -> ConnectionChange:
     """Drop what this run raised on this host."""
-    return _act(mode, "down")
+    return _act(mode, ConnectionDirection.DOWN)

@@ -113,7 +113,7 @@ unless asked. When writing findings, use this structure:
 Asset
 <URL and component>
 Summary
-<2-3 sentences a triager can grok in 10 seconds>
+<2-3 sentences a triager can grok in 10 seconds — a stored finding's `lede`; its full account is `summary`>
 Impact
 <Concrete: "Allows X to do Y, leading to Z.">
 CVSS 3.1 base score

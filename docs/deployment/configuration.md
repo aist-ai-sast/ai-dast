@@ -269,6 +269,9 @@ them.
 | `<project root>` | the working tree scans run from, which holds the target source root and the runtime tree |
 | `<clone>` | the directory name of one target's source clone, as the organisation configuration maps it |
 | `<profile>` | a cloud profile name, as defined in the organisation configuration |
+| `<account>` | a cloud provider account identifier |
+| `<repository>` | a logical source repository name, as the target declares it |
+| `<resource>` | the name a run recorded for a resource it created on the stand |
 | `<package...>` | one or more distribution package names, spelled as the host's package manager knows them |
 | `<metrics listener port>` | the port a stack's application serves metrics on, inside its own network — `dast_metrics_listener_port` |
 | `<metrics edge port>` | the host port that stack's edge publishes metrics on — `dast_gateway_metrics_edge_port` or `dast_triage_metrics_edge_port` |

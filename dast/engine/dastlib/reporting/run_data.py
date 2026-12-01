@@ -164,7 +164,7 @@ def _build_verdict_entries(
         (run_id,),
     ).fetchall()
     verdicts = []
-    canonical_verdicts = kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
+    canonical_verdicts = check_publication.projected_recorded_results(runs_dir, run_id)
     status_counts = {}
     # Asked once for the whole run, from the run's own scenario, so a verdict's steps cite the probes the
     # audit credited rather than a second opinion formed here.
@@ -202,7 +202,7 @@ def _build_verdict_entries(
         if status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE):
             report_href = run_insights_mod.finding_report_href(
                 reports_dir, product_family, run_id, item, target_name, verdict_id=verdict_id,
-                verdict_rows=canonical_verdicts,
+                results=canonical_verdicts,
             )
         decision = decision_traces.get(verdict_id)
         verdicts.append(
@@ -461,7 +461,10 @@ def _finding_report_links(run_id, *, targets_dir, reports_dir, load_spec):
 
 def _finding_status_links(verdicts):
     return [
-        report_models_mod.FindingLink(title=verdict.item, severity="", status="open", href=verdict.report_href)
+        report_models_mod.FindingLink(
+            title=verdict.item, severity="", status=report_models_mod.FindingDisplayStatus.OPEN,
+            href=verdict.report_href,
+        )
         for verdict in verdicts
         if verdict.status == VerdictStatus.VULN
     ]

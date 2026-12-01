@@ -17,6 +17,7 @@ from dastlib import (
 )
 from dastlib.domain import triage_models as triage_models_mod
 from dastlib.domain.check_result_models import NOT_DERIVED_VERDICT_SQL, VerdictStatus, is_derived_check_id
+from dastlib.domain.triage_models import SeedStatus
 from dastlib.registry import targets as targets_mod
 from dastlib.triage import report_scanner as report_scanner_mod, status_store as status_store_mod
 
@@ -37,6 +38,7 @@ norm_title = report_scanner_mod.norm_title
 report_meta = report_scanner_mod.report_meta
 sidecar_path_for = report_scanner_mod.sidecar_path_for
 read_finding_sidecar = report_scanner_mod.read_finding_sidecar
+board_severity = report_scanner_mod.board_severity
 ignored_report = report_scanner_mod.ignored_report
 scan_finding_reports = report_scanner_mod.scan_finding_reports
 
@@ -166,15 +168,20 @@ def _finding_uid(program, normalized_title):
     return hashlib.sha1((program + ":" + normalized_title).encode()).hexdigest()[:16]
 
 
-def _has_a_decision(row):
-    """Whether a `triage` row records a human act.
+def _has_a_decision(decision):
+    """Whether a `triage` decision records a human act.
 
     `triage set` creates a row with `status="not_reviewed"` and nothing else, so a row's existence is not a
     decision. Both guards in the migration test this same predicate — an asymmetry between them is how a
     decision-free row comes to block a carry permanently, or to be counted as one that happened.
     """
-    status, jira, dup_of, note = row[0], row[1], row[2], row[3]
-    return bool((status or "") not in ("", "not_reviewed") or jira or dup_of or note)
+    return bool(
+        decision.status != SeedStatus.NOT_REVIEWED or decision.jira or decision.dup_of or decision.note
+    )
+
+
+#: The `triage` columns in the order `TriageDecision.from_db_row` reads them.
+_DECISION_COLUMNS = "status, jira, dup_of, note, updated_by, updated_at"
 
 
 def _carry_dispositions_to_moved_uids(c, clusters):
@@ -213,18 +220,18 @@ def _carry_dispositions_to_moved_uids(c, clusters):
             if old_uid == new_uid or old_uid in current_uids:
                 continue
             row = c.execute(
-                "SELECT status, jira, dup_of, note, updated_by, updated_at FROM triage WHERE finding_id=?",
+                f"SELECT {_DECISION_COLUMNS} FROM triage WHERE finding_id=?",  # noqa: S608
                 (old_uid,),
             ).fetchone()
-            if not row or not _has_a_decision(row):
+            if not row or not _has_a_decision(triage_models_mod.TriageDecision.from_db_row(row)):
                 continue
             if len(destinations[old_uid]) != 1:
                 skipped.append((old_uid, new_uid))
                 continue
             existing = c.execute(
-                "SELECT status, jira, dup_of, note FROM triage WHERE finding_id=?", (new_uid,)
+                f"SELECT {_DECISION_COLUMNS} FROM triage WHERE finding_id=?", (new_uid,)  # noqa: S608
             ).fetchone()
-            if existing and _has_a_decision(existing):
+            if existing and _has_a_decision(triage_models_mod.TriageDecision.from_db_row(existing)):
                 # The more recent human act wins, and the older one is left where a person can still find
                 # it rather than being overwritten.
                 skipped.append((old_uid, new_uid))
@@ -386,7 +393,7 @@ def triage_rows(c, *, runs_dir, reports_dir, load_spec, program=None, status=Non
         if program and finding_program != program:
             continue
         triage_decision_row = c.execute(
-            "SELECT status,jira,dup_of,note,updated_by,updated_at FROM triage WHERE finding_id=?",
+            f"SELECT {_DECISION_COLUMNS} FROM triage WHERE finding_id=?",  # noqa: S608
             (finding_uid,),
         ).fetchone()
         decision = triage_models_mod.TriageDecision.from_db_row(triage_decision_row)
@@ -464,9 +471,10 @@ def triage_set(c, fid, by="cli", **kw):
     is where the current note is already read: computed by a caller, the row was read twice for one
     write, by two owners, and the second read is the one that decides what is kept.
     """
-    current_row = c.execute("SELECT status,jira,dup_of,note FROM triage WHERE finding_id=?", (fid,)).fetchone()
-    current_row = current_row or ("not_reviewed", "", "", "")
-    note = kw.get("note", current_row[3]) or ""
+    current = triage_models_mod.TriageDecision.from_db_row(
+        c.execute(f"SELECT {_DECISION_COLUMNS} FROM triage WHERE finding_id=?", (fid,)).fetchone()  # noqa: S608
+    )
+    note = kw.get("note", current.note) or ""
     addition = kw.get("note_append", "")
     if addition and addition not in note:
         note = (note + "; " + addition) if note else addition
@@ -475,9 +483,9 @@ def triage_set(c, fid, by="cli", **kw):
         "(finding_id, status, jira, dup_of, note, updated_by, updated_at) VALUES (?,?,?,?,?,?,?)",
         (
             fid,
-            kw.get("status", current_row[0]),
-            kw.get("jira", current_row[1]),
-            kw.get("dup_of", current_row[2]),
+            kw.get("status", current.status),
+            kw.get("jira", current.jira),
+            kw.get("dup_of", current.dup_of),
             note,
             by,
             kernel_mod.now_utc_z(),
@@ -492,12 +500,8 @@ def triage_export(c, *, reports_dir):
         for row in c.execute("SELECT key,label,color,ord,open,kind FROM triage_statuses ORDER BY ord")
     ]
     triage_decisions = {
-        finding_id: triage_models_mod.TriageDecision.from_db_row(
-            (status, jira, duplicate_of, note, updated_by, updated_at)
-        ).model_dump(mode="json")
-        for finding_id, status, jira, duplicate_of, note, updated_by, updated_at in c.execute(
-            "SELECT finding_id,status,jira,dup_of,note,updated_by,updated_at FROM triage"
-        )
+        row[0]: triage_models_mod.TriageDecision.from_db_row(row[1:]).model_dump(mode="json")
+        for row in c.execute(f"SELECT finding_id, {_DECISION_COLUMNS} FROM triage")  # noqa: S608
     }
     path = board_export_path(reports_dir)
     report_tree.write(

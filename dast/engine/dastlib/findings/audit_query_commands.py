@@ -1,4 +1,10 @@
-"""Bounded query commands over one run's recorded decisions and verdicts."""
+"""Bounded query commands over one run's recorded decisions and verdicts.
+
+Verdicts are read from the run folder through `check_publication`, not from the `check_results` table:
+nothing indexes into that table during a run — the first `reindex` is Phase 8 — so a mid-run read of it
+answers "nothing recorded" for a run that has recorded plenty, and a resume built on that relaunches every
+check.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +12,7 @@ import json
 import os
 import sys
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import run_folder
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     check_result_models as check_result_models_mod,
@@ -18,19 +24,6 @@ from dastlib.run import lifecycle as lifecycle_mod
 from dastlib.workflow import result_identity as result_identity_mod
 
 
-def _recorded_rows(runs_dir, run_id, *, load_json=None):
-    """This run's verdicts, from the artifact `dast check` writes.
-
-    The run folder, not the `check_results` table: nothing indexes into that table during a run — the first
-    `reindex` is Phase 8 — so a mid-run read of it answers "nothing recorded" for a run that has recorded
-    plenty, and a resume built on that relaunches every check.
-    """
-    read = load_json or kernel_mod.json_file_or_default
-    return check_result_models_mod.RecordedCheckResults.from_list(
-        read(run_folder.check_results_file(runs_dir, run_id), [])
-    ).rows
-
-
 def cmd_verdict(args, *, runs_dir):
     """One recorded verdict in full, with the prod cross-validation row that belongs to it.
 
@@ -38,7 +31,7 @@ def cmd_verdict(args, *, runs_dir):
     whole artifact to reach them carries every other verdict's prose. `--target` narrows an `--item` that two
     assets recorded, which the recorder deliberately keeps as separate rows.
     """
-    rows = _recorded_rows(runs_dir, args.run_id)
+    rows = check_publication.projected_recorded_results(runs_dir, args.run_id).rows
     identity = getattr(args, "verdict_id", "")
     matched = [row for row in rows if (row.identity == identity if identity else row.item == args.item)]
     wanted = [row for row in matched if not args.target or row.target == args.target]
@@ -122,7 +115,7 @@ def cmd_decision(args, *, runs_dir):
         return 4
     traces = analysis_models_mod.DecisionTraceSet.from_dict(check_publication.load_decisions(runs_dir, args.run_id))
     try:
-        result = check_result_models_mod.RecordedCheckResults(rows=_recorded_rows(runs_dir, args.run_id)).select(
+        result = check_publication.projected_recorded_results(runs_dir, args.run_id).select(
             verdict_id=getattr(args, "verdict_id", ""), target=args.target, item=args.item,
         )
     except ValueError as error:
@@ -169,7 +162,7 @@ def cmd_recorded(args, *, runs_dir):
         print(f"recorded: no verdicts artifact at {artifact}", file=sys.stderr)
         return 3
     with lifecycle_mod.transaction(runs_dir, args.run_id):
-        rows = _recorded_rows(runs_dir, args.run_id, load_json=lifecycle_mod.load_json)
+        rows = check_publication.recorded_results(runs_dir, args.run_id).rows
         sources = [
             result_identity_mod.registered_check_source(
                 runs_dir, args.run_id, row.check_id, load_json=lifecycle_mod.load_json
@@ -204,7 +197,7 @@ def cmd_recorded(args, *, runs_dir):
             # Public ref is only the provenance view of check_id and is never another lookup identity.
             "ref": {"kind": source.kind.value, "origin": source.origin, "id": source.id},
         }
-        if source.origin == workflow_models_mod.AGENT_ORIGIN:
+        if source.origin == workflow_models_mod.JobOrigin.AGENT:
             answer["beyond_floor"] = True
         print(json.dumps(answer, ensure_ascii=False))
     print(f"— {len(rows)} recorded: " + ", ".join(f"{name} {count}" for name, count in sorted(counts.items())))

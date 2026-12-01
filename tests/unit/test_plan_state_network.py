@@ -1,7 +1,6 @@
 import datetime
 import functools
 import json
-import os
 import shutil
 import sqlite3
 import types
@@ -12,11 +11,17 @@ from dastlib.domain import plan_models as plan_models_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import plan_state as plan_state_mod, regression_planning as regression_planning_mod
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
-from dastlib.scenarios.network import assets as assets_mod
 from dastlib.store import history_store as history_store_mod
 from dastlib.workflow import result_identity as result_identity_mod, skill_arguments as skill_arguments_mod
 
-from tests.conftest import TEST_CHECKS, TEST_SKILL_PROJECT, write_check_plan
+from tests.conftest import (
+    TEST_CHECKS,
+    TEST_SKILL_PROJECT,
+    instance_layout,
+    network_services_spec as _network_spec,
+    write_asset_pool as _write_pool,
+    write_check_plan,
+)
 
 
 def _performable_run():
@@ -95,51 +100,42 @@ def test_floor_rows_are_the_static_and_scenario_owned_requirements_with_prior_st
     assert network_spec.network_check_skills() == ["network-services", "default-credentials"]
 
 
-def test_change_driven_rows_rejects_unknown_skill_with_clear_reason(isolated_dast):
-    """D6: a change-analyst hallucinated/stale skill id must not silently queue a runner destined
-    to fail resolving `skill-path` mid-run — reject it here with a visible reason instead."""
-    import json
+def test_a_change_driven_row_naming_no_check_is_settled_in_the_plans_own_vocabulary(isolated_dast):
+    """A change-analyst hallucinated/stale skill id must not queue a runner destined to fail resolving
+    `skill-path` mid-run — and the row that says so must carry a status every plan reader has an arm for.
 
-    runtime = isolated_dast.load_runtime()
-    run_id = "fixture-run"
-    run_dir = isolated_dast.history_dir / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "change-analysis.json").write_text(
-        json.dumps(
-            {
-                "summary": "test",
-                "security_relevant": [],
-                "prioritized_checks": [
-                    {"target": "orbit-backend", "skill": "idor", "scope": "s1", "rationale": "real skill"},
-                    {
-                        "target": "orbit-backend",
-                        "skill": "totally-not-a-real-skill-xyz",
-                        "scope": "s2",
-                        "rationale": "hallucinated",
-                    },
-                ],
-            }
-        ),
+    A row settled with anything outside `PlanRowStatus` is neither pending nor settled to the status
+    projection, so the run's scenario postconditions can never hold and the run never completes.
+    """
+    from tests.unit.test_cli_exit_codes import _armed_acme
+
+    run_id = "2026-08-18_prod_deep_acme"
+    _armed_acme(isolated_dast, run_id)
+    payload = isolated_dast.root / f"{run_id}-analysis.json"
+    payload.write_text(
+        json.dumps({
+            "summary": "test",
+            "security_relevant": [],
+            "prioritized_checks": [{
+                "target": "https://acme.example.test",
+                "skill": "totally-not-a-real-skill-xyz",
+                "scope": "login",
+                "rationale": "hallucinated",
+            }],
+        }),
         encoding="utf-8",
     )
+    isolated_dast.run("set-analysis", run_id, "--file", str(payload))
 
-    # `idor` is a check in that corpus and the hallucinated name is not, which is the whole
-    # discrimination under test.
-    rows, _analysis = plan_state_mod._change_driven_rows(
-        runtime.layout.runs_dir,
-        run_id,
-        "orbit-backend",
-        {},
-        check_skill_path=_check_skill_path,
+    isolated_dast.run("plan-build", run_id)
+
+    plan = plan_models_mod.CheckPlan.model_validate(
+        json.loads((isolated_dast.history_dir / "runs" / run_id / "plan" / "check-plan.json").read_text())
     )
-
-    assert len(rows) == 2
-    valid_row = next(row for row in rows if row.skill == "idor")
-    invalid_row = next(row for row in rows if row.skill == "totally-not-a-real-skill-xyz")
-    assert valid_row.status == "pending"
-    assert invalid_row.status == "not-tested"
-    assert "no check skill named" in invalid_row.rationale
-    assert "hallucinated" in invalid_row.rationale
+    row = next(row for row in plan.change_driven if row.skill == "totally-not-a-real-skill-xyz")
+    assert row.status == plan_models_mod.PlanRowStatus.CANNOT_PERFORM
+    assert "no check skill named" in row.rationale
+    assert "hallucinated" in row.rationale
 
 
 def test_plan_build_sets_change_analysis_done_from_file_existence_not_content(isolated_dast):
@@ -323,17 +319,6 @@ def _skill_for(recorded_by, check_id):
     return recorded_by.get(check_id, "") if isinstance(recorded_by, dict) else recorded_by
 
 
-def _network_spec():
-    return targets_mod.TargetSpec.from_mapping(
-        {"scenario_type": "network", "network_checks": [{"skill": "network-services"}]}
-    )
-
-
-def _write_pool(workspace_dir, assets):
-    os.makedirs(assets_mod.recon_dir(str(workspace_dir)), exist_ok=True)
-    Path(assets_mod.pool_file(str(workspace_dir))).write_text(json.dumps({"all": list(assets)}))
-
-
 def test_a_prior_finding_off_this_runs_scope_is_settled_without_a_runner(tmp_path):
     """The regression phase spends one check-runner per `pending` row, and a perimeter run selects a slice of
     a pool of hundreds. Re-testing every finding the target ever had made that phase the run's largest single
@@ -358,9 +343,9 @@ def test_a_prior_finding_off_this_runs_scope_is_settled_without_a_runner(tmp_pat
     )
 
     by_item = {row.item: row for row in rows}
-    assert by_item["Django DEBUG console"].status == plan_models_mod.OUT_OF_SCOPE
+    assert by_item["Django DEBUG console"].status == plan_models_mod.PlanRowStatus.OUT_OF_SCOPE
     assert by_item["Django DEBUG console"].target == "old.example.com"
-    assert by_item["exposed service"].status == plan_models_mod.OUT_OF_SCOPE
+    assert by_item["exposed service"].status == plan_models_mod.PlanRowStatus.OUT_OF_SCOPE
     assert by_item["unauthenticated upload"].status == "pending"
     # It names a pooled asset the run did not select, but only in its prose. Prose says what a finding mentions,
     # not what it is on, so the run cannot place it and re-tests it.
@@ -427,9 +412,9 @@ def test_a_row_the_run_brought_back_into_scope_is_re_tested(tmp_path):
         assets_of=assets_of,
     )
 
-    assert settled[0].status == plan_models_mod.OUT_OF_SCOPE
+    assert settled[0].status == plan_models_mod.PlanRowStatus.OUT_OF_SCOPE
     assert rebuilt[0].status == "pending"
-    assert renarrowed[0].status == plan_models_mod.OUT_OF_SCOPE
+    assert renarrowed[0].status == plan_models_mod.PlanRowStatus.OUT_OF_SCOPE
 
 
 def test_a_regression_set_built_twice_holds_the_same_rows(tmp_path):
@@ -526,7 +511,7 @@ def test_a_plan_row_is_addressed_by_its_current_plan_id(tmp_path):
             }
         )
     )
-    layout = SimpleNamespace(runs_dir=str(runs_dir))
+    layout = instance_layout(tmp_path, runs_dir=runs_dir)
 
     def ask(row_id="", skill="", scope=""):
         return plan_state_mod.cmd_plan_row(
@@ -861,7 +846,7 @@ def test_a_finding_on_a_host_the_pool_no_longer_carries_is_out_of_scope_not_unpl
     )
 
     by_item = {row.item: row for row in rows}
-    assert by_item["Toy label exposure on a retired sample host"].status == plan_models_mod.OUT_OF_SCOPE
+    assert by_item["Toy label exposure on a retired sample host"].status == plan_models_mod.PlanRowStatus.OUT_OF_SCOPE
     assert by_item["Toy label exposure on a retired sample host"].target == "retired.example.test"
     assert by_item["estate-wide posture gap"].status == "pending"
     assert by_item["estate-wide posture gap"].target == ""
@@ -940,9 +925,7 @@ def test_a_targets_own_pacing_reaches_the_plan_the_run_executes(tmp_path):
     (runs_dir / run_id / "snapshot" / "baseline.json").write_text(
         json.dumps({"run_id": run_id, "target": "perimeter", "run_date": answered.isoformat()})
     )
-    layout = types.SimpleNamespace(
-        runs_dir=str(runs_dir), operator_workspace_dir=str(workspace), instance_root=str(tmp_path),
-    )
+    layout = instance_layout(tmp_path, runs_dir=runs_dir)
     args = types.SimpleNamespace(run_id=run_id, target="perimeter", top=8, assets_file="")
 
     def plan_rows_under(spec_mapping):
@@ -970,7 +953,7 @@ def test_a_targets_own_pacing_reaches_the_plan_the_run_executes(tmp_path):
     # separately because a misspelling of either key reads the same and fails the same silent way.
     paced = plan_rows_under({**patient, "regression": {"cooldown_days": 1, "max_rows_per_run": 1}})
     assert sorted((row["item"], row["status"]) for row in paced) == [
-        ("answered two days ago", plan_models_mod.DEFERRED_ROTATION),
+        ("answered two days ago", plan_models_mod.PlanRowStatus.DEFERRED_ROTATION),
         ("answered two months ago", "pending"),
     ]
 
@@ -1067,7 +1050,8 @@ def test_the_run_takes_the_engine_s_share_when_nothing_narrows_it(tmp_path):
     working = [row for row in rows if row.status == "pending"]
     assert len(rows) == 12
     assert len(working) == plan_state_mod.REGRESSION_MAX_ROWS_PER_RUN
-    assert all("already took" in row.rationale for row in rows if row.status == plan_models_mod.DEFERRED_ROTATION)
+    deferred = plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
+    assert all("already took" in row.rationale for row in rows if row.status == deferred)
 
 
 def test_a_carried_status_does_not_resurrect_a_row_this_build_deferred(tmp_path):
@@ -1097,8 +1081,8 @@ def test_a_carried_status_does_not_resurrect_a_row_this_build_deferred(tmp_path)
         in_scope=scoped, assets_of=assets_of, cooldown_days=14, today=today
     )
 
-    assert first[0].status == plan_models_mod.DEFERRED_ROTATION
-    assert rebuilt[0].status == plan_models_mod.DEFERRED_ROTATION
+    assert first[0].status == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
+    assert rebuilt[0].status == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
 
 
 def test_a_bookkeeping_verdict_is_not_a_finding_this_run_owes_a_re_test(tmp_path):
@@ -1157,4 +1141,4 @@ def test_a_finding_whose_history_cannot_be_dated_is_treated_as_due(tmp_path):
 
     by_item = {row.item: row.status for row in rows}
     assert by_item["undatable"] == "pending"
-    assert by_item["settled yesterday"] == plan_models_mod.DEFERRED_ROTATION
+    assert by_item["settled yesterday"] == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION

@@ -6,13 +6,16 @@ from dataclasses import dataclass, fields
 
 from dastlib import (
     integration_contract as integration_contract_mod,
-    kernel as kernel_mod,
     layout as layout_mod,
-    run_folder,
-    secret_scrub as secret_scrub_mod,
 )
-from dastlib.domain.check_result_models import PRODVAL_PREFIX
-from dastlib.domain.workflow_models import DerivedQueueName
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.workflow_models import (
+    AgentContractName,
+    EventLevel,
+    JobPurpose,
+    OutputKind,
+    WorkflowOperation,
+)
 from dastlib.registry import targets as _targets_mod
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.scenarios import fixed_host as fixed_host_mod
@@ -21,13 +24,11 @@ from dastlib.scenarios.base import (
     AuditRequirements,
     GateRequest,
     GateTag,
-    LaunchPreparation,
     LaunchRequirement,
     LaunchRequirements,
     ScenarioGate,
     ScenarioPhase,
     ScenarioStep,
-    TargetResolution,
     gate_named,
 )
 from dastlib.scenarios.source_driven.spec_models import SourceDrivenTargetSpec
@@ -66,18 +67,7 @@ def launch_inputs():
 
 def describe_stands(spec, *, prepared, context):
     """Resolve every attended candidate's deployed build before the operator chooses."""
-    services = context.runtime_services()
-
-    try:
-        return services.describe_aws_stands(spec, prepared.get("stands") or ())
-    except services.aws_session_unavailable as unavailable:
-        gate_name = _gate("aws-sso-login").name
-        if gate_name in services.answered_gates(context.runs_dir, context.run_id):
-            return [
-                {"stand": stand, "version": "unavailable", "deployed_at": "unavailable", "suggested": False}
-                for stand in prepared.get("stands") or ()
-            ]
-        raise GateRequest(gate_name, detail=str(unavailable)) from unavailable
+    return fixed_host_mod.describe_stands(spec, prepared=prepared, context=context, gate=_gate("aws-sso-login"))
 
 
 def resolve_dynamic_stand(spec, *, context, project_root, repos, services, recorded=None):
@@ -97,17 +87,8 @@ def spec_model():
     return SourceDrivenTargetSpec
 
 
-def resolve_targets(spec, *, recon_dir, invocation_scope="", scope_is_a_file=False, limit=0):
-    """Return an explicitly supplied host; stand resolution is completed by the caller."""
-    del recon_dir, scope_is_a_file, limit
-    return TargetResolution(hosts=(invocation_scope,) if invocation_scope else ())
-
-
-def prepare_launch(spec, *, context, target_host="", invocation_scope="", scope_is_a_file=False, limit=0):
-    """Resolve the already-selected stand host; source work belongs to the post-restore hook."""
-    del spec, context, scope_is_a_file, limit
-    host = invocation_scope or target_host
-    return LaunchPreparation(hosts=(host,) if host else ())
+resolve_targets = fixed_host_mod.resolve_targets
+prepare_launch = fixed_host_mod.prepare_launch
 
 
 def _admitted_trigger(admitted, *, context):
@@ -125,7 +106,10 @@ def _admitted_trigger(admitted, *, context):
     try:
         return integration_contract_mod.DastTrigger.from_wire(row)
     except integration_contract_mod.DastContractError as refused:
-        _event(context, "stage-degraded", f"Phase 1 · admitted trigger refused: {refused}", "WARN")
+        context.emit(
+            WorkflowOperation.STAGE_DEGRADED, f"Phase 1 · admitted trigger refused: {refused}",
+            EventLevel.WARN,
+        )
         return None
 
 
@@ -159,10 +143,16 @@ def _synchronise_declared_sources(spec, *, context, services, trigger):
         if trigger is not None and trigger.repository_key == repository:
             ref = trigger.ref
         if not ref:
-            _event(context, "stage-started", f"Phase 1 · reading the default branch of {repository} from its mirror")
+            context.emit(
+                WorkflowOperation.STAGE_STARTED,
+                f"Phase 1 · reading the default branch of {repository} from its mirror",
+            )
             services.repair_mirror_head(repository_path)
             ref = services.default_branch(repository, repository_path)
-        _event(context, "stage-started", f"Phase 1 · source synchronisation started: {repository} {ref or '(no ref)'}")
+        context.emit(
+            WorkflowOperation.STAGE_STARTED,
+            f"Phase 1 · source synchronisation started: {repository} {ref or '(no ref)'}",
+        )
         if not ref:
             _degrade_or_raise(
                 context,
@@ -183,9 +173,8 @@ def _synchronise_declared_sources(spec, *, context, services, trigger):
                 synced.reason or "source synchronisation failed",
             )
             continue
-        _event(
-            context,
-            "stage-completed",
+        context.emit(
+            WorkflowOperation.STAGE_COMPLETED,
             f"Phase 1 · source synchronisation completed: {repository} {ref}",
         )
 
@@ -196,19 +185,18 @@ def _pin_declared_entries(spec, *, context, services, trigger, host, token_file)
     nothing read. A version endpoint asks the stand, a branch tip asks the mirror; an entry pinning
     from a committed file names a commit the snapshot reads, so nothing is checked out for it.
     """
-    _event(context, "stage-started", "Phase 1 · deployed source pin started")
+    context.emit(WorkflowOperation.STAGE_STARTED, "Phase 1 · deployed source pin started")
     repositories = spec.deployed_pin_repository_names()
     if not repositories:
         if spec.source_archives() and not spec.source_repository_names() and not spec.pinned_repository_names():
-            _event(context, "stage-completed", "Phase 1 · source identified by archive SHA-256; "
+            context.emit(WorkflowOperation.STAGE_COMPLETED, "Phase 1 · source identified by archive SHA-256; "
                    "correspondence to the deployed build is not established by a Git pin")
             return
         if spec.pinned_repository_names():
             # Every declared entry pins from a committed file, which the snapshot reads. The run is
             # attributed to a commit; none of it is checked out here.
-            _event(
-                context,
-                "stage-completed",
+            context.emit(
+                WorkflowOperation.STAGE_COMPLETED,
                 "Phase 1 · deployed source pin completed: every entry pins from a committed file",
             )
             return
@@ -239,9 +227,8 @@ def _pin_declared_entries(spec, *, context, services, trigger, host, token_file)
         except services.source_pin_error as refusal:
             _degrade_or_raise(context, _gate("source-pin"), f"{repository}: {refusal}")
             continue
-        _event(
-            context,
-            "stage-completed",
+        context.emit(
+            WorkflowOperation.STAGE_COMPLETED,
             f"Phase 1 · deployed source pin completed: {result.repo} {result.commit}",
         )
 
@@ -267,47 +254,46 @@ def _degrade_or_raise(context, gate, detail):
     if run_id and context.runs_dir:
         settled = context.runtime_services().answered_gates(context.runs_dir, run_id)
         if gate.name in settled:
-            _event(context, "stage-degraded", f"{gate.policy_key}.{gate.policy_field}: {detail}", "WARN")
+            context.emit(
+                WorkflowOperation.STAGE_DEGRADED, f"{gate.policy_key}.{gate.policy_field}: {detail}",
+                EventLevel.WARN,
+            )
             return
     # The shared dispatcher decides whether an operator or autonomous policy settles the gate.
     raise GateRequest(gate.name, detail=detail)
 
-
-def _event(context, operation, message, level="INFO"):
-    if context.event is not None:
-        context.event(operation, message, level)
 
 
 def phases():
     """This scenario's additions to the shared phases, each naming the phase it adds to and where it is stated."""
     return (
         ScenarioPhase(
-            adds_to="0",
+            adds_to=RunPhase.SPEC,
             name="AWS stand selection",
             where=f"{contract} § Phase 0 addition — AWS stand selection",
         ),
         ScenarioPhase(
-            adds_to="0",
+            adds_to=RunPhase.SPEC,
             name="non-subdomain recon",
             where=f"{contract} § Phase 0 addition — non-subdomain recon",
         ),
         ScenarioPhase(
-            adds_to="1",
+            adds_to=RunPhase.AUTH,
             name="source sync and pin",
             where=f"{contract} § Phase 1 addition — source sync + pin (SOURCE)",
         ),
         ScenarioPhase(
-            adds_to="3",
+            adds_to=RunPhase.PRECONDITIONS,
             name="build and dependent-service preconditions",
             where=f"{contract} § Phase 3 addition — build / dependent-service preconditions",
         ),
         ScenarioPhase(
-            adds_to="4",
+            adds_to=RunPhase.PLAN,
             name="AI change analysis",
             where=f"{contract} § Phase 4 addition — AI change analysis (drives the run)",
         ),
         ScenarioPhase(
-            adds_to="7b",
+            adds_to=RunPhase.PROD_VALIDATION,
             name="prod cross-validation",
             where=f"{contract} § Phase 7b addition — prod cross-validation",
         ),
@@ -317,61 +303,24 @@ def phases():
 def steps():
     """Return recon, change-analysis, and conditional production-validation work."""
     return (
+        *fixed_host_mod.recon_steps(scenario_type, label="source-driven"),
         ScenarioStep(
-            id="source-driven:recon-collect",
-            phase="0",
-            handler_id="collect-recon",
-            completion="artifact:artifacts/recon-collection.json",
-        ),
-        ScenarioStep(
-            id="source-driven:recon",
-            phase="0",
-            seed_agent_job="custom",
-            agent_contract="recon",
-            concurrency_key="target-recon",
-            inputs=("artifacts/recon-collection.json",),
-            objective="Judge the source-driven Phase 0 passive collection in "
-            "`artifacts/recon-collection.json`, add non-mechanical research and hypotheses, and "
-            "return the typed recon result for host publication",
-            completion="artifact:artifacts/recon.json",
-        ),
-        ScenarioStep(
-            id="source-driven:change-analysis",
-            phase="4",
-            seed_agent_job="analyse",
-            agent_contract="change-analysis",
+            id=f"{scenario_type}:change-analysis",
+            phase=RunPhase.PLAN,
+            seed_agent_job=JobPurpose.ANALYSE,
+            agent_contract=AgentContractName.CHANGE_ANALYSIS,
             concurrency_key="source-analysis",
             inputs=("artifacts/change-intelligence.json",),
-            completion="artifact:change-analysis.json",
+            completion=OutputKind.ARTIFACT.of("change-analysis.json"),
             requires_stages=(workflow_handlers.PHASE_4_CHANGESET,),
         ),
-        ScenarioStep(
-            id="source-driven:prod-access-probe",
-            phase="7b",
-            handler_id="probe-prod-access",
-            completion="artifact:artifacts/prod-access.json",
-            applies_when="audit:prod_validation",
-        ),
-        ScenarioStep(
-            id="source-driven:prod-validation",
-            phase="7b",
-            requests_queue=DerivedQueueName.PRODVAL,
-            requires_gate=_gate("prod-cross-validation-access").name,
-            requires_gate_when="prod_access_unproven",
-            completion=f"verdicts:{PRODVAL_PREFIX}",
-            applies_when="audit:prod_validation",
-        ),
+        *fixed_host_mod.prod_validation_steps(scenario_type, gate=_gate("prod-cross-validation-access").name),
     )
 
 
 def handlers():
     """Return fixed-host deterministic handlers for this scenario."""
-    return fixed_host_mod.handlers(
-        scenario_type=scenario_type,
-        kernel=kernel_mod,
-        run_folder=run_folder,
-        secret_scrub=secret_scrub_mod,
-    )
+    return fixed_host_mod.handlers(scenario_type)
 
 
 def authorization_spec_paths():
@@ -402,26 +351,16 @@ def gates():
             policy_field="on_failure",
             degrades_to="continue-caveat",
         ),
-        ScenarioGate(
-            name="aws-sso-login",
-            tag=GateTag.OPERATOR_INPUT,
+        fixed_host_mod.aws_sso_login_gate(
             why="Resolving a tier's deployed stands needs a live AWS session, and whether one can be obtained "
             "without a person depends on how the tier's profile gets its credentials — the gate contract "
             "branches on that. Continuing without one costs the AWS-derived stand facts, not the run.",
-            policy_key="aws_session",
-            policy_field="on_unavailable",
-            degrades_to="skip-aws",
         ),
-        ScenarioGate(
-            name="prod-cross-validation-access",
-            tag=GateTag.OPERATOR_INPUT,
+        fixed_host_mod.prod_cross_validation_gate(
             why="Doctrine requires a production verdict for every confirmed finding when the spec declares a "
             "controlled-write prod tier, and reaching prod needs credentials only a person can supply. "
             "Continuing records each missing verdict as not-tested with its reason, which the audit accepts "
             "where silence it does not.",
-            policy_key="prod_validation",
-            policy_field="on_unavailable",
-            degrades_to="record-not-tested",
         ),
     )
 

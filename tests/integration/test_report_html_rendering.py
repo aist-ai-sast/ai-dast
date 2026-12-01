@@ -73,7 +73,8 @@ def _write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _fixture_finding_json(path: Path) -> None:
+def _fixture_finding_json(path: Path, **overrides) -> None:
+    """The curated finding every page here is rendered from, with the fields a case is about replaced."""
     _write_text(
         path,
         json.dumps(
@@ -111,6 +112,7 @@ def _fixture_finding_json(path: Path) -> None:
                 "cwe": 918,
                 "endpoints": [{"protocol": "https", "host": "fixture.example.invalid"}],
                 "source_item": FIXTURE_FINDING_TITLE,
+                **overrides,
             },
             indent=2,
         ),
@@ -144,7 +146,8 @@ def _inline_scripts(soup: BeautifulSoup) -> list[str]:
 INCONCLUSIVE_TITLE = "Deserialization reachable from the worker queue, unconfirmed without a broker"
 
 
-def _inconclusive_finding_json(path: Path) -> None:
+def _inconclusive_finding_json(path: Path, **overrides) -> None:
+    """The inconclusive finding its pages are rendered from, with the fields a case is about replaced."""
     _write_text(
         path,
         json.dumps(
@@ -177,6 +180,7 @@ def _inconclusive_finding_json(path: Path) -> None:
                     "path": "worker",
                 }],
                 "source_item": "deserialization review",
+                **overrides,
             },
             indent=2,
         ),
@@ -235,9 +239,9 @@ def test_an_inconclusive_report_can_never_be_read_as_a_confirmed_severity(isolat
     )
 
 
-def _logged_vuln(isolated_dast, run_id, *, command, output, evidence_text, finding_name):
+def _logged_vuln(isolated_dast, run_id, *, command, output, evidence_text, finding_name, **overrides):
     """Arm a run, log one command the way the activity hook does, record a vuln verdict citing it, and
-    write the fixture finding beside it.
+    write the fixture finding beside it, with `overrides` replacing its fields.
 
     The four steps every page in this file is rendered from, in one place: four copies of them drift,
     and a case that assembles a run differently from the product asserts against a page no run produces.
@@ -256,7 +260,7 @@ def _logged_vuln(isolated_dast, run_id, *, command, output, evidence_text, findi
         "--evidence-seqs", str(logged.seq),
     )
     finding_json = isolated_dast.root / finding_name
-    _fixture_finding_json(finding_json)
+    _fixture_finding_json(finding_json, **overrides)
     return logged, finding_json
 
 
@@ -546,11 +550,9 @@ def test_a_finding_is_published_although_its_cited_tool_output_contains_an_emoji
         output="github.com",
         evidence_text="github.com\n  ✓ Logged in to github.com account tester\n",
         finding_name="emoji-finding.json",
+        # The likelier route: the author pastes the tool's own output into the finding's evidence.
+        evidence=[{"label": "login state", "snippet": "\u2713 Logged in as tester"}],
     )
-    # The likelier route: the author pastes the tool's own output into the finding's evidence.
-    authored = json.loads(finding_json.read_text(encoding="utf-8"))
-    authored["evidence"] = [{"label": "login state", "snippet": "\u2713 Logged in as tester"}]
-    finding_json.write_text(json.dumps(authored), encoding="utf-8")
 
     # The step's cited row is read from the activity table, which this populates.
     isolated_dast.run("reindex")
@@ -572,3 +574,58 @@ def test_a_finding_is_published_although_its_cited_tool_output_contains_an_emoji
         "the cited tool output lost its tick without saying so"
     assert "«emoji» Logged in as tester" in page, \
         "the authored snippet lost its tick without saying so"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("lede", ["Any tenant's bearer reads another tenant's metadata.", ""])
+def test_a_report_leads_with_its_lede_and_presents_the_full_account_as_the_description(isolated_dast, lede):
+    """The long account is what the import needs and cannot be shortened, so the page a person reads shows
+    the lede the author wrote for them first, with the account below it as the Description. A finding with
+    no lede renders its account under Description alone."""
+    run_id = f"2026-08-20_prod_deep_acme-lede-{'with' if lede else 'without'}"
+    _logged, finding_json = _logged_vuln(
+        isolated_dast, run_id,
+        command="curl -s http://169.254.169.254/latest/meta-data/",
+        output="ami-id",
+        evidence_text="ami-id\n",
+        finding_name="lede-finding.json",
+        summary="The handler trusts the caller's bearer alone.\n\nIt never compares the tenant.",
+        **({"lede": lede} if lede else {}),
+    )
+    isolated_dast.run("reindex")
+    isolated_dast.run("set-finding", run_id, "--file", str(finding_json))
+
+    page = BeautifulSoup(
+        next(isolated_dast.reports_dir.glob(f"*/{run_id}_*.html")).read_text(encoding="utf-8"), "html.parser"
+    )
+    sections = {heading.get_text(): heading for heading in page.find_all("h2")}
+
+    description = sections["Description"].find_next_siblings("p", limit=2)
+    assert [paragraph.get_text() for paragraph in description] == [
+        "The handler trusts the caller's bearer alone.", "It never compares the tenant.",
+    ]
+    if lede:
+        assert sections["Summary"].find_next_sibling("p").get_text() == lede
+    else:
+        assert "Summary" not in sections
+
+
+@pytest.mark.integration
+def test_an_inconclusive_report_leads_with_its_lede_and_presents_the_full_account_too(isolated_dast, tmp_path):
+    """The inconclusive page is read the same way the curated one is: lede first, the account below it."""
+    _armed(isolated_dast, RUN)
+    finding_json = tmp_path / "inconclusive-finding.json"
+    _inconclusive_finding_json(
+        finding_json,
+        lede="A queued payload reaches pickle on the worker.",
+        summary="worker.py unpickles what the queue hands it.\n\nNothing checks who wrote it.",
+    )
+
+    isolated_dast.run("set-inconclusive-finding", RUN, "--file", str(finding_json))
+
+    page = _parse_html(sorted((isolated_dast.reports_dir / PROGRAM).glob("*_inconclusive.html"))[0])
+    sections = {heading.get_text(): heading for heading in page.find_all("h2")}
+    assert sections["Summary"].find_next_sibling("p").get_text() == "A queued payload reaches pickle on the worker."
+    assert [paragraph.get_text() for paragraph in sections["Description"].find_next_siblings("p", limit=2)] == [
+        "worker.py unpickles what the queue hands it.", "Nothing checks who wrote it.",
+    ]

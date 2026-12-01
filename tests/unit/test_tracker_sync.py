@@ -1,6 +1,5 @@
 import json
 from argparse import Namespace
-from types import SimpleNamespace
 
 import pytest
 from dastlib import tracker as tracker_mod
@@ -67,8 +66,7 @@ def test_host_tracker_reconciles_a_lost_create_response_without_reposting(isolat
     source = RecordedCheckResults.from_list([row]).rows[0]
     job = WorkflowJob(job_id="report", queue_item=row["item"], scope=[row["target"]],
                       source_verdict_id=source.identity, required_outputs=["tracker-record:inputs"])
-    layout = SimpleNamespace(runs_dir=str(run.parent), reports_dir=str(isolated_dast.reports_dir),
-                             project_root=str(isolated_dast.root), database_path=str(isolated_dast.db_path))
+    layout = isolated_dast.load_runtime().layout
     stored = finding_sidecar.StoredFinding(base="one", title="Finding", inconclusive=False, grade="High", score="8.2",
                                           prod_status="", source_item=row["item"], asset=row["target"],
                                           source_verdict_id=source.identity)

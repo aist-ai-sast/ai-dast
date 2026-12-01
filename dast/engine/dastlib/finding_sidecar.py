@@ -202,15 +202,18 @@ def for_run(reports_dir, run_id):
     return [read(path) for path in report_tree.run_finding_sidecars(reports_dir, run_id)]
 
 
-def for_result_identity(stored_findings, *, item, target, verdict_id="", verdict_rows=()):
-    """Readable reports for one assigned result, including sidecars holding only a legacy address."""
+def for_result_identity(stored_findings, *, item, target, verdict_id="", results=None):
+    """Readable reports for one assigned result, including sidecars holding only a legacy address.
+
+    `results` is the run's recorded verdicts, parsed once by the caller that asks about many results.
+    """
     if not verdict_id:
         return tuple(
             finding
             for finding in stored_findings
             if finding.readable and finding.asset == target and finding.source_item == item
         )
-    results = RecordedCheckResults.from_list(list(verdict_rows))
+    results = results if results is not None else RecordedCheckResults()
     assigned = ResultAddress(verdict_id=verdict_id, item=item, target=target)
     return tuple(
         finding

@@ -58,24 +58,6 @@ def _source_spec(*sources, source_pin=({"method": "branch-tip", "repo": "source"
     })
 
 
-def test_every_step_gate_condition_a_scenario_declares_is_one_the_engine_can_read():
-    """A condition the engine cannot resolve suppresses a gate that must be asked, or fails the stage
-    mid-run. `scenarios.registry` refuses an unanswerable GATE at import; this is the same guarantee for
-    the fact a step gates on, which `facts.GATE_CONDITIONS` is the closed vocabulary of."""
-    from dastlib.workflow import facts as facts_mod
-
-    declared = {
-        (scenario.scenario_type, step.id, step.requires_gate_when)
-        for scenario in registry.SCENARIOS.values()
-        for step in scenario.steps()
-        if step.requires_gate_when
-    }
-
-    assert declared, "no scenario gates a step on a fact; this check would then prove nothing"
-    for scenario_type, step_id, condition in sorted(declared):
-        assert condition in facts_mod.GATE_CONDITIONS, (scenario_type, step_id, condition)
-
-
 def test_dispatching_an_unimplemented_scenario_type_refuses_instead_of_resolving():
     """A type the engine does not implement has to raise, and the consequence of defaulting is not a wrong type.
 

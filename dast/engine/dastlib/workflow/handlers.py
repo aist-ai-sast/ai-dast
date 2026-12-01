@@ -26,10 +26,12 @@ from __future__ import annotations
 import dataclasses
 import os
 from collections.abc import Callable
+from enum import StrEnum
 
 from dastlib import run_folder
 from dastlib.domain.artifact_models import TrackerSyncStatus
-from dastlib.domain.workflow_models import RestartPolicy, UnrecoverablePolicy
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.workflow_models import JobPurpose, RepairWork, RestartPolicy, UnrecoverablePolicy
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
 
 #: The stage whose completion means this run's reports and durable snapshot exist. Named once: it is
@@ -42,6 +44,37 @@ PUBLISH_HANDLER_ID = "phase-8-publish"
 #: publish above does, and which no point inside the dispatch loop has reached yet. The id spells
 #: what the stage used to do and stays because a ledger row addresses it.
 SKILL_GROWTH_HANDLER_ID = "phase-9-skill-growth-proposal-finalize"
+
+#: The stage that verifies Phase 9's cleanup and releases the connection; the finalizer drives it too.
+TEARDOWN_HANDLER_ID = "phase-9-teardown"
+
+#: The Phase-8 stages the finalizer also drives, addressed by these names there as here.
+COVERAGE_HANDLER_ID = "phase-8-coverage"
+EXPORT_HANDLER_ID = "phase-8-export"
+AUDIT_HANDLER_ID = "phase-8-audit"
+
+
+class StageCallable(StrEnum):
+    """The key each mechanical stage's callable is injected under; the CLI binds one per member."""
+
+    ACCOUNT_PRECONDITIONS = "account_preconditions"
+    RESTORE_PREPARE = "restore_prepare"
+    SNAPSHOT = "snapshot"
+    SELFTEST = "selftest"
+    CHANGESET = "changeset"
+    TRACKER_SYNC = "tracker_sync"
+    PLAN_BUILD = "plan_build"
+    RECORD_COVERAGE = "record_coverage"
+    EXPORT_FINDINGS = "export_findings"
+    REINDEX_AND_AUDIT = "reindex_and_audit"
+    PUBLISH = "publish"
+    TEARDOWN = "teardown"
+    SKILL_GROWTH_APPLY = "skill_growth_apply"
+
+
+def scenario_callable(handler_id) -> str:
+    """The key a scenario's own mechanical step is injected under, beside the members above."""
+    return f"scenario:{handler_id}"
 
 
 class HandlerOutcome:
@@ -90,9 +123,9 @@ class Handler:
 
     handler_id: str
     _: dataclasses.KW_ONLY
-    phase: str
+    phase: RunPhase
     objective: str
-    callable_name: str
+    callable_name: StageCallable
     postcondition: Callable | None
     applies: Callable | None = None
     #: What a restart does to this stage if it was interrupted mid-flight. `requeue` is right only for
@@ -103,11 +136,10 @@ class Handler:
     #: True only for a stage whose effect the NEXT host call has to observe: the host logs a call after
     #: it returns, so a stage reading that log cannot run in the call that produced the entry.
     ends_call: bool = False
-    #: Whether this stage is performed again on a later visit to its phase, rather than once. True only
-    #: for a stage whose answer goes stale: the coverage record is replaced rather than appended, and a
-    #: verdict recorded after it — the audit-fix loop is the ordinary case — would otherwise leave the
-    #: run under-reporting what it analysed.
-    repeats: bool = False
+    #: Whether this stage's completed answer no longer holds, read from the facts; such a stage is reopened
+    #: and performed again. Only for a stage whose record is a function of run state that can change after
+    #: it ran — a stage that answered once and whose inputs have not moved is never repeated.
+    stale: Callable | None = None
     #: Whether a run being WOUND DOWN performs this stage before it hands out anything. Ordinarily work
     #: comes first, because a stage can consume what a job produced. True only for a stage a stopped
     #: run still owes whatever else is open: releasing what the run raised cannot wait on a job that a
@@ -118,8 +150,9 @@ class Handler:
     #: important split: changeset/tracker first, change analysis next, plan-build last.
     before_agent: bool = False
     #: Optional agent work derived from a failed mechanical gate. It receives the freshly established
-    #: facts and returns the job fields, or nothing when the failure needs a person. This keeps the
-    #: handler declaration as the owner of its recovery path instead of branching on an id in core.
+    #: facts and returns the `RepairWork` the repair job does, or nothing when the failure needs a person.
+    #: This keeps the handler declaration as the owner of its recovery path instead of branching on an id
+    #: in core.
     failure_work: Callable | None = None
     #: What this stage means when it failed and `failure_work` has nothing to repair. `fail` stops the
     #: run, which is right for a stage whose effect the rest of the run depends on. `continue` is for a
@@ -135,6 +168,11 @@ class Handler:
     #: returns copies the handler with this false: honouring a delay nothing will lift is not caution,
     #: it is never retrying at all.
     honours_retry_delay: bool = True
+
+    @property
+    def postcondition_output(self) -> str:
+        """The output this stage's job declares and its settled result acknowledges."""
+        return f"{self.handler_id}-postcondition"
 
     def applies_to(self, facts):
         """Whether this run performs this stage. A stage that does not apply is not a stage that passed."""
@@ -291,7 +329,7 @@ def _phase_1_prepared(state, context):
     """Restore and scenario post-restore mechanics reached their durable checkpoint."""
     del state
     path = run_folder.workflow_checkpoint_file(
-        context.runs_dir, context.run_id, "phase-1-prepared")
+        context.runs_dir, context.run_id, run_folder.Checkpoint.PHASE_1_PREPARED)
     return HandlerOutcome(
         ok=bool(path and os.path.isfile(path)),
         detail="Phase 1 restore/source preparation checkpoint is absent",
@@ -338,78 +376,76 @@ PHASE_4_CHANGESET = "phase-4-changeset"
 _DECLARED_HANDLERS = (
     Handler(
         "phase-1-account-preconditions",
-        phase="1",
+        phase=RunPhase.AUTH,
         objective="Verify every missing account ref was provisioned before history/source preparation",
-        callable_name="account_preconditions",
+        callable_name=StageCallable.ACCOUNT_PRECONDITIONS,
         postcondition=_account_preconditions_ready,
         applies=lambda facts: bool(facts.missing_account_refs),
     ),
     Handler(
         "phase-1-restore-prepare",
-        phase="1",
+        phase=RunPhase.AUTH,
         objective="Restore canonical history, synchronise source and pin the deployed revision",
-        callable_name="restore_prepare",
+        callable_name=StageCallable.RESTORE_PREPARE,
         postcondition=_phase_1_prepared,
     ),
     Handler(
         "phase-2-snapshot",
-        phase="2",
+        phase=RunPhase.SNAPSHOT,
         objective="Arm the immutable run snapshot after Phase 1 preparation",
-        callable_name="snapshot",
+        callable_name=StageCallable.SNAPSHOT,
         postcondition=_snapshot_armed,
         applies=lambda facts: bool(facts.has_workflow_launch),
     ),
     Handler(
         "phase-2-selftest",
-        phase="2",
+        phase=RunPhase.SNAPSHOT,
         objective="Check the engine's own invariants before the run does any work",
-        callable_name="selftest",
+        callable_name=StageCallable.SELFTEST,
         postcondition=None,
     ),
     Handler(
         PHASE_4_CHANGESET,
-        phase="4",
+        phase=RunPhase.PLAN,
         objective="Build this run's change intelligence: what drifted since the last baseline",
-        callable_name="changeset",
+        callable_name=StageCallable.CHANGESET,
         postcondition=_changeset_built,
         before_agent=True,
         applies=lambda facts: PHASE_4_CHANGESET in facts.scenario_stage_ids,
     ),
     Handler(
         "phase-4-tracker-sync",
-        phase="4",
+        phase=RunPhase.PLAN,
         objective="Store this run's known-issue input from the tracker",
-        callable_name="tracker_sync",
+        callable_name=StageCallable.TRACKER_SYNC,
         postcondition=_tracker_recorded,
         applies=lambda facts: bool(facts.has_tracker),
         before_agent=True,
     ),
     Handler(
         "phase-4-plan-build",
-        phase="4",
+        phase=RunPhase.PLAN,
         objective="Materialise this run's worklist: floor, explore, regression and change-driven rows",
-        callable_name="plan_build",
+        callable_name=StageCallable.PLAN_BUILD,
         postcondition=_worklist_built,
     ),
     Handler(
-        "phase-8-coverage",
-        phase="8",
+        COVERAGE_HANDLER_ID,
+        phase=RunPhase.AUDIT,
         objective="Record how much of its surface this run analysed",
-        callable_name="record_coverage",
+        callable_name=StageCallable.RECORD_COVERAGE,
         postcondition=_coverage_recorded,
-        # Coverage is recorded after the final verdict and before report authorship;
-        # export reads that record.  Repeats then refresh it before a later audit pass if remediation added
-        # another verdict.
+        # Coverage is recorded after the final verdict and before report authorship; export reads that record.
         before_agent=True,
-        # Re-recorded on every visit to this phase: the record is replaced, not appended, so a verdict
-        # recorded after the first one — an audit-fix re-test is the ordinary case — is counted.
-        repeats=True,
+        # Measured again only when the check ids the run has analysed differ from those it measured from:
+        # the record is replaced, not appended, so a check a later job analyses in this phase is counted.
+        stale=lambda facts: not facts.coverage_current,
     ),
     Handler(
-        "phase-8-export",
-        phase="8",
+        EXPORT_HANDLER_ID,
+        phase=RunPhase.AUDIT,
         objective="Assemble this run's integration envelope from every finding it stored",
-        callable_name="export_findings",
+        callable_name=StageCallable.EXPORT_FINDINGS,
         postcondition=_envelope_assembled,
         # A stage rather than each report job's own last step: the envelope is ONE file per run, so N
         # sessions each assembling it would ship whichever of them wrote last. Stages run after the phase's
@@ -423,46 +459,46 @@ _DECLARED_HANDLERS = (
         # its remaining phases — cleanup, skill growth, teardown — and the shortfall travels as
         # `excluded_findings`, an audit PARTIAL line and an operator action.
         on_unrecoverable=UnrecoverablePolicy.CONTINUE,
-        failure_work=lambda _facts: {
-            "purpose": "troubleshoot",
-            "objective": "Repair only the exact finding artifacts listed in `repair_destinations`. "
-                         "Preserve engine-owned identity and evidence, and return an explicit typed "
-                         "terminal diagnosis when the defect is in engine code or the contract.",
-            "inputs": ["finding reports excluded from the Phase 8 envelope"],
-            "required_outputs": ["finding-repair-result"],
-        },
+        failure_work=lambda _facts: RepairWork(
+            purpose=JobPurpose.TROUBLESHOOT,
+            objective="Repair only the exact finding artifacts listed in `repair_destinations`. "
+                      "Preserve engine-owned identity and evidence, and return an explicit typed "
+                      "terminal diagnosis when the defect is in engine code or the contract.",
+            inputs=("finding reports excluded from the Phase 8 envelope",),
+            required_outputs=("finding-repair-result",),
+        ),
     ),
     Handler(
-        "phase-8-audit",
-        phase="8",
+        AUDIT_HANDLER_ID,
+        phase=RunPhase.AUDIT,
         objective="Reindex the run and audit it against the floor and its evidence",
-        callable_name="reindex_and_audit",
+        callable_name=StageCallable.REINDEX_AND_AUDIT,
         # The audit is itself the gate: its PASS is the fact, and this stage re-decides none of its gates.
         # Finding packaging is repaired by the export stage that validates it; audit never changes findings.
         postcondition=None,
     ),
     Handler(
         PUBLISH_HANDLER_ID,
-        phase="8",
+        phase=RunPhase.AUDIT,
         objective="Regenerate the report set and commit the durable snapshot",
-        callable_name="publish",
+        callable_name=StageCallable.PUBLISH,
         postcondition=_publication_landed,
         # An interrupted publish is not requeued: the report set is idempotent but the durable snapshot
         # is already committed, so whether to commit another is a person's call.
         restart=RestartPolicy.FAIL,
     ),
     Handler(
-        "phase-9-teardown",
-        phase="9",
+        TEARDOWN_HANDLER_ID,
+        phase=RunPhase.TEARDOWN,
         objective="Verify the Phase 9 cleanup result, disconnect, and record final teardown",
-        callable_name="teardown",
+        callable_name=StageCallable.TEARDOWN,
         postcondition=_teardown_complete,
     ),
     Handler(
         SKILL_GROWTH_HANDLER_ID,
-        phase="9",
+        phase=RunPhase.TEARDOWN,
         objective="Apply the skill growth this run's audit accepted, and preserve what it held back",
-        callable_name="skill_growth_apply",
+        callable_name=StageCallable.SKILL_GROWTH_APPLY,
         postcondition=_skill_growth_settled,
         on_unrecoverable=UnrecoverablePolicy.UNAFFECTED,
     ),

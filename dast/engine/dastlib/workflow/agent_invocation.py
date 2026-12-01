@@ -14,16 +14,19 @@ from dastlib.domain import (
     policy as policy_mod,
     resolved_target_models,
 )
+from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.workflow_models import (
     AGENT_EXECUTION_VERSION,
     VERDICT_AUTHORING_CONTRACTS,
     JobExecutor,
     JobLedger,
+    LaunchMode,
     WorkflowJob,
 )
 from dastlib.preparation.models import PreparationSettings
 from dastlib.run import lifecycle, run_prep as run_prep_mod
 from dastlib.workflow import result_identity
+from dastlib.workflow.agent_input_context import is_unread
 from dastlib.workflow.agent_input_models import (
     AgentInputBuildError,
     BuiltAgentInvocation,
@@ -86,10 +89,12 @@ class AgentInvocationBuilder:
         spec_payload = self._spec_payload()
         projection = self._projection()
         contract_text = projection.text(os.path.join(self.project_root, self.scenario.contract), required=True)
-        launch = projection.json(
+        # Read through the projection, which records it for redaction and provenance, then through the
+        # model that owns its shape, as the integration context is read below.
+        launch = WorkflowLaunch.model_validate(projection.json(
             run_folder.workflow_launch_file(self.runs_dir, self.decision.run_id),
             required=True,
-        )
+        ))
         launch_policy = self._launch_policy(projection, launch)
         projected = self._project_context(projection)
         prepared_context = self.contract.context_model.model_validate(projected.context)
@@ -175,13 +180,13 @@ class AgentInvocationBuilder:
         )
 
     def _launch_policy(self, projection, launch):
-        recorded_mode = str((launch.get("mode") if isinstance(launch, dict) else "") or "")
+        recorded_mode = launch.mode
         if self.job.launch_mode and recorded_mode and self.job.launch_mode != recorded_mode:
             raise AgentInputBuildError("job launch mode differs from the immutable run launch mode")
         launch_mode = str(recorded_mode or self.job.launch_mode or "")
         policy_contract = ""
         autonomous_policy = {}
-        if launch_mode == "unattended":
+        if launch_mode == LaunchMode.UNATTENDED:
             policy_contract = projection.text(
                 os.path.join(
                     self.project_root,
@@ -231,7 +236,7 @@ class AgentInvocationBuilder:
         target_id = str(
             spec_payload.get("name") or spec_payload.get("target") or getattr(self.target_spec, "name", "") or ""
         )
-        prepared_launch = launch.get("prepared") if isinstance(launch, dict) else {}
+        prepared_launch = launch.prepared
         resolved_owner = (
             projection.json(
                 run_folder.resolved_target_file(self.runs_dir, self.decision.run_id),
@@ -261,17 +266,21 @@ class AgentInvocationBuilder:
             for key in (*resolved_target_models.IDENTITY_FIELDS, *selected)
             if key in resolved_owner and resolved_owner[key] not in (None, "", [], {})
         }
-        for key in ("stand", "target_host"):
-            value = (prepared_launch or {}).get(key)
-            if value not in (None, ""):
+        for key, value in (("stand", prepared_launch.stand), ("target_host", prepared_launch.target_host)):
+            if value:
                 resolved.setdefault(key, value)
         if projected.context_fields is not None:
             resolved["full_target_snapshot"] = projection.reference(
                 run_folder.resolved_target_file(self.runs_dir, self.decision.run_id),
                 required=True,
             )
-        tier = str(resolved_owner.get("tier") or (prepared_launch or {}).get("tier") or spec_payload.get("tier") or "")
-        return execution_models.AgentTarget(target_id=target_id, tier=tier, resolved=resolved)
+        tier = str(resolved_owner.get("tier") or prepared_launch.tier or spec_payload.get("tier") or "")
+        return execution_models.AgentTarget(
+            target_id=target_id, tier=tier, resolved=resolved,
+            source_repositories=list(
+                self.target_spec.source_repository_names() if self.target_spec is not None else ()
+            ),
+        )
 
     def _account_caveats(self, tier, stand):
         if self.job.agent_contract not in VERDICT_AUTHORING_CONTRACTS:
@@ -350,7 +359,7 @@ class AgentInvocationBuilder:
         missing = [
             name
             for name in self.contract.mandatory
-            if isinstance(prepared[name], dict) and prepared[name].get("status") in {"absent", "degraded"}
+            if is_unread(prepared[name])
         ]
         if missing:
             raise AgentInputBuildError(f"required prepared sections are unavailable: {missing}")

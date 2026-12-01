@@ -7,6 +7,8 @@ import os
 
 from dastlib import kernel as kernel_mod
 from dastlib.domain import host_scope as host_scope_mod, plan_models as plan_models_mod
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.workflow_models import WorkflowOperation
 from dastlib.scenarios import base
 from dastlib.scenarios.base import (
     AuditRequirements,
@@ -70,35 +72,32 @@ def prepare_launch(
             )
             names_files = [resolution.hosts_file]
     else:
-        _event(context, "stage-started", "Phase 0 · perimeter asset discovery started")
+        context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · perimeter asset discovery started")
         commands_mod.cmd_perimeter_discover(argparse.Namespace(), context)
         pool = kernel_mod.jload(assets_mod.pool_file(context.operator_workspace_dir), {}) or {}
-        _event(
-            context,
-            "stage-completed",
+        context.emit(
+            WorkflowOperation.STAGE_COMPLETED,
             f"Phase 0 · perimeter asset discovery completed: {len(pool.get('all') or [])} assets",
         )
 
-    _event(context, "stage-started", "Phase 0 · external exposure measurement started")
+    context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · external exposure measurement started")
     commands_mod.cmd_perimeter_external_view(
         argparse.Namespace(names_file=names_files, workers=25, out=""), context)
     view = kernel_mod.jload(assets_mod.external_view_file(context.operator_workspace_dir), {}) or {}
-    _event(
-        context,
-        "stage-completed",
+    context.emit(
+        WorkflowOperation.STAGE_COMPLETED,
         f"Phase 0 · external exposure measurement completed: {len(view.get('endpoints') or [])} endpoints",
     )
     if invocation_scope:
         scoped = assets_mod.merge_assets(resolution.hosts if resolution.hosts else _read_names(names_files[0]))
         kernel_mod.jdump(resolution.scoped_assets_path, scoped)
     else:
-        _event(context, "stage-started", "Phase 0 · coverage-aware asset selection started")
+        context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · coverage-aware asset selection started")
         commands_mod.cmd_perimeter_select(
             argparse.Namespace(target=spec.name, limit=limit or None, external_view="", out=""), context)
         selected = kernel_mod.jload(resolution.scoped_assets_path, {}) or {}
-        _event(
-            context,
-            "stage-completed",
+        context.emit(
+            WorkflowOperation.STAGE_COMPLETED,
             f"Phase 0 · run asset slice selected: {len(selected.get('all') or [])} assets",
         )
     scoped = kernel_mod.jload(resolution.scoped_assets_path, {}) or {}
@@ -127,46 +126,42 @@ def _read_names(path):
         return tuple(line.strip() for line in names_file if line.strip())
 
 
-def _event(context, operation, message, level="INFO"):
-    if context.event is not None:
-        context.event(operation, message, level)
-
 
 def phases():
     """Return scenario additions with their authoritative contract sections."""
     return (
         ScenarioPhase(
-            adds_to="0",
+            adds_to=RunPhase.SPEC,
             name="asset-list resolution",
             where=f"{contract} § Phase 0 addition — asset-list resolution",
         ),
         ScenarioPhase(
-            adds_to="0",
+            adds_to=RunPhase.SPEC,
             name="external vantage",
             where=f"{contract} § Phase 0 addition — external vantage",
         ),
         ScenarioPhase(
-            adds_to="0",
+            adds_to=RunPhase.SPEC,
             name="scope selection",
             where=f"{contract} § Phase 0 addition — scope selection",
         ),
         ScenarioPhase(
-            adds_to="4",
+            adds_to=RunPhase.PLAN,
             name="recon fingerprint and floor materialisation",
             where=f"{contract} § Phase 4 addition — recon fingerprint + floor materialization",
         ),
         ScenarioPhase(
-            adds_to="6",
+            adds_to=RunPhase.DEPTH,
             name="external-vantage rules every runner inherits",
             where=f"{contract} § Phase 6 addition — external-vantage rules every runner inherits",
         ),
         ScenarioPhase(
-            adds_to="6",
+            adds_to=RunPhase.DEPTH,
             name="depth per-asset",
             where=f"{contract} § Phase 6 addition — depth per-asset",
         ),
         ScenarioPhase(
-            adds_to="8",
+            adds_to=RunPhase.AUDIT,
             name="what this scenario's coverage counts",
             where=f"{contract} § Phase 8 addition — what this scenario's coverage counts",
         ),
@@ -221,7 +216,6 @@ def floor_rows(spec, *, assets=()):
             id=row["id"],
             skill=row["skill"],
             scope=row["scope"],
-            origin="network-asset",
             target=row["scope"],
             work_unit=row["scope"],
         )

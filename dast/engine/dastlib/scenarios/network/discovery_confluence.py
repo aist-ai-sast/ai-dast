@@ -6,12 +6,26 @@ import hashlib
 import json
 import os
 import re
+from enum import StrEnum
 
 from bs4 import BeautifulSoup
 
 from dastlib import atlassian as atlassian_mod, kernel as kernel_mod
 from dastlib.scenarios.network import assets as assets_mod
-from dastlib.scenarios.network.discovery_models import PageExtraction
+from dastlib.scenarios.network.discovery_models import (
+    ConfluencePageRecord,
+    ConfluenceSource,
+    FetchStatus,
+    PageExtraction,
+)
+
+
+class ExtractionType(StrEnum):
+    """How a configured inventory page is read: named table columns, or every line of the page."""
+
+    TABLE_COLUMNS = "table-columns"
+    LINES = "lines"
+
 
 _DOMAIN_TOKEN = re.compile(r"https?://[^\s<>\]\[()]+|(?:\*\.)?(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}")
 
@@ -35,7 +49,7 @@ def extract_domains(storage_html: str, extraction: dict) -> PageExtraction:
     values = []
     matched, available = set(), []
     configured = [str(value).strip() for value in extraction.get("headers") or [] if str(value).strip()]
-    if kind == "table-columns":
+    if kind == ExtractionType.TABLE_COLUMNS:
         allowed = {value.lower(): value for value in configured}
         if not allowed:
             raise ValueError("table-columns extraction requires at least one header")
@@ -55,7 +69,7 @@ def extract_domains(storage_html: str, extraction: dict) -> PageExtraction:
                     cell = cells[index]
                     values.append(cell.get_text(" ", strip=True))
                     values.extend(link.get("href", "") for link in cell.find_all("a"))
-    elif kind == "lines":
+    elif kind == ExtractionType.LINES:
         values.extend(soup.get_text("\n").splitlines())
         values.extend(link.get("href", "") for link in soup.find_all("a"))
     else:
@@ -71,27 +85,26 @@ def extract_domains(storage_html: str, extraction: dict) -> PageExtraction:
 def collect_domains(org, cfg, recon_dir, sources):
     """Collect configured Confluence inventories and persist their source metadata."""
     pages = cfg.get("confluence_pages") or []
-    metadata = {"status": "complete", "fetched_at": kernel_mod.now_utc_z(), "pages": []}
+    metadata = ConfluenceSource(fetched_at=kernel_mod.now_utc_z())
     domains = set()
     client = None
     if not isinstance(pages, list):
         sources.skipped("confluence", "perimeter.confluence_pages must be a list of typed page mappings")
-        metadata["status"] = "failed"
+        metadata.status = FetchStatus.FAILED
         pages = []
     elif not pages:
         sources.skipped("confluence", "no perimeter.confluence_pages are configured")
-        metadata["status"] = "failed"
+        metadata.status = FetchStatus.FAILED
     else:
         try:
             client = atlassian_mod.client_from_org(org, "confluence")
         except atlassian_mod.AtlassianError as error:
-            metadata["status"] = "failed"
+            metadata.status = FetchStatus.FAILED
             sources.skipped("confluence", str(error))
     for page in pages if client is not None else []:
         page_id = str(page.get("id") or "") if isinstance(page, dict) else ""
         page_name = str(page.get("name") or "") if isinstance(page, dict) else ""
         source_name = f"confluence-page-{page_id or 'invalid'}"
-        record = {"id": page_id, "name": page_name}
         sources.starting(source_name, page_name)
         try:
             if not isinstance(page, dict):
@@ -110,15 +123,15 @@ def collect_domains(org, cfg, recon_dir, sources):
                 )
             domains.update(extracted.domains)
             version = response.get("version") if isinstance(response.get("version"), dict) else {}
-            record.update(
-                {
-                    "status": "complete",
-                    "version": version.get("number") or "",
-                    "body_sha256": hashlib.sha256(storage_html.encode()).hexdigest(),
-                    "extracted_domains": len(extracted.domains),
-                    "headers_matched": list(extracted.matched),
-                    "headers_unmatched": list(extracted.unmatched),
-                }
+            record = ConfluencePageRecord(
+                id=page_id,
+                name=page_name,
+                status=FetchStatus.COMPLETE,
+                version=version.get("number") or "",
+                body_sha256=hashlib.sha256(storage_html.encode()).hexdigest(),
+                extracted_domains=len(extracted.domains),
+                headers_matched=extracted.matched,
+                headers_unmatched=extracted.unmatched,
             )
             sources.used(
                 source_name,
@@ -126,18 +139,20 @@ def collect_domains(org, cfg, recon_dir, sources):
                 + (f" {extracted.matched_note}" if extracted.matched_note else ""),
             )
         except (atlassian_mod.AtlassianError, ValueError) as error:
-            record.update({"status": "failed", "error": str(error), "extracted_domains": 0})
-            metadata["status"] = "partial" if domains else "failed"
+            record = ConfluencePageRecord(
+                id=page_id, name=page_name, status=FetchStatus.FAILED, error=str(error), extracted_domains=0,
+            )
+            metadata.status = FetchStatus.PARTIAL if domains else FetchStatus.FAILED
             sources.skipped(source_name, str(error))
-        metadata["pages"].append(record)
-    if domains and any(record.get("status") == "failed" for record in metadata["pages"]):
-        metadata["status"] = "partial"
+        metadata.pages.append(record)
+    if domains and any(record.status == FetchStatus.FAILED for record in metadata.pages):
+        metadata.status = FetchStatus.PARTIAL
     kernel_mod.atomic_write(
         os.path.join(recon_dir, "confluence-domains.txt"),
         "\n".join(sorted(domains)) + ("\n" if domains else ""),
     )
     kernel_mod.atomic_write(
         os.path.join(recon_dir, "confluence-source.json"),
-        json.dumps(metadata, indent=2, sort_keys=True) + "\n",
+        json.dumps(metadata.model_dump(mode="json", exclude_none=True), indent=2, sort_keys=True) + "\n",
     )
     return sorted(domains)

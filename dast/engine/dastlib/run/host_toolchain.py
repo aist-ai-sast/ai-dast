@@ -8,32 +8,18 @@ owns the argv and what a valid request is; who runs it and when is the runner's.
 from __future__ import annotations
 
 import os
-import re
-from dataclasses import asdict, dataclass
+from collections.abc import Iterable
 
 try:
     import yaml
 except ModuleNotFoundError:  # pragma: no cover - deployment installs PyYAML; callers still fail closed.
     yaml = None
 
-_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*")
+from dastlib.domain.agent_execution_models import AgentToolGrowthArtifact, ToolOutcome, is_package_name
+from dastlib.domain.workflow_models import EstateDisposition, ToolEstateAssessment
 
 #: Above the handful a real tool gap needs, so a malformed request refuses instead of installing a list.
 MAX_PACKAGES = 8
-
-
-@dataclass(frozen=True)
-class ToolEstateAssessment:
-    job_id: str
-    binary: str
-    package: str
-    needed_for: str
-    proposal: str
-    disposition: str
-    reason: str
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 def _validated_names(packages) -> tuple[str, ...]:
@@ -43,7 +29,7 @@ def _validated_names(packages) -> tuple[str, ...]:
     names = tuple(str(value) for value in packages)
     if not names or len(names) > MAX_PACKAGES:
         raise ValueError(f"host package request must name 1..{MAX_PACKAGES} packages")
-    if any(not _PACKAGE.fullmatch(value) for value in names):
+    if any(not is_package_name(value) for value in names):
         raise ValueError("package names must use Debian package-name syntax")
     return names
 
@@ -83,54 +69,46 @@ def _security_tool_pins(project_root: str) -> dict[str, str]:
     for value in rows:
         pin = str(value or "").strip()
         package = pin.split("=", 1)[0]
-        if not _PACKAGE.fullmatch(package) or package in pins:
+        if not is_package_name(package) or package in pins:
             raise ValueError("apt security-tool estate contains an invalid or duplicate package")
         pins[package] = pin
     return pins
 
 
-def assess_tool_growth(project_root: str, artifacts) -> tuple[ToolEstateAssessment, ...]:
+def assess_tool_growth(
+    project_root: str, artifacts: Iterable[AgentToolGrowthArtifact]
+) -> tuple[ToolEstateAssessment, ...]:
     """Turn per-job observations into deterministic operator-facing estate proposals."""
     pins = _security_tool_pins(project_root)
     assessments = []
-    artifact_rows = artifacts if isinstance(artifacts, list) else ()
-    for artifact in artifact_rows:
-        if not isinstance(artifact, dict):
-            continue
-        job_id = str(artifact.get("job_id") or "")
-        tool_rows = artifact.get("tools") if isinstance(artifact.get("tools"), list) else ()
-        for row in tool_rows:
-            if not isinstance(row, dict):
-                continue
-            binary = str(row.get("binary") or "")
-            package = str(row.get("package") or "")
-            needed_for = str(row.get("needed_for") or "")
-            version = str(row.get("package_version") or "")
-            installer = str(row.get("installer") or "")
-            outcome = str(row.get("outcome") or "")
+    for artifact in artifacts:
+        job_id = artifact.job_id
+        for row in artifact.tools:
+            binary, package, needed_for = row.binary, row.package, row.needed_for
+            version, outcome = row.package_version, row.outcome
             current = pins.get(package, "")
-            if not binary or not needed_for or not _PACKAGE.fullmatch(package) or installer != "apt":
-                disposition, proposal = "dropped", ""
+            if not binary or not needed_for or not is_package_name(package):
+                disposition, proposal = EstateDisposition.DROPPED, ""
                 reason = "tool row lacks an apt package, binary, or purpose"
             elif current:
-                disposition, proposal = "already-pinned", current
+                disposition, proposal = EstateDisposition.ALREADY_PINNED, current
                 reason = (
                     "estate already carries the measured version"
                     if version and current == f"{package}={version}"
                     else f"estate carries {current}; observed version is {version or 'unmeasured'}"
                 )
-            elif outcome == "installed" and version:
-                disposition, proposal = "propose", f"{package}={version}"
+            elif outcome == ToolOutcome.INSTALLED and version:
+                disposition, proposal = EstateDisposition.PROPOSE, f"{package}={version}"
                 reason = "installed during the run and absent from the declared estate"
-            elif outcome in {"named-not-supplied", "not-attempted-on-tier"} and not version:
-                disposition, proposal = "propose", package
+            elif outcome in {ToolOutcome.NAMED_NOT_SUPPLIED, ToolOutcome.NOT_ATTEMPTED_ON_TIER} and not version:
+                disposition, proposal = EstateDisposition.PROPOSE, package
                 reason = (
                     "host did not supply the named package"
-                    if outcome == "named-not-supplied"
+                    if outcome == ToolOutcome.NAMED_NOT_SUPPLIED
                     else "the run tier or assignment authority barred installation"
                 )
             else:
-                disposition, proposal = "dropped", ""
+                disposition, proposal = EstateDisposition.DROPPED, ""
                 reason = "tool row has no supported estate state or measured installed version"
             assessments.append(ToolEstateAssessment(
                 job_id=job_id,

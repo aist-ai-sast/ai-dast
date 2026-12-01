@@ -19,7 +19,9 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.domain.artifact_models import TrackerSyncStatus as _SYNC
-from dastlib.domain.check_result_models import RecordedCheckResults, ResultAddress, VerdictStatus
+from dastlib.domain.check_result_models import ResultAddress, VerdictStatus
+from dastlib.domain.workflow_models import RequiredOutput
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.run import lifecycle, scoped_assets as scoped_assets_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 
@@ -384,11 +386,8 @@ def store_tracker_record(runs_dir, run_id, *, finding, key, url, org, redactor, 
         return publication.record
 
 
-def record_matches(runs_dir, run_id, record, source_verdict_id):
-    """Whether a stored tracker record is the external issue for the assigned source verdict."""
-    results = RecordedCheckResults.from_list(kernel_mod.json_file_or_default(
-        run_folder.check_results_file(runs_dir, run_id), [],
-    ))
+def record_matches(results, record, source_verdict_id):
+    """Whether a stored tracker record is the external issue for the assigned source verdict among `results`."""
     return results.same_result(
         ResultAddress(verdict_id=source_verdict_id, item=record.get("finding", "")),
         ResultAddress(verdict_id=record.get("source_verdict_id", ""), item=record.get("finding", "")),
@@ -396,6 +395,11 @@ def record_matches(runs_dir, run_id, record, source_verdict_id):
 
 
 def _publication_source(runs_dir, run_id, finding, source_verdict_id):
+    """The confirmed verdict an external issue is published for, and the run's verdicts it was read from.
+
+    Read through the refusing reader, once, and handed to every later step: what follows writes an
+    external issue, and a torn verdicts file must stop that rather than read as some other answer.
+    """
     armed = run_folder.armed_target_spec(runs_dir, run_id) or {}
     tracker = armed.get("tracker") if isinstance(armed, dict) else None
     try:
@@ -406,27 +410,25 @@ def _publication_source(runs_dir, run_id, finding, source_verdict_id):
         tracker_owned = False
     if not tracker_owned or not isinstance(tracker, dict) or not tracker.get("enabled"):
         raise ValueError("this scenario does not declare an enabled tracker workflow")
-    verdicts = kernel_mod.json_file_or_default(
-        run_folder.check_results_file(runs_dir, run_id), [])
-    source = RecordedCheckResults.from_list(verdicts).select(verdict_id=source_verdict_id, item=finding)
+    results = check_publication_mod.recorded_results(runs_dir, run_id)
+    source = results.select(verdict_id=source_verdict_id, item=finding)
     if source is None or source.status != VerdictStatus.VULN or source.item != finding:
         raise ValueError("finding is not a current confirmed vuln")
-    return source, verdicts
+    return source, results
 
 
 def validate_tracker_record(runs_dir, run_id, *, finding, key, url, org, redactor, source_verdict_id=""):
     """Validate one tracker binding without publishing it."""
-    source, verdicts = _publication_source(runs_dir, run_id, finding, source_verdict_id)
+    source, recorded = _publication_source(runs_dir, run_id, finding, source_verdict_id)
     if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key):
         raise ValueError("issue key is invalid")
     site = atlassian_mod.site_url(org or {})
     if not site or url != site + "/browse/" + key:
         raise ValueError("issue URL is outside the configured tracker")
-    path = run_folder.artifact_file(runs_dir, run_id, "tracker-created.json")
+    path = run_folder.tracker_created_file(runs_dir, run_id)
     payload = kernel_mod.json_file_or_default(path, {})
     rows = payload.get("records") if isinstance(payload, dict) else []
     rows = [row for row in (rows or []) if isinstance(row, dict)]
-    recorded = RecordedCheckResults.from_list(verdicts)
     assigned = ResultAddress(verdict_id=source.identity, item=finding)
     current = next(
         (
@@ -459,7 +461,7 @@ def validate_tracker_record(runs_dir, run_id, *, finding, key, url, org, redacto
 
 def publish_report_issue(layout, run_id, job, finding, *, client_factory=atlassian_mod.client_from_org):
     """Create at most once; after an uncertain POST, reconcile its exact remote publication marker."""
-    path = run_folder.artifact_file(layout.runs_dir, run_id, "tracker-created.json")
+    path = run_folder.tracker_created_file(layout.runs_dir, run_id)
     if not _publication_is_owed(layout, run_id, job, path):
         return
     org = org_config.load_org_config(layout.project_root)
@@ -496,11 +498,11 @@ class _PublicationIntent:
 
 def _publication_is_owed(layout, run_id, job, path):
     """Whether this job still owes an external issue, and may ask for one."""
-    if "tracker-record:inputs" not in job.required_outputs:
+    if RequiredOutput.TRACKER_RECORD_INPUTS not in job.required_outputs:
         return False
     if not job.source_verdict_id:
         raise ValueError("tracker publication requires an engine-assigned source verdict ID")
-    _publication_source(layout.runs_dir, run_id, job.queue_item, job.source_verdict_id)
+    _source, results = _publication_source(layout.runs_dir, run_id, job.queue_item, job.source_verdict_id)
     with lifecycle.transaction(layout.runs_dir, run_id):
         recorded = kernel_mod.json_file_or_default(path, {})
         if _has_record_for(recorded, job.source_verdict_id):
@@ -508,7 +510,7 @@ def _publication_is_owed(layout, run_id, job, path):
     matches = finding_sidecar.for_result_identity(
         finding_sidecar.for_run(layout.reports_dir, run_id), item=job.queue_item,
         target=job.scope[0], verdict_id=job.source_verdict_id,
-        verdict_rows=kernel_mod.json_file_or_default(run_folder.check_results_file(layout.runs_dir, run_id), []),
+        results=results,
     )
     # The applicator must publish the validated local report before requesting an external write.
     return len(matches) == 1

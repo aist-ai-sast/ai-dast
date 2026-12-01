@@ -242,17 +242,16 @@ def test_a_fourth_scenario_s_mechanical_handler_is_claimed_executed_and_checked(
 def test_a_step_whose_applicability_the_engine_cannot_read_does_not_run(tmp_path, fourth):
     """The applicability vocabulary is closed: a form the engine does not read is a step nothing can
     decide, so it is refused rather than performed on a guess."""
-    del tmp_path
-    step = scenarios_base.ScenarioStep(
-        id="fourth:guesswork",
-        phase="4",
-        seed_agent_job="analyse",
-        agent_contract="change-analysis",
-        completion="run-state:change_analysis_done",
-        applies_when="whenever-it-seems-right",
-    )
-
-    assert facts_mod.step_applies(fourth, step, spec=None) is False
+    del tmp_path, fourth
+    with pytest.raises(ValueError, match="names applies_when"):
+        scenarios_base.ScenarioStep(
+            id="fourth:guesswork",
+            phase="4",
+            seed_agent_job="analyse",
+            agent_contract="change-analysis",
+            completion="run-state:change_analysis_done",
+            applies_when="whenever-it-seems-right",
+        )
 
 
 def test_a_step_declaring_neither_a_handler_nor_a_seeded_job_is_refused_at_declaration(tmp_path):
@@ -299,18 +298,16 @@ def test_a_run_whose_scenario_declares_nothing_settled_is_not_reported_complete(
 def test_a_misspelled_audit_requirement_is_refused_rather_than_read_as_no_obligation(tmp_path, fourth):
     """`getattr(..., default=False)` would read a typo as "this run does not owe it" — a step silently
     never performed, which is the outcome the closed vocabularies exist to prevent."""
-    del tmp_path
-    step = scenarios_base.ScenarioStep(
-        id="fourth:typo",
-        phase="4",
-        seed_agent_job="analyse",
-        agent_contract="change-analysis",
-        completion="run-state:change_analysis_done",
-        applies_when="audit:prod_validaton",
-    )
-
-    with pytest.raises(ValueError, match="not an audit requirement"):
-        facts_mod.step_applies(fourth, step, spec=None)
+    del tmp_path, fourth
+    with pytest.raises(ValueError, match="names applies_when 'prod_validaton'"):
+        scenarios_base.ScenarioStep(
+            id="fourth:typo",
+            phase="4",
+            seed_agent_job="analyse",
+            agent_contract="change-analysis",
+            completion="run-state:change_analysis_done",
+            applies_when="prod_validaton",
+        )
 
 
 def test_an_audit_step_needs_both_the_obligation_and_the_capability(tmp_path):
@@ -323,7 +320,7 @@ def test_an_audit_step_needs_both_the_obligation_and_the_capability(tmp_path):
         seed_agent_job="validate",
         agent_contract="prodval",
         completion="verdicts:PRODVAL",
-        applies_when="audit:prod_validation",
+        applies_when=scenarios_base.AuditRequirement.PROD_VALIDATION,
     )
     owing = types.SimpleNamespace(audit_requirements=lambda: scenarios_base.AuditRequirements(prod_validation=True))
     not_owing = types.SimpleNamespace(
@@ -355,6 +352,28 @@ def test_a_step_the_status_query_cannot_read_refuses_instead_of_reporting_incomp
 
     with pytest.raises(workflow_store.WorkflowRunInvalid, match="not one this engine reads"):
         store.status(run_id)
+
+
+def test_a_queue_step_is_settled_by_every_verdict_owing_it_not_by_their_item(tmp_path, fourth):
+    """Two findings on one item and asset are two obligations, minted one per verdict. Read by item and
+    asset instead, the first one's work answers for both, and the run reads as complete while it still owes
+    the second."""
+    runs_dir, run_id = _run(tmp_path)
+    fourth.steps = lambda: (scenarios_base.ScenarioStep(id="fourth:report", phase="8", requests_queue="report"),)
+    (runs_dir / run_id / "check_results.json").write_text(json.dumps([
+        {"item": "login", "target": "qa.example", "status": "vuln", "check_id": "AUTH-1"},
+        {"item": "login", "target": "qa.example", "status": "vuln", "check_id": "AUTH-2"},
+    ]), encoding="utf-8")
+    store = WorkflowStore(str(runs_dir), load_spec=lambda _name: None, redactor=ProjectRedactor((), ()))
+
+    def settle_one():
+        store.add_job(run_id, store.planned_queue_jobs(run_id, "report")[0])
+        store.update_queues(run_id, {"report": {"add": (), "remove": ["login"]}}, origin="engine")
+        return store.status(run_id).completion.scenario_postconditions_complete
+
+    assert len(store.planned_queue_jobs(run_id, "report")) == 2
+    assert settle_one() is False, "one verdict's work answered for the other"
+    assert settle_one() is True
 
 
 def test_a_verdict_the_step_names_settles_it(tmp_path, fourth):

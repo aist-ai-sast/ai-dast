@@ -1,4 +1,5 @@
 import pytest
+from dastlib.domain.agent_execution_models import AgentToolGrowthArtifact
 from dastlib.run import host_toolchain
 
 
@@ -37,6 +38,7 @@ def test_closing_turns_every_tool_observation_into_an_operator_estate_decision(t
         encoding="utf-8",
     )
     rows = [{
+        "run_id": "run-1",
         "job_id": "check-1",
         "tools": [
             {
@@ -48,13 +50,15 @@ def test_closing_turns_every_tool_observation_into_an_operator_estate_decision(t
                 "installer": "apt", "outcome": "named-not-supplied", "needed_for": "parse YAML",
             },
             {
-                "binary": "custom", "package": "custom", "package_version": "",
-                "installer": "manual", "outcome": "installed", "needed_for": "inspect target",
+                "binary": "custom", "package": "Custom Tool", "package_version": "",
+                "installer": "apt", "outcome": "installed", "needed_for": "inspect target",
             },
         ],
     }]
 
-    assessed = host_toolchain.assess_tool_growth(str(tmp_path), rows)
+    assessed = host_toolchain.assess_tool_growth(
+        str(tmp_path), [AgentToolGrowthArtifact.model_validate(row) for row in rows]
+    )
 
     assert [(row.binary, row.disposition, row.proposal) for row in assessed] == [
         ("jq", "already-pinned", "jq=1.7-1"),

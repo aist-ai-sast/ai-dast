@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_serializer
 
-from dastlib.domain import runbook_artifact_models, target_context_models
+from dastlib.domain import check_result_models, runbook_artifact_models, target_context_models, workflow_models
 
 
 class AgentInputBuildError(ValueError):
@@ -27,6 +29,67 @@ class AgentContextModel(BaseModel):
     #: contract reads. No field carries an alias, in this model or in the rows it nests, so the
     #: packet's keys are the field names and there is no second spelling to configure.
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class ArtifactReadState(StrEnum):
+    """Why a prepared-context read projected no artifact. It travels in the packet as that section's
+    `status`, so a job can tell a section with nothing in it from one that could not be read."""
+
+    ABSENT = "absent"
+    DEGRADED = "degraded"
+
+
+class UnreadSection(BaseModel):
+    """A prepared section a read could not fill, as the packet carries it.
+
+    Keys beside these are ignored rather than refused: a section that says it was not read is not read,
+    whatever else a projection added to it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    status: ArtifactReadState
+    detail: str = Field(default="", exclude_if=lambda detail: not detail)
+
+
+class PacketVerdict(check_result_models.PublishedCheckResult):
+    """A recorded verdict as a job packet carries it: its current evidence, its identity, and the revision
+    it was read at, which is what a result about it is published against. The host's publication history
+    stays out.
+
+    Dumped with exactly the keys it was built with, so a field the record left unset does not reach the
+    agent as a blank it could read as a statement.
+    """
+
+    verdict_id: str = Field(min_length=1)
+    result_revision: int = Field(ge=0)
+
+    @classmethod
+    def of(cls, record: check_result_models.PublishedCheckResult, *, without=()) -> PacketVerdict:
+        """`record` as a packet shows it, less the fields named in `without`."""
+        return cls.model_validate({
+            **record.model_dump(mode="json", exclude_unset=True, exclude={"publication", *without}),
+            "verdict_id": record.identity,
+            "result_revision": record.revision,
+        })
+
+    @model_serializer(mode="wrap")
+    def _only_the_keys_it_was_built_with(self, write: Any) -> dict:
+        return {key: value for key, value in write(self).items() if key in self.model_fields_set}
+
+
+class DecisionEvidence(AgentContextModel):
+    """What decided a verdict: the trace it was published with, and the activity rows it cites."""
+
+    decision: dict[str, JsonValue] | None
+    evidence: tuple[dict[str, JsonValue], ...]
+
+
+class VerdictEvidence(AgentContextModel):
+    """A verdict and the activity rows it cites."""
+
+    verdict: PacketVerdict
+    evidence: tuple[dict[str, JsonValue], ...]
 
 
 class AuthProjection(AgentContextModel):
@@ -74,7 +137,7 @@ class RecoveryContext(AgentContextModel):
     reconcile_external_state: bool
     activity: tuple[RecoveryActivity, ...]
     #: Distinct refusal constraints in durable order.
-    refusals: tuple[dict[str, JsonValue], ...] = ()
+    refusals: tuple[workflow_models.JobRefusal, ...] = ()
 
 
 class LaunchPolicyProjection(AgentContextModel):
@@ -154,26 +217,38 @@ class DiscoveryContext(SourceResearchContext):
 
 class VerifyContext(AgentContextModel):
     prepared_resources: PreparedResources
-    candidate: dict[str, JsonValue]
-    decision_evidence: dict[str, JsonValue]
+    candidate: PacketVerdict
+    decision_evidence: DecisionEvidence
     tracker: dict[str, JsonValue]
     discovery_origin: dict[str, JsonValue]
 
 
 class ProdvalContext(AgentContextModel):
     prepared_resources: PreparedResources
-    source_verdict_evidence: dict[str, JsonValue]
+    source_verdict_evidence: VerdictEvidence
     prod_access: dict[str, JsonValue]
     validation_asset: str
 
 
+class CededToReportedVerdict(AgentContextModel):
+    """A subject the reported verdict examined and left to another verdict, which is reported itself."""
+
+    ceded: check_result_models.CededSubject
+    #: The owner's own item, so the report can name the finding that covers this subject.
+    owner_item: str
+
+
 class ReportContext(AgentContextModel):
     report_kind: str
-    verdict: dict[str, JsonValue]
+    #: The verdict this report is written from, without its `ceded` list: what it cedes that holds is
+    #: `ceded_subjects`.
+    verdict: PacketVerdict
     verification: dict[str, JsonValue] | None
     decision_trace: dict[str, JsonValue] | None
     cited_evidence: JsonValue
     tracker: dict[str, JsonValue]
+    #: Subjects another of this run's reports owns, so this one does not write them up again.
+    ceded_subjects: tuple[CededToReportedVerdict, ...] = ()
 
 
 class DiscoveryToolGrowth(AgentContextModel):
@@ -185,7 +260,7 @@ class CloseContext(AgentContextModel):
     created_resources: tuple[dict[str, JsonValue], ...]
     cleanup_instructions: tuple[str, ...]
     discovery_tool_growth: DiscoveryToolGrowth
-    current_findings: tuple[dict[str, JsonValue], ...]
+    current_findings: tuple[PacketVerdict, ...]
     skill_proposals: tuple[dict[str, JsonValue], ...]
 
 

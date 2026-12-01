@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from dastlib.domain import plan_models as plan_models_mod
+from dastlib.gateway.supervisor_stream import ProcessExit
 from dastlib.integration_contract import ContractErrorCode, DastContractError, DastRunState
 from dastlib.run import plan_state as plan_state_mod
 
@@ -107,7 +108,7 @@ def project(request, operations: FinalizationOperations):
         )
         if preselected and source_verified and operations.stand_drifted(runtime, request.target_id, selection):
             raise DastContractError(ContractErrorCode.SOURCE_DRIFT, operations.stand_drift_message)
-        if request.process_status not in {"finished", "stopped"}:
+        if request.process_status not in {ProcessExit.FINISHED, ProcessExit.STOPPED}:
             failure = f"process ended as {request.process_status}; engine finalized the run as {state.value}"
     except DastContractError as error:
         state = DastRunState.FAILED

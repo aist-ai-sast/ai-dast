@@ -35,8 +35,8 @@ report owes.
   `not-tested` row does not read as a checked endpoint. It writes `run-state.json` and a durable workflow
   event; AIST receives the complete operator message from that journal, while Prometheus projects its bounded
   coverage counts as `dast_run_coverage`. The record is replaced rather
-  than appended, so re-recording it after later verdicts costs nothing and skipping that under-reports the
-  run — which is why the stage re-runs on every dispatch of its phase rather than once.
+  than appended, and it remembers which verdicts it measured from: the stage measures again whenever the
+  run's verdicts are no longer those, and not otherwise.
 
 ## What a finding report owes
 

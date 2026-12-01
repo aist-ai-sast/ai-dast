@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+from enum import StrEnum
 
 from dastlib import current_run as current_run_mod, run_folder
 from dastlib.findings.transcript_reconciliation import (
@@ -15,6 +16,13 @@ from dastlib.findings.transcript_reconciliation import (
     transcript_reconciliation,
 )
 from dastlib.store import sync_runtime as sync_runtime_mod
+
+
+class CanaryHalf(StrEnum):
+    """Which half of the logging canary one `canary-selfcheck` call performs."""
+
+    ARM = "arm"
+    VERIFY = "verify"
 
 
 def cmd_reconcile(args, *, runs_dir, history_db):
@@ -87,7 +95,7 @@ def cmd_canary_selfcheck(args, *, runs_dir):
     half = getattr(args, "half", "") or ""
     marker_path = canary_selfcheck_marker_path(runs_dir, run_id)
     activity_log_path = run_folder.activity_log_file(runs_dir, run_id)
-    if half == "arm" or (not half and not os.path.exists(marker_path)):
+    if half == CanaryHalf.ARM or (not half and not os.path.exists(marker_path)):
         os.makedirs(os.path.dirname(marker_path), exist_ok=True)
         open(marker_path, "w", encoding="utf-8").close()
         print(

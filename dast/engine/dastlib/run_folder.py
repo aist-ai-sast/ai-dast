@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from enum import StrEnum
 from typing import NamedTuple
 
 from dastlib import kernel as kernel_mod, shared_files
@@ -18,7 +19,8 @@ from dastlib import kernel as kernel_mod, shared_files
 RunDirectoryUnshared = shared_files.DirectoryUnshared
 create_run_directory = shared_files.create_directory
 
-_SNAPSHOT_PARTS = ("baseline.json", "endpoints.json", "headers.json", "source-heads.json")
+_SOURCE_HEADS = "source-heads.json"
+_SNAPSHOT_PARTS = ("baseline.json", "endpoints.json", "headers.json", _SOURCE_HEADS)
 
 
 def run_file(runs_dir, run_id, *parts):
@@ -54,6 +56,11 @@ def resolved_target_file(runs_dir, run_id):
     return run_file(runs_dir, run_id, "snapshot", "resolved-target.json")
 
 
+def source_heads_file(runs_dir, run_id):
+    """The commit each of the target's source repositories stood at when the run was armed."""
+    return run_file(runs_dir, run_id, "snapshot", _SOURCE_HEADS)
+
+
 def target_context_file(runs_dir, run_id):
     """The target's runtime context as the run was armed with it — environment, sources, dependencies."""
     return run_file(runs_dir, run_id, "snapshot", "target-context.json")
@@ -62,6 +69,11 @@ def target_context_file(runs_dir, run_id):
 def check_plan_file(runs_dir, run_id):
     """The run's worklist, which `dast-discovery` and `dast-check-runner` read."""
     return run_file(runs_dir, run_id, "plan", "check-plan.json")
+
+
+def plan_values_file(runs_dir, run_id):
+    """The values plan-build bound a check's plan-time arguments to; only `run.plan_state` writes it."""
+    return run_file(runs_dir, run_id, "plan", "plan-values.json")
 
 
 def change_analysis_file(runs_dir, run_id):
@@ -107,6 +119,11 @@ def cleanup_file(runs_dir, run_id):
     return artifact_file(runs_dir, run_id, "cleanup.json")
 
 
+def skill_growth_file(runs_dir, run_id):
+    """The Phase-9 closer's skill-growth proposals, which the audit rules on and the landing reads."""
+    return artifact_file(runs_dir, run_id, "skill-growth.json")
+
+
 def workflow_jobs_file(runs_dir, run_id):
     """The generic workflow job ledger; only ``dastlib.workflow.store`` writes it."""
     return run_file(runs_dir, run_id, "work", "jobs.json")
@@ -134,29 +151,6 @@ def workflow_refusals_file(runs_dir, run_id, job_id):
     otherwise see only N-1 and repair one constraint by breaking another.
     """
     return os.path.join(workflow_results_dir(runs_dir, run_id), f"{job_id}.refusals.jsonl")
-
-
-def read_job_refusals(runs_dir, run_id, job_id):
-    """Each distinct refusal that log holds, oldest first — the one reader of the row shape.
-
-    The operator action and the repairing agent's packet must be told the same thing, so they read
-    through here rather than each parsing the file. An absent log is empty; an unreadable one raises,
-    because reporting it as "no refusals" is the same answer as a job that was never refused. What that
-    costs is the caller's to decide: the packet refuses to be built, the terminal settle carries on
-    without the detail.
-    """
-    seen, ordered = set(), []
-    try:
-        for row, _line in kernel_mod.jsonl_rows(workflow_refusals_file(runs_dir, run_id, job_id)):
-            if row is None:
-                continue
-            detail = str(row.get("detail") or "")
-            if detail and detail not in seen:
-                seen.add(detail)
-                ordered.append({"attempt": int(row.get("attempt") or 0), "detail": detail})
-    except FileNotFoundError:
-        return ()
-    return tuple(ordered)
 
 
 def agent_input_dir(runs_dir, run_id):
@@ -194,7 +188,14 @@ def workflow_launch_spec_file(runs_dir, run_id):
     return run_file(runs_dir, run_id, "work", "target-spec.json")
 
 
-def workflow_checkpoint_file(runs_dir, run_id, checkpoint):
+class Checkpoint(StrEnum):
+    """The idempotent bootstrap checkpoints the workflow application service records."""
+
+    PHASE_1_RESTORED = "phase-1-restored"
+    PHASE_1_PREPARED = "phase-1-prepared"
+
+
+def workflow_checkpoint_file(runs_dir, run_id, checkpoint: Checkpoint):
     """One idempotent bootstrap/stage checkpoint owned by the workflow application service."""
     return run_file(runs_dir, run_id, "work", "checkpoints", f"{checkpoint}.json")
 
@@ -415,12 +416,21 @@ def _snapshot_part_of(part):
     return lambda runs_dir, run_id: run_file(runs_dir, run_id, "snapshot", part)
 
 
+class ArtifactKind(StrEnum):
+    """What shape one run artifact has, which decides how its size is measured."""
+
+    JSON = "json"
+    JSONL = "jsonl"
+    DIR = "dir"
+    FILE = "file"
+
+
 class RunArtifact(NamedTuple):
     """A run artifact and whether a supported query returns its content."""
 
     name: str
     path: Callable[[str, str], str]
-    kind: str
+    kind: ArtifactKind
     content_query: bool = False
 
 
@@ -493,6 +503,11 @@ def known_issues_file(runs_dir, run_id):
     return artifact_file(runs_dir, run_id, "jira-known-issues.json")
 
 
+def tracker_created_file(runs_dir, run_id):
+    """The external issues this run created, and the intent recorded before each create."""
+    return artifact_file(runs_dir, run_id, "tracker-created.json")
+
+
 def scoped_assets_file(runs_dir, run_id):
     """The one selected-surface snapshot consumed by planning and external-input collection."""
     return run_file(runs_dir, run_id, "snapshot", "assets-scoped.json")
@@ -519,57 +534,60 @@ def aist_report_file(runs_dir, run_id):
 #: `jsonl` carries a line count, `json` a count only where the payload is a list, `dir` a file count of its
 #: top level, `tree` a file count through its subdirectories, `file` only its size.
 RUN_ARTIFACTS = (
-    RunArtifact("snapshot/resolved-target.json", resolved_target_file, "json"),
-    RunArtifact("snapshot/target-context.json", target_context_file, "json"),
-    RunArtifact("snapshot/target-spec.armed.json", armed_target_spec_file, "json"),
-    RunArtifact("snapshot/assets-scoped.json", scoped_assets_file, "json"),
-    *(RunArtifact(f"snapshot/{part}", _snapshot_part_of(part), "json") for part in _SNAPSHOT_PARTS),
-    RunArtifact("plan/check-plan.json", check_plan_file, "json", content_query=True),
-    RunArtifact("run-state.json", run_state_file, "json"),
-    RunArtifact("work/jobs.json", workflow_jobs_file, "json"),
-    RunArtifact("work/scope-relations.json", workflow_scope_relations_file, "json"),
-    RunArtifact("work/results/", workflow_results_dir, "dir"),
-    RunArtifact("change-analysis.json", change_analysis_file, "json"),
-    RunArtifact("check_results.json", check_results_file, "json", content_query=True),
-    RunArtifact("decisions.json", decisions_file, "json", content_query=True),
-    RunArtifact("activity.jsonl", activity_log_file, "jsonl", content_query=True),
-    RunArtifact("artifacts/command-assets.jsonl", command_assets_file, "jsonl"),
-    RunArtifact("phase-timeline.jsonl", phase_timeline_file, "jsonl"),
-    RunArtifact("token-usage.json", token_usage_file, "json"),
-    RunArtifact("integration-context.json", integration_context_file, "json"),
-    RunArtifact("artifacts/analysis.json", analysis_file, "json"),
-    RunArtifact("artifacts/change-intelligence.json", change_intelligence_file, "json"),
-    RunArtifact("artifacts/recon-collection.json", recon_collection_file, "json"),
-    RunArtifact("artifacts/recon.json", recon_file, "json"),
-    RunArtifact("artifacts/discovery.json", discovery_file, "json"),
-    RunArtifact("artifacts/prod-access.json", prod_access_file, "json"),
-    RunArtifact("artifacts/runbook.json", runbook_file, "json"),
-    RunArtifact("artifacts/tool-growth/", tool_growth_dir, "dir"),
+    RunArtifact("snapshot/resolved-target.json", resolved_target_file, ArtifactKind.JSON),
+    RunArtifact("snapshot/target-context.json", target_context_file, ArtifactKind.JSON),
+    RunArtifact("snapshot/target-spec.armed.json", armed_target_spec_file, ArtifactKind.JSON),
+    RunArtifact("snapshot/assets-scoped.json", scoped_assets_file, ArtifactKind.JSON),
+    *(RunArtifact(f"snapshot/{part}", _snapshot_part_of(part), ArtifactKind.JSON) for part in _SNAPSHOT_PARTS),
+    RunArtifact("plan/check-plan.json", check_plan_file, ArtifactKind.JSON, content_query=True),
+    RunArtifact("plan/plan-values.json", plan_values_file, ArtifactKind.JSON),
+    RunArtifact("run-state.json", run_state_file, ArtifactKind.JSON),
+    RunArtifact("work/jobs.json", workflow_jobs_file, ArtifactKind.JSON),
+    RunArtifact("work/scope-relations.json", workflow_scope_relations_file, ArtifactKind.JSON),
+    RunArtifact("work/results/", workflow_results_dir, ArtifactKind.DIR),
+    RunArtifact("change-analysis.json", change_analysis_file, ArtifactKind.JSON),
+    RunArtifact("check_results.json", check_results_file, ArtifactKind.JSON, content_query=True),
+    RunArtifact("decisions.json", decisions_file, ArtifactKind.JSON, content_query=True),
+    RunArtifact("activity.jsonl", activity_log_file, ArtifactKind.JSONL, content_query=True),
+    RunArtifact("artifacts/command-assets.jsonl", command_assets_file, ArtifactKind.JSONL),
+    RunArtifact("phase-timeline.jsonl", phase_timeline_file, ArtifactKind.JSONL),
+    RunArtifact("token-usage.json", token_usage_file, ArtifactKind.JSON),
+    RunArtifact("integration-context.json", integration_context_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/analysis.json", analysis_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/change-intelligence.json", change_intelligence_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/recon-collection.json", recon_collection_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/recon.json", recon_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/discovery.json", discovery_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/prod-access.json", prod_access_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/runbook.json", runbook_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/tool-growth/", tool_growth_dir, ArtifactKind.DIR),
     # A directory per check job, holding that job's callback channel and the interactions it saw —
     # `dastlib.oob` states why the channel cannot be shared across concurrent job sessions.
-    RunArtifact("artifacts/oob/", oob_dir, "dir"),
-    RunArtifact("artifacts/cleanup.json", cleanup_file, "json"),
-    RunArtifact("artifacts/operator-actions.json", operator_actions_file, "json"),
-    RunArtifact(
-        "artifacts/skill-growth.json",
-        lambda runs_dir, run_id: artifact_file(runs_dir, run_id, "skill-growth.json"),
-        "json",
-    ),
+    RunArtifact("artifacts/oob/", oob_dir, ArtifactKind.DIR),
+    RunArtifact("artifacts/cleanup.json", cleanup_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/operator-actions.json", operator_actions_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/skill-growth.json", skill_growth_file, ArtifactKind.JSON),
     RunArtifact(
         "artifacts/skill-growth-apply.json",
         lambda runs_dir, run_id: artifact_file(runs_dir, run_id, "skill-growth-apply.json"),
-        "json",
+        ArtifactKind.JSON,
     ),
-    RunArtifact("artifacts/teardown.json", teardown_file, "json"),
-    RunArtifact("artifacts/jira-known-issues.json", known_issues_file, "json", content_query=True),
-    RunArtifact("artifacts/verify/", verify_dir, "dir"),
-    RunArtifact("artifacts/skill-audit/", skill_audit_dir, "dir"),
-    RunArtifact("artifacts/skill-revision/", skill_revision_dir, "dir"),
-    RunArtifact("evidence/auto/", auto_evidence_dir, "dir"),
-    RunArtifact("logs/", logs_dir, "dir"),
-    RunArtifact(AIST_REPORT_FILENAME, aist_report_file, "json"),
-    RunArtifact(".stop-requested", stop_sentinel_file, "file"),
+    RunArtifact("artifacts/teardown.json", teardown_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/jira-known-issues.json", known_issues_file, ArtifactKind.JSON, content_query=True),
+    RunArtifact("artifacts/tracker-created.json", tracker_created_file, ArtifactKind.JSON),
+    RunArtifact("artifacts/verify/", verify_dir, ArtifactKind.DIR),
+    RunArtifact("artifacts/skill-audit/", skill_audit_dir, ArtifactKind.DIR),
+    RunArtifact("artifacts/skill-revision/", skill_revision_dir, ArtifactKind.DIR),
+    RunArtifact("evidence/auto/", auto_evidence_dir, ArtifactKind.DIR),
+    RunArtifact("logs/", logs_dir, ArtifactKind.DIR),
+    RunArtifact(AIST_REPORT_FILENAME, aist_report_file, ArtifactKind.JSON),
+    RunArtifact(".stop-requested", stop_sentinel_file, ArtifactKind.FILE),
 )
+
+
+def artifact_name(path) -> str:
+    """The run-relative name `RUN_ARTIFACTS` gives the artifact `path` locates, as a job declares it."""
+    return next(entry.name for entry in RUN_ARTIFACTS if entry.path is path)
 
 
 def content_query_basenames():

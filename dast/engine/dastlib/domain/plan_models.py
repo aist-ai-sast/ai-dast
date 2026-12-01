@@ -12,63 +12,55 @@ from dastlib.domain.check_result_models import NON_VERDICT_STATUSES, VERDICT_STA
 from dastlib.domain.domain_base import ArtifactModel, Count, Flag, OmitWhenBlank, Rows, Text, Texts
 from dastlib.integration_contract import DastRunState
 
-#: Each plan section with the phase that executes its rows, declared together so a section cannot exist
-#: without a phase that runs it: a section no phase claims is work nothing hands out, and the run then
-#: holds rows it never settles while reporting no reason for them.
-SECTION_PHASE = {"floor": "6", "explore": "6", "regression": "5", "change_driven": "6"}
 
-PLAN_SECTIONS = tuple(SECTION_PHASE)
+class PlanRowStatus(StrEnum):
+    """The status a plan row carries, named rather than spelled at each reader.
 
-#: A regression row this run's scope excludes. Phase 6 launches rows whose status is `pending`, so this is
-#: what settles a prior finding without spending a check-runner on it.
-OUT_OF_SCOPE = "out-of-scope"
+    It shares two spellings with the ledger's `JobStatus` by coincidence, not by contract: the two
+    vocabularies are mapped at one boundary, in `run.plan_mutations`, and a reader comparing a row
+    against a job status couples them so that renaming either one silently stops matching.
+    """
 
-#: A row that is in scope but not due — an explore item this rotation skipped, or a prior finding still
-#: inside its regression cooldown or past the run's share of them. Named rather than spelled out at each
-#: comparison: the planner writes it, the audit reads it to name what a run declined to re-test, and a
-#: literal changed in one of those two places stops the other seeing the row at all.
-DEFERRED_ROTATION = "deferred-rotation"
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    BLOCKED = "blocked"
+    #: A row this run's scope excludes. Phase 6 launches rows whose status is `pending`, so this is what
+    #: settles a prior finding without spending a check-runner on it.
+    OUT_OF_SCOPE = "out-of-scope"
+    #: A row that is in scope but not due: an explore item this rotation skipped, or a prior finding still
+    #: inside its regression cooldown or past the run's share of them.
+    DEFERRED_ROTATION = "deferred-rotation"
+    #: A row whose check REQUIRES a value this run will never supply — the callback host on a run with no
+    #: channel, the second principal on a target whose spec declares one. The skill declares what it needs,
+    #: so this is a fact rather than a guess, and the row's rationale names the argument and where it is
+    #: read from. Settling it in the plan keeps the job from being minted and refused with no verdict, and
+    #: keeps one such row from taking its work unit's other checks down with it.
+    CANNOT_PERFORM = "cannot-perform"
+    #: A settled spelling stored plans carry; the planner writes `cannot-perform` for the same case.
+    NO_CALLBACK_CHANNEL = "no-callback-channel"
+    #: What an operator disposition leaves on the rows its job covered; the job status that causes each
+    #: one is mapped at the boundary, in `run.plan_mutations`.
+    OPERATOR_CANCELLED = "operator-cancelled"
+    OPERATOR_DELAYED = "operator-delayed"
 
-#: What an agent may SET a row's status to (`plan-mark`), declared once. Neither settled status is here: both
-#: are the planner's to compute, so `plan-mark` refuses them the way it always refused `out-of-scope`.
-#: The plan's own row vocabulary, named rather than spelled at each reader. It shares two spellings
-#: with the ledger's `JobStatus` by coincidence, not by contract: the two vocabularies are mapped at
-#: one boundary, in `run.plan_mutations`, and a reader comparing a row against a job status couples
-#: them so that renaming either one silently stops matching.
-PENDING = "pending"
-RUNNING = "running"
-DONE = "done"
-BLOCKED = "blocked"
 
-SETTABLE_PLAN_ROW_STATUSES = (PENDING, RUNNING, DONE, BLOCKED)
-
-#: A row whose check REQUIRES a value this run will never supply — the callback host on a run with no
-#: channel, the second principal on a target whose spec declares one. The skill declares what it needs,
-#: so this is a fact rather than a guess, and the row's rationale names the argument and where it is
-#: read from. Settling it in the plan is what keeps the job from being minted and refused with no
-#: verdict at all, and what keeps one such row from taking its work unit's other checks down with it.
-CANNOT_PERFORM = "cannot-perform"
-
-#: Historical terminal spelling accepted so stored plans do not fail validation when read.
-NO_CALLBACK_CHANNEL = "no-callback-channel"
-
-#: The statuses that settle a row without a verdict, so nothing launches it and the audit names it. All are
-#: the planner's to compute — `out-of-scope` from the run's selected assets, `deferred-rotation` from what
-#: the rotation and the regression cooldown allow, `cannot-perform` from the skill's own declaration
-#: against what the run resolved — and an agent setting one by hand asserts a decision the planner did
-#: not make.
-#: What an operator disposition leaves on the rows its job covered. The plan's own vocabulary; the
-#: job status that causes each one is mapped at the boundary, in `run.plan_mutations`.
-OPERATOR_CANCELLED = "operator-cancelled"
-OPERATOR_DELAYED = "operator-delayed"
-
-SETTLED_PLAN_ROW_STATUSES = (
-    OUT_OF_SCOPE, DEFERRED_ROTATION, CANNOT_PERFORM, NO_CALLBACK_CHANNEL,
-    OPERATOR_CANCELLED, OPERATOR_DELAYED,
+#: What an agent may SET a row's status to (`plan-mark`).
+SETTABLE_PLAN_ROW_STATUSES = (
+    PlanRowStatus.PENDING, PlanRowStatus.RUNNING, PlanRowStatus.DONE, PlanRowStatus.BLOCKED,
 )
 
-#: What a row's `status` may hold: what an agent may set, plus the three the planner settles it with.
-PLAN_ROW_STATUSES = (*SETTABLE_PLAN_ROW_STATUSES, *SETTLED_PLAN_ROW_STATUSES)
+#: The statuses that settle a row without a verdict, so nothing launches it and the audit names it. Each is
+#: the planner's or the operator's to compute, which is why an agent may set none of them.
+SETTLED_PLAN_ROW_STATUSES = tuple(status for status in PlanRowStatus if status not in SETTABLE_PLAN_ROW_STATUSES)
+
+
+class RunType(StrEnum):
+    """How much of the worklist a run takes on: the whole explore menu, or a rotation slice of it."""
+
+    DEEP = "deep"
+    LIGHT = "light"
+
 
 class RunPhase(StrEnum):
     """The ordered phases a run moves through.
@@ -94,6 +86,57 @@ class RunPhase(StrEnum):
 #: Accepted phase values for state updates, in order. Stored state remains permissive on read.
 #: Values, not members: this is also argparse `choices`, whose refusal prints each one with `repr`.
 PHASES = tuple(phase.value for phase in RunPhase)
+
+class PlanSection(StrEnum):
+    """The sections of a check plan, each a `CheckPlan` field of the same name."""
+
+    FLOOR = "floor"
+    EXPLORE = "explore"
+    REGRESSION = "regression"
+    CHANGE_DRIVEN = "change_driven"
+
+
+#: Each plan section with the phase that executes its rows, declared together so a section cannot exist
+#: without a phase that runs it: a section no phase claims is work nothing hands out, and the run then
+#: holds rows it never settles while reporting no reason for them.
+SECTION_PHASE = {
+    PlanSection.FLOOR: RunPhase.DEPTH,
+    PlanSection.EXPLORE: RunPhase.DEPTH,
+    PlanSection.REGRESSION: RunPhase.REGRESSION,
+    PlanSection.CHANGE_DRIVEN: RunPhase.DEPTH,
+}
+
+if set(SECTION_PHASE) != set(PlanSection):
+    raise RuntimeError("every plan section needs the phase that executes its rows")
+
+#: Values, not members, for `PHASES`' reason: this is also argparse `choices`.
+PLAN_SECTIONS = tuple(section.value for section in PlanSection)
+
+#: An exploration row's id is its skill under this prefix, and a verdict recorded against the row carries
+#: that id — which is how history answers when a skill was last explored.
+EXPLORE_ROW_PREFIX = "XPL-"
+
+
+def explore_row_id(skill: str) -> str:
+    """The id of the exploration row, and of the verdicts recorded against it, for one skill."""
+    return EXPLORE_ROW_PREFIX + skill
+
+
+class PlanRowOrigin(StrEnum):
+    """Where one plan row came from, persisted as the row's `from`.
+
+    A different vocabulary from a ledger job's `JobOrigin`: a row records which source the planner
+    materialised it from, a job records who declared the work.
+    """
+
+    REQUIRED = "required"
+    SCENARIO = "scenario"
+    EXPLORATION = "exploration"
+    REGRESSION = "regression"
+    CHANGE_ANALYSIS = "change-analysis"
+    CHANGE_ANALYSIS_ENDPOINT = "change-analysis-endpoint"
+    BACKLOG = "backlog"
+
 
 PHASE_NAMES = {
     RunPhase.SPEC: "spec & environment",
@@ -124,9 +167,9 @@ CHECK_STATUSES = (*VERDICT_STATUSES, *NON_VERDICT_STATUSES)
 #: A text field whose blank means a named state rather than emptiness, composed onto `Text` rather than
 #: re-deriving its predicate. A row with no status is `pending`, which is what the floor gate and `plan_status_map`
 #: treat as not done; a state with no phase is `2`, the phase a run is in once its plan exists. Read as `""` either
-#: would sit in a state no reader has an arm for.
-Status = Annotated[Text, AfterValidator(lambda value: value or "pending")]
-Phase = Annotated[Text, AfterValidator(lambda value: value or "2")]
+#: would sit in a state no reader has an arm for. Any other status outside `PlanRowStatus` is refused.
+Status = Annotated[Text, AfterValidator(lambda value: PlanRowStatus(value or PlanRowStatus.PENDING))]
+Phase = Annotated[Text, AfterValidator(lambda value: value or RunPhase.SNAPSHOT)]
 
 
 def _declared_lifecycle(value: str) -> str:
@@ -275,8 +318,8 @@ class SupersededOutcome(ArtifactModel):
 
 class PlanRow(ArtifactModel):
     #: Mutable, against the base's default: `plan-mark` and `check --check-id` update a row's `status` and
-    #: `last_tested` in place.
-    model_config = ConfigDict(frozen=False)
+    #: `last_tested` in place, and each assignment is validated as construction is.
+    model_config = ConfigDict(frozen=False, validate_assignment=True)
 
     id: Text = ""
     #: Historical/source check id carried by a regression row.  The current row's ``id`` registers this
@@ -289,13 +332,12 @@ class PlanRow(ArtifactModel):
     skill: Text = ""
     scope: Text = ""
     rationale: Text = ""
-    status: Status = "pending"
+    status: Status = PlanRowStatus.PENDING
     source_run: Text = ""
     source_date: Text = ""
     last_tested: Text = ""
-    #: `from` on disk, because a plan row records where it came from and `from` is a Python keyword. `plan_state`
-    #: only ever WRITES it, and the sole on-disk consumer is `indexing.iter_plan_rows`, which reads `row["from"]`
-    #: Persisted as `from`; the Python attribute avoids the reserved keyword.
+    #: Persisted as `from`, because `from` is a Python keyword. A `PlanRowOrigin` member when the planner
+    #: writes it, kept as text because a stored plan is read back whatever it recorded.
     origin: Text = Field(default="", alias="from")
     #: The concrete asset on which this row executes — the host/endpoint written to a verdict's ``target``.
     #: The logical product is ``CheckPlan.target_name`` and must not be copied here.  A blank is meaningful
@@ -381,7 +423,7 @@ class RunState(ArtifactModel):
     run_id: Text = ""
     target_name: Text = ""
     updated_at: Text = ""
-    phase: Phase = "2"
+    phase: Phase = RunPhase.SNAPSHOT
     wave: Count = 0
     runbook_done: Flag = False
     change_analysis_done: Flag = False
@@ -395,6 +437,10 @@ class RunState(ArtifactModel):
     superseded_outcomes: Rows[SupersededOutcome] = []
     degradations: Rows[GateDegradation] = []
     coverage: SurfaceCoverage = Field(default_factory=SurfaceCoverage)
+    #: The analysed check ids the coverage stage last measured from, recorded with its answer — and also
+    #: when the scenario counts no surface and `coverage` stays empty. Kept beside the record rather than
+    #: in it: `SurfaceCoverage`'s field set is the schema four consumers read by name.
+    coverage_counted: Texts = []
 
 
 #: The per-run steps whose completion a run records, derived from the flags `RunState` declares rather

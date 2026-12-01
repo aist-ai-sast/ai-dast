@@ -115,6 +115,7 @@ it is still ahead of you. Act only on what the driver returns:
     `dast queue resume <run_id> --hold-id <hold_id> --request-id <fresh id> --expected-revision <revision>
     --reason <text>`. `dast queue list <run_id> --status active` supplies both the `hold_id` and the `revision`; the
     unfiltered listing pages at 100 rows and a busy run pushes its holds past the first page.
+  - the reason says a stage spent its retry bound → present its operator action and, after explicit approval, run the `dast workflow-retry-stage` command the reason names.
   - the reason explicitly names `workflow-retry-stage` → present the possible prior effect and run that
     one acknowledgement command only after explicit approval.
   - the reason names work in flight → the claim is this session's own and nothing will settle it on its

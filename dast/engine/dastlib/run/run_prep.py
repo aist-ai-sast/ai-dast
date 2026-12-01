@@ -101,7 +101,7 @@ def prepare(
             "required operator-supplied accounts are unavailable: " + ", ".join(unavailable)
             + "; supply their credentials before launching the approved authenticated scope"
         )
-    floor_ids = [str(row.get("id") or "") for row in (spec.required_checks or []) if isinstance(row, dict)]
+    floor_ids = [row.id for row in spec.required_check_rows()]
 
     payload = RunPreparation.model_validate(
         {

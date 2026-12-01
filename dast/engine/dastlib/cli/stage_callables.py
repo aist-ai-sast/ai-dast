@@ -18,9 +18,16 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.credentials_store import has_credential_material
-from dastlib.domain.workflow_models import EventLevel, JobStatus
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.workflow_models import (
+    EventLevel,
+    JobStatus,
+    WorkflowOperation,
+)
 from dastlib.run import (
+    access_preflight as access_preflight_mod,
     check_backlog,
+    operator_actions as operator_actions_mod,
     plan_state as plan_state_mod,
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
@@ -114,29 +121,30 @@ class StageCallableBuilder:
         )
 
     def build(self):
+        stage = handlers_mod.StageCallable
         callables = {
-            "account_preconditions": self.account_preconditions,
-            "restore_prepare": lambda: workflow_application_mod.restore_and_prepare(
+            stage.ACCOUNT_PRECONDITIONS: self.account_preconditions,
+            stage.RESTORE_PREPARE: lambda: workflow_application_mod.restore_and_prepare(
                 self.runtime, self.run_id
             ),
-            "snapshot": lambda: workflow_application_mod.arm_snapshot(
+            stage.SNAPSHOT: lambda: workflow_application_mod.arm_snapshot(
                 self.runtime, self.run_id
             ),
-            "selftest": lambda: self.commands.selftest(
+            stage.SELFTEST: lambda: self.commands.selftest(
                 argparse.Namespace(), self.runtime
             ),
-            "skill_growth_apply": self.skill_growth_apply,
-            "changeset": self.changeset,
-            "tracker_sync": self.tracker_sync,
-            "plan_build": self.plan_build,
-            "record_coverage": self.record_coverage,
-            "export_findings": self.export_findings,
-            "reindex_and_audit": self.reindex_and_audit,
-            "publish": self.publish,
+            stage.SKILL_GROWTH_APPLY: self.skill_growth_apply,
+            stage.CHANGESET: self.changeset,
+            stage.TRACKER_SYNC: self.tracker_sync,
+            stage.PLAN_BUILD: self.plan_build,
+            stage.RECORD_COVERAGE: self.record_coverage,
+            stage.EXPORT_FINDINGS: self.export_findings,
+            stage.REINDEX_AND_AUDIT: self.reindex_and_audit,
+            stage.PUBLISH: self.publish,
             workflow_engine_mod.WAVE_BARRIER: lambda: self.commands.sync(
                 argparse.Namespace(run=self.run_id), self.runtime
             ),
-            "teardown": self.teardown,
+            stage.TEARDOWN: self.teardown,
             workflow_engine_mod.ANNOUNCE_PHASE: lambda phase: self.commands.state_set(
                 self.commands.state_set_args(self.run_id, phase=phase), self.runtime
             ),
@@ -209,7 +217,7 @@ class StageCallableBuilder:
         )
         before = _file_identity(path)
         status = self.commands.export_findings(
-            self.args(format="generic-aist"), self.runtime
+            self.args(format=aist_export_mod.ExportFormat.GENERIC_AIST), self.runtime
         )
         after = _file_identity(path)
         self.facts.envelope_assembled = after is not None and after != before
@@ -288,10 +296,10 @@ class StageCallableBuilder:
         for line in lines:
             self.event_store.record_event(
                 self.run_id,
-                "stage-progress" if status in (None, 0) else "stage-degraded",
+                WorkflowOperation.STAGE_PROGRESS if status in (None, 0) else WorkflowOperation.STAGE_DEGRADED,
                 f"audit: {line}",
                 level=EventLevel.INFO if status in (None, 0) else EventLevel.WARN,
-                phase="8",
+                phase=RunPhase.AUDIT,
             )
 
     def changeset(self):
@@ -349,15 +357,34 @@ class StageCallableBuilder:
             self.facts.phase_nine_closed = False
             return 4
         self.facts.phase_nine_closed = True
-        result = teardown_mod.close_down(
+        record = teardown_mod.close_down(
             self.layout.runs_dir,
             self.run_id,
             job_id=closer.job_id,
             attempt=closer.attempt,
             event=self._event,
+            owe=lambda outcome: self._owe_cleanup(closer, outcome),
         )
-        self.facts.teardown_complete = bool(result["ok"])
-        return 0 if result["ok"] else 4
+        self.facts.teardown_complete = record.ok
+        return 0 if record.ok else 4
+
+    def _owe_cleanup(self, closer, outcome):
+        """Hand a person a run-owned resource the closer recorded `unverified`: not removed.
+
+        The run's cleanup holds without it — nothing was removed — so the run is delivered
+        degraded rather than failed, and this action is what makes it degraded. Which access settles it is
+        the engine's answer from the declared profiles, never the closer's guess.
+        """
+        access = (
+            access_preflight_mod.aws_access_for(self.runtime.settings.org, outcome.owner_account)
+            if outcome.owner_account
+            else ""
+        )
+        self.event_store.record_operator_issue(
+            self.run_id,
+            operator_actions_mod.cleanup_handoff(outcome.resource, outcome.detail, closer.job_id, access),
+            phase=RunPhase.TEARDOWN,
+        )
 
     def publish(self):
         row = next(
@@ -433,7 +460,7 @@ class StageCallableBuilder:
                     f"scenario {self.scenario.scenario_type!r} handler "
                     f"{handler_id!r} is not callable"
                 )
-            callables[f"scenario:{handler_id}"] = (
+            callables[handlers_mod.scenario_callable(handler_id)] = (
                 lambda handler=scenario_handler: handler(
                     self.spec, context=context, run_id=self.run_id
                 )

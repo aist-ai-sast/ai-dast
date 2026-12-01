@@ -10,17 +10,18 @@ from dastlib import host_run_spool as spool, run_folder
 from dastlib.domain.workflow_models import (
     JOB_STATUSES,
     WORKFLOW_OPERATIONS,
+    FailureCause,
+    RetryBound,
     RetryPolicy,
     ValidationRequirement,
     WorkflowJob as _WorkflowJob,
 )
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import metrics as metrics_mod
-from dastlib.run import teardown as teardown_mod
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.store import JobConflict, JobInvalid, WorkflowRunNotFound, WorkflowStore
 
-from tests.conftest import write_check_plan
+from tests.conftest import workflow_store as _store, write_check_plan
 
 
 def WorkflowJob(**fields):
@@ -42,28 +43,6 @@ def WorkflowJob(**fields):
             fields["agent_contract"] = contract
         fields.setdefault("agent_execution_version", 1)
     return _WorkflowJob(**fields)
-
-
-def _store(runs_dir, **fields):
-    """A store that may write. Settling a job stores its result, and a result is redacted at the write,
-    so a writer is built with the redactor — the real one over empty stores, whose shape rules still apply.
-    """
-
-    def cleanup(run_id, job, _path):
-        ok, _outcomes, _left = teardown_mod.verify_cleanup(
-            str(runs_dir), run_id, job.env_rules, job_id=job.job_id, attempt=job.attempt
-        )
-        return ok
-
-    return WorkflowStore(
-        str(runs_dir),
-        project_root=str(pathlib.Path(runs_dir).parent),
-        redactor=ProjectRedactor((), ()),
-        required_output_validators={
-            "artifacts/cleanup.json": cleanup,
-        },
-        **fields,
-    )
 
 
 class _Logger:
@@ -302,7 +281,7 @@ def test_five_free_form_validation_factors_use_one_generic_completion_path(tmp_p
     assert "next action:" in rejected.message
 
     result = {
-        "verdict": "confirmed",
+        "outcome": "completed",
         "validation_requirements": [
             {"id": f"factor-{index}", "outcome": "met", "detail": f"evidence-{index}"} for index in range(5)
         ],
@@ -345,7 +324,6 @@ def test_cleanup_output_must_belong_to_the_run_and_name_each_resource_once(tmp_p
                 "run_id": "another-run",
                 "job_id": "close",
                 "attempt": 1,
-                "complete": True,
                 "resources": [],
             }
         ),
@@ -362,12 +340,45 @@ def test_cleanup_output_must_belong_to_the_run_and_name_each_resource_once(tmp_p
                 "run_id": run_id,
                 "job_id": "close",
                 "attempt": 1,
-                "complete": True,
                 "resources": [],
             }
         ),
         encoding="utf-8",
     )
+    assert store.complete(run_id, claim.job_id, claim.claim_token, {"outcome": "settled"}).status == "completed"
+
+
+def test_a_failed_attempt_tells_a_person_the_reason_its_settling_site_gave(tmp_path):
+    """A failed close, a refused packet and a lost session state their reason in `detail`; read from other
+    keys only, the transition a person sees says nothing about why the job failed."""
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="close", objective="Close the run"))
+    claim = store.claim(run_id, "agent", job_id="close")
+
+    store.fail(run_id, "close", claim.claim_token, {"outcome": "failed", "detail": "the delete call returned 500"})
+
+    failed = [event for event in store.ledger(run_id).events if event.operation == "failed"]
+    assert failed and "the delete call returned 500" in failed[-1].message
+
+
+def test_a_closer_whose_skill_growth_cannot_be_validated_does_not_complete(tmp_path):
+    """Skill growth lands in the corpus later, unattended; a proposal the validator refuses must stop the
+    closer here, where it can still be answered, rather than be stored as the run's growth."""
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="close", required_outputs=["artifacts/skill-growth.json"]))
+    claim = store.claim(run_id, "agent", job_id="close")
+    growth = pathlib.Path(run_folder.artifact_file(str(runs_dir), run_id, "skill-growth.json"))
+    growth.parent.mkdir(parents=True, exist_ok=True)
+
+    growth.write_text(json.dumps({"version": 1, "run_id": run_id, "proposals": [
+        {"path": "../outside/the/corpus.md", "content": "body\n"},
+    ]}), encoding="utf-8")
+    with pytest.raises(JobInvalid, match="artifacts/skill-growth.json"):
+        store.complete(run_id, claim.job_id, claim.claim_token, {"outcome": "settled"})
+
+    growth.write_text(json.dumps({"version": 1, "run_id": run_id, "proposals": []}), encoding="utf-8")
     assert store.complete(run_id, claim.job_id, claim.claim_token, {"outcome": "settled"}).status == "completed"
 
 
@@ -681,7 +692,7 @@ def test_work_refused_on_every_attempt_stops_being_handed_out_and_reaches_a_pers
     for detail in ("cannot return new_jobs", "path must not start with '/'", "cannot return new_jobs"):
         claimed = store.claim(run_id, "worker", job_id="lead")
         store.fail(run_id, "lead", claimed.claim_token, {"detail": detail},
-                   repeat_is_futile=True)
+                   cause=FailureCause(futile=True))
         if store.ledger(run_id).jobs[0].futile_attempts < 3:
             store.requeue(run_id, "lead")
 
@@ -689,7 +700,7 @@ def test_work_refused_on_every_attempt_stops_being_handed_out_and_reaches_a_pers
 
     assert (settled.status, settled.retry.on_restart) == ("failed", "fail")
     assert settled.futile_attempts == 3
-    assert [row["detail"] for row in store.refusals(run_id, "lead")] == [
+    assert [row.detail for row in store.refusals(run_id, "lead")] == [
         "cannot return new_jobs", "path must not start with '/'",
     ]
     recorded = operator_actions_mod.records(str(runs_dir), run_id)
@@ -719,6 +730,58 @@ def test_only_a_refused_result_spends_the_retry_bound(tmp_path):
     assert store.refusals(run_id, "lead") == (), "a lost channel was handed back as a defect to repair"
 
 
+def test_a_job_handed_out_again_for_a_stale_answer_keeps_its_retry_budget(tmp_path):
+    """Reopening is the store's own operation for an answer that went stale, and it hands the job out
+    again. A bound over handouts would let a stage or a review side that answered every time be cut off
+    by its first failure, as if each answer had been a failed attempt."""
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="coverage", objective="Record coverage"))
+    answered = RetryPolicy().max_attempts + 2
+    for _ in range(answered):
+        claim = store.claim(run_id, "engine", job_id="coverage")
+        store.complete(run_id, "coverage", claim.claim_token, {"outcome": "settled"})
+        store.reopen(run_id, "coverage", continues_session=False)
+    claim = store.claim(run_id, "engine", job_id="coverage")
+
+    store.fail(run_id, "coverage", claim.claim_token, {"detail": "the artifact was briefly unreadable"})
+
+    job = store.ledger(run_id).jobs[0]
+    assert job.attempt == answered + 1, "every handout is still recorded"
+    assert (job.failed_attempts, job.exhausted_bound) == (1, None)
+    assert job.retry.on_restart == "requeue", "one failure after answered handouts ended the job"
+
+
+@pytest.mark.parametrize("required", [True, False], ids=["required", "not required"])
+@pytest.mark.parametrize("given_back", ["found stale", "handed back by its holder"])
+def test_a_job_whose_handouts_keep_ending_without_a_result_stops_at_its_bound(tmp_path, given_back, required):
+    """A session that dies, or a claim its holder gives back, is a handout that ended without a result.
+    Returned to pending at the bound, the job would be handed out for ever. The transition that reaches
+    the bound settles it and tells a person, whether or not the run depends on the job: the dispatcher
+    retries only required work, so a person told by its retry policy alone never hears of the rest."""
+    from dastlib.run import operator_actions as operator_actions_mod
+
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="check", objective="Check the upload handler", required=required))
+    bound = RetryPolicy().max_attempts
+    for _ in range(bound):
+        claim = store.claim(run_id, "engine", job_id="check")
+        if given_back == "found stale":
+            store.recover(run_id, interrupted_before=store.now(), job_id="check")
+        else:
+            store.requeue(run_id, "check", claim_token=claim.claim_token)
+
+    job = store.ledger(run_id).jobs[0]
+    assert (job.failed_attempts, job.status, job.retry.on_restart) == (bound, "failed", "fail")
+    assert job.exhausted_bound == RetryBound.FAILURES
+    assert job.handed_out_again is False
+    with pytest.raises(JobConflict, match="not pending"):
+        store.claim(run_id, "engine", job_id="check")
+    told = operator_actions_mod.records(str(runs_dir), run_id)
+    assert [(row["job_id"], row["error"]) for row in told] == [("check", "no attempt produced a result")]
+
+
 def test_a_job_at_its_cap_is_settled_even_when_the_issue_cannot_be_published(tmp_path, monkeypatch):
     """Stopping the spend is the load-bearing half and must not depend on the reporting half.
 
@@ -730,18 +793,93 @@ def test_a_job_at_its_cap_is_settled_even_when_the_issue_cannot_be_published(tmp
 
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
-    store.add_job(run_id, WorkflowJob(job_id="lead", objective="Chase the authorization lead"))
+    store.add_job(run_id, WorkflowJob(
+        job_id="lead", objective="Chase the authorization lead", retry=RetryPolicy(max_futile_attempts=1),
+    ))
     claimed = store.claim(run_id, "worker", job_id="lead")
-    store.fail(run_id, "lead", claimed.claim_token, {"detail": "refused"}, repeat_is_futile=True)
     monkeypatch.setattr(
         operator_actions_mod, "record",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("runs tree is read-only")))
 
-    settled = store.abandon_exhausted_retry(run_id, "lead")
+    settled = store.fail(run_id, "lead", claimed.claim_token, {"detail": "refused"}, cause=FailureCause(futile=True))
 
     assert (settled.status, settled.retry.on_restart) == ("failed", "fail")
     failure = [event for event in store.ledger(run_id).events if event.operation == "failed"][-1]
     assert "1 attempt(s) failed the same way" in failure.message
+
+
+@pytest.mark.parametrize(
+    "unreadable_row",
+    ['{"attempt": 1, "detail": "cannot ret', '{"attempt": 1}'],
+    ids=["torn row", "row that states no refusal"],
+)
+def test_a_job_settled_at_its_bound_tells_a_person_even_when_its_refusal_log_cannot_be_read(tmp_path, unreadable_row):
+    """The refusal log is the detail of the operator action, not its condition. A log the reader cannot
+    read whole — a line torn by a crash mid-append, a row that is no refusal — answers one typed error, so
+    the settle records the action without the detail and says the log is unreadable. Read as "no
+    refusals" it would hide that the attempts were ever refused; raised past the settle it would leave the
+    job terminal with nobody told."""
+    from dastlib import run_folder as run_folder_mod
+    from dastlib.run import operator_actions as operator_actions_mod
+    from dastlib.workflow import job_refusals as job_refusals_mod
+
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(
+        job_id="lead", objective="Chase the authorization lead", retry=RetryPolicy(max_futile_attempts=1),
+    ))
+    log = pathlib.Path(run_folder_mod.workflow_refusals_file(str(runs_dir), run_id, "lead"))
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(unreadable_row + "\n", encoding="utf-8")
+    claimed = store.claim(run_id, "worker", job_id="lead")
+
+    settled = store.fail(run_id, "lead", claimed.claim_token, {"detail": "refused"}, cause=FailureCause(futile=True))
+
+    assert (settled.status, settled.retry.on_restart) == ("failed", "fail")
+    with pytest.raises(job_refusals_mod.RefusalLogUnreadable):
+        store.refusals(run_id, "lead")
+    told = operator_actions_mod.records(str(runs_dir), run_id)
+    assert [row["job_id"] for row in told] == ["lead"]
+    assert told[0]["error"].startswith("refused; the job's refusal log is unreadable")
+
+
+def test_a_handout_that_stops_to_ask_a_gate_spends_no_attempt(tmp_path):
+    """A stage that stops for a gate answer has not failed: a run whose gates are answered one at a time
+    must not reach its retry bound by asking, nor wait out a backoff once the answer is in."""
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(
+        job_id="stage", objective="Validate production", retry=RetryPolicy(max_attempts=1),
+    ))
+    claim = store.claim(run_id, "engine", job_id="stage")
+
+    asked = store.fail(run_id, "stage", claim.claim_token, {"outcome": "waiting-gate"},
+                       cause=FailureCause(awaits_answer=True))
+
+    assert (asked.failed_attempts, asked.not_before, asked.exhausted_bound) == (0, "", None)
+    assert asked.retry.on_restart == "requeue", "asking a gate spent the stage's whole bound"
+
+
+def test_a_retained_lead_naming_work_the_ledger_already_holds_resolves_into_it_without_a_second_row(tmp_path):
+    """Admission answers with the job the ledger already holds when a lead names identical work. Admitting
+    a retained lead must then resolve it into that job: a second row under the same id is work the
+    dispatcher hands out twice and an id lookup that answers with either."""
+    from dastlib.domain.workflow_models import RejectedProposal
+
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    held = store.add_job(run_id, WorkflowJob(job_id="lead", objective="Chase the authorization lead"))
+    with store._ledger_lock(run_id):
+        ledger = store._load_ledger(run_id)
+        ledger.rejected_proposals.append(RejectedProposal(proposal=held, reason="retained before the plan existed"))
+        store._write_ledger(run_id, ledger)
+
+    admitted = store.readmit_retained_proposals(run_id)
+
+    ledger = store.ledger(run_id)
+    assert admitted == ("lead",)
+    assert [row.job_id for row in ledger.jobs] == ["lead"], "the lead was added beside the job it names"
+    assert ledger.rejected_proposals[0].admitted_job_id == "lead"
 
 
 def test_requeue_returns_failed_work_and_a_holder_s_own_claim_but_not_another_s(tmp_path):
@@ -770,7 +908,7 @@ def test_only_the_holder_of_a_claim_can_settle_it(tmp_path):
 
     for token in ("", "another-worker-s-token"):
         with pytest.raises(JobConflict):
-            store.complete(run_id, "held", token, {"outcome": "done"})
+            store.complete(run_id, "held", token, {"outcome": "completed"})
         with pytest.raises(JobConflict):
             store.fail(run_id, "held", token, {"error": "no"})
 
@@ -1081,7 +1219,7 @@ def test_durable_operator_log_is_complete_without_a_duplicate_process_log(tmp_pa
 
     assert logger.records == [], "successful operator transitions belong only to the durable AIST journal"
 
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     first = stream_log_mod.workflow_lines(str(runs_dir), run_id, counter)
     assert len(first) == 2
     assert "Phase 7 · validate work started" in first[-1]
@@ -1114,7 +1252,8 @@ def test_failed_job_is_a_durable_error_event_with_retry_context(tmp_path):
     assert "scanner unavailable" in event.message
     assert "retry policy: requeue" in event.message
     assert "next action:" in event.message
-    assert stream_log_mod.workflow_lines(str(runs_dir), run_id, {})[-1].startswith("[ERROR]")
+    published = stream_log_mod.workflow_lines(str(runs_dir), run_id, stream_log_mod.StreamCounters())
+    assert published[-1].startswith("[ERROR]")
 
 
 def test_completed_work_publishes_its_duration_in_the_durable_aist_event(tmp_path):
@@ -1134,7 +1273,8 @@ def test_completed_work_publishes_its_duration_in_the_durable_aist_event(tmp_pat
     event = store.ledger(run_id).events[-1]
     assert event.duration_ms == 1250
     assert "duration: 1.250s" in event.message
-    assert "duration: 1.250s" in stream_log_mod.workflow_lines(str(runs_dir), run_id, {})[-1]
+    published = stream_log_mod.workflow_lines(str(runs_dir), run_id, stream_log_mod.StreamCounters())
+    assert "duration: 1.250s" in published[-1]
 
 
 def test_a_mechanical_stage_event_reaches_aist_and_prometheus(tmp_path):
@@ -1145,7 +1285,7 @@ def test_a_mechanical_stage_event_reaches_aist_and_prometheus(tmp_path):
 
     store.record_event(run_id, "stage-started", "Phase 0 · external exposure measurement started", phase="0")
 
-    assert stream_log_mod.workflow_lines(str(runs_dir), run_id, {}) == (
+    assert stream_log_mod.workflow_lines(str(runs_dir), run_id, stream_log_mod.StreamCounters()) == (
         "[INFO] Phase 0 · external exposure measurement started",
     )
     collector = metrics_mod.RunTreeCollector(
@@ -1202,7 +1342,7 @@ def test_a_ledger_that_cannot_be_read_is_published_rather_than_passed_over(tmp_p
     """This mirror is where an operator watches a run's work, so silence there reads as "no transitions".
     A run whose ledger is torn has to say so, while a run that has queued nothing stays quiet."""
     runs_dir, run_id = _runs(tmp_path)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
 
     assert stream_log_mod.workflow_lines(str(runs_dir), run_id, counter) == ()
 
@@ -1299,7 +1439,7 @@ def test_a_job_result_is_redacted_where_it_is_written(tmp_path):
         claim.claim_token,
         {
             "error": f"login as qa-admin with {account_password} returned 200",
-            "evidence": f"authorization: Bearer {bearer}",
+            "detail": f"authorization: Bearer {bearer}",
         },
     )
 
@@ -1310,8 +1450,8 @@ def test_a_job_result_is_redacted_where_it_is_written(tmp_path):
     # shape is truncated. Both rules apply to the whole payload, not to a named field list.
     assert account_password not in stored["error"]
     assert "«redacted:accounts.qa.password»" in stored["error"]
-    assert bearer not in stored["evidence"]
-    assert "token-truncated" in stored["evidence"]
+    assert bearer not in stored["detail"]
+    assert "token-truncated" in stored["detail"]
     # And the sentence the integrator's log page shows carries neither.
     assert account_password not in published
     assert "qa-admin" in published
@@ -1451,7 +1591,7 @@ def test_a_store_built_without_the_redactor_refuses_to_write_at_all(tmp_path):
     claim = store.claim(run_id, "worker", job_id="unredacted")
 
     with pytest.raises(JobInvalid, match="without the project redactor"):
-        WorkflowStore(str(runs_dir)).complete(run_id, "unredacted", claim.claim_token, {"verdict": "safe"})
+        WorkflowStore(str(runs_dir)).complete(run_id, "unredacted", claim.claim_token, {"outcome": "settled"})
 
 
 def test_recovery_narrowed_to_one_job_leaves_another_holder_s_claim_alone(tmp_path):

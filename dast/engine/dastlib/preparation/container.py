@@ -9,7 +9,12 @@ from pathlib import Path
 from pydantic import ConfigDict, TypeAdapter
 
 from dastlib.domain.operation_models import OperationState
-from dastlib.preparation.container_models import ContainerInspection, ObjectInspection
+from dastlib.preparation.container_models import (
+    ENDED_STATUSES,
+    ContainerInspection,
+    ContainerStatus,
+    ObjectInspection,
+)
 from dastlib.preparation.models import PreparationReceipt, PreparationSettings
 from dastlib.run import runner_host
 
@@ -102,7 +107,7 @@ class ContainerExecutor:
             (directory / "recipe", "/recipe", True),
             (directory / "secrets", "/run/secrets", True),
         ]
-        mounts.extend((source, destination, True) for source, destination in inputs)
+        mounts.extend((granted.source, granted.destination, True) for granted in inputs)
         for source, destination, read_only in mounts:
             # Docker's --mount is a CSV grammar, not shell text. Restrict engine paths to values
             # representable without interpretation rather than letting a file name inject flags.
@@ -127,7 +132,7 @@ class ContainerExecutor:
                     }
                 )
             state = container.state
-            if state.status == "created":
+            if state.status == ContainerStatus.CREATED:
                 # Persist before start: losing the start response is recovered through inspect,
                 # never by creating another process for the same external operation.
                 receipt = receipt.model_copy(
@@ -136,7 +141,7 @@ class ContainerExecutor:
                 save(receipt)
                 guard()
                 self.command("start", receipt.container)
-            elif state.status in {"exited", "dead"}:
+            elif state.status in ENDED_STATUSES:
                 exit_code = state.exit_code
                 return receipt.model_copy(
                     update={

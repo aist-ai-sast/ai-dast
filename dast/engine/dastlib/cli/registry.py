@@ -11,7 +11,6 @@ from dataclasses import dataclass
 
 from dastlib import (
     current_run as current_run_mod,
-    kernel as kernel_mod,
     org_config as org_config_mod,
     run_folder,
     scenario_services as scenario_services_mod,
@@ -123,7 +122,9 @@ from dastlib.cli.workflow_lifecycle_commands import (
 )
 from dastlib.cli.workflow_next import WorkflowNextServices, run_workflow_next
 from dastlib.domain import finding_models as finding_models_mod
+from dastlib.domain.workflow_models import EventLevel, LaunchMode, WorkflowOperation
 from dastlib.findings import authored_artifact_store as artifact_store_mod
+from dastlib.reporting.command_display import EngineSubcommand
 from dastlib.run import (
     driver_authority as driver_authority_mod,
     plan_state as _plan_state_mod,
@@ -217,21 +218,11 @@ def _workflow_store(runtime, *, writes=False):
     """The store, with the redactor when this row settles a job — a result is authored by whoever settles
     it and both the stored file and the operator sentence lifted from it leave this box."""
     layout = runtime.layout
-    return workflow_store_mod.WorkflowStore(
-        layout.runs_dir,
-        layout=layout,
+    return workflow_application_mod.workflow_store(
+        layout,
         load_spec=runtime.load_spec,
-        reports_dir=layout.reports_dir,
-        project_root=layout.project_root,
         redactor=(secret_scrub_mod.project_redactor(layout.project_root, layout.database_path) if writes else None),
-        required_output_validators=(workflow_application_mod.required_output_validators(runtime) if writes else None),
-        authority_validator=(
-            lambda run_id: (
-                launch_authority_mod.validate(layout.runs_dir, run_id, database_path=layout.database_path)
-                if writes
-                else None
-            )
-        ),
+        validate_authority=writes,
     )
 
 
@@ -284,7 +275,7 @@ def _configure_workflow_next(parser):
     parser.add_argument(
         "--mode",
         choices=workflow_gates_mod.MODES,
-        default="unattended",
+        default=LaunchMode.UNATTENDED,
         help="who may answer a gate this run's work requests: the operator, or the registered policy",
     )
     parser.add_argument(
@@ -368,23 +359,6 @@ def _workflow_refusal(name, run_id, error):
     return 3 if isinstance(error, _QUERY_REFUSAL) else 4
 
 
-def _workflow_target(store, run_id, requested=""):
-    """Resolve the target from immutable run facts; an adapter flag may only confirm it.
-
-    `monthly-dast` deliberately carries only the run id after bootstrap. Requiring it to remember the
-    target would make the thin adapter a second state store, while accepting a different value would let a
-    caller run audit/publish and scenario composition for another product.
-    """
-    store.status(run_id)
-    launch = kernel_mod.json_file_or_default(run_folder.workflow_launch_file(store.runs_dir, run_id), {})
-    durable = str(launch.get("target") or "") if isinstance(launch, dict) else ""
-    if requested and durable and requested != durable:
-        raise workflow_store_mod.JobInvalid(f"workflow-next target {requested!r} differs from run target {durable!r}")
-    if not durable:
-        raise workflow_store_mod.WorkflowRunInvalid(f"run {run_id!r} has no target in its immutable workflow launch")
-    return durable
-
-
 #: Which dispatch answers are news for the operator, as the complement of the two that are not:
 #: `RUN_AGENT` is already published by the job the ledger records, and `WAIT_WORK` is what a poll answers
 #: while nothing has changed. Derived from the engine's own closed vocabulary rather than listed, so a
@@ -412,11 +386,13 @@ def _record_decision(store, run_id, decision):
     reasons = "; ".join(reason for reason in (decision.reasons or ()) if reason)
     if decision.kind == DecisionKind.WAIT_GATE:
         message = f"Run held at gate {decision.gate or 'unknown'}" + (f": {reasons}" if reasons else "")
-        level = "ERROR"
+        level = EventLevel.ERROR
     else:
         message = "Workflow reports the run complete" + (f": {reasons}" if reasons else "")
-        level = "INFO"
-    _publish_run_event(store, run_id, "dispatch-decision", message, level=level, phase=str(decision.phase or ""))
+        level = EventLevel.INFO
+    _publish_run_event(
+        store, run_id, WorkflowOperation.DISPATCH_DECISION, message, level=level, phase=str(decision.phase or ""),
+    )
 
 
 def _record_dispatch_refusal(store, run_id, error):
@@ -424,9 +400,9 @@ def _record_dispatch_refusal(store, run_id, error):
     _publish_run_event(
         store,
         run_id,
-        "dispatch-decision",
+        WorkflowOperation.DISPATCH_DECISION,
         f"Dispatch refused to advance the run: {type(error).__name__}: {error}",
-        level="ERROR",
+        level=EventLevel.ERROR,
     )
 
 
@@ -435,10 +411,10 @@ def _record_dead_job(store, run_id, job_id, error):
     _publish_run_event(
         store,
         run_id,
-        "dispatch-decision",
+        WorkflowOperation.DISPATCH_DECISION,
         f"Job {job_id} could not be given its input and was settled; the run continues: "
         f"{type(error).__name__}: {error}",
-        level="ERROR",
+        level=EventLevel.ERROR,
     )
 
 
@@ -901,7 +877,7 @@ CORE_SUBCOMMANDS = (
         _run_workflow_release_connection,
         _configure_workflow_release_connection,
     ),
-    Subcommand("snapshot", _run_snapshot, _configure_snapshot),
+    Subcommand(EngineSubcommand.SNAPSHOT, _run_snapshot, _configure_snapshot),
     Subcommand("assert-synced", cli_commands.cmd_assert_synced, _configure_assert_synced),
     Subcommand("pin-source", cli_commands.cmd_pin_source, _configure_pin_source),
     Subcommand("resolve-stand", cli_commands.cmd_resolve_stand, _configure_resolve_stand),
@@ -911,7 +887,7 @@ CORE_SUBCOMMANDS = (
     Subcommand("reindex", _run_reindex),
     Subcommand("list", _run_list),
     Subcommand("dashboard", _run_dashboard),
-    Subcommand("sync", _run_sync, _configure_sync),
+    Subcommand(EngineSubcommand.SYNC, _run_sync, _configure_sync),
     Subcommand(
         "verify-backup",
         _run_verify_backup,
@@ -920,8 +896,8 @@ CORE_SUBCOMMANDS = (
     ),
     Subcommand("restore", _run_restore, _configure_restore),
     Subcommand("diff", _run_diff, _configure_diff),
-    Subcommand("check", _run_check, _configure_check),
-    Subcommand("audit", _run_audit, _configure_audit),
+    Subcommand(EngineSubcommand.CHECK, _run_check, _configure_check),
+    Subcommand(EngineSubcommand.AUDIT, _run_audit, _configure_audit),
     Subcommand("tokens", _run_tokens, _configure_tokens),
     Subcommand("recorded", _run_recorded, _configure_recorded),
     Subcommand("verdict", _run_verdict, _configure_verdict),
@@ -961,7 +937,7 @@ CORE_SUBCOMMANDS = (
     Subcommand("canary-selfcheck", _run_canary_selfcheck, _configure_canary_selfcheck),
     Subcommand("report", _run_report, _run_id_only),
     Subcommand("changeset", _run_changeset, _run_id_only),
-    Subcommand("set-analysis", _run_set_analysis, _configure_run_id_and_file),
+    Subcommand(EngineSubcommand.SET_ANALYSIS, _run_set_analysis, _configure_run_id_and_file),
     Subcommand("set-recon", _run_set_recon, _configure_run_id_and_file),
     Subcommand("retract-finding", _run_retract_finding, _configure_retract_finding),
     Subcommand("tracker-sync", _run_tracker_sync, _configure_tracker_sync),
@@ -975,15 +951,15 @@ CORE_SUBCOMMANDS = (
     Subcommand("publish", _run_publish, _run_id_only),
     Subcommand("selftest", _run_selftest),
     Subcommand("explore-plan", _run_explore_plan, _configure_explore_plan),
-    Subcommand("plan-build", _run_plan_build, _configure_plan_build),
+    Subcommand(EngineSubcommand.PLAN_BUILD, _run_plan_build, _configure_plan_build),
     Subcommand("plan-mark", _run_plan_mark, _configure_plan_mark),
-    Subcommand("state-set", _run_state_set, _configure_state_set),
+    Subcommand(EngineSubcommand.STATE_SET, _run_state_set, _configure_state_set),
     Subcommand("gate-answer", _run_gate_answer, _configure_gate_answer),
-    Subcommand("gate-degraded", _run_gate_degraded, _configure_gate_degraded),
-    Subcommand("record-coverage", _run_record_coverage, _configure_record_coverage),
+    Subcommand(EngineSubcommand.GATE_DEGRADED, _run_gate_degraded, _configure_gate_degraded),
+    Subcommand(EngineSubcommand.RECORD_COVERAGE, _run_record_coverage, _configure_record_coverage),
     Subcommand("triage", _run_triage, _configure_triage),
     Subcommand("integrator", _run_integrator, _configure_integrator),
-    Subcommand("export-findings", _run_export_findings, _configure_export_findings),
+    Subcommand(EngineSubcommand.EXPORT_FINDINGS, _run_export_findings, _configure_export_findings),
     Subcommand(
         "report-format",
         _run_report_format,
@@ -1006,19 +982,19 @@ CORE_SUBCOMMANDS = (
         help="prepare and arm an admitted run in one deterministic operation",
     ),
     Subcommand(
-        "workflow-finalize",
+        EngineSubcommand.WORKFLOW_FINALIZE,
         _run_workflow_finalize,
         _configure_workflow_finalize,
         help="finalize the run's terminal outcome, report, teardown and durability",
     ),
     Subcommand(
-        "workflow-terminal-issue",
+        EngineSubcommand.WORKFLOW_TERMINAL_ISSUE,
         _run_workflow_terminal_issue,
         _configure_workflow_terminal_issue,
         help="record an engine-owned issue that terminal finalization must expose",
     ),
     Subcommand(
-        "workflow-next",
+        EngineSubcommand.WORKFLOW_NEXT,
         _run_workflow_next,
         _configure_workflow_next,
         help="advance the run's mechanical stages and answer with the one action left to take",
@@ -1027,10 +1003,10 @@ CORE_SUBCOMMANDS = (
         "workflow-retry-stage",
         _run_workflow_retry_stage,
         _configure_workflow_retry_stage,
-        help="explicitly retry a non-repeatable stage held after process interruption",
+        help="release a stage held after process interruption or at its retry bound",
     ),
-    Subcommand("workflow-job", _run_workflow_job, _configure_workflow_job),
-    Subcommand("workflow-operation", _run_workflow_operation, _configure_workflow_operation),
+    Subcommand(EngineSubcommand.WORKFLOW_JOB, _run_workflow_job, _configure_workflow_job),
+    Subcommand(EngineSubcommand.WORKFLOW_OPERATION, _run_workflow_operation, _configure_workflow_operation),
     Subcommand("workflow-complete", _run_workflow_complete, _configure_workflow_job_result),
     Subcommand(
         "workflow-apply",
@@ -1040,13 +1016,13 @@ CORE_SUBCOMMANDS = (
     ),
     Subcommand("workflow-fail", _run_workflow_fail, _configure_workflow_job_result),
     Subcommand(
-        "workflow-repair-commit",
+        EngineSubcommand.WORKFLOW_REPAIR_COMMIT,
         _run_workflow_repair_commit,
         _configure_workflow_repair_commit,
         help="validate and atomically publish a completed staged repair",
     ),
     Subcommand(
-        "workflow-repair-diagnose",
+        EngineSubcommand.WORKFLOW_REPAIR_DIAGNOSE,
         _run_workflow_repair_diagnose,
         _configure_workflow_repair_commit,
         help="record a failed repair's typed out-of-authority diagnosis",

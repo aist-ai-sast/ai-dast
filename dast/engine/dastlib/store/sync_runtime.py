@@ -314,7 +314,7 @@ def _backup_summary(stdout):
             payload = json.loads(line)
         except ValueError:
             continue
-        if payload.get("message_type") == "summary":
+        if payload.get("message_type") == sync_transport_mod.ResticMessage.SUMMARY:
             return payload
     return {}
 

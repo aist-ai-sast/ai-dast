@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
@@ -44,6 +45,18 @@ class VerdictEntry(ReportModel):
     @field_serializer("decision")
     def _serialize_decision(self, decision):
         return decision.model_dump(by_alias=True, exclude_unset=True) if decision is not None else None
+
+
+class FindingDisplayStatus(StrEnum):
+    """How the history index shows a finding in one run: a verdict other than these shows as itself."""
+
+    OPEN = "open"
+    FIXED = "fixed"
+    REGRESSED = "regressed"
+
+
+#: The display statuses that count a finding as still open in that run.
+OPEN_DISPLAY_STATUSES = (FindingDisplayStatus.OPEN, FindingDisplayStatus.REGRESSED)
 
 
 class FindingLink(ReportModel):

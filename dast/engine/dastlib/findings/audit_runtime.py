@@ -19,6 +19,7 @@ from dastlib.findings import (
     audit_operational_commands as operational_commands_mod,
     audit_query_commands as query_commands_mod,
     audit_rendering as audit_rendering_mod,
+    check_publication as check_publication_mod,
     run_insights as run_insights_mod,
     transcript_reconciliation as transcript_reconciliation_mod,
 )
@@ -259,18 +260,13 @@ def _unplaced_verdicts(db_connection, run_id, target_name, target_spec, requirem
         )
         if _normalised_status(row[3]) in VERDICT_STATUSES
     ]
-    scenario = scenarios_registry.resolve(scenarios_registry.scenario_type_for(target_spec.to_dict()))
-    assets = scenario.finding_assets(
-        target_spec,
-        workspace_dir=workspace_dir,
-        findings=[scenarios_base.RecordedFinding(recorded_target=row[2] or "", check_id=row[0] or "") for row in rows],
+    assets = run_insights_mod.verdict_assets(
+        [(row[2], row[0]) for row in rows], target_spec=target_spec, workspace_dir=workspace_dir
     )
-    unplaced = [(row, asset) for row, asset in zip(rows, assets, strict=True) if not asset]
+    unplaced = [row for row in rows if ((row[2] or ""), (row[0] or "")) not in assets]
     return UnplacedVerdicts(
-        named_the_program=tuple(
-            str(row[0] or row[1] or "") for row, _asset in unplaced if (row[2] or "") == target_name
-        ),
-        unplaceable=tuple(str(row[0] or row[1] or "") for row, _asset in unplaced if (row[2] or "") != target_name),
+        named_the_program=tuple(str(row[0] or row[1] or "") for row in unplaced if (row[2] or "") == target_name),
+        unplaceable=tuple(str(row[0] or row[1] or "") for row in unplaced if (row[2] or "") != target_name),
     )
 
 
@@ -365,14 +361,15 @@ def _inconclusive_missing_reports(db_connection, run_id, *, runs_dir, reports_di
         load_spec=load_spec,
         known_families=known_families,
     )
-    verdict_rows = kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
+    # Refusing: the audit attests to this answer, and a torn verdicts file must not read as "all rendered".
+    results = check_publication_mod.recorded_results(runs_dir, run_id)
     return [
         candidate
         for candidate in _qualifying_inconclusive_items(db_connection, run_id)
         if not any(
             run_insights_mod.finding_report_href(
                 reports_dir, family, run_id, candidate["item"], candidate["target"],
-                verdict_id=candidate["verdict_id"], verdict_rows=verdict_rows,
+                verdict_id=candidate["verdict_id"], results=results,
             )
             for family in families
         )
@@ -493,9 +490,9 @@ def _render_authority_gates(assessment, *, layout, load_spec):
             f"  SPEC-DRIFT FAIL: {len(spec_drift)} fact(s) authorising this run changed since it was "
             f"launched, so it stopped being the run that was reviewed: " + "; ".join(spec_drift[:8])
         )
-    elif spec_drift_status == "unusable":
+    elif spec_drift_status == launch_authority_mod.DriftCheck.UNUSABLE:
         print(f"  SPEC-DRIFT FAIL: the gate could not run — {spec_drift_detail}.")
-    elif spec_drift_status == "compared":
+    elif spec_drift_status == launch_authority_mod.DriftCheck.COMPARED:
         print("  SPEC-DRIFT OK: every spec fact authorising this run is what it was launched with.")
     elif assessment.target_name:
         print("  SPEC-DRIFT NOT APPLICABLE: this run has no baseline spec to compare against.")
@@ -537,7 +534,7 @@ def _assessment_failed(assessment, *, integrity_failed, spec_drift, spec_drift_s
         or (assessment.prod_validation_required and bool(assessment.prod_validation.gaps))
         or (assessment.aist_report_applies and not assessment.aist_report_ok)
         or bool(spec_drift)
-        or spec_drift_status == "unusable"
+        or spec_drift_status == launch_authority_mod.DriftCheck.UNUSABLE
     )
 
 

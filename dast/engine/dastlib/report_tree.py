@@ -81,18 +81,29 @@ def finding_sidecar(reports_dir, program, base_name):
     return tree_file(reports_dir, program, f"{base_name}.json")
 
 
+def report_slug(label):
+    """`label` as the filesystem-safe word a report name carries: lower-case, dash-separated and bounded.
+
+    Only slugging: it never extracts or infers finding data from the label.
+    """
+    return re.sub(r"[^a-z0-9]+", "-", str(label or "").lower()).strip("-")[:60]
+
+
+def finding_base_prefix(run_id, label):
+    """What every base name `finding_base_name` derives from `label` in this run begins with."""
+    return f"{run_id}_{report_slug(label)}"
+
+
 def finding_base_name(run_id, *, source_item="", title="", target="", asset="", source_verdict_id=""):
     """The deterministic address shared by primary finding publication and its consumers.
 
-    These values are already typed JSON fields.  The substitution below is only filesystem-safe slugging;
-    it never extracts or infers finding data. Assigned result identities disambiguate equal labels.
+    Assigned result identities disambiguate equal labels.
     """
     key = source_item or title or target or "finding"
-    slug = re.sub(r"[^a-z0-9]+", "-", str(key).lower()).strip("-")[:60]
     exact_asset = str(asset or "").strip()
     asset_suffix = f"-{hashlib.sha256(exact_asset.encode()).hexdigest()[:10]}" if exact_asset else ""
     identity_suffix = f"-{hashlib.sha256(source_verdict_id.encode()).hexdigest()[:16]}" if source_verdict_id else ""
-    return f"{run_id}_{slug}{asset_suffix}{identity_suffix}"
+    return f"{finding_base_prefix(run_id, key)}{asset_suffix}{identity_suffix}"
 
 
 def sidecar_base_name(run_id, finding):

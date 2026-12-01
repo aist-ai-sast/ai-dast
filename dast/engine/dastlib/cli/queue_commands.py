@@ -76,7 +76,7 @@ def run_queue(args, runtime):
                     "reason": args.reason,
                     "item_id": getattr(args, "item_id", ""),
                     "comment": getattr(args, "comment", ""),
-                    "changes": json.loads(args.changes) if args.queue_action == "edit" else None,
+                    "changes": json.loads(args.changes) if args.queue_action == QueueAction.EDIT else None,
                 }
             )
             payload = application.control_queue(

@@ -12,6 +12,7 @@ from dastlib.integration_contract import (
     ContractErrorCode,
     DastContractError,
     DastRunState,
+    RunEventCode,
     optional_trigger_wire,
 )
 from dastlib.registry import targets as targets_mod
@@ -48,13 +49,13 @@ def execute(request, operations: ExecutionOperations):
     handle = supervisor_mod.get_handle(run_id)
     if handle is not None:
         with handle.lock:
-            handle.status = DastRunState.SELECTING.value
+            handle.status = DastRunState.SELECTING
     operations.set_state(
         runtime,
         run_id,
         command.correlation_id,
         DastRunState.SELECTING,
-        code="STAND_SELECTION_STARTED",
+        code=RunEventCode.STAND_SELECTION_STARTED,
         message="selecting an eligible stand",
     )
     try:
@@ -71,7 +72,7 @@ def execute(request, operations: ExecutionOperations):
                 run_id,
                 command.correlation_id,
                 DastRunState.SELECTING,
-                code="STAND_SELECTION_NOT_APPLICABLE",
+                code=RunEventCode.STAND_SELECTION_NOT_APPLICABLE,
                 message="the scenario declares no stands, so no stand is selected",
                 selection_json=json.dumps(selection_wire, sort_keys=True),
                 trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
@@ -80,13 +81,16 @@ def execute(request, operations: ExecutionOperations):
         elif stand_resolution is operations.resolution_type.RESOLVED_LIVE:
             selection = operations.dynamic_selection(targets_mod.integration_dynamic_config(spec))
             selection_wire = selection
-            trigger_resolution_wire = {"resolution": "dynamic", "trigger": optional_trigger_wire(command.trigger)}
+            trigger_resolution_wire = {
+                "resolution": targets_mod.StandInventorySource.DYNAMIC.value,
+                "trigger": optional_trigger_wire(command.trigger),
+            }
             operations.set_state(
                 runtime,
                 run_id,
                 command.correlation_id,
                 DastRunState.SELECTING,
-                code="STAND_RESOLVED_LIVE",
+                code=RunEventCode.STAND_RESOLVED_LIVE,
                 message="stand resolved live by the scan session against the trigger ref",
                 selection_json=json.dumps(selection_wire, sort_keys=True),
                 trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
@@ -119,7 +123,7 @@ def execute(request, operations: ExecutionOperations):
                 run_id,
                 command.correlation_id,
                 DastRunState.SELECTING,
-                code="STAND_SELECTED",
+                code=RunEventCode.STAND_SELECTED,
                 message="eligible stand selected",
                 selection_json=json.dumps(selection_wire, sort_keys=True),
                 trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
@@ -168,7 +172,7 @@ def execute(request, operations: ExecutionOperations):
             run_id,
             command.correlation_id,
             DastRunState.RUNNING,
-            code="RUN_STARTED",
+            code=RunEventCode.RUN_STARTED,
             message="scan process started",
         )
     except StandSelectionError:

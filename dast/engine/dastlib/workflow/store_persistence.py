@@ -197,27 +197,30 @@ class WorkflowPersistenceMixin:
     def _short(value, limit=_OPERATOR_VALUE_CHARS):
         return kernel_mod.one_line(value, limit)
 
+    #: What a job transition did, as the operator's line says it. Keyed on the vocabulary's members, so an
+    #: operation recorded against a job without wording here is a `KeyError` rather than a row with none.
+    _TRANSITION_WORDING = {
+        # Says what it is not, because a queued job has been claimed by nobody and started nothing.
+        workflow_models_mod.WorkflowOperation.ADDED: "work queued (not started)",
+        workflow_models_mod.WorkflowOperation.CLAIMED: "work started",
+        workflow_models_mod.WorkflowOperation.OPERATION_WAIT: "experiment delegated; model session released",
+        workflow_models_mod.WorkflowOperation.OPERATION_COMPLETED: "experiment ended; continuation queued",
+        workflow_models_mod.WorkflowOperation.PUBLICATION_PENDING: "result accepted; host publication pending",
+        workflow_models_mod.WorkflowOperation.PUBLICATION_INTENT: "durable publication identity recorded",
+        workflow_models_mod.WorkflowOperation.COMPLETED: "work completed",
+        workflow_models_mod.WorkflowOperation.FAILED: "work failed",
+        workflow_models_mod.WorkflowOperation.REQUEUED: "work returned to queue",
+        workflow_models_mod.WorkflowOperation.RECOVERED: "interrupted work recovered",
+        workflow_models_mod.WorkflowOperation.CANCELLED: "work cancelled without coverage",
+        workflow_models_mod.WorkflowOperation.DELAYED: "work deferred without coverage",
+    }
+
     def _operator_message(self, operation, job, **fields):
+        return self._job_line(self._TRANSITION_WORDING[operation], job, **fields)
+
+    def _job_line(self, action, job, **fields):
+        """The operator's one line about `job`, opening with what `action` says happened to it."""
         phase = f"Phase {job.phase}" if job.phase else "Workflow"
-        # Keyed on the vocabulary's own members rather than on their text, so an operation the enum
-        # gains and this map does not is a `KeyError` here rather than a row with no wording. A
-        # `StrEnum` member hashes as its value, so the callers that still pass text resolve unchanged.
-        operations = workflow_models_mod.WorkflowOperation
-        action = {
-            # Says what it is not, because a queued job has been claimed by nobody and started nothing.
-            operations.ADDED: "work queued (not started)",
-            operations.CLAIMED: "work started",
-            operations.OPERATION_WAIT: "experiment delegated; model session released",
-            operations.OPERATION_COMPLETED: "experiment ended; continuation queued",
-            operations.PUBLICATION_PENDING: "result accepted; host publication pending",
-            operations.PUBLICATION_INTENT: "durable publication identity recorded",
-            operations.COMPLETED: "work completed",
-            operations.FAILED: "work failed",
-            operations.REQUEUED: "work returned to queue",
-            operations.RECOVERED: "interrupted work recovered",
-            operations.CANCELLED: "work cancelled without coverage",
-            operations.DELAYED: "work deferred without coverage",
-        }[operation]
         parts = [f"{phase} · {job.purpose} {action}: {self._short(job.objective)}"]
         if job.scope:
             scope = ", ".join(self._short(value, 80) for value in job.scope[:3])
@@ -239,7 +242,8 @@ class WorkflowPersistenceMixin:
         return self._short("; ".join(parts) + ".", 900)
 
     def _record_transition(self, ledger, operation, job, **fields):
-        level = "ERROR" if operation == "failed" else "INFO"
+        levels = workflow_models_mod.EventLevel
+        level = levels.ERROR if operation == workflow_models_mod.WorkflowOperation.FAILED else levels.INFO
         ledger.events.append(
             WorkflowEvent(
                 event_id=uuid.uuid4().hex,
@@ -315,19 +319,19 @@ class WorkflowPersistenceMixin:
                 ledger = self._load_ledger(run_id)
                 job = next((row for row in ledger.jobs if row.job_id == job_id), None)
                 if job is not None:
-                    message = self._operator_message(
-                        "failed",
+                    message = self._job_line(
+                        f"{operation} rejected",
                         job,
                         retry_policy=job.retry.on_restart,
                         error_summary=summary,
                         next_action=next_action,
-                    ).replace("work failed", f"{operation} rejected", 1)
+                    )
                 ledger.events.append(
                     WorkflowEvent(
                         event_id=uuid.uuid4().hex,
                         timestamp=self.now(),
                         level=workflow_models_mod.EventLevel.ERROR,
-                        operation="rejected",
+                        operation=workflow_models_mod.WorkflowOperation.REJECTED,
                         message=message,
                         job_id=job_id,
                         phase=job.phase if job is not None else "",
@@ -357,6 +361,10 @@ class WorkflowPersistenceMixin:
 
     def _validate_job(self, job, ledger, *, enforce_budget=True):
         validate_new_job(job, ledger, project_root=self.project_root)
+        if self._performability is not None and workflow_models_mod.is_agent_proposed_check(job):
+            reason = self._performability(ledger.run_id, job)
+            if reason:
+                raise JobInvalid(f"this run can never perform the proposed check: {reason}")
         if (enforce_budget and workflow_models_mod.is_agent_proposed_check(job)
                 and not any(row.job_id == job.job_id for row in ledger.jobs)):
             from dastlib.run.check_backlog import remaining_capacity

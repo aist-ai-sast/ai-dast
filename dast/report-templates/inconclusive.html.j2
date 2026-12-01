@@ -2,16 +2,14 @@
 {# The header carries an UNCONFIRMED badge and a dashed severity ESTIMATE, so it can never be #}
 {# mistaken for a confirmed CVSS at a glance; reproduction is split into an environment-setup #}
 {# tier and a vulnerability-repro tier; source citations are highlighted statically. #}
-{% macro step_li(step, logged) %}<li><div class=act>{{ step.action|hilite }}</div>{% if step.request %}<pre class=cmd>{{ step.request }}</pre>{% endif %}{% if step.expect %}<div class=expect><b>Expected:</b> {{ step.expect|hilite }}</div>{% endif %}{% for row in logged %}<details class=trace><summary>▸ logged command &amp; response (seq {{ row.seq }})</summary><pre class=cmd>{{ row.command }}</pre>{% if row.response %}<pre class=resp>{{ row.response }}</pre>{% endif %}</details>{% endfor %}</li>{% endmacro %}
+{% from 'finding-parts.html.j2' import step_li, summary %}
 <meta charset=utf-8><title>{{ finding.title or 'Finding' }}</title><style>{% include 'finding.css.j2' %}{% include 'inconclusive-extra.css.j2' %}</style>
 <h1>{{ finding.title or 'Finding' }}</h1>
 <div class=bar><span class=unconf>UNCONFIRMED{% if finding.confidence %} — {{ finding.confidence }}{% endif %}</span>{% if finding.severity_estimate %}<span class='sev-est {{ severity_class }}'>Est. severity: {{ finding.severity_estimate }}</span>{% endif %}{% if finding.prod_status %}<span class=prodpill>Prod: {{ finding.prod_status }}</span>{% endif %}<span class=asset>{{ finding.asset }}</span></div>
 {% if finding.pinned_commit or finding.severity_estimate %}
 <p class=sub>{% if finding.pinned_commit %}Pinned commit <code>{{ finding.pinned_commit }}</code> — the commit this run tested against; not independently re-validated live.{% endif %}{% if finding.pinned_commit and finding.severity_estimate %} {% endif %}{% if finding.severity_estimate %}The severity above is a qualitative estimate, not a CVSS score — assigning a number to an unconfirmed source-review finding would overstate certainty.{% endif %}</p>
 {% endif %}
-{% if finding.summary %}
-<h2>Summary</h2><p>{{ finding.summary|hilite }}</p>
-{% endif %}
+{{ summary(finding, summary_paragraphs) }}
 {% if finding.business_impact %}
 <h2>Business impact <span class=pill style='font-weight:400;color:#5b6b7d'>(if this reproduces live)</span></h2><ul>{% for line in finding.business_impact %}<li>{{ line|hilite }}</li>{% endfor %}</ul>
 {% endif %}

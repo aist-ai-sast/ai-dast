@@ -20,11 +20,13 @@ import pytest
 from dastlib import host_run_spool as spool, run_folder
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.gateway import (
+    query_service as query_service_mod,
     stream_log as stream_log_mod,
     supervisor as run_supervisor,
     supervisor_recovery as supervisor_recovery_mod,
     supervisor_stream as supervisor_stream_mod,
 )
+from dastlib.integration_contract import DastRunState
 from dastlib.run import session_registry as session_registry_mod
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store import history_store
@@ -86,12 +88,16 @@ def _start_v2(runtime, run_id, *, target="orbit-backend", policy=None, now="2026
         history_db=runtime.history_db(),
         now=runtime.now,
         event_callback=lambda _line: None,
-        terminal_callback=lambda status: status,
+        terminal_callback=lambda _process_exit: DastRunState.SUCCEEDED,
     )
 
 
 def _seed_running_row(runtime, run_id):
-    """One `integration_runs` row in the state a worker restart finds, through the table's owner."""
+    """One published `integration_runs` row in the state a worker restart finds, through the table's
+    owner, with the launch request that handed it to the host runner."""
+    spool.write_launch_request(
+        runtime.layout.runs_dir, run_id, target="orbit-backend", created_at="2026-07-20T00:00:00Z",
+    )
     conn = runtime.open_connection()
     try:
         history_store.insert_integration_run(
@@ -221,7 +227,7 @@ def test_the_reason_a_step_failed_survives_every_shape_the_platform_sends_a_resu
     }
     for index, (shape, content) in enumerate(shapes.items()):
         _fresh_run_supervisor(isolated_dast)
-        counter = {}
+        counter = stream_log_mod.StreamCounters()
         use_id = f"tu-shape-{index}"
         assert _line(_tool_use_with_id("dast snapshot --stand qa --type light", use_id), counter) == "[INFO] run armed"
 
@@ -235,7 +241,7 @@ def test_a_step_that_fails_is_corrected_and_a_stated_fact_waits_for_its_result(i
     held to completion, the longest step in a perimeter run publishes nothing for tens of minutes. A
     line stating a fact about the run waits, so a command that then fails must not leave one standing."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     issued = _tool_use_with_id("dast snapshot --stand qa --type light", "tu-1")
     assert _line(issued, counter) == "[INFO] run armed"
     # With the reason the tool returned: a step that failed for a missing session and one that failed
@@ -262,7 +268,7 @@ def test_a_result_for_a_call_that_held_nothing_publishes_nothing(isolated_dast):
     """Every `user` event is now walked block by block, where before this arm returned immediately.
     A resumed prompt carries string content, and a result whose call was never held is most of them."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     _line(_tool_use_with_id("dast snapshot --stand qa", "tu-held"), counter)
 
     assert _line(_tool_result("tu-never-issued", is_error=True), counter) is None
@@ -360,7 +366,7 @@ def test_a_stored_finding_reaches_the_operator_from_the_ledger_that_recorded_it(
     )
     ledger_path.write_text(json.dumps(ledger.model_dump(by_alias=True, exclude_unset=True)), encoding="utf-8")
 
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     assert stream_log_mod.workflow_lines(runs_dir, RUN_ONE, counter) == (
         "[INFO] curated finding stored: Medium — prod-vulnerable — qa.example.test — "
         "Toy bookmark label exposed to a different sample user (job report-1)",
@@ -375,7 +381,7 @@ def test_a_command_line_that_cannot_be_split_costs_one_line_not_the_rest_of_the_
     exception surfaced in the reader thread — which then published nothing at all for the rest of the
     run. The reader must tolerate an unbalanced command without losing later events."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     unsplittable = "dast gate-degraded --run-id r --gate connection --detail it's a quote"
 
     assert _line(_tool_use_with_id(unsplittable, "tu-x"), counter) is None
@@ -438,7 +444,7 @@ def test_the_mapper_reads_the_platform_field_spellings_each_event_carries(isolat
             "total_cost_usd": 1.25,
         },
     ]
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
 
     published = [
         line
@@ -463,7 +469,7 @@ def test_the_mapper_reads_the_platform_field_spellings_each_event_carries(isolat
     ]
     # The background command that ran beside the subagent publishes nothing, and the state the rate-limit
     # series reads is the one this stream left behind.
-    assert counter["rate_limited"] is True
+    assert counter.rate_limited is True
 
 
 def test_a_turn_that_narrates_and_acts_keeps_both(isolated_dast):
@@ -471,7 +477,7 @@ def test_a_turn_that_narrates_and_acts_keeps_both(isolated_dast):
     Handled as narration alone, the call registered nothing to hold — so the line it was waiting to
     publish, and the correction if the step failed, were never published and the call went uncounted."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     both = json.dumps(
         {
             "type": "assistant",
@@ -512,14 +518,14 @@ def test_a_turn_that_narrates_and_acts_keeps_both(isolated_dast):
         }
     )
     assert _line(probe_and_prose, counter) == ("[INFO] orchestrator: Sweeping the remaining hosts.")
-    assert counter["calls"] == 1, "a probe call in a narrated turn still has to be counted"
+    assert counter.calls == 1,"a probe call in a narrated turn still has to be counted"
 
 
 def test_a_turn_that_narrates_and_reaches_a_milestone_publishes_both(isolated_dast):
     """The contract tells the run to narrate on entering a phase, and a phase entry issues a milestone
     command in the same message. Ranked against each other, one of the two was always lost."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     event = json.dumps(
         {
             "type": "assistant",
@@ -542,7 +548,7 @@ def test_two_calls_settled_by_one_result_event_both_publish(isolated_dast):
     """A wave records several verdicts from one message, and the platform may return their results
     together. Settling only the first left a verdict recorded and never published."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     two_calls = json.dumps(
         {
             "type": "assistant",
@@ -622,7 +628,7 @@ def test_a_failed_step_reads_its_reason_from_either_result_shape(isolated_dast):
             },
         }
     )
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     _line(_tool_use_with_id("dast snapshot --stand qa", "tu-1"), counter)
 
     assert _line(blocks, counter) == (
@@ -697,7 +703,7 @@ def test_a_spend_failure_does_not_cost_the_run_its_terminal_state(isolated_dast,
         None,
         _Proc(),
         target="perimeter",
-        terminal_callback=lambda status: settled.append(status) or status,
+        terminal_callback=lambda status: settled.append(status) or DastRunState.SUCCEEDED,
     )
     monkeypatch.setattr(run_supervisor, "_run_log_path", lambda _runs_dir, _run_id: str(log_path))
     monkeypatch.setattr(supervisor_recovery_mod, "update_status", lambda *args, **kwargs: None)
@@ -715,7 +721,7 @@ def test_a_spend_failure_does_not_cost_the_run_its_terminal_state(isolated_dast,
     )
 
     assert settled == ["finished"]
-    assert handle.status == "finished"
+    assert handle.status == DastRunState.SUCCEEDED
     assert not [line for line in handle.log_lines if line.startswith("[INFO] model spend:")]
 
 
@@ -746,7 +752,7 @@ def test_a_stream_callback_failure_still_delivers_the_terminal_result(isolated_d
         _Proc(),
         target="perimeter",
         event_callback=fail_event,
-        terminal_callback=lambda status: settled.append(status) or status,
+        terminal_callback=lambda status: settled.append(status) or DastRunState.SUCCEEDED,
     )
     monkeypatch.setattr(run_supervisor, "_run_log_path", lambda *_args: str(log_path))
     monkeypatch.setattr(supervisor_stream_mod, "tail_new_lines", lambda *_args: iter(("ignored",)))
@@ -761,7 +767,7 @@ def test_a_stream_callback_failure_still_delivers_the_terminal_result(isolated_d
     )
 
     assert settled == ["finished"]
-    assert handle.status == "finished"
+    assert handle.status == DastRunState.SUCCEEDED
 
 
 def test_a_terminal_callback_failure_always_releases_supervisor_capacity(isolated_dast, monkeypatch, tmp_path):
@@ -790,7 +796,7 @@ def test_a_terminal_callback_failure_always_releases_supervisor_capacity(isolate
         raise RuntimeError("terminal database unavailable")
 
     handle.proc = _Proc()
-    handle.status = "running"
+    handle.status = DastRunState.RUNNING
     handle.terminal_callback = fail_terminal
     monkeypatch.setattr(run_supervisor, "_run_log_path", lambda *_args: str(log_path))
 
@@ -801,7 +807,7 @@ def test_a_terminal_callback_failure_always_releases_supervisor_capacity(isolate
         now=lambda: "2026-08-12T00:00:00Z",
     )
 
-    assert handle.status == "error"
+    assert handle.status == DastRunState.FAILED
     assert handle.lock_fd is None
     assert run_supervisor.has_active_run() is False
 
@@ -810,7 +816,7 @@ def test_a_rate_limited_session_says_so_once_and_says_when_it_resumes(isolated_d
     """A session waiting out a five-hour window looks exactly like a stuck one, and the platform
     repeats the state per model call — so the change is the news, not the state."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
 
     def event(status, *, overage=False):
         return json.dumps(
@@ -897,11 +903,11 @@ def test_interchangeable_probe_calls_are_counted_and_not_published(isolated_dast
     fires on elapsed time — a call counter cannot express liveness for a step that makes one call and
     occupies tens of minutes."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     emitted = [_line(_tool_use(f"curl -s https://example.test/{index}"), counter) for index in range(1, 101)]
 
     assert [line for line in emitted if line] == []
-    assert counter["calls"] == 100
+    assert counter.calls == 100
     assert _line("not json") is None
 
 
@@ -952,7 +958,7 @@ def test_one_run_announces_one_session_start(isolated_dast):
     """The harness resumes a headless session when a background task it started completes, and each
     segment opens with its own init event. Published every time, one run reads as several starts."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     init = json.dumps({"type": "system", "subtype": "init"})
 
     emitted = [_line(init, counter) for _ in range(3)]
@@ -1012,7 +1018,7 @@ def test_a_published_run_settles_from_the_exit_status_the_runner_records(isolate
 
     _wait_until(lambda: run_supervisor.get_status(RUN_ONE) != "running", "settled the run")
 
-    assert run_supervisor.get_status(RUN_ONE) == "finished"
+    assert run_supervisor.get_status(RUN_ONE) == DastRunState.SUCCEEDED
     lines, cursor = run_supervisor.get_logs(RUN_ONE)
     assert lines == ["[INFO] autonomous session started", "[INFO] session finished: success"]
     assert cursor == 2
@@ -1034,7 +1040,7 @@ def test_second_run_rejected_while_first_is_active_then_allowed_after(isolated_d
 
     handle = run_supervisor.get_handle(RUN_ONE)
     with handle.lock:
-        handle.status = "finished"
+        handle.status = DastRunState.SUCCEEDED
     with run_supervisor._ACTIVE_LOCK:
         run_supervisor._release_lock(handle.lock_fd)
         handle.lock_fd = None
@@ -1191,7 +1197,7 @@ def test_a_session_reporting_success_does_not_settle_a_run_that_produced_nothing
 
 def test_reconcile_on_startup_settles_a_finished_orphan_from_its_log(isolated_dast):
     """A run that was `running` in the DB when this worker started, but which the runner had
-    already finished — reconcile must settle it from the status the runner recorded, not assume
+    already finished — reconcile must settle it to the lifecycle the engine recorded, not assume
     failure just because nobody was watching when it happened. Its log is replayed for the same
     reason: an integrator polling `/logs` after a restart still sees what the run did."""
     runtime = _fresh_run_supervisor(isolated_dast)
@@ -1219,6 +1225,8 @@ def test_reconcile_on_startup_settles_a_finished_orphan_from_its_log(isolated_da
             {
                 "run_id": ORPHAN_DONE,
                 "phase": "8",
+                "lifecycle": "completed_with_degradation",
+                "terminal_outcome": {"report_ref": "generic-aist-report.json"},
                 "coverage": {
                     "unit": "endpoint",
                     "discovered": 17,
@@ -1242,7 +1250,7 @@ def test_reconcile_on_startup_settles_a_finished_orphan_from_its_log(isolated_da
         now=runtime.now,
     )
 
-    assert run_supervisor.get_status(ORPHAN_DONE) == "finished"
+    assert run_supervisor.get_status(ORPHAN_DONE) == DastRunState.COMPLETED_WITH_DEGRADATION
     lines, cursor = run_supervisor.get_logs(ORPHAN_DONE)
     assert lines == [
         "[INFO] autonomous session started",
@@ -1253,7 +1261,39 @@ def test_reconcile_on_startup_settles_a_finished_orphan_from_its_log(isolated_da
     conn = runtime.open_connection()
     row = conn.execute("SELECT status FROM integration_runs WHERE run_id=?", (ORPHAN_DONE,)).fetchone()
     conn.close()
-    assert row[0] == "finished"
+    assert row[0] == DastRunState.COMPLETED_WITH_DEGRADATION
+
+
+def test_an_orphan_whose_runner_failed_stays_answerable_to_the_integrator(isolated_dast):
+    """A run the previous worker left `running` whose runner then exited non-zero. Reconcile writes
+    its state to `integration_runs`, and the integrator's status query reads that column back as a
+    run state: a process outcome written there instead makes every `/status` on the run an error."""
+    runtime = _fresh_run_supervisor(isolated_dast)
+    os.makedirs(run_folder.run_dir(runtime.layout.runs_dir, ORPHAN_DONE), exist_ok=True)
+    open(run_supervisor._run_log_path(runtime.layout.runs_dir, ORPHAN_DONE), "w", encoding="utf-8").close()
+    spool.write_exit_status(runtime.layout.runs_dir, ORPHAN_DONE, 1)
+    spool.write_launch_request(
+        runtime.layout.runs_dir, ORPHAN_DONE, target="orbit-backend", created_at="2026-07-20T00:00:00Z",
+    )
+    conn = runtime.open_connection()
+    history_store.insert_integration_run(
+        conn, ORPHAN_DONE, integrator_public_id="pub-1", integrator_id="integrator-1", target="orbit-backend",
+        tier="test", depth="light", status="running", correlation_id="corr-1",
+        created_at="2026-07-20T00:00:00Z", updated_at="2026-07-20T00:00:00Z",
+    )
+    conn.commit()
+    conn.close()
+
+    run_supervisor.reconcile_on_startup(
+        runs_dir=runtime.layout.runs_dir,
+        history_dir=runtime.layout.history_dir,
+        history_db=runtime.history_db(),
+        now=runtime.now,
+    )
+
+    status = query_service_mod.get_run_status(runtime.history_db(), integrator_id="integrator-1", run_id=ORPHAN_DONE)
+    assert status.status is DastRunState.FAILED
+    assert run_supervisor.get_status(ORPHAN_DONE) is DastRunState.FAILED
 
 
 def test_reconcile_on_startup_resumes_a_still_running_run_and_blocks_concurrency(isolated_dast):
@@ -1293,7 +1333,7 @@ def test_reconcile_on_startup_resumes_a_still_running_run_and_blocks_concurrency
     # unexplained exit reads as an error, never a silently-assumed success.
     spool.write_exit_status(runtime.layout.runs_dir, ORPHAN_ALIVE, 1)
     _wait_until(lambda: run_supervisor.get_status(ORPHAN_ALIVE) != "running", "settled the run")
-    assert run_supervisor.get_status(ORPHAN_ALIVE) == "error"
+    assert run_supervisor.get_status(ORPHAN_ALIVE) == DastRunState.FAILED
     assert run_supervisor.has_active_run() is False
 
 
@@ -1407,7 +1447,7 @@ def test_heartbeat_derives_one_shot_progress_from_durable_activity_and_job_ledge
         encoding="utf-8",
     )
 
-    line = stream_log_mod.heartbeat_line({}, str(tmp_path), run_id, 300)
+    line = stream_log_mod.heartbeat_line(stream_log_mod.StreamCounters(), str(tmp_path), run_id, 300)
 
     assert "1 recorded shell actions (+1 since last update)" in line
     assert "last evidence seq 17" in line
@@ -1443,7 +1483,7 @@ def test_heartbeat_says_what_the_run_has_spent_while_it_is_still_spending(tmp_pa
         ),
     )
 
-    line = stream_log_mod.heartbeat_line({}, str(tmp_path), run_id, 300)
+    line = stream_log_mod.heartbeat_line(stream_log_mod.StreamCounters(), str(tmp_path), run_id, 300)
 
     assert "spend 3 calls (in 12, out 9,389, cache-write 40,735, cache-read 32,504)" in line
 
@@ -1471,7 +1511,7 @@ def test_the_heartbeats_spend_figure_is_recollected_on_an_interval_not_on_every_
         token_usage_mod, "collect", lambda runs_dir, rid: collections.append(rid) or real_collect(runs_dir, rid)
     )
 
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     stream_log_mod.heartbeat_line(counter, str(tmp_path), run_id, 300)
     # The registry changes between ticks, as it does on any run doing work.
     session_registry_mod.register(
@@ -1552,7 +1592,7 @@ def test_failed_one_shot_activity_is_published_once_without_waiting_for_heartbea
         + "\n",
         encoding="utf-8",
     )
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
 
     assert stream_log_mod.activity_alert_lines(str(tmp_path), run_id, counter) == (
         "[WARN] job discovery: shell action failed at evidence seq 2 — query the assigned advisory source",
@@ -1657,7 +1697,7 @@ def test_a_degraded_gate_is_published_as_a_warning_with_its_name(isolated_dast):
     otherwise a smaller run is indistinguishable from a clean one. With the reason, because an expired
     session needs an operator and a policy that declines the source does not."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     issued = _tool_use_with_id(
         "dast gate-degraded abc --gate network:route53-asset-source-login "
         "--detail 'aws sts failed: token expired, and no operator exists in an unattended run'",
@@ -1682,7 +1722,7 @@ def test_a_gate_name_the_scenarios_do_not_declare_is_not_echoed(isolated_dast):
     """The gateway serves this text and holds no credentials to redact it, so the name is published
     only when it is one the scenarios themselves declare."""
     _fresh_run_supervisor(isolated_dast)
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     _line(_tool_use_with_id("dast gate-degraded abc --gate ../../etc/passwd", "tu-4"), counter)
     assert _line(_tool_result("tu-4", is_error=False), counter) == ("[WARN] gate degraded, work skipped")
 
@@ -1696,12 +1736,12 @@ def test_a_quoted_or_equals_joined_flag_value_still_names_what_it_names(isolated
         ('dast gate-degraded abc --gate "network:route53-asset-source-login" --detail "no session"', " — no session"),
         ("dast gate-degraded abc --gate=network:route53-asset-source-login", ""),
     ):
-        counter = {}
+        counter = stream_log_mod.StreamCounters()
         _line(_tool_use_with_id(command, "tu-q"), counter)
         assert _line(_tool_result("tu-q", is_error=False), counter) == (
             "[WARN] gate degraded, work skipped: network:route53-asset-source-login" + detail
         )
-    counter = {}
+    counter = stream_log_mod.StreamCounters()
     _line(
         _tool_use_with_id("dast gate-degraded abc --gate=connection --detail='no route'", "tu-s"),
         counter,

@@ -16,7 +16,7 @@ from dastlib.onboarding.access import task_storage_key
 from dastlib.onboarding.resources import ResourceMount, ResourceStore
 from dastlib.onboarding.store import OnboardingConflict
 from dastlib.preparation.executor import PreparationExecutor
-from dastlib.preparation.models import PreparationSettings
+from dastlib.preparation.models import PreparationInput, PreparationSettings
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.run import snapshot_sources
 
@@ -70,7 +70,7 @@ class OnboardingPreparation:
         if set(request.resource_refs) != {mount.resource.id for mount in selected}:
             raise ValueError("recipe needs a resource not attached to this task")
         namespace = task_storage_key(task)
-        inputs = [(mount.source, mount.destination, mount.resource.digest) for mount in selected]
+        inputs = [PreparationInput(mount.source, mount.destination, mount.resource.digest) for mount in selected]
         self.executor.prepare(namespace, request, inputs=inputs, guard=guard)
         self.store.request_preparation(claim, request)
         receipt = self.executor.execute(
@@ -118,7 +118,8 @@ class OnboardingPreparation:
     def evidence_mounts(self, task):
         mounts = []
         for receipt in task.preparation:
-            for name, path, digest in self.executor.evidence_files(task_storage_key(task), receipt):
+            for evidence in self.executor.evidence_files(task_storage_key(task), receipt):
+                name, path, digest = evidence.name, evidence.path, evidence.digest
                 identity = receipt.container + "-" + hashlib.sha256(name.encode()).hexdigest()
                 artifact = OnboardingResource(
                     id=identity,

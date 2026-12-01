@@ -9,6 +9,7 @@ from dataclasses import replace
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.resolved_target_models import ResolvedTarget
+from dastlib.domain.target_context_models import EnvRules
 from dastlib.registry import (
     authority as _authority_mod,
     spec_models as _spec_models_mod,
@@ -54,7 +55,7 @@ def production_environment(spec):
     else:
         return "", ""
     environment = target_spec.resolve_environment("", tier_override=tier)
-    if environment.rules != "controlled-write":
+    if environment.rules != EnvRules.CONTROLLED_WRITE:
         return "", ""
     return tier, environment.host
 
@@ -66,6 +67,24 @@ def production_asset(spec):
 
 class ArmedSpecUnreadable(ValueError):
     """The run's armed target spec is present and torn, so its production standing is unknown."""
+
+
+class LaunchSpecUnavailable(ValueError):
+    """A run has no target spec frozen at launch that this engine can read."""
+
+
+def launch_spec(runs_dir, run_id) -> TargetSpec:
+    """The spec this run was launched with, or a refusal naming the run.
+
+    The one reader of `work/target-spec.json` as a spec. Absent, torn and empty refuse alike, because
+    an empty spec reads as a target that declares nothing — no sources, no gates, no scenario of its
+    own — and every answer read from it would be a confident wrong one. A caller that has an answer
+    for a run without one catches the refusal; `launch_authority` reads the file's own bytes itself.
+    """
+    payload = kernel_mod.json_file_or_default(run_folder.workflow_launch_spec_file(runs_dir, run_id), None)
+    if not isinstance(payload, dict) or not payload:
+        raise LaunchSpecUnavailable(f"run {run_id!r} has no immutable workflow target spec")
+    return TargetSpec.from_mapping(payload)
 
 
 def production_asset_for_run(runs_dir, run_id):

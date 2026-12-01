@@ -6,16 +6,24 @@ import dataclasses
 import hashlib
 
 from dastlib import kernel as kernel_mod, run_folder
-from dastlib.domain import check_result_models, workflow_models as workflow_models_mod
+from dastlib.domain import workflow_models as workflow_models_mod
+from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import (
     OPEN_JOB_STATUSES,
+    UNCOVERED_JOB_STATUSES,
     AgentContractName,
     DerivedQueueName,
+    JobOrigin,
+    JobPurpose,
     JobStatus,
+    RequiredOutput,
     ValidationRequirement,
     WorkflowJob,
+    WorkflowOperation,
 )
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
+from dastlib.scenarios.base import AuditRequirement
 from dastlib.workflow import facts as facts_mod, result_identity
 from dastlib.workflow.errors import JobConflict, JobInvalid
 
@@ -24,23 +32,28 @@ from dastlib.workflow.errors import JobConflict, JobInvalid
 class _DerivedQueue:
     """One queue a verdict's follow-up work is minted into, and what decides whether a run owes it."""
 
-    purpose: str
-    phase: str
+    purpose: JobPurpose
+    phase: RunPhase
     objective: str
-    agent_contract: str
-    #: The audit requirement that must hold for this run to owe the queue at all. Empty means always,
+    agent_contract: AgentContractName
+    #: The outputs a job minted into this queue declares, read by their owners to settle it.
+    required_outputs: tuple[RequiredOutput, ...]
+    #: The audit requirement that must hold for this run to owe the queue at all. `None` means always,
     #: which is the answer for every queue a scenario does not gate.
-    gated_by: str = ""
+    gated_by: AuditRequirement | None = None
 
 
 _QUEUE_JOBS = {
     DerivedQueueName.VERIFY: _DerivedQueue(
-        "validate", "7", "Independently validate queued check {item}", AgentContractName.VERIFY),
+        JobPurpose.VALIDATE, RunPhase.VERIFY, "Independently validate queued check {item}",
+        AgentContractName.VERIFY, (RequiredOutput.VERIFICATION_INPUTS,)),
     DerivedQueueName.PRODVAL: _DerivedQueue(
-        "validate", "7b", "Validate production applicability for {item}", AgentContractName.PRODVAL,
-        gated_by="prod_validation"),
+        JobPurpose.VALIDATE, RunPhase.PROD_VALIDATION, "Validate production applicability for {item}",
+        AgentContractName.PRODVAL, (RequiredOutput.PROD_VALIDATION_INPUTS,),
+        gated_by=AuditRequirement.PROD_VALIDATION),
     DerivedQueueName.REPORT: _DerivedQueue(
-        "report", "8", "Author the queued report for {item}", AgentContractName.REPORT),
+        JobPurpose.REPORT, RunPhase.AUDIT, "Author the queued report for {item}", AgentContractName.REPORT,
+        (RequiredOutput.FINDINGS_INPUTS,)),
 }
 #: Every derived queue, from the vocabulary that declares them — not from the table above, which is
 #: hand-written. Derived from the table, a member added to `DerivedQueueName` and not to it was absent
@@ -48,6 +61,9 @@ _QUEUE_JOBS = {
 #: against it, so the engine refused a queue its own vocabulary declared. Reconciled here, where both
 #: are visible, the way `queue_descriptor` reconciles its affordances with their addresses.
 QUEUE_NAMES = tuple(DerivedQueueName)
+
+#: A queue job in one of these needs nothing further from the run: answered, or settled by the operator.
+SETTLED_QUEUE_JOB_STATUSES = (JobStatus.COMPLETED, *UNCOVERED_JOB_STATUSES)
 
 #: Which queue each phase mints, inverted from the table above rather than stated again. Written out
 #: separately it carried no fact of its own, and the dispatcher drove a phase's gate and scenario steps
@@ -142,15 +158,12 @@ class QueueUpdater:
         self.cancel_unclaimed = cancel_unclaimed
         self.now = now
 
-    def recorded_results(self, run_id):
-        """This run's canonical verdicts, parsed once for a caller that asks about several queues."""
-        return check_result_models.RecordedCheckResults.from_list(
-            kernel_mod.json_file_or_default(run_folder.check_results_file(self.runs_dir, run_id), [])
-        )
+    def unmaterialized(self, run_id, ledger, queue_name, *, results):
+        """The verdicts among `results` that owe this queue work no queue job yet answers for, by identity.
 
-    def planned(self, run_id, ledger, queue_name, *, report_tracker_required=False, results=None):
-        """Unmaterialized derived obligations, using the same constructor as explicit admission."""
-        results = self.recorded_results(run_id) if results is None else results
+        The one statement of what a queue still owes. The caller states which verdicts it asks about: a
+        status passes the ones it projected, and `settled` and `planned` read the refusing owner.
+        """
         seen = set()
         for job in ledger.jobs:
             if job.queue_name != queue_name:
@@ -158,11 +171,29 @@ class QueueUpdater:
             identity = results.identity_of(result_identity.job_result_address(job))
             if identity:
                 seen.add(identity)
+        return tuple(
+            candidate
+            for candidate in facts_mod.queue_candidates_for_run(self.runs_dir, run_id, queue_name, results)
+            if candidate.verdict_id not in seen
+        )
+
+    def _results(self, run_id, results):
+        """`results` when the caller holds them, else the refusing read: what is asked here gates or mints."""
+        return results if results is not None else check_publication_mod.recorded_results(self.runs_dir, run_id)
+
+    def settled(self, run_id, ledger, queue_name, *, results=None):
+        """Whether this queue owes the run nothing: every obligation is materialized and every job settled."""
+        results = self._results(run_id, results)
+        return not self.unmaterialized(run_id, ledger, queue_name, results=results) and all(
+            job.status in SETTLED_QUEUE_JOB_STATUSES for job in ledger.jobs if job.queue_name == queue_name
+        )
+
+    def planned(self, run_id, ledger, queue_name, *, report_tracker_required=False, results=None):
+        """Unmaterialized derived obligations, using the same constructor as explicit admission."""
+        results = self._results(run_id, results)
         planned = []
-        for candidate in facts_mod.queue_candidates_for_run(self.runs_dir, run_id, queue_name, results):
-            if candidate.verdict_id in seen:
-                continue
-            job = self._new_job(run_id, queue_name, candidate.item, (), origin="engine",
+        for candidate in self.unmaterialized(run_id, ledger, queue_name, results=results):
+            job = self._new_job(run_id, queue_name, candidate.item, (), origin=JobOrigin.ENGINE,
                                 report_tracker_required=report_tracker_required,
                                 target=candidate.target, source_verdict_id=candidate.verdict_id)
             if job is not None:
@@ -175,7 +206,7 @@ class QueueUpdater:
         ledger,
         updates,
         *,
-        origin="agent",
+        origin=JobOrigin.AGENT,
         report_tracker_required=False,
         target="",
         source_verdict_id="",
@@ -237,9 +268,8 @@ class QueueUpdater:
         source_verdict_id,
     ):
         changed = []
-        results = check_result_models.RecordedCheckResults.from_list(
-            kernel_mod.json_file_or_default(run_folder.check_results_file(self.runs_dir, run_id), [])
-        )
+        # The refusing reader: what is minted here is written down, so a torn verdicts file stops it.
+        results = check_publication_mod.recorded_results(self.runs_dir, run_id)
         for value in added:
             try:
                 source = results.select(verdict_id=source_verdict_id, target=target, item=value)
@@ -265,7 +295,7 @@ class QueueUpdater:
                 continue
             self.validate_job(job, ledger)
             ledger.jobs.append(job)
-            self.record_transition(ledger, "added", job)
+            self.record_transition(ledger, WorkflowOperation.ADDED, job)
             changed.append(job)
         return changed
 
@@ -298,7 +328,9 @@ class QueueUpdater:
         queue = _QUEUE_JOBS[queue_name]
         purpose, phase = queue.purpose, queue.phase
         objective, agent_contract = queue.objective, queue.agent_contract
-        required_outputs = _required_outputs(queue_name, report_tracker_required)
+        required_outputs = [*queue.required_outputs]
+        if report_tracker_required and agent_contract == AgentContractName.REPORT:
+            required_outputs.append(RequiredOutput.TRACKER_RECORD_INPUTS)
         validation_asset = self._validation_asset(run_id, queue_name, target)
         if validation_asset is None:
             return None
@@ -357,14 +389,3 @@ class QueueUpdater:
 def _queue_job_id(queue, value, target=""):
     digest = hashlib.sha256(f"{queue}\0{value}\0{target}".encode()).hexdigest()[:16]
     return f"queue-{queue}-{digest}"
-
-
-def _required_outputs(queue_name, report_tracker_required):
-    outputs = {
-        DerivedQueueName.VERIFY: ["verification:inputs"],
-        DerivedQueueName.PRODVAL: ["prod-validation:inputs"],
-        DerivedQueueName.REPORT: ["findings:inputs"],
-    }[queue_name]
-    if queue_name == DerivedQueueName.REPORT and report_tracker_required:
-        outputs.append("tracker-record:inputs")
-    return outputs

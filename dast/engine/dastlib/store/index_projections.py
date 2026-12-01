@@ -10,6 +10,7 @@ from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     artifact_models as artifact_models_mod,
+    plan_models as plan_models_mod,
     runbook_artifact_models as runbook_artifact_models_mod,
     verify_artifact_models as verify_artifact_models_mod,
     workflow_models as workflow_models_mod,
@@ -71,7 +72,7 @@ def json_text(v) -> str:
 
 
 def iter_plan_rows(run_id, plan) -> Iterator[PlanProjectionRow]:
-    for section in ("floor", "explore", "regression", "change_driven"):
+    for section in plan_models_mod.PLAN_SECTIONS:
         for row in plan.get(section) or []:
             if not isinstance(row, dict) or not row.get("id"):
                 continue
@@ -305,7 +306,7 @@ def artifact_records_for_run(runs_dir, rid) -> list[ArtifactProjectionRow]:
                     run_id=rid,
                     artifact_type="discovery-validation-candidate",
                     item=row.item,
-                    status=row.status or "pending",
+                    status=row.status or artifact_models_mod.LeadStatus.PENDING,
                     detail=detail,
                 )
             )

@@ -3,12 +3,13 @@
 import json
 
 import pytest
+from dastlib import kernel
 from dastlib.scenarios import registry as scenarios_registry
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import facts as facts_mod
 from dastlib.workflow.store import JobInvalid, WorkflowStore
 
-from tests.conftest import write_sealed_launch
+from tests.conftest import instance_layout, write_sealed_launch
 
 
 def _run(tmp_path, *, host="qa.example", scoped=None, engagement=None, run_id="2026-08-20_qa_deep_scope"):
@@ -144,26 +145,40 @@ def test_an_accepted_relation_is_recorded_once_with_the_reason_it_was_accepted(t
 
 
 def _prepared_relations(
-    tmp_path, relations, *, new_jobs=(), engagement=("qa.example",), run_id="2026-08-20_qa_deep_scope"
+    tmp_path, relations, *, new_jobs=(), engagement=("qa.example",), run_id="2026-08-20_qa_deep_scope",
+    sources=(), project_root="",
 ):
     """Run one agent result's relations and child jobs through the applicator's own admission.
 
     `engagement` is the frozen authority pool and `scoped` is the slice this run selected from it. They
     differ in a real network run, and a case that leaves them equal cannot tell the two apart — which is
-    exactly the distinction the child-job narrowing turns on.
+    exactly the distinction the child-job narrowing turns on. A `project_root` is a host composition: its
+    store judges whether the run could ever perform a proposed check, as the applicator's store does.
     """
     from types import SimpleNamespace
 
+    from dastlib import run_folder
     from dastlib.domain.agent_execution_models import AgentNewJob, AgentScopeRelation
     from dastlib.domain.workflow_models import WorkflowJob
+    from dastlib.registry import targets as targets_mod
+    from dastlib.run import plan_state as plan_state_mod
     from dastlib.workflow import agent_result_publication as result_publication_mod
 
     runs_dir, run_id = _run(tmp_path, engagement=list(engagement), scoped=["qa.example"], run_id=run_id)
-    (runs_dir / run_id / "work" / "target-spec.json").write_text(
-        json.dumps({"name": "t", "scenario_type": "blackbox", "hosts": ["qa.example"]}),
-        encoding="utf-8",
+    kernel.jdump(run_folder.workflow_launch_spec_file(str(runs_dir), run_id), {
+        "name": "t", "scenario_type": "blackbox", "hosts": ["qa.example"],
+        **({"sources": list(sources)} if sources else {}),
+    })
+    layout = instance_layout(project_root or tmp_path, runs_dir=runs_dir)
+    if project_root:
+        # What plan-build binds before any proposal can arrive, by plan-build's own owner.
+        plan_state_mod.bind_plan_values(
+            str(runs_dir), run_id, layout, targets_mod.launch_spec(str(runs_dir), run_id),
+        )
+    store = WorkflowStore(
+        str(runs_dir), project_root=project_root, redactor=ProjectRedactor((), ()),
+        performability=plan_state_mod.performability_judge(layout) if project_root else None,
     )
-    store = WorkflowStore(str(runs_dir), redactor=ProjectRedactor((), ()))
     job = store.add_job(
         run_id,
         WorkflowJob(
@@ -190,13 +205,7 @@ def _prepared_relations(
     (runs_dir / run_id / "activity.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in evidence_rows), encoding="utf-8"
     )
-    prepared = result_publication_mod.prepare_scope_and_jobs(
-        store,
-        SimpleNamespace(runs_dir=str(runs_dir), operator_workspace_dir=""),
-        run_id,
-        job,
-        result,
-    )
+    prepared = result_publication_mod.prepare_scope_and_jobs(store, layout, run_id, job, result)
     return store, run_id, prepared
 
 
@@ -221,7 +230,7 @@ def test_the_first_relation_of_a_run_is_seeded_by_the_frozen_engagement(tmp_path
         ],
     )
 
-    assert [row.relation.asset for row in prepared.relations] == ["api.qa.example", "edge.api.qa.example"]
+    assert [row.asset for row in prepared.relations] == ["api.qa.example", "edge.api.qa.example"]
     assert store.scope_relations(run_id) == ()
 
     agent_result_apply(store, run_id, prepared)
@@ -230,12 +239,9 @@ def test_the_first_relation_of_a_run_is_seeded_by_the_frozen_engagement(tmp_path
 
 
 def agent_result_apply(store, run_id, prepared):
-    from dastlib.domain.workflow_models import WorkflowJob
     from dastlib.workflow import agent_result_publication as result_publication_mod
 
-    result_publication_mod.apply_scope_and_jobs(
-        store, run_id, WorkflowJob(job_id="step-blackbox-recon", agent_contract="recon"), prepared
-    )
+    result_publication_mod.apply_scope_and_jobs(store, run_id, prepared)
 
 
 def test_a_relation_seeded_from_an_asset_the_run_never_admitted_is_refused(tmp_path):
@@ -349,3 +355,132 @@ def test_an_added_job_cannot_widen_the_tier_the_run_operates_under(tmp_path):
     )
     assert granted.env_rules == "controlled-write"
     assert granted.engagement_boundary == facts_mod.ENGAGEMENT_BOUNDARY
+
+
+_SOURCE_REVIEW = "---\nname: source-review\narguments: [target_url, source_root]\n---\nrg -n x \"$source_root\"\n"
+
+
+def _source_follow_up(tmp_path, repository, *, skill_text=_SOURCE_REVIEW):
+    """A check result proposing a source-review follow-up on a target declaring two repositories."""
+    for repo in ("compute", "shared"):
+        (tmp_path / "source-target" / repo / ".git").mkdir(parents=True)
+    skill = tmp_path / ".claude" / "commands" / "checks" / "source-review.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(skill_text, encoding="utf-8")
+    return _prepared_relations(
+        tmp_path, [], project_root=str(tmp_path),
+        sources=[{"repo": "compute", "path": "handler", "role": "backend"},
+                 {"repo": "shared", "path": "nx", "role": "authorization library"}],
+        new_jobs=[{
+            "objective": "Does the shared library's unverified-claims branch decide for every consumer?",
+            "skill": "source-review", "scope": ["qa.example"], "inputs": ["shared http/jwt.go"],
+            **({"repository": repository} if repository else {}),
+        }],
+    )
+
+
+def test_a_source_follow_up_on_a_multi_repository_target_binds_the_repository_it_names(tmp_path):
+    """A check's follow-up is admitted by the rule a plan row is held to. Naming no repository on a target
+    declaring two, it can bind no checkout, so it is refused back at once rather than minted as a job that
+    dies when its input is built; naming one, it is minted carrying it."""
+    from dastlib.domain.workflow_models import RejectedProposal
+
+    _store, _run_id, unnamed = _source_follow_up(tmp_path / "unnamed", repository="")
+    _store, _run_id, named = _source_follow_up(tmp_path / "named", repository="shared")
+
+    assert unnamed.jobs == ()
+    assert [type(row) for row in unnamed.rejected] == [RejectedProposal]
+    assert "more than one repository (compute, shared)" in unnamed.rejected[0].reason
+    assert [(job.skill, job.repository) for job in named.jobs] == [("source-review", "shared")]
+    assert named.rejected == ()
+
+
+def test_check_work_added_by_any_route_is_held_to_the_rule_a_result_is(tmp_path):
+    """`workflow-add-job` and carried work reach the ledger through `add_job`, not through a result; were
+    the rule applied above the store, they would mint the job a result's follow-up is refused."""
+    from dastlib.workflow import agent_check_admission as admission_mod
+
+    store, run_id, _prepared = _source_follow_up(tmp_path, repository="shared")
+    unnamed = admission_mod.proposed_check(
+        store, parent_job_id="step-blackbox-recon", objective="Review the shared library",
+        skill="source-review", scope=["qa.example"], inputs=["shared http/jwt.go"],
+    )
+
+    with pytest.raises(JobInvalid, match="more than one repository"):
+        store.add_job(run_id, unnamed)
+
+
+def test_workflow_add_job_refuses_check_work_its_run_could_never_perform(tmp_path, capsys):
+    """The CLI's own store judges an attended work order as a result's proposal is judged: one naming no
+    repository on a target declaring two is refused by name, and one naming a declared repository is
+    added carrying it."""
+    from argparse import Namespace
+
+    from dastlib.cli import registry as registry_mod
+
+    from tests.conftest import registry_runtime
+
+    _store, run_id, _prepared = _source_follow_up(tmp_path, repository="shared")
+    runtime = registry_runtime(tmp_path)
+    order = {"objective": "Review the shared library", "skill": "source-review", "scope": ["qa.example"],
+             "inputs": ["shared http/jwt.go"]}
+
+    def add(work_order):
+        path = tmp_path / "order.json"
+        path.write_text(json.dumps(work_order), encoding="utf-8")
+        return registry_mod._run_workflow_add_job(
+            Namespace(run_id=run_id, parent="step-blackbox-recon", file=str(path)), runtime,
+        )
+
+    refused = add(order)
+    refusal = capsys.readouterr().err
+    added = add({**order, "repository": "shared"})
+
+    assert refused == 4
+    assert "can never perform" in refusal and "more than one repository (compute, shared)" in refusal
+    assert added is None
+    job_id = json.loads(capsys.readouterr().out)["job_id"]
+    assert [job.repository for job in WorkflowStore(runtime.layout.runs_dir).ledger(run_id).jobs
+            if job.job_id == job_id] == ["shared"]
+
+
+def test_an_operator_edit_naming_the_repository_answers_a_repository_refusal(tmp_path):
+    """A lead refused for naming no repository is retained, and the operator queue — the one path the
+    host CLI and the gateway share — judges an edit of it as the lead was judged: an edit that leaves the
+    repository unnamed is refused again, and one naming a declared repository admits the work with it."""
+    from types import SimpleNamespace
+
+    from dastlib.workflow import agent_result_publication as result_publication_mod, application
+
+    store, run_id, prepared = _source_follow_up(tmp_path, repository="")
+    result_publication_mod.apply_scope_and_jobs(store, run_id, prepared)
+    lead = store.ledger(run_id).rejected_proposals[0].proposal.job_id
+    layout = instance_layout(tmp_path, runs_dir=tmp_path / "runs")
+    runtime = SimpleNamespace(layout=layout, load_spec=lambda _name: None, history_db=lambda: None)
+    runtime.for_run = lambda _run_id: runtime
+
+    def edit(request_id, changes):
+        return application.control_queue(runtime, run_id, {
+            "action": "edit", "item_id": lead, "request_id": request_id, "reason": "answer the refusal",
+            "expected_revision": store.ledger(run_id).revision, "changes": changes,
+        }, actor="operator", redactor=ProjectRedactor((), ()))
+
+    with pytest.raises(JobInvalid, match="more than one repository"):
+        edit("narrow-it", {"objective": "Review only the unverified-claims branch"})
+    receipt = edit("name-it", {"repository": "shared"})
+
+    assert receipt.status == "admitted"
+    assert [(job.job_id, job.repository) for job in store.ledger(run_id).jobs if job.job_id == lead] == [
+        (lead, "shared"),
+    ]
+
+
+def test_a_proposal_naming_a_broken_check_file_is_left_to_the_packet_builder(tmp_path):
+    """A check file whose front matter does not parse is the file's defect: a plan row naming it is left
+    for its packet build to refuse by name, and a proposal is held to the same rule, so the parent's whole
+    result — its verdicts included — is not lost to it."""
+    _store, _run_id, prepared = _source_follow_up(
+        tmp_path, repository="shared", skill_text="---\nname: source-review\narguments: [unclosed\n",
+    )
+
+    assert [job.skill for job in prepared.jobs] == ["source-review"]

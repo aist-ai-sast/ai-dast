@@ -1,30 +1,37 @@
 """Atomic workflow job lifecycle transitions."""
 
-import json
 import os
 import re
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
+
+from pydantic import ValidationError
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
     workflow_models as workflow_models_mod,
 )
+from dastlib.domain.agent_execution_models import AgentOutcome
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     AgentContractName,
     JobExecutor,
+    JobFailure,
+    JobOrigin,
     JobPurpose,
+    JobSettlement,
     JobStatus,
     OperatorClassification,
     OperatorImpact,
     RestartPolicy,
+    RetryBound,
     WorkflowJob,
     WorkflowOperation,
 )
 from dastlib.run import operator_actions as operator_actions_mod
-from dastlib.workflow import facts as facts_mod
+from dastlib.workflow import facts as facts_mod, job_refusals as job_refusals_mod
 from dastlib.workflow.engine_models import WaitReason
 from dastlib.workflow.errors import (
     JobConflict as JobConflict,
@@ -49,16 +56,92 @@ from dastlib.workflow.store_core import (
 )
 
 
+@dataclass(frozen=True)
+class _ExhaustionNotice:
+    """What a person is told about a job abandoned at one retry bound."""
+
+    spent: str
+    classification: OperatorClassification
+    action_summary: str
+    error: str
+    authority_boundary: str
+
+
+#: One notice per `RetryBound`; a bound added there without one here fails at import, below.
+_EXHAUSTION_NOTICES = {
+    RetryBound.FUTILE: _ExhaustionNotice(
+        spent="attempt(s) failed the same way",
+        classification=OperatorClassification.CONTRACT_DEFECT,
+        action_summary="Settle the work that failed the same way every time",
+        error="every attempt failed the same way",
+        authority_boundary=(
+            "Re-emitting the same answer meets the same refusal, so the run stops paying for it and "
+            "reconciles nothing on its own"
+        ),
+    ),
+    RetryBound.FAILURES: _ExhaustionNotice(
+        spent="attempt(s) ended without a result",
+        classification=OperatorClassification.INFRASTRUCTURE,
+        action_summary="Settle the work no attempt completed",
+        error="no attempt produced a result",
+        authority_boundary=(
+            "Every attempt is a whole session paid in full, so the run stops paying for one that never "
+            "completes and reconciles nothing on its own"
+        ),
+    ),
+    RetryBound.PUBLICATION: _ExhaustionNotice(
+        spent="local publication(s) of the accepted answer failed",
+        classification=OperatorClassification.INFRASTRUCTURE,
+        action_summary="Publish the accepted answer this job's result retains",
+        error="every local publication of the accepted answer failed",
+        authority_boundary=(
+            "The accepted answer stays on the job's result; the run stops retrying a local write that "
+            "keeps failing and reconciles nothing on its own"
+        ),
+    ),
+}
+if set(_EXHAUSTION_NOTICES) != set(RetryBound):
+    raise RuntimeError("every RetryBound needs an exhaustion notice")
+
+
+def grant_authority(candidate, granted):
+    """Stamp the run's granted authority — tier rules, boundary, launch mode — onto a job being added.
+
+    A job declaring any of them differently is refused rather than overwritten: the declaration is what
+    its author believed it was permitted, and silently replacing it would hand an agent authority it did
+    not ask for.
+    """
+    for field, value in granted.items():
+        declared = getattr(candidate, field, "")
+        if declared and declared != value:
+            raise JobInvalid(f"job {candidate.job_id!r} declares {field}={declared!r}; this run grants {value!r}")
+        setattr(candidate, field, value)
+
+
+def _next_action_at_bound(run_id, job):
+    """What a person does about a job that spent its retry bound.
+
+    An engine-run stage or step is one the run waits on, so it is released with `workflow-retry-stage` once
+    its cause is resolved; agent work at its bound is settled by hand while the run continues without it.
+    """
+    if job.executor == JobExecutor.ENGINE:
+        return (
+            "the run waits on this stage; resolve its cause, then release it with "
+            f"`{workflow_models_mod.retry_stage_command(run_id, job.job_id)}`"
+        )
+    return "settle this job by hand; the run continues without it"
+
+
 def _is_repair(job):
     return getattr(job, "repair_scope", "") == workflow_models_mod.REPAIR_SCOPE
 
 
-def _refuse_unauthorized_repair_publications(job, result):
+def _refuse_unauthorized_repair_publications(job, settlement):
     """A repair may publish only where the engine authorized it, and never its own commit marker."""
-    if isinstance(result, dict) and "repair_commit" in result:
+    if settlement.repair_commit is not None:
         raise JobInvalid("repair_commit is written only by the host publication owner")
     try:
-        publications = workflow_models_mod.validate_repair_publications(result)
+        publications = workflow_models_mod.validate_repair_publications(settlement.written())
     except workflow_models_mod.RepairResultInvalid as error:
         raise JobInvalid(str(error)) from error
     authorized = {str(value) for value in getattr(job, "repair_destinations", ()) if value}
@@ -67,21 +150,25 @@ def _refuse_unauthorized_repair_publications(job, result):
         raise JobInvalid("repair publications must exactly match engine-authorized destinations")
 
 
-def _refuse_unreported_repair_failure(result):
-    try:
-        terminal_issue = workflow_models_mod.validate_repair_terminal_issue(result)
-    except workflow_models_mod.RepairResultInvalid as error:
-        raise JobInvalid(str(error)) from error
-    if terminal_issue is None:
+def _refuse_unreported_repair_failure(failure):
+    if failure.repair_terminal_issue is None:
         raise JobInvalid("failed repair must contain the closed repair_terminal_issue schema")
+    if failure.model_fields_set != {"repair_terminal_issue"}:
+        raise JobInvalid("failed repair result must contain only repair_terminal_issue")
 
 
-def _execution_failure_result(result, *, execution_started):
-    return {
-        "execution_failure": True,
-        "execution_started": execution_started,
-        **(result if isinstance(result, dict) else {"detail": str(result)}),
-    }
+def _as_result(model, result):
+    """`result` as `model`: a mapping from a caller holding parsed JSON is validated into it here."""
+    if isinstance(result, model):
+        return result
+    try:
+        return model.model_validate(result)
+    except ValidationError as error:
+        raise JobInvalid(f"a job result is not a valid {model.__name__}: {error}") from error
+
+
+#: A failure its settling site knows nothing more about: retried, after the backoff.
+_ORDINARY_FAILURE = workflow_models_mod.FailureCause()
 
 
 #: What the claim path says when it refuses, keyed by the obstacle the queue view names. One table
@@ -185,17 +272,8 @@ class WorkflowTransitionsMixin:
             raise
 
     def _grant_run_authority(self, run_id, candidate):
-        """Stamp this run's tier rules, boundary and launch mode onto the job.
-
-        A job declaring any of them differently is refused rather than overwritten: the declaration
-        is what its author believed it was permitted, and silently replacing it would hand an agent
-        authority it did not ask for.
-        """
-        for field, value in facts_mod.authority(self.runs_dir, run_id).items():
-            declared = getattr(candidate, field, "")
-            if declared and declared != value:
-                raise JobInvalid(f"job {candidate.job_id!r} declares {field}={declared!r}; this run grants {value!r}")
-            setattr(candidate, field, value)
+        """Stamp this run's granted authority onto the job, by `grant_authority`'s rule."""
+        grant_authority(candidate, facts_mod.authority(self.runs_dir, run_id))
 
     def _already_declared(self, ledger, candidate):
         """The job this id already names, or `None`.
@@ -263,7 +341,7 @@ class WorkflowTransitionsMixin:
         """Apply the one claim transition while the caller holds the ledger lock."""
         self._refuse_unclaimable(ledger, claimed)
         self._assign_wave(claimed, wave)
-        claimed.status = "running"
+        claimed.status = JobStatus.RUNNING
         claimed.attempt += 1
         # The handout that finds no session is the one that opens it, and the session is named after it
         # from then on. A handout that finds one continues it, so the name does not move. Only an agent
@@ -386,9 +464,8 @@ class WorkflowTransitionsMixin:
             yield job
 
     @staticmethod
-    def _validation_outcomes(job, payload):
-        rows = payload if isinstance(payload, list) else []
-        by_id = {str(row.get("id") or ""): row for row in rows if isinstance(row, dict) and row.get("id")}
+    def _validation_outcomes(job, rows):
+        by_id = {row.id: row for row in rows or () if row.id}
         declared = {row.id for row in job.validation_requirements}
         unknown = sorted(set(by_id) - declared)
         if unknown:
@@ -399,39 +476,40 @@ class WorkflowTransitionsMixin:
         for requirement in job.validation_requirements:
             outcome = by_id.get(requirement.id)
             if outcome is not None:
-                requirement.outcome = str(outcome.get("outcome") or "")
-                requirement.detail = str(outcome.get("detail") or "")
+                requirement.outcome = outcome.outcome
+                requirement.detail = outcome.detail
 
-    def _append_refusal(self, run_id, job, result):
+    def _append_refusal(self, run_id, job, failure):
         """Keep the refusal this attempt was given, beside the result file the next attempt overwrites.
 
         Only attempts a repeat would reproduce reach here, so everything in the log is a constraint the
         next attempt has to satisfy. A lost session and a request the host acts on are neither.
         """
-        detail = str(result.get("detail") or result.get("error") or "") if isinstance(result, dict) else ""
-        if not detail.strip():
+        if not failure.reason.strip():
             return
-        path = run_folder.workflow_refusals_file(self.runs_dir, run_id, job.job_id)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        row = {"attempt": int(job.attempt), "detail": self._short(self._redacted(detail), 500)}
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
+        job_refusals_mod.append(self.runs_dir, run_id, job.job_id, workflow_models_mod.JobRefusal(
+            attempt=int(job.attempt), detail=self._short(self._redacted(failure.reason), 500),
+        ))
 
     def refusals(self, run_id, job_id):
-        """Each distinct refusal this job's attempts were given, oldest first."""
-        return run_folder.read_job_refusals(self.runs_dir, run_id, job_id)
+        """Each distinct refusal this job's attempts were given, oldest first.
 
-    def _write_result(self, run_id, job_id, payload):
-        """Store one job's result. The payload is redacted at the write, because this file leaves the box
-        with the run tree and a later scrub cannot repair what was already written."""
-        if not isinstance(payload, dict):
-            raise JobInvalid("a job result must be a JSON object")
+        Raises `RefusalLogUnreadable` when the log exists and cannot be read whole.
+        """
+        return job_refusals_mod.read(self.runs_dir, run_id, job_id)
+
+    def _write_result(self, run_id, job_id, result):
+        """Store one job's `JobSettlement` or `JobFailure`, serialised here and nowhere else.
+
+        Redacted at the write, because this file leaves the box with the run tree and a later scrub
+        cannot repair what was already written.
+        """
         # Re-checked on the way out: the id arrives from the ledger file, which validation does not re-run.
         if not is_safe_job_id(job_id):
             raise JobInvalid(f"job id {job_id!r} is not a path-safe result name")
         path = run_folder.workflow_result_file(self.runs_dir, run_id, job_id)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        kernel_mod.atomic_jdump(path, self._redacted(payload))
+        kernel_mod.atomic_jdump(path, self._redacted(result.written()))
         return os.path.relpath(path, run_folder.run_dir(self.runs_dir, run_id))
 
     def begin_agent_publication(self, run_id, job_id, claim_token, *, result, input_digest):
@@ -449,7 +527,7 @@ class WorkflowTransitionsMixin:
                     raise JobConflict("accepted result conflicts with this attempt's publication")
                 if job.status == JobStatus.PUBLICATION_PENDING:
                     return
-            job.result_ref = self._write_result(run_id, job_id, {"agent_publication": accepted})
+            job.result_ref = self._write_result(run_id, job_id, JobSettlement(agent_publication=accepted))
             job.status = JobStatus.PUBLICATION_PENDING
             job.updated_at = self.now()
             self._record_transition(ledger, WorkflowOperation.PUBLICATION_PENDING, job)
@@ -476,10 +554,10 @@ class WorkflowTransitionsMixin:
     def defer_agent_publication(self, run_id, job_id, *, error):
         """Retry local publication without another model turn, or settle the job when retries are spent.
 
-        Returns the job's new state. Nothing waits for a person: an unattended run has nobody to repair
-        a local write for it, so a job whose retries are gone ends failed and the run reports it. The
-        accepted answer stays on record either way — it is what the next run reads and what proves an
-        answer existed.
+        Returns the job's new state. Failed publications count against the job's `max_attempts`; at that
+        bound the job ends failed and terminal and a person is told, as at every bound. The accepted
+        answer stays on record either way — it is what the next run reads and what proves an answer
+        existed.
         """
         with self._ledger_lock(run_id):
             ledger = self._load_ledger(run_id)
@@ -487,27 +565,26 @@ class WorkflowTransitionsMixin:
             if job.status != JobStatus.PUBLICATION_PENDING or self.accepted_agent_result(run_id, job_id) is None:
                 raise JobConflict("only an accepted pending publication may be retried")
             job.publication_failures += 1
-            if job.publication_failures >= job.retry.max_attempts:
-                job.retry = job.retry.model_copy(update={"on_restart": RestartPolicy.FAIL})
-                job.status, job.not_before = JobStatus.FAILED, ""
-                # One file holds a job's result, so the answer travels with the failure that settles
-                # it; writing the failure alone would delete the thing this branch says it retains.
-                job.error_ref = self._write_result(run_id, job_id, {
-                    "agent_publication": self.accepted_agent_result(run_id, job_id),
-                    "outcome": "failed",
-                    "detail": f"accepted result retained; local publication failed every attempt: {error}",
-                    "publication_failures": job.publication_failures,
-                })
-                job.claim_token = job.claimed_by = job.claimed_at = ""
-                job.updated_at = self.now()
-                self._record_transition(ledger, WorkflowOperation.FAILED, job, error_summary=str(error))
+            exhausted = job.retry.exhausted_bound(failures=job.publication_failures, futile=0) is not None
+            if not exhausted:
+                delay = job.retry.backoff_for(job.publication_failures)
+                job.not_before = (_instant(self.now()) + timedelta(seconds=delay)).isoformat()
+                self._record_transition(ledger, WorkflowOperation.PUBLICATION_PENDING, job, error_summary=str(error))
                 self._write_ledger(run_id, ledger)
-                return "failed"
-            delay = job.retry.backoff_for(job.publication_failures)
-            job.not_before = (_instant(self.now()) + timedelta(seconds=delay)).isoformat()
-            self._record_transition(ledger, WorkflowOperation.PUBLICATION_PENDING, job, error_summary=str(error))
+                return JobStatus.PUBLICATION_PENDING
+            # One file holds a job's result, so the answer travels with the failure that settles it;
+            # writing the failure alone would delete the thing this branch says it retains.
+            job.error_ref = self._write_result(run_id, job_id, JobFailure(
+                agent_publication=self.accepted_agent_result(run_id, job_id),
+                outcome=AgentOutcome.FAILED,
+                detail=f"accepted result retained; local publication failed every attempt: {error}",
+                publication_failures=job.publication_failures,
+            ))
+            job.claim_token = job.claimed_by = job.claimed_at = ""
+            self._settle_at_bound(ledger, job, RetryBound.PUBLICATION)
             self._write_ledger(run_id, ledger)
-            return "publication_pending"
+        self._tell_person_at_bound(run_id, job, RetryBound.PUBLICATION, reason=str(error))
+        return JobStatus.FAILED
 
     @staticmethod
     def _validated_publication_intent(payload):
@@ -526,10 +603,10 @@ class WorkflowTransitionsMixin:
             ledger = self._load_ledger(run_id)
             job = self._job(ledger, job_id)
             self._claimed(job, claim_token)
-            if (job.origin != "engine" or job.purpose != JobPurpose.MECHANICAL
+            if (job.origin != JobOrigin.ENGINE or job.purpose != JobPurpose.MECHANICAL
                     or job.retry.on_restart != RestartPolicy.FAIL):
                 raise JobInvalid("publication intent belongs only to an engine non-repeatable stage")
-            job.result_ref = self._write_result(run_id, job_id, {"publication_intent": validated})
+            job.result_ref = self._write_result(run_id, job_id, JobSettlement(publication_intent=validated))
             job.updated_at = self.now()
             self._record_transition(ledger, WorkflowOperation.PUBLICATION_INTENT, job)
             self._write_ledger(run_id, ledger)
@@ -565,45 +642,47 @@ class WorkflowTransitionsMixin:
             expected_ref = os.path.relpath(path, run_folder.run_dir(self.runs_dir, run_id))
             if job.result_ref != expected_ref:
                 raise JobInvalid(f"job {job_id!r} has a non-canonical result_ref")
-            payload = _json_if_present(path, {})
-            if not isinstance(payload, dict):
-                raise JobInvalid(f"job {job_id!r} result must be a JSON object")
-            payload["repair_commit"] = self._redacted(commit)
-            kernel_mod.atomic_jdump(path, payload)
+            settled = _as_result(JobSettlement, _json_if_present(path, {}))
+            recorded = self._redacted(commit)
+            self._write_result(run_id, job_id, settled.model_copy(update={"repair_commit": recorded}))
             job.status = JobStatus.COMPLETED
             job.updated_at = self.now()
             self._record_transition(ledger, WorkflowOperation.COMPLETED, job)
             self._write_ledger(run_id, ledger)
-            return dict(payload["repair_commit"])
+            return dict(recorded)
 
     def _required_output_holds(self, run_id, job, requirement, result):
         return self._required_output_verifier.holds(run_id, job, requirement, result)
 
-    def _required_outputs(self, run_id, job, result):
-        if not isinstance(result, dict):
-            raise JobInvalid("a job result must be a JSON object")
+    def _required_outputs(self, run_id, job, settlement):
+        acknowledged = settlement.written()
         missing = [
             requirement
             for requirement in job.required_outputs
-            if not self._required_output_holds(run_id, job, requirement, result)
+            if not self._required_output_holds(run_id, job, requirement, acknowledged)
         ]
         if missing:
             raise JobInvalid(f"required outputs are not present: {missing}")
 
-    def _carry_accepted_fields(self, run_id, job_id, result):
+    def _carry_accepted_fields(self, run_id, job_id, settlement):
         """Keep what the host already accepted for this job when a later turn rewrites its result."""
         previous = _json_if_present(run_folder.workflow_result_file(self.runs_dir, run_id, job_id), {})
         if not isinstance(previous, dict):
-            return result
+            return settlement
+        carried = {}
         if "publication_intent" in previous:
-            result = {**result, "publication_intent": self._validated_publication_intent(previous)}
+            carried["publication_intent"] = self._validated_publication_intent(previous)
         if "agent_publication" in previous:
-            result = {**result, "agent_publication": self.accepted_agent_result(run_id, job_id)}
-        return result
+            carried["agent_publication"] = self.accepted_agent_result(run_id, job_id)
+        return settlement.model_copy(update=carried) if carried else settlement
 
-    def complete(self, run_id, job_id, claim_token, result, *, expected_revision=None):
-        """Complete a claim only after every required output and validation factor is durable."""
+    def complete(self, run_id, job_id, claim_token, settlement, *, expected_revision=None):
+        """Complete a claim only after every required output and validation factor is durable.
+
+        `settlement` is a `JobSettlement`; a mapping is validated into one.
+        """
         try:
+            settlement = _as_result(JobSettlement, settlement)
             with self._ledger_lock(run_id):
                 ledger = self._load_ledger(run_id)
                 if expected_revision is not None and ledger.revision != expected_revision:
@@ -613,18 +692,15 @@ class WorkflowTransitionsMixin:
                 if job.status == JobStatus.WAITING:
                     raise JobConflict("registered operation must settle before job completion")
                 if _is_repair(job):
-                    _refuse_unauthorized_repair_publications(job, result)
-                self._validation_outcomes(
-                    job,
-                    result.get("validation_requirements") if isinstance(result, dict) else None,
-                )
-                self._required_outputs(run_id, job, result)
+                    _refuse_unauthorized_repair_publications(job, settlement)
+                self._validation_outcomes(job, settlement.validation_requirements)
+                self._required_outputs(run_id, job, settlement)
                 if job.result_ref:
-                    result = self._carry_accepted_fields(run_id, job_id, result)
-                job.result_ref = self._write_result(run_id, job_id, result)
+                    settlement = self._carry_accepted_fields(run_id, job_id, settlement)
+                job.result_ref = self._write_result(run_id, job_id, settlement)
                 finished_at = self.now()
                 duration_ms = _elapsed_ms(job.claimed_at, finished_at)
-                job.status = "publication_pending" if _is_repair(job) else "completed"
+                job.status = JobStatus.PUBLICATION_PENDING if _is_repair(job) else JobStatus.COMPLETED
                 job.claimed_by = ""
                 job.claim_token = ""
                 job.claimed_at = ""
@@ -649,22 +725,20 @@ class WorkflowTransitionsMixin:
         run_id,
         job_id,
         claim_token,
-        result,
+        failure,
         *,
+        cause=_ORDINARY_FAILURE,
         expected_revision=None,
-        retryable=True,
-        execution_failure=False,
-        execution_started=True,
-        repeat_is_futile=False,
-        defer_retry=True,
     ):
-        """Record a terminal failed outcome; failure is visible work, never a clean result.
+        """Record a failed handout; failure is visible work, never a clean result.
 
-        `repeat_is_futile` is what the retry bound counts. The rule deciding it is stated once, by the
-        policy that owns the bound (`domain.workflow_models.RetryPolicy`), and is not restated here: it
-        is judged by the caller because only the settling site knows what changes before the next attempt.
+        `failure` is a `JobFailure`; a mapping is validated into one. `cause` is the settling site's
+        account of the failure (`FailureCause`): only that site knows what changes before the next
+        attempt. The bound it spends is stated once, by `RetryPolicy`; the failure that reaches it leaves
+        the job terminal and tells a person.
         """
         try:
+            failure = _as_result(JobFailure, failure)
             with self._ledger_lock(run_id):
                 ledger = self._load_ledger(run_id)
                 if expected_revision is not None and ledger.revision != expected_revision:
@@ -673,46 +747,42 @@ class WorkflowTransitionsMixin:
                 self._claimed(job, claim_token)
                 if job.status == JobStatus.WAITING:
                     raise JobConflict("operation executor must confirm termination before failure releases its job")
-                if not retryable or job.attempt >= job.retry.max_attempts:
+                # This site decides only what it alone knows — that no later attempt can succeed; the
+                # bound is `_settle_at_bound`'s, below.
+                if cause.terminal:
                     job.retry = job.retry.model_copy(update={"on_restart": RestartPolicy.FAIL})
-                if _is_repair(job) and not execution_failure:
-                    _refuse_unreported_repair_failure(result)
+                if _is_repair(job) and cause.execution is None:
+                    _refuse_unreported_repair_failure(failure)
                     # A typed engine/contract defect is outside this run's repair authority. It is
                     # terminal work, not a transient session failure to hand out forever.
                     job.retry = job.retry.model_copy(update={"on_restart": RestartPolicy.FAIL})
-                if execution_failure:
-                    # `execution_started` is carried, not acted on: what the lost process may have done
-                    # to the stand is recorded with the job and reported, and the next attempt is handed
-                    # out as it always was.
-                    result = _execution_failure_result(result, execution_started=execution_started)
-                job.error_ref = self._write_result(run_id, job_id, result)
-                if repeat_is_futile:
+                if cause.execution is not None:
+                    # Whether it started is carried, not acted on: what the lost process may have done to
+                    # the stand is recorded with the job and reported, and the next attempt is handed out
+                    # as it always was.
+                    failure = failure.model_copy(update={
+                        "execution_failure": True, "execution_started": cause.execution.started,
+                    })
+                job.error_ref = self._write_result(run_id, job_id, failure)
+                if not cause.awaits_answer:
+                    job.failed_attempts += 1
+                if cause.futile:
                     job.futile_attempts += 1
-                    self._append_refusal(run_id, job, result)
+                    self._append_refusal(run_id, job, failure)
                 finished_at = self.now()
                 duration_ms = _elapsed_ms(job.claimed_at, finished_at)
                 job.status = JobStatus.FAILED
-                delay = job.retry.backoff_for(job.attempt)
+                delay = job.retry.backoff_for(job.failed_attempts)
                 instant = _instant(finished_at)
-                job.not_before = (
-                    (instant + timedelta(seconds=delay)).isoformat() if instant and delay and defer_retry else ""
-                )
+                deferred = instant and delay and not cause.awaits_answer
+                job.not_before = (instant + timedelta(seconds=delay)).isoformat() if deferred else ""
                 job.claimed_by = ""
                 job.claim_token = ""
                 job.claimed_at = ""
                 job.updated_at = finished_at
-                error_summary = ""
-                if isinstance(result, dict):
-                    # Redacted before it is bounded: this sentence is mirrored to the integrator's log
-                    # page, and the text comes from whoever settled the job.
-                    error_summary = next(
-                        (
-                            self._short(self._redacted(str(result.get(key))))
-                            for key in ("error_summary", "error", "message", "reason")
-                            if result.get(key)
-                        ),
-                        "",
-                    )
+                # Redacted before it is bounded: this sentence is mirrored to the integrator's log page, and
+                # the text comes from whoever settled the job.
+                error_summary = self._short(self._redacted(failure.reason)) if failure.reason else ""
                 self._record_transition(
                     ledger,
                     WorkflowOperation.FAILED,
@@ -722,14 +792,25 @@ class WorkflowTransitionsMixin:
                     next_action="requeue the job after the cause is resolved",
                     duration_ms=duration_ms,
                 )
+                bound = self._settle_at_bound(ledger, job, job.exhausted_bound)
                 self._write_ledger(run_id, ledger)
+            if bound is not None:
+                self._tell_person_at_bound(run_id, job, bound, reason=failure.reason)
             return job.detached()
         except Exception as error:
             self._log_error(run_id, "fail", error, job_id=job_id)
             raise
 
     def requeue(self, run_id, job_id, *, claim_token="", expected_revision=None):
-        """Return failed work, or the caller's own running claim, to pending without an attempt cap."""
+        """Return failed work to pending, or give back the caller's own running claim.
+
+        Failed work is returned to pending whatever its counts: the caller is acting on that failure — a
+        person, or the dispatcher for work still within its bound — and the counts stay, so work returned
+        after it spent its bound is settled again by its next failure. A held claim given back is a
+        handout that ended without a result and counts like one: within the bound the job is pending
+        again; the give-back that reaches the bound leaves it failed and terminal, and a person is told.
+        """
+        bound = None
         try:
             with self._ledger_lock(run_id):
                 ledger = self._load_ledger(run_id)
@@ -738,87 +819,117 @@ class WorkflowTransitionsMixin:
                 job = self._job(ledger, job_id)
                 if job.status == JobStatus.RUNNING:
                     self._claimed(job, claim_token)
+                    # The holder gives the handout back without a result; a failed one was counted by `fail`.
+                    job.failed_attempts += 1
+                    bound = self._settle_at_bound(ledger, job, job.exhausted_bound)
                 elif job.status != JobStatus.FAILED:
                     raise JobConflict(f"job {job_id!r} is neither failed nor held running work")
-                job.status = JobStatus.PENDING
-                job.not_before = ""
+                if bound is None:
+                    job.status = JobStatus.PENDING
+                    job.not_before = ""
+                    job.restart_blocked = False
                 job.claimed_by = ""
                 job.claim_token = ""
                 job.claimed_at = ""
-                job.restart_blocked = False
                 # The session went with the attempt that failed, so the next handout opens one. A result
                 # defect inside a LIVE attempt is repaired in that attempt's own session and never gets
                 # here; what reaches here is work whose session is gone.
                 job.session_attempt = 0
                 job.updated_at = self.now()
-                self._record_transition(ledger, WorkflowOperation.REQUEUED, job)
+                if bound is None:
+                    self._record_transition(ledger, WorkflowOperation.REQUEUED, job)
                 self._write_ledger(run_id, ledger)
+            if bound is not None:
+                self._tell_person_at_bound(run_id, job, bound)
             return job.detached()
         except Exception as error:
             self._log_error(run_id, "requeue", error, job_id=job_id)
             raise
 
-    def abandon_exhausted_retry(self, run_id, job_id):
-        """Make a failed job terminal at its retry cap and hand it to a person.
+    def _settle_at_bound(self, ledger, job, bound):
+        """Make `job` terminal at `bound` under the caller's ledger lock, and return `bound`; `None` is a no-op.
 
-        The job keeps the `on_restart: fail` policy the dispatcher already reads as terminal, so nothing
-        downstream needs a new state. The refusal log travels with it, which is the one thing a person
-        needs to see why repeating the attempt would not have helped.
+        The one enforcement of a retry bound. Every transition that counts a failure against one calls it
+        as it counts — `fail`, `recover`, `requeue` of a held claim, `defer_agent_publication` — so a job of
+        any kind, required or not, is failed under `on_restart: fail` by the transition that reached its
+        bound, and nothing hands it out again. The transition recorded here tells a person before anything
+        else is read; the caller records the operator action with `_tell_person_at_bound` once the ledger
+        is written.
+        """
+        if bound is None:
+            return None
+        notice = _EXHAUSTION_NOTICES[bound]
+        job.status, job.not_before = JobStatus.FAILED, ""
+        job.retry = job.retry.model_copy(update={"on_restart": RestartPolicy.FAIL})
+        job.updated_at = self.now()
+        self._record_transition(
+            ledger,
+            WorkflowOperation.FAILED,
+            job,
+            error_summary=f"{job.counted_against(bound)} {notice.spent}, its whole bound",
+            next_action=_next_action_at_bound(ledger.run_id, job),
+        )
+        return bound
+
+    def _tell_person_at_bound(self, run_id, job, bound, *, reason=""):
+        """Record the operator action for a job `_settle_at_bound` made terminal.
+
+        The job is already terminal and its transition already says so, so nothing here can undo the
+        settle. The action carries every distinct refusal the job collected, else `reason` — the last
+        failure's own sentence — else the bound's notice. An unreadable refusal log costs that detail and
+        nothing else; a failure to record the action is logged as a rejected operation on the ledger.
+        """
+        notice = _EXHAUSTION_NOTICES[bound]
+        try:
+            detail = "; ".join(row.detail for row in self.refusals(run_id, job.job_id))
+        except job_refusals_mod.RefusalLogUnreadable as error:
+            detail = f"{reason or notice.error}; the job's refusal log is unreadable: {error}"
+        # What this costs the run is asked of the predicate the rest of the lifecycle asks: a job that may
+        # have left state on a target owes reconciliation no later attempt will now do.
+        unreconciled = workflow_models_mod.may_have_external_side_effects(
+            job.agent_contract, job.env_rules, job.required_outputs
+        )
+        try:
+            self.record_operator_issue(
+                run_id,
+                operator_actions_mod.OperatorAction(
+                    classification=notice.classification,
+                    impact=OperatorImpact.CLEANUP if unreconciled else OperatorImpact.COVERAGE,
+                    action_summary=(
+                        _next_action_at_bound(run_id, job) if job.executor == JobExecutor.ENGINE
+                        else "Reconcile this job's external state and settle it by hand" if unreconciled
+                        else notice.action_summary
+                    ),
+                    error=detail or reason or notice.error,
+                    phase=job.phase,
+                    stage=job.job_id,
+                    job_id=job.job_id,
+                    authority_boundary=notice.authority_boundary,
+                ),
+                phase=job.phase,
+                once=False,
+            )
+        except (OSError, ValueError) as error:
+            self._log_error(run_id, "settle_at_bound_issue", error, job_id=job.job_id)
+
+    def abandon_exhausted_retry(self, run_id, job_id):
+        """Settle a failed job whose counts reached a bound while it was not made terminal, and tell a person.
+
+        Every transition that counts a failure settles at the bound itself, so this answers only for a row
+        still under a requeuing policy past its bound — one no such transition wrote. A job already
+        terminal at its bound is returned as it is, and nobody is told twice.
         """
         try:
             with self._ledger_lock(run_id):
                 ledger = self._load_ledger(run_id)
                 job = self._job(ledger, job_id)
-                if job.status != JobStatus.FAILED:
-                    raise JobConflict(f"job {job_id!r} is not failed, so its retries are not exhausted")
-                job.retry = job.retry.model_copy(update={"on_restart": RestartPolicy.FAIL})
-                job.updated_at = self.now()
-                self._record_transition(
-                    ledger,
-                    WorkflowOperation.FAILED,
-                    job,
-                    error_summary=f"{job.futile_attempts} attempt(s) failed the same way, its whole bound",
-                    next_action="settle this job by hand; the run continues without it",
-                )
+                if not job.spent_its_bound:
+                    raise JobConflict(f"job {job_id!r} is not failed at a retry bound")
+                if job.retry.on_restart == RestartPolicy.FAIL:
+                    return job.detached()
+                bound = self._settle_at_bound(ledger, job, job.exhausted_bound)
                 self._write_ledger(run_id, ledger)
-            # Everything below reports; the transition above is what stops the spend, and it is committed
-            # first so no reporting fault can undo it. An unreadable refusal log therefore costs the
-            # detail, not the settle — the job is already terminal by the time it is read.
-            try:
-                refusals = [row["detail"] for row in self.refusals(run_id, job_id)]
-            except OSError as error:
-                self._log_error(run_id, "abandon_exhausted_retry_refusals", error, job_id=job_id)
-                refusals = []
-            # What this costs the run is asked of the predicate the rest of the lifecycle asks: a job
-            # that may have left state on a target owes reconciliation no later attempt will now do.
-            unreconciled = workflow_models_mod.may_have_external_side_effects(
-                job.agent_contract, job.env_rules, job.required_outputs
-            )
-            try:
-                self.record_operator_issue(
-                    run_id,
-                    operator_actions_mod.OperatorAction(
-                        classification=OperatorClassification.CONTRACT_DEFECT,
-                        impact=OperatorImpact.CLEANUP if unreconciled else OperatorImpact.COVERAGE,
-                        action_summary=(
-                            "Reconcile this job's external state and settle it by hand"
-                            if unreconciled
-                            else "Settle the work that failed the same way every time"
-                        ),
-                        error="; ".join(refusals) or "every attempt failed the same way",
-                        phase=job.phase,
-                        stage=job.job_id,
-                        job_id=job.job_id,
-                        authority_boundary=(
-                            "Re-emitting the same answer meets the same refusal, so the run stops "
-                            "paying for it and reconciles nothing on its own"
-                        ),
-                    ),
-                    phase=job.phase,
-                    once=False,
-                )
-            except (OSError, ValueError) as error:
-                self._log_error(run_id, "abandon_exhausted_retry_issue", error, job_id=job_id)
+            self._tell_person_at_bound(run_id, job, bound)
             return job.detached()
         except Exception as error:
             self._log_error(run_id, "abandon_exhausted_retry", error, job_id=job_id)
@@ -855,11 +966,14 @@ class WorkflowTransitionsMixin:
         `job_id` narrows it to one job. A caller recovering its OWN interrupted work has to narrow: a
         claim held across calls is the normal state of an agent job the dispatcher handed out, so a
         whole-ledger sweep would requeue live work and invalidate the claim its holder settles with.
+        A recovery is a handout that ended without a result, so the one that reaches the job's bound
+        leaves it failed and terminal, and a person is told.
         """
         cutoff = _instant(interrupted_before)
         if cutoff is None:
             raise JobInvalid(f"interrupted_before is not an ISO timestamp: {interrupted_before!r}")
         recovered = []
+        settled = []
         try:
             with self._ledger_lock(run_id):
                 ledger = self._load_ledger(run_id)
@@ -872,8 +986,9 @@ class WorkflowTransitionsMixin:
                     policy = job.retry.on_restart
                     if policy == RestartPolicy.KEEP_RUNNING:
                         continue
-                    job.status = JobStatus.PENDING if policy == RestartPolicy.REQUEUE else JobStatus.FAILED
+                    job.failed_attempts += 1
                     job.restart_blocked = policy == RestartPolicy.FAIL
+                    job.status = JobStatus.PENDING if policy == RestartPolicy.REQUEUE else JobStatus.FAILED
                     # This is the lost-session path by definition — the claim was found stale — so the
                     # next handout opens one rather than resuming a session nothing is holding.
                     job.session_attempt = 0
@@ -883,26 +998,26 @@ class WorkflowTransitionsMixin:
                         # `error_ref` is empty and whose results directory has no file, so the only
                         # signal is an absence — and the dispatcher then blocks, which reads as a slow
                         # stage rather than as a run nothing will move.
-                        job.error_ref = self._write_result(
-                            run_id,
-                            job.job_id,
-                            {
-                                "execution_failure": True,
-                                "error": f"the claim {job.claimed_by!r} took at {job.claimed_at} was found "
-                                f"stale, and this job's restart policy is {str(policy)!r}",
-                                "recovery": workflow_models_mod.retry_stage_command(run_id, job.job_id),
-                            },
-                        )
+                        job.error_ref = self._write_result(run_id, job.job_id, JobFailure(
+                            execution_failure=True,
+                            error=f"the claim {job.claimed_by!r} took at {job.claimed_at} was found "
+                            f"stale, and this job's restart policy is {str(policy)!r}",
+                            recovery=workflow_models_mod.retry_stage_command(run_id, job.job_id),
+                        ))
                     job.claimed_by = ""
                     job.claim_token = ""
                     job.claimed_at = ""
                     job.updated_at = self.now()
                     recovered.append(job)
+                for job in recovered:
+                    self._record_transition(ledger, WorkflowOperation.RECOVERED, job, retry_policy=job.retry.on_restart)
+                    bound = self._settle_at_bound(ledger, job, job.exhausted_bound)
+                    if bound is not None:
+                        settled.append((job, bound))
                 if recovered:
-                    for job in recovered:
-                        self._record_transition(
-                            ledger, WorkflowOperation.RECOVERED, job, retry_policy=job.retry.on_restart)
                     self._write_ledger(run_id, ledger)
+            for job, bound in settled:
+                self._tell_person_at_bound(run_id, job, bound)
             return tuple(
                 job.detached() for job in recovered
             )

@@ -118,12 +118,12 @@ def _callback_facts(runs_dir, run_id, job, project_root, redactor):
             redactor=redactor,
         )
     except Exception as error:  # noqa: BLE001 - carried as an unusable channel, never out of here
-        return {
-            "status": "unavailable",
-            "detail": f"the callback channel could not be registered: {type(error).__name__}: {error}",
-            "poll_command": f"dast oob poll {run_id} --job {job.job_id}",
-            "host": "",
-        }
+        return oob_mod.callback_packet(
+            run_id,
+            job.job_id,
+            status=oob_mod.ChannelStatus.UNAVAILABLE,
+            detail=f"the callback channel could not be registered: {type(error).__name__}: {error}",
+        )
 
 
 def build_agent_invocation(

@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 
 from pydantic import ValidationError
 
 from dastlib.domain import agent_execution_models, runbook_artifact_models, workflow_models
+from dastlib.domain.agent_execution_models import AgentOutcome, RequirementOutcome, is_package_name
 from dastlib.workflow.agent_result_models import AgentResultInvalid, HeldAgentDecision
-
-_PACKAGE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,127}$")
 
 
 def parse_structured_result(model, raw, *, contract_name, extra="forbid"):
@@ -28,7 +26,11 @@ def parse_structured_result(model, raw, *, contract_name, extra="forbid"):
 
 def without_runbook_surplus(raw, contract_name):
     """Ignore unknown runbook siblings while keeping the accepted schema closed."""
-    if contract_name not in {"account-provision", "environment-preparation"} or not isinstance(raw, Mapping):
+    contracts = workflow_models.AgentContractName
+    if (
+        contract_name not in {contracts.ACCOUNT_PROVISION, contracts.ENVIRONMENT_PREPARATION}
+        or not isinstance(raw, Mapping)
+    ):
         return raw, ()
     payload = raw.get("payload")
     runbook = payload.get("runbook") if isinstance(payload, Mapping) else None
@@ -86,7 +88,7 @@ def validate_agent_result(decision, raw):
 
 def _parse_contract_result(contract, contract_name, raw):
     original, rejected = None, []
-    if contract.allow_new_jobs and isinstance(raw, Mapping) and raw.get("outcome") == "completed":
+    if contract.allow_new_jobs and isinstance(raw, Mapping) and raw.get("outcome") == AgentOutcome.COMPLETED:
         original = raw.get("new_jobs", [])
         valid = []
         for proposal in original if isinstance(original, list) else [original]:
@@ -110,11 +112,11 @@ def _validate_result_permissions(decision, contract, result):
     carried = [field for field in contract.withheld_result_fields() if getattr(result, field)]
     if carried:
         raise AgentResultInvalid(f"{decision.agent_contract} cannot return {', '.join(carried)}")
-    if any(not _PACKAGE.fullmatch(package) for package in result.host_packages):
+    if any(not is_package_name(package) for package in result.host_packages):
         raise AgentResultInvalid("host_packages accepts distro package names only")
-    if result.outcome == "completed" and result.host_packages:
+    if result.outcome == AgentOutcome.COMPLETED and result.host_packages:
         raise AgentResultInvalid("a completed result cannot request missing host packages")
-    if result.outcome == "failed" and (result.new_jobs or result.scope_relations):
+    if result.outcome == AgentOutcome.FAILED and (result.new_jobs or result.scope_relations):
         raise AgentResultInvalid("a failed result cannot publish scope relations or child jobs")
 
 
@@ -127,10 +129,12 @@ def _validate_assigned_requirements(decision, result):
     outcomes = {row.id: row.outcome for row in result.validation_requirements}
     if len(outcomes) != len(result.validation_requirements) or set(outcomes) != set(declared):
         raise AgentResultInvalid("validation_requirements must contain exactly the assigned ids once")
-    unsatisfied = [name for name, required in declared.items() if required and outcomes[name] != "passed"]
-    if result.outcome == "completed" and unsatisfied:
+    unsatisfied = [
+        name for name, required in declared.items() if required and outcomes[name] != RequirementOutcome.PASSED
+    ]
+    if result.outcome == AgentOutcome.COMPLETED and unsatisfied:
         raise AgentResultInvalid(f"required validation did not pass: {unsatisfied}")
-    if result.outcome == "completed" and not _model_payload(result.payload):
+    if result.outcome == AgentOutcome.COMPLETED and not _model_payload(result.payload):
         raise AgentResultInvalid("a completed result needs its contract payload")
 
 

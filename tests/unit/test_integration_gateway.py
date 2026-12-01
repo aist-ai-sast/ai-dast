@@ -439,7 +439,9 @@ def test_a_conditional_queue_read_is_304_only_while_the_body_it_would_serve_is_u
 
 def test_admitting_a_lead_past_the_check_budget_is_its_own_refusal(isolated_dast, monkeypatch):
     """A spent budget is terminal for that lead; INVALID_REQUEST would read as "try again"."""
-    from dastlib.workflow.engine_jobs import check_job
+    from dastlib.registry.targets import TargetSpec
+    from dastlib.run import plan_state
+    from dastlib.workflow import agent_check_admission
 
     gateway, client = _gateway(isolated_dast, monkeypatch)
     public_id, secret = _register(gateway, capabilities=["queue:read", "queue:control"])
@@ -453,15 +455,19 @@ def test_admitting_a_lead_past_the_check_budget_is_its_own_refusal(isolated_dast
         "environments": {"default_tier": "test", "test": {"host": "https://asset.example", "rules": "full"}},
     }))
     (snapshot / "resolved-target.json").write_text(json.dumps({"target_host": "https://asset.example"}))
-    leads = [check_job(job_id=name, objective="Investigate a distinct mechanism", skill="idor",
-                       scope=["https://asset.example"], inputs=["shared-account"], origin="agent",
-                       phase="6")
-             for name in ("admitted-lead", "retained-lead")]
+    # What the gateway's store judges the edited lead against: the values plan-build binds.
+    plan_state.bind_plan_values(store.runs_dir, run_id, gateway.RUNTIME.layout,
+                                TargetSpec.from_mapping({"name": "acme-backend"}))
+    leads = [agent_check_admission.proposed_check(
+        store, parent_job_id="research", objective=objective, skill="idor",
+        scope=["https://asset.example"], inputs=["shared-account"],
+    ) for objective in ("Investigate a distinct mechanism", "Investigate a second mechanism")]
     store.add_scope_relations_and_jobs(run_id, [], [store.prepare_proposal(run_id, row) for row in leads])
-    assert [row.proposal.job_id for row in store.ledger(run_id).rejected_proposals] == ["retained-lead"]
+    retained = leads[1].job_id
+    assert [row.proposal.job_id for row in store.ledger(run_id).rejected_proposals] == [retained]
 
     refusal = client.patch(
-        f"/integrations/v2/runs/{run_id}/queue/retained-lead",
+        f"/integrations/v2/runs/{run_id}/queue/{retained}",
         headers=_auth(public_id, secret),
         json={"request_id": "admit-it", "reason": "worth running", "changes": {"objective": "Narrowed"},
               "expected_revision": store.ledger(run_id).revision},
@@ -1287,7 +1293,7 @@ def test_v2_logs_receive_operator_readable_workflow_stage_and_error_events(isola
     store.fail(run_id, claim.job_id, claim.claim_token, {"error": "scanner unavailable"})
     runtime = gateway.RUNTIME.admission_runtime()
     redactor = gateway.admission_mod.secret_scrub_mod.gateway_redactor(runtime.layout.database_path)
-    for line in stream_log_mod.workflow_lines(runtime.layout.runs_dir, run_id, {}):
+    for line in stream_log_mod.workflow_lines(runtime.layout.runs_dir, run_id, stream_log_mod.StreamCounters()):
         gateway.admission_mod._record_stream_event(
             runtime, run_id, "pipeline-1", line, redactor
         )
@@ -1468,6 +1474,9 @@ def test_the_gateway_rebuilds_the_run_registry_from_the_locations_it_was_wired_w
         log_file.write(json.dumps({"type": "system", "subtype": "init"}) + "\n")
         log_file.write(json.dumps({"type": "result", "subtype": "success"}) + "\n")
     spool.write_exit_status(runtime.layout.runs_dir, run_id, 0)
+    spool.write_launch_request(
+        runtime.layout.runs_dir, run_id, target="orbit-backend", created_at="2026-07-20T00:00:00Z",
+    )
     conn = runtime.open_connection()
     history_store.insert_integration_run(
         conn, run_id, integrator_public_id="pub-1", target="orbit-backend", tier="test", depth="light",
@@ -1479,7 +1488,8 @@ def test_the_gateway_rebuilds_the_run_registry_from_the_locations_it_was_wired_w
 
     isolated_dast.load_gateway_module()
 
-    assert run_supervisor.get_status(run_id) == "finished", (
+    # The runner exited cleanly but the engine recorded no terminal outcome, so the run settles failed.
+    assert run_supervisor.get_status(run_id) == contract_mod.DastRunState.FAILED, (
         "the gateway imported without rebuilding the registry from the run it was wired to read"
     )
     assert run_supervisor.get_logs(run_id)[0] == [
@@ -1487,7 +1497,7 @@ def test_the_gateway_rebuilds_the_run_registry_from_the_locations_it_was_wired_w
     ]
     assert isolated_dast.db_rows(
         "SELECT status FROM integration_runs WHERE run_id=?", (run_id,)
-    )[0][0] == "finished"
+    )[0][0] == contract_mod.DastRunState.FAILED
 
 
 def _sample(name, labels):

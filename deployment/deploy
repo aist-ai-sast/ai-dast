@@ -13,7 +13,7 @@
 #
 # The playbook runs in a pinned controller container, so the only things needed on the machine you
 # run this from are docker, git, python3 with PyYAML, and (for the two host-state questions a
-# release asks) ansible. `deployment/README.md` states that list once.
+# release asks) ansible. `docs/deployment/topology.md` states that list once.
 #
 set -euo pipefail
 
@@ -23,9 +23,15 @@ readonly EXECUTION_DOCKERFILE="${SCRIPT_DIR}/execution-environment.Dockerfile"
 # The playbook path as seen INSIDE the controller container, where the repository is mounted at
 # /workspace. Not a host path: the container is where ansible runs.
 readonly PLAYBOOK="/workspace/deployment/site.yml"
-# Reading the typed config is the only thing this file needs an interpreter for; everything else runs
-# in the pinned controller container. So: `python3` from PATH with PyYAML, and no project venv.
-if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import yaml' >/dev/null 2>&1; then
+# Reading the typed config, and the host answers that `ansible_result` parses, are the only things this
+# file needs an interpreter for; everything else runs in the pinned controller container. So: `python3`
+# from PATH with PyYAML, and no project venv. Its floor is stated here and nowhere else: the helpers this
+# file runs import `enum.StrEnum`, which Python 3.11 introduced.
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    echo "deploy: needs python3 3.11 or newer on PATH to read the config and the host's answers." >&2
+    exit 2
+fi
+if ! python3 -c 'import yaml' >/dev/null 2>&1; then
     echo "deploy: needs python3 with PyYAML on PATH to read the config (apt install python3-yaml)." >&2
     exit 2
 fi

@@ -1,0 +1,10 @@
+{# The fragments the curated and the inconclusive finding report share, stated once for both pages. #}
+{% macro summary(finding, summary_paragraphs) %}
+{% if finding.lede %}
+<h2>Summary</h2><p>{{ finding.lede|hilite }}</p>
+{% endif %}
+{% if summary_paragraphs %}
+<h2>Description</h2>{% for paragraph in summary_paragraphs %}<p>{{ paragraph|hilite }}</p>{% endfor %}
+{% endif %}
+{% endmacro %}
+{% macro step_li(step, logged) %}<li><div class=act>{{ step.action|hilite }}</div>{% if step.request %}<pre class=cmd>{{ step.request }}</pre>{% endif %}{% if step.expect %}<div class=expect><b>Expected:</b> {{ step.expect|hilite }}</div>{% endif %}{% for row in logged %}<details class=trace><summary>▸ logged command &amp; response (seq {{ row.seq }})</summary><pre class=cmd>{{ row.command }}</pre>{% if row.response %}<pre class=resp>{{ row.response }}</pre>{% endif %}</details>{% endfor %}</li>{% endmacro %}

@@ -17,11 +17,21 @@ import hmac
 import json
 import os
 import sqlite3
+from enum import StrEnum
 
 from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.registry import targets as targets_mod
 from dastlib.registry.target_bundles import BundleReference
 from dastlib.scenarios import registry as scenarios_registry_mod
+
+
+class DriftCheck(StrEnum):
+    """Whether `spec_authority_drift` could compare the run's authorising spec facts at all."""
+
+    COMPARED = "compared"
+    NO_BASELINE = "no-baseline"
+    UNUSABLE = "unusable"
 
 
 class LaunchAuthorityDrift(ValueError):
@@ -97,8 +107,12 @@ def seal(runs_dir, run_id, launch, *, database_path=""):
         connection.close()
 
 
-def validate(runs_dir, run_id, *, database_path=""):
-    """Return the sealed launch, refusing absence, corruption, or authority drift."""
+def validate(runs_dir, run_id, *, database_path="") -> WorkflowLaunch:
+    """Return the sealed launch, refusing absence, corruption, or authority drift.
+
+    The seal is compared against the document's own bytes; what is returned is that document read
+    through its model, so a reader takes fields rather than keys a rename would silently empty.
+    """
     launch = kernel_mod.json_file_or_default(
         run_folder.workflow_launch_file(runs_dir, run_id), None)
     if not isinstance(launch, dict) or launch.get("phase_0_prepared") is not True:
@@ -112,7 +126,7 @@ def validate(runs_dir, run_id, *, database_path=""):
         connection.close()
     if row is None or not hmac.compare_digest(str(row[0]), _encoded(launch)):
         raise LaunchAuthorityDrift("launch authority changed after Phase 0 admission")
-    return launch
+    return WorkflowLaunch.model_validate(launch)
 
 
 def seal_spec(runs_dir, run_id, payload, *, database_path="", bundle: BundleReference | None = None):
@@ -207,37 +221,37 @@ def spec_authority_drift(runs_dir, run_id, target_name, *, load_spec, database_p
     gate: announcing OK for a comparison that never happened is worse than having no gate.
     """
     if not target_name:
-        return [], "no-baseline", ""
+        return [], DriftCheck.NO_BASELINE, ""
     frozen_path = run_folder.workflow_launch_spec_file(runs_dir, run_id)
     baseline_path = frozen_path if os.path.isfile(frozen_path) else (
         run_folder.armed_target_spec_file(runs_dir, run_id))
     if not os.path.isfile(baseline_path):
-        return [], "no-baseline", ""
+        return [], DriftCheck.NO_BASELINE, ""
     try:
         with open(baseline_path, encoding="utf-8") as baseline_file:
             baseline = json.load(baseline_file)
     except (OSError, ValueError) as error:
-        return [], "unusable", f"the run's baseline target spec could not be read: {error}"
+        return [], DriftCheck.UNUSABLE, f"the run's baseline target spec could not be read: {error}"
     sealed = _sealed_spec_digest(runs_dir, run_id, database_path) if baseline_path == frozen_path else ""
     if sealed and not hmac.compare_digest(sealed, _spec_digest(baseline)):
         # The baseline itself was edited. Comparing against it would report clean for exactly the run
         # that tampered with it, so this is unusable rather than a clean comparison.
-        return [], "unusable", "the launch spec freeze differs from its engine-owned record"
+        return [], DriftCheck.UNUSABLE, "the launch spec freeze differs from its engine-owned record"
     try:
         current_spec = load_spec_for_run(
             runs_dir, run_id, target_name, load_spec=load_spec, database_path=database_path,
         )
     except (OSError, ValueError) as error:
-        return [], "unusable", f"the run's target bundle could not be verified: {error}"
+        return [], DriftCheck.UNUSABLE, f"the run's target bundle could not be verified: {error}"
     if current_spec is None:
-        return [], "unusable", "the target spec is gone since the run was launched"
+        return [], DriftCheck.UNUSABLE, "the target spec is gone since the run was launched"
     # Resolved from the baseline, not from the current spec: the baseline is the authorised one, and
     # `scenario_type` is itself protected, so an edit to it is reported by the comparison rather than
     # silently choosing which paths the comparison uses.
     changed = targets_mod.authorization_facts_changed(
         baseline, current_spec.to_dict(),
         scenario_paths=scenarios_registry_mod.authorization_spec_paths_for(baseline))
-    return changed, "compared", ""
+    return changed, DriftCheck.COMPARED, ""
 
 
 def require_spec_authority(runs_dir, run_id, target_name, *, load_spec, moment, database_path=""):
@@ -250,9 +264,9 @@ def require_spec_authority(runs_dir, run_id, target_name, *, load_spec, moment, 
     """
     paths, status, detail = spec_authority_drift(
         runs_dir, run_id, target_name, load_spec=load_spec, database_path=database_path)
-    if status == "unusable":
+    if status == DriftCheck.UNUSABLE:
         raise SpecAuthorityDrift(f"this run's authority could not be checked {moment}: {detail}")
-    if status == "no-baseline":
+    if status == DriftCheck.NO_BASELINE:
         raise SpecAuthorityDrift(
             f"this run has no baseline spec to check its authority against {moment}")
     if paths:

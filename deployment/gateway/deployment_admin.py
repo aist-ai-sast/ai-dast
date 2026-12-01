@@ -15,6 +15,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 
 import yaml
@@ -29,6 +30,17 @@ from dastlib.gateway import integrators  # noqa: E402
 from dastlib.layout import resolve_project_layout  # noqa: E402
 from dastlib.shared_files import share_file  # noqa: E402
 from dastlib.store import db_schema  # noqa: E402
+
+
+class AdminCommand(StrEnum):
+    """The deployment admin subcommands; the parser declares one subparser per member."""
+
+    INSTANCE_PATHS = "instance-paths"
+    MIGRATE = "migrate"
+    ENSURE_INTEGRATOR = "ensure-integrator"
+    VALIDATE_CERTIFICATE = "validate-certificate"
+    PROBE = "probe"
+    BUNDLE = "bundle"
 
 
 class DeploymentAdminError(RuntimeError):
@@ -303,16 +315,16 @@ def _read_token(path: Path) -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    paths = subcommands.add_parser("instance-paths")
+    paths = subcommands.add_parser(AdminCommand.INSTANCE_PATHS)
     paths.add_argument("--project-root", required=True, type=Path)
     paths.add_argument("--instance-root", required=True, type=Path)
     paths.add_argument("--history-root", required=True, type=Path)
     paths.add_argument("--container-history", required=True, type=Path)
-    migrate = subcommands.add_parser("migrate")
+    migrate = subcommands.add_parser(AdminCommand.MIGRATE)
     migrate.add_argument("--project-root", required=True, type=Path)
     migrate.add_argument("--database", required=True, type=Path)
     migrate.add_argument("--backup-dir", required=True, type=Path)
-    ensure = subcommands.add_parser("ensure-integrator")
+    ensure = subcommands.add_parser(AdminCommand.ENSURE_INTEGRATOR)
     ensure.add_argument("--database", required=True, type=Path)
     ensure.add_argument("--name", required=True)
     ensure.add_argument("--cidr", required=True, action="append")
@@ -321,18 +333,18 @@ def _parser() -> argparse.ArgumentParser:
     ensure.add_argument("--credential-file", required=True, type=Path)
     ensure.add_argument("--capability", action="append", default=[])
     ensure.add_argument("--rotate-token", action="store_true")
-    certificate = subcommands.add_parser("validate-certificate")
+    certificate = subcommands.add_parser(AdminCommand.VALIDATE_CERTIFICATE)
     certificate.add_argument("--certificate", required=True, type=Path)
     certificate.add_argument("--private-key", required=True, type=Path)
     certificate.add_argument("--fqdn", required=True)
-    probe = subcommands.add_parser("probe")
+    probe = subcommands.add_parser(AdminCommand.PROBE)
     probe.add_argument("--connect-address", required=True)
     probe.add_argument("--port", required=True, type=int)
     probe.add_argument("--fqdn", required=True)
     probe.add_argument("--credential-file", required=True, type=Path)
     probe.add_argument("--ca-bundle", type=Path)
     probe.add_argument("--result", required=True, type=Path)
-    bundle = subcommands.add_parser("bundle")
+    bundle = subcommands.add_parser(AdminCommand.BUNDLE)
     bundle.add_argument("--credential-file", required=True, type=Path)
     bundle.add_argument("--output", required=True, type=Path)
     bundle.add_argument("--gateway-url", required=True)
@@ -344,19 +356,20 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     now = datetime.now(tz=UTC)
-    if args.command == "instance-paths":
+    command = AdminCommand(args.command)
+    if command is AdminCommand.INSTANCE_PATHS:
         result = asdict(instance_paths(
             project_root=args.project_root, instance_root=args.instance_root,
             history_root=args.history_root, container_history=args.container_history,
         ))
-    elif args.command == "migrate":
+    elif command is AdminCommand.MIGRATE:
         result = migrate_database(
             project_root=args.project_root,
             database=args.database,
             backup_dir=args.backup_dir,
             now=now,
         )
-    elif args.command == "ensure-integrator":
+    elif command is AdminCommand.ENSURE_INTEGRATOR:
         result = ensure_integrator(
             database=args.database,
             name=args.name,
@@ -368,10 +381,10 @@ def main(argv: list[str] | None = None) -> int:
             now=now,
             capabilities=args.capability,
         )
-    elif args.command == "validate-certificate":
+    elif command is AdminCommand.VALIDATE_CERTIFICATE:
         validate_certificate(certificate=args.certificate, private_key=args.private_key, fqdn=args.fqdn)
         result = {"valid": True}
-    elif args.command == "probe":
+    elif command is AdminCommand.PROBE:
         result = probe_gateway(
             connect_address=args.connect_address,
             port=args.port,

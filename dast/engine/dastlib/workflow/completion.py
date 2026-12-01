@@ -11,7 +11,6 @@ def evaluate_completion(
     handlers_complete,
     required_jobs_open,
     scenario_postconditions_complete,
-    open_applicable_gates,
     checkpoint_recorded,
     required_jobs_failed=0,
     blocked_recoveries=(),
@@ -44,15 +43,12 @@ def evaluate_completion(
             + "; ".join(f"`{command}`" for command in blocked_recoveries))
     if not scenario_postconditions_complete:
         reasons.append("scenario postconditions are incomplete")
-    if open_applicable_gates:
-        reasons.append(f"{open_applicable_gates} applicable gate(s) remain open")
     if not checkpoint_recorded:
         reasons.append("final checkpoint is not recorded")
     return CompletionStatus(
         handlers_complete=handlers_complete,
         required_jobs_open=required_jobs_open,
         scenario_postconditions_complete=scenario_postconditions_complete,
-        open_applicable_gates=open_applicable_gates,
         checkpoint_recorded=checkpoint_recorded,
         required_jobs_failed=required_jobs_failed,
         required_jobs_uncovered=required_jobs_uncovered,

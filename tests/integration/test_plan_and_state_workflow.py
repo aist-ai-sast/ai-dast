@@ -1,10 +1,9 @@
 import datetime
 import json
-from pathlib import Path
 
 import pytest
 
-from tests.conftest import network_estate_spec
+from tests.conftest import completed_check_job, network_estate_spec
 
 TARGET = "acme-web"
 QA = "https://qa.acme.example.test"
@@ -218,26 +217,12 @@ def test_plan_build_settles_prior_findings_outside_the_selected_assets(isolated_
     # cannot be published at all, and a later run asks this ledger which check produced the finding, so
     # a fixture without it describes a state production does not reach. Built through the models that
     # own the artifact, so a field they gain fails here rather than inside plan-build.
-    from dastlib import run_folder
-    from dastlib.domain.workflow_models import JobLedger, WorkflowJob
-
-    ledger = JobLedger(
-        run_id=run_id,
-        jobs=[
-            WorkflowJob(
-                job_id=check_id, origin="agent", purpose="check", phase="6",
-                agent_contract="check", agent_execution_version=1, status="completed",
-                objective=item, scope=[asset], inputs=[item], skill="cors",
-            )
-            for check_id, item, asset in (
-                ("AGENT-open-admin", "open admin console", "picked.example.com"),
-                ("AGENT-anonymous-upload", "anonymous upload", "skipped.example.com"),
-            )
-        ],
-    )
-    ledger_path = Path(run_folder.workflow_jobs_file(str(isolated_dast.history_dir / "runs"), run_id))
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    ledger_path.write_text(ledger.model_dump_json(), encoding="utf-8")
+    for check_id, item, asset in (
+        ("AGENT-open-admin", "open admin console", "picked.example.com"),
+        ("AGENT-anonymous-upload", "anonymous upload", "skipped.example.com"),
+    ):
+        completed_check_job(run_dir.parent, run_id, check_id=check_id, asset=asset, item=item, skill="cors",
+                            origin="agent")
     (run_dir / "snapshot" / "baseline.json").write_text(
         json.dumps({"run_id": run_id, "target": ESTATE, "run_date": "2026-01-15"})
     )

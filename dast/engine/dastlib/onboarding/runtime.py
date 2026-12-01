@@ -1,5 +1,6 @@
 """Compose onboarding publication with the installation's existing catalog and policy."""
 
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
@@ -29,15 +30,23 @@ class GitDescriptionSettings(BaseModel):
     timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
 
 
+class PublicationStorage(StrEnum):
+    """Where published target descriptions are kept."""
+
+    LOCAL = "local"
+    GIT = "git"
+
+
 class TargetPublicationSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    storage: Literal["local", "git"] = "local"
+    #: Members as a `Literal`, so the settings schema states the values inline.
+    storage: Literal[PublicationStorage.LOCAL, PublicationStorage.GIT] = PublicationStorage.LOCAL
     git: GitDescriptionSettings | None = None
 
     @model_validator(mode="after")
     def _git_matches_storage(self):
-        if (self.storage == "git") != (self.git is not None):
+        if (self.storage == PublicationStorage.GIT) != (self.git is not None):
             raise ValueError("Git description settings are required exactly when target_publication.storage is git")
         return self
 

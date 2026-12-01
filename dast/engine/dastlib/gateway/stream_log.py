@@ -7,22 +7,23 @@ import json
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from dastlib import kernel as kernel_mod, message_blocks, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
-from dastlib.domain.workflow_models import JobStatus
+from dastlib.domain.workflow_models import EventLevel, JobStatus
 from dastlib.message_blocks import BlockType
-from dastlib.reporting.command_display import is_engine_executable
+from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
 from dastlib.run import session_registry as session_registry_mod
 
 # Core milestones; scenario milestones are added from the registry.
 _CORE_MILESTONES = (
-    ("snapshot", "run armed"),
-    ("plan-build", "check plan built"),
-    ("set-analysis", "change analysis recorded"),
-    ("export-findings", "integrator report exported"),
-    ("sync", "durability snapshot taken"),
+    (EngineSubcommand.SNAPSHOT, "run armed"),
+    (EngineSubcommand.PLAN_BUILD, "check plan built"),
+    (EngineSubcommand.SET_ANALYSIS, "change analysis recorded"),
+    (EngineSubcommand.EXPORT_FINDINGS, "integrator report exported"),
+    (EngineSubcommand.SYNC, "durability snapshot taken"),
 )
 #: Time-based heartbeat interval; one tool call may run for many minutes.
 HEARTBEAT_SECONDS = 300
@@ -30,10 +31,25 @@ HEARTBEAT_SECONDS = 300
 #: Closed published-level vocabulary, mildest first, derived from `EventLevel` rather than restated:
 #: this tuple only renders — a level outside it is published as the mildest one — so a member added to
 #: the enum and not here reaches the operator as INFO. The validator is `WorkflowStore.record_event`.
-LOG_LEVELS = tuple(level.value for level in workflow_models_mod.EventLevel)
+LOG_LEVELS = tuple(level.value for level in EventLevel)
 
-#: Shell tokens that end one command in a line that chains several.
-_COMMAND_SEPARATORS = frozenset({";", "|", "||", "&&", "&", ">", ">>", "2>&1"})
+
+def log_line(level, text):
+    """One published line: its level marker, then the text. `level_of` reads the marker back."""
+    return f"[{level}] {text}"
+
+
+def level_of(line):
+    """The level a published line carries, or the mildest one for a line that carries none."""
+    return next((level for level in EventLevel if line.startswith(f"[{level}]")), EventLevel.INFO)
+
+
+def parse_line(line):
+    """A published line read back as its level and its text. A line with no level marker is the
+    mildest level, and all of it is text."""
+    level = level_of(line)
+    return level, line.removeprefix(f"[{level}]").strip()
+
 
 #: The shape of a tool name, so a refusal names the tool rather than whatever else that field held.
 _TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
@@ -49,6 +65,35 @@ _PROSE_CHARS = 300
 _VALUE_CHARS = 140
 _DETAIL_CHARS = 300
 _TASK_CHARS = 160
+
+
+@dataclass(frozen=True, slots=True)
+class PendingPhrase:
+    """One tool call's line, held until its result settles it. `level` is None for a line already
+    published at issue, which only a failure of that call corrects. `phrase` is text, or a callable
+    resolved with the result that settles it."""
+
+    level: EventLevel | None
+    phrase: str | Callable
+    failure: str = ""
+
+
+@dataclass(slots=True)
+class StreamCounters:
+    """One run stream's running state, carried across every line mapped from it."""
+
+    calls: int = 0
+    started: bool = False
+    pending: dict[str, PendingPhrase] = field(default_factory=dict)
+    rate_limit_state: tuple[str, bool] | None = None
+    rate_limited: bool = False
+    published_phase_at: str = ""
+    workflow_mtime: int | None = None
+    workflow_events: set[str] = field(default_factory=set)
+    activity_alert_sequences: set[int] = field(default_factory=set)
+    heartbeat_activity_count: int = 0
+    heartbeat_spend_at: float | None = None
+    heartbeat_spend_line: str = ""
 
 
 @dataclass(frozen=True)
@@ -105,7 +150,7 @@ def _workflow_progress(runs_dir, run_id, phase):
 
 def activity_alert_lines(runs_dir, run_id, counter=None):
     """Publish newly-observed failed shell actions without waiting for the next heartbeat."""
-    seen = counter.setdefault("activity_alert_sequences", set()) if counter is not None else set()
+    seen = counter.activity_alert_sequences if counter is not None else set()
     lines = []
     try:
         for row, _raw in kernel_mod.jsonl_rows(run_folder.activity_log_file(runs_dir, run_id)):
@@ -123,7 +168,9 @@ def activity_alert_lines(runs_dir, run_id, counter=None):
             description = _one_line(row.get("description"), _DETAIL_CHARS)
             subject = f"job {job_id}" if job_id else "current job"
             suffix = f" — {description}" if description else ""
-            lines.append(f"[WARN] {subject}: shell action failed at evidence seq {sequence}{suffix}")
+            lines.append(
+                log_line(EventLevel.WARN, f"{subject}: shell action failed at evidence seq {sequence}{suffix}")
+            )
     except OSError:
         pass
     return tuple(lines)
@@ -183,9 +230,9 @@ def _published_phase_cost(token_reader, counter=None):
         # Suppression requires a stable publication identity.
         return ""
     if counter is not None:
-        if at == counter.get("published_phase_at"):
+        if at == counter.published_phase_at:
             return ""
-        counter["published_phase_at"] = at
+        counter.published_phase_at = at
     return (
         f"step {phase} done — {plan_models_mod.phase_name(phase)} — "
         f"{int(record['calls'])} model calls, {_sized(int(record.get('tokens') or 0))} tokens "
@@ -243,23 +290,6 @@ def _shaped_names(names):
     return sorted(str(name) for name in names if isinstance(name, str) and _ASSET_NAME.fullmatch(name))
 
 
-def _engine_subcommand(command_text):
-    """Parse an invoked engine subcommand; help invocations return ``""``."""
-    tokens = (command_text or "").split()
-    for index, token in enumerate(tokens):
-        if is_engine_executable(token):
-            subcommand = ""
-            for candidate in tokens[index + 1 :]:
-                if candidate in _COMMAND_SEPARATORS:
-                    break
-                if candidate in ("-h", "--help"):
-                    return ""
-                if not subcommand and not candidate.startswith("-"):
-                    subcommand = candidate
-            return subcommand
-    return ""
-
-
 def _flag_raw(command_text, flag):
     """Parse ``--flag value`` or ``--flag=value``; return ``""`` on malformed shell text."""
     try:
@@ -290,11 +320,11 @@ def _flag_text(command_text, flag, limit=_VALUE_CHARS):
 
 def _at_issue(block, counter, phrase):
     """Publish a milestone at issue time and retain it for a possible failure correction."""
-    _hold(block, counter, "", phrase)
-    return f"[INFO] {_resolved(phrase, None)}"
+    _hold(block, counter, None, phrase)
+    return log_line(EventLevel.INFO, _resolved(phrase, None))
 
 
-def _on_success(block, counter, phrase, level="INFO", failure=""):
+def _on_success(block, counter, phrase, level=EventLevel.INFO, failure=""):
     """Hold a phrase until its result says the step succeeded.
 
     A verdict and a degraded gate state a fact about the run rather than where it has got to. Published
@@ -308,7 +338,7 @@ def _on_success(block, counter, phrase, level="INFO", failure=""):
     """
     if _hold(block, counter, level, phrase, failure):
         return None
-    return f"[{level}] {_resolved(phrase, None)}"
+    return log_line(level, _resolved(phrase, None))
 
 
 def _resolved(phrase, result_block):
@@ -321,7 +351,7 @@ def _hold(block, counter, level, phrase, failure=""):
     use_id = block.get("id")
     if counter is None or not isinstance(use_id, str) or not use_id:
         return False
-    counter.setdefault("pending", {})[use_id] = (level, phrase, failure)
+    counter.pending[use_id] = PendingPhrase(level, phrase, failure)
     return True
 
 
@@ -337,29 +367,29 @@ def _resolve_pending(event, counter):
     """Resolve every pending tool call represented by one result event, in event order."""
     if counter is None:
         return ()
-    pending = counter.get("pending") or {}
     published = []
     for block in message_blocks.content_blocks(event):
         if block.get("type") != BlockType.TOOL_RESULT:
             continue
-        held = pending.pop(block.get("tool_use_id"), None)
+        held = counter.pending.pop(block.get("tool_use_id"), None)
         if held is None:
             continue
-        level, phrase, failure = held
         if block.get("is_error"):
             # Never the deferred form here: it would report what the failed command did not write, which
             # is why a deferred phrase is held with a `failure` naming its step.
             reason = _failure_reason(block)
-            step = failure or (phrase if isinstance(phrase, str) else "a step")
-            published.append(f"[WARN] step did not complete: {step}" + (f" — {reason}" if reason else ""))
+            step = held.failure or (held.phrase if isinstance(held.phrase, str) else "a step")
+            published.append(
+                log_line(EventLevel.WARN, f"step did not complete: {step}" + (f" — {reason}" if reason else ""))
+            )
             continue
-        if not level:
+        if held.level is None:
             continue
-        text = _resolved(phrase, block)
+        text = _resolved(held.phrase, block)
         # An empty deferred phrase means the command wrote nothing to report; a bare level marker with
         # no sentence is not a log line.
         if text:
-            published.append(f"[{level}] {text}")
+            published.append(log_line(held.level, text))
     return tuple(published)
 
 
@@ -377,11 +407,11 @@ def _narration_line(event, block, job_reader=None):
     job = job_reader(event.get("session_id")) if job_reader else ""
     who = f"{agent} [{task}]" if agent and task else (agent or (f"job {job}" if job else "orchestrator"))
     more = f" (+{len(lines) - 1} more lines)" if len(lines) > 1 else ""
-    return f"[INFO] {who}: {head}{more}"
+    return log_line(EventLevel.INFO, f"{who}: {head}{more}")
 
 
-#: Rate-limit statuses that still permit calls.
-_UNRESTRICTED_RATE_LIMIT = ("", "allowed", "allowed_warning")
+#: Rate-limit statuses that still permit calls, a blank one included.
+_UNRESTRICTED_RATE_LIMIT = ("", *message_blocks.RateLimitStatus)
 
 
 def _rate_limit_line(event, counter):
@@ -391,24 +421,25 @@ def _rate_limit_line(event, counter):
     window = _one_line(info.get("rateLimitType"), 40)
     overage = bool(info.get("isUsingOverage"))
     state = (status, overage)
-    previous = counter.get("rate_limit_state") if counter is not None else None
+    previous = counter.rate_limit_state if counter is not None else None
     if counter is not None:
-        counter["rate_limit_state"] = state
-        counter["rate_limited"] = status not in _UNRESTRICTED_RATE_LIMIT
+        counter.rate_limit_state = state
+        counter.rate_limited = status not in _UNRESTRICTED_RATE_LIMIT
     if state == previous:
         return None
-    if status in ("", "allowed") and not overage:
-        return "[INFO] model rate limit cleared" if previous else None
-    return (
-        f"[WARN] model rate limit: {status or 'reached'}"
+    if status in ("", message_blocks.RateLimitStatus.ALLOWED) and not overage:
+        return log_line(EventLevel.INFO, "model rate limit cleared") if previous else None
+    return log_line(
+        EventLevel.WARN,
+        f"model rate limit: {status or 'reached'}"
         + (f" on the {window} window" if window else "")
-        + (", spending overage" if overage else "")
+        + (", spending overage" if overage else ""),
     )
 
 
 def rate_limited(counter):
     """Return whether the latest rate-limit event blocked model calls."""
-    return bool((counter or {}).get("rate_limited"))
+    return counter is not None and counter.rate_limited
 
 
 def session_job(runs_dir, run_id, session_id):
@@ -442,32 +473,34 @@ def _session_end_line(event, job_reader=None):
     job_id = job_reader(terminal.session_id) if job_reader else ""
     subject = f"job {job_id} finished" if job_id else "session finished"
     phrase = f"{subject}: {terminal.subtype or 'unknown'}"
-    return f"[INFO] {phrase}" + (f" — {', '.join(figures)}" if figures else "")
+    return log_line(EventLevel.INFO, phrase + (f" — {', '.join(figures)}" if figures else ""))
 
 
 def _tool_use_line(block, counter, coverage_reader, token_reader):
     """Render mechanical tool milestones; durable domain outcomes come from workflow events."""
     command_text = message_blocks.command_text(block)
-    subcommand = _engine_subcommand(command_text)
-    if subcommand == "gate-degraded":
+    subcommand = next(
+        (name for name, arguments in engine_invocations(command_text) if not {"-h", "--help"} & set(arguments)), "",
+    )
+    if subcommand == EngineSubcommand.GATE_DEGRADED:
         # Work the run was asked for and did not do. Published as a warning so a smaller run does not
         # read as a clean one; the gate name comes from the scenarios' own closed set, and the detail is
         # why the gate could not be met, which is what decides whether an operator must intervene.
         gate = _flag_value(command_text, "--gate", _gate_names())
         detail = _flag_text(command_text, "--detail", _DETAIL_CHARS)
         phrase = f"gate degraded, work skipped: {gate}" if gate else "gate degraded, work skipped"
-        return _on_success(block, counter, f"{phrase} — {detail}" if detail else phrase, level="WARN")
-    if subcommand == "state-set":
+        return _on_success(block, counter, f"{phrase} — {detail}" if detail else phrase, level=EventLevel.WARN)
+    if subcommand == EngineSubcommand.STATE_SET:
         # Deferred: the command refreshes the spend record, so at issue it still holds the
         # previous phase's figure.
         if counter is not None:
             # Counted like every other call, so the heartbeat's "N tool calls" keeps describing
             # the work that went by.
-            counter["calls"] = counter.get("calls", 0) + 1
+            counter.calls += 1
         return _on_success(
             block, counter, lambda _result: _published_phase_cost(token_reader, counter), failure="recording run state"
         )
-    if subcommand == "audit":
+    if subcommand == EngineSubcommand.AUDIT:
         # Deferred: `audit` refreshes the spend record as it runs, so at issue it still holds the
         # figure from before the run's closing steps.
         return _on_success(
@@ -476,7 +509,7 @@ def _tool_use_line(block, counter, coverage_reader, token_reader):
             lambda _result: _published_run_economy(token_reader) or "audit executed",
             failure="auditing the run",
         )
-    if subcommand == "record-coverage":
+    if subcommand == EngineSubcommand.RECORD_COVERAGE:
         # Deferred: the phrase reports the record this command writes, so it is read when the result
         # settles the step rather than when the command is issued.
         return _on_success(
@@ -491,7 +524,7 @@ def _tool_use_line(block, counter, coverage_reader, token_reader):
     # Everything else is one of hundreds of interchangeable probe calls. Counted, so the heartbeat
     # the reader emits on its own clock can say how much work went by; not published one per call.
     if counter is not None:
-        counter["calls"] = counter.get("calls", 0) + 1
+        counter.calls += 1
     return None
 
 
@@ -501,35 +534,36 @@ def _permission_denied_line(event, _counter):
     tool = str(event.get("tool_name") or "")
     named = f"tool refused: {tool}" if _TOOL_NAME.fullmatch(tool) else "a tool call was refused"
     message = _one_line(event.get("message"), _DETAIL_CHARS)
-    return f"[WARN] {named}" + (f" — {message}" if message else "")
+    return log_line(EventLevel.WARN, named + (f" — {message}" if message else ""))
 
 
 def _session_start_line(_event, counter):
     """Once per run. The harness resumes a headless session when a background task it started
     completes, and each segment opens with its own init — published every time, one run reads as
     several starts."""
-    if counter is not None and counter.get("started"):
+    if counter is not None and counter.started:
         return None
     if counter is not None:
-        counter["started"] = True
-    return "[INFO] autonomous session started"
+        counter.started = True
+    return log_line(EventLevel.INFO, "autonomous session started")
 
 
 def _task_started_line(event, _counter):
     """A `local_agent` fan-out only: how many runners a wave put out, and what each was given to do."""
-    if event.get("task_type") != "local_agent":
+    if event.get("task_type") != message_blocks.TaskType.LOCAL_AGENT:
         return None
-    return f"[INFO] subagent started: {_one_line(event.get('description'), _TASK_CHARS)}"
+    return log_line(EventLevel.INFO, f"subagent started: {_one_line(event.get('description'), _TASK_CHARS)}")
 
 
 def _task_notification_line(event, _counter):
     """Only the ones that did not complete. A completed task's own work is already in its narration,
     while a failed or stopped one explains a plan row that never got a verdict."""
-    if event.get("status") == "completed":
+    if event.get("status") == message_blocks.TaskStatus.COMPLETED:
         return None
-    return (
-        f"[WARN] task {_one_line(event.get('status'), 40) or 'did not complete'}: "
-        f"{_one_line(event.get('summary'), _TASK_CHARS)}"
+    return log_line(
+        EventLevel.WARN,
+        f"task {_one_line(event.get('status'), 40) or 'did not complete'}: "
+        f"{_one_line(event.get('summary'), _TASK_CHARS)}",
     )
 
 
@@ -548,7 +582,7 @@ class _StreamReaders:
     """What a renderer may consult beyond the event: the stream's running state and the three
     run-state readers."""
 
-    counter: dict | None = None
+    counter: StreamCounters | None = None
     coverage_reader: object = None
     token_reader: object = None
     job_reader: object = None
@@ -631,43 +665,45 @@ def workflow_lines(runs_dir, run_id, counter=None):
         stamp = os.stat(path).st_mtime_ns
     except OSError:
         return ()
-    if counter is not None and counter.get("workflow_mtime") == stamp:
+    if counter is not None and counter.workflow_mtime == stamp:
         return ()
     if counter is not None:
-        counter["workflow_mtime"] = stamp
+        counter.workflow_mtime = stamp
     payload = kernel_mod.json_file_or_default(path, None)
     if not isinstance(payload, dict):
         # This mirror exists to put a workflow failure in front of an operator, so a ledger it cannot
         # read is itself published — silence here is indistinguishable from a run with no transitions.
         return (
-            "[WARN] The run's workflow job ledger could not be read; job transitions are not "
-            "being mirrored into this log.",
+            log_line(
+                EventLevel.WARN,
+                "The run's workflow job ledger could not be read; job transitions are not "
+                "being mirrored into this log.",
+            ),
         )
     ledger = workflow_models_mod.JobLedger.model_validate(payload)
-    published_ids = counter.setdefault("workflow_events", set()) if counter is not None else set()
+    published_ids = counter.workflow_events if counter is not None else set()
     lines = []
     for event in ledger.events:
-        level = event.level.upper() if event.level.upper() in LOG_LEVELS else "INFO"
+        level = event.level.upper() if event.level.upper() in LOG_LEVELS else EventLevel.INFO
         message = _one_line(event.message, 900)
         if not event.event_id or event.event_id in published_ids or not message:
             continue
         published_ids.add(event.event_id)
-        lines.append(f"[{level}] {message}")
+        lines.append(log_line(level, message))
     return tuple(lines)
 
 
 def heartbeat_line(counter, runs_dir, run_id, elapsed_seconds):
     """Render liveness plus durable phase, activity, workflow, and verdict progress."""
-    from dastlib.domain import check_result_models as check_result_models_mod, plan_models as plan_models_mod
+    from dastlib.domain import plan_models as plan_models_mod
+    from dastlib.findings import check_publication
 
     state = kernel_mod.jload(run_folder.run_state_file(runs_dir, run_id), {}) or {}
     phase = str(state.get("phase") or "")
-    tally = check_result_models_mod.RecordedCheckResults.from_list(
-        kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
-    ).counts_by_status()
+    tally = check_publication.projected_recorded_results(runs_dir, run_id).counts_by_status()
     activity = _activity_progress(runs_dir, run_id)
-    previous_activity = int(counter.get("heartbeat_activity_count", 0))
-    counter["heartbeat_activity_count"] = activity.count
+    previous_activity = counter.heartbeat_activity_count
+    counter.heartbeat_activity_count = activity.count
     activity_delta = max(activity.count - previous_activity, 0)
     workflow = _workflow_progress(runs_dir, run_id, phase)
     parts = [
@@ -688,7 +724,7 @@ def heartbeat_line(counter, runs_dir, run_id, elapsed_seconds):
     spend = _heartbeat_spend(runs_dir, run_id, counter, float(elapsed_seconds))
     if spend:
         parts.append(spend)
-    return "[INFO] still working: " + ", ".join(parts)
+    return log_line(EventLevel.INFO, "still working: " + ", ".join(parts))
 
 
 #: How stale the heartbeat's spend figure may be. Collection walks every transcript a run registered,
@@ -701,22 +737,22 @@ def _heartbeat_spend(runs_dir, run_id, counter, now):
     """Return current model spend, recollected at most once per refresh interval."""
     from dastlib.observability import token_usage as token_usage_mod
 
-    collected_at = counter.get("heartbeat_spend_at")
+    collected_at = counter.heartbeat_spend_at
     if collected_at is None or now - collected_at >= _SPEND_REFRESH_SECONDS:
-        counter["heartbeat_spend_at"] = now
-        counter["heartbeat_spend_line"] = _spend_summary(token_usage_mod.collect(runs_dir, run_id).get("total") or {})
-    return str(counter.get("heartbeat_spend_line") or "")
+        counter.heartbeat_spend_at = now
+        counter.heartbeat_spend_line = _spend_summary(token_usage_mod.collect(runs_dir, run_id).total)
+    return counter.heartbeat_spend_line
 
 
 def _spend_summary(total):
     """One line of the four counts that are priced separately, plus the calls that produced them."""
-    if not total.get("calls"):
+    if not total.calls:
         return ""
     return (
-        f"spend {int(total['calls']):,} calls "
-        f"(in {int(total.get('input', 0)):,}, out {int(total.get('output', 0)):,}, "
-        f"cache-write {int(total.get('cache_creation', 0)):,}, "
-        f"cache-read {int(total.get('cache_read', 0)):,})"
+        f"spend {total.calls:,} calls "
+        f"(in {total.input:,}, out {total.output:,}, "
+        f"cache-write {total.cache_creation:,}, "
+        f"cache-read {total.cache_read:,})"
     )
 
 
@@ -724,26 +760,32 @@ def spend_lines(runs_dir, run_id):
     """Collect current model spend lines, including runs stopped before persistence."""
     from dastlib.observability import token_usage as token_usage_mod
 
-    payload = token_usage_mod.collect(runs_dir, run_id)
-    total = payload.get("total") or {}
-    if not total.get("calls"):
+    report = token_usage_mod.collect(runs_dir, run_id)
+    total = report.total
+    if not total.calls:
         return []
     lines = [
-        f"[INFO] model spend: {int(total['calls']):,} calls, {_sized(token_usage_mod.total_tokens(total))} "
-        f"tokens (output {int(total.get('output', 0)):,}, thinking {int(total.get('thinking', 0)):,})"
+        log_line(
+            EventLevel.INFO,
+            f"model spend: {total.calls:,} calls, {_sized(token_usage_mod.total_tokens(total))} "
+            f"tokens (output {total.output:,}, thinking {total.thinking:,})",
+        )
     ]
-    for title, key, describe in (
-        ("spend by step", "by_phase", lambda name, bucket: f"{name} {bucket.get('name') or ''}".strip()),
-        ("spend by agent", "by_agent_type", lambda name, bucket: name),
+    for title, buckets, describe in (
+        (
+            "spend by step",
+            report.by_phase,
+            lambda name: f"{_one_line(name, _VALUE_CHARS)} {report.phase_label(name)}".strip(),
+        ),
+        ("spend by agent", report.by_agent_type, lambda name: _one_line(name, _VALUE_CHARS)),
     ):
-        buckets = payload.get(key) or {}
         rows = sorted(buckets.items(), key=lambda row: -token_usage_mod.total_tokens(row[1]))
         described = " · ".join(
-            f"{describe(_one_line(name, _VALUE_CHARS), bucket)}: "
-            f"{_sized(token_usage_mod.total_tokens(bucket))}, {int(bucket.get('calls', 0)):,} calls"
-            for name, bucket in rows
-            if bucket.get("calls")
+            f"{describe(name)}: "
+            f"{_sized(token_usage_mod.total_tokens(usage))}, {usage.calls:,} calls"
+            for name, usage in rows
+            if usage.calls
         )
         if described:
-            lines.append(f"[INFO] {title}: {described}")
+            lines.append(log_line(EventLevel.INFO, f"{title}: {described}"))
     return lines

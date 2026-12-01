@@ -82,7 +82,7 @@ class SessionOutcome:
         causes itself becomes a second place the rule lives, and the two drift as causes are added.
 
         An interruption is told from a refusal by what the session said, not by how it exited:
-        `WorkflowJob.futile_attempts` keeps an interruption out of the bound, and a killed session
+        `WorkflowJob.futile_attempts` keeps an interruption out of the same-way bound, and a killed session
         leaves both channels empty whatever status its sandbox reports.
         """
         return self.protocol_conflict or self.launch_refused

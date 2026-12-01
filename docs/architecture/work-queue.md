@@ -219,7 +219,7 @@ started after the offer was made; and it has reached the stage the work belongs 
 The question crosses; the authority does not:
 
 ```
-carried    objective, skill, scope, inputs
+carried    objective, skill, scope, inputs, the source repository it reads
 cleared    environment rules, launch mode, plan rows — the receiving run resolves its own
 recorded   which run and which work it was deferred from
 ```

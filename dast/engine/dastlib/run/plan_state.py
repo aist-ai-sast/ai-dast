@@ -8,6 +8,8 @@ import os
 import re
 import sys
 
+import pydantic
+
 from dastlib import (
     kernel as kernel_mod,
     layout as layout_mod,
@@ -23,10 +25,12 @@ from dastlib.domain import (
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
 )
+from dastlib.domain.plan_models import PlanRowStatus, PlanSection
 from dastlib.registry import spec_models as spec_models_mod
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
     check_backlog as check_backlog_mod,
+    lifecycle as lifecycle_mod,
     plan_builder as plan_builder_mod,
     plan_mutations as plan_mutations_mod,
     plan_persistence as plan_persistence_mod,
@@ -128,7 +132,7 @@ def cmd_plan_rows(a, *, layout):
     counts = {}
     shown = 0
     for row in plan.section_rows(a.section):
-        status = row.status or "pending"
+        status = row.status.value
         counts[status] = counts.get(status, 0) + 1
         if wanted_status and status != wanted_status:
             continue
@@ -204,19 +208,19 @@ def _floor_rows(target_spec, previous_status_by_row, assets=None, *, default_ass
     scenario has never seen.
     """
     floor_rows = []
-    for required_check in target_spec.required_checks:
-        check_id = required_check.get("id")
+    for required_check in target_spec.required_check_rows():
+        check_id = required_check.id
         if not check_id:
             continue
         floor_rows.append(
             plan_models_mod.PlanRow(
                 id=check_id,
-                skill=required_check.get("skill", ""),
-                scope=required_check.get("scope", ""),
-                status=previous_status_by_row.get(("floor", check_id), "pending"),
-                origin="required",
+                skill=required_check.skill,
+                scope=required_check.scope or "",
+                status=previous_status_by_row.get((PlanSection.FLOOR, check_id), PlanRowStatus.PENDING),
+                origin=plan_models_mod.PlanRowOrigin.REQUIRED,
                 target=default_asset,
-                repository=required_check.get("repository", ""),
+                repository=required_check.repository or "",
             )
         )
     # The scenario is resolved for every target, not only for one carrying assets, because a spec whose
@@ -245,8 +249,8 @@ def _floor_rows(target_spec, previous_status_by_row, assets=None, *, default_ass
                 id=row.id,
                 skill=row.skill,
                 scope=row.scope,
-                status=previous_status_by_row.get(("floor", row.id), "pending"),
-                origin="scenario",
+                status=previous_status_by_row.get((PlanSection.FLOOR, row.id), PlanRowStatus.PENDING),
+                origin=plan_models_mod.PlanRowOrigin.SCENARIO,
                 target=row.target or default_asset,
                 work_unit=row.work_unit,
             )
@@ -258,24 +262,20 @@ def _explore_rows(
     target_spec, target_name, run_type, top_n, previous_status_by_row, *, load_spec, history_db, default_asset=""
 ):
     ranked_skills, last_tested_by_skill = ranked_explore(target_name, load_spec=load_spec, history_db=history_db)
-    scope_by_skill = {
-        explore_entry.get("skill"): explore_entry.get("scope", "")
-        for explore_entry in target_spec.explore
-        if explore_entry.get("skill")
-    }
-    selected_skills = set(ranked_skills if run_type == "deep" else ranked_skills[:top_n])
+    scope_by_skill = {row.skill: row.scope for row in target_spec.explore_rows() if row.skill}
+    selected_skills = set(ranked_skills if run_type == plan_models_mod.RunType.DEEP else ranked_skills[:top_n])
     exploration_rows = []
     for skill_name in ranked_skills:
-        check_id = "XPL-" + skill_name
-        default_status = "pending" if skill_name in selected_skills else plan_models_mod.DEFERRED_ROTATION
+        check_id = plan_models_mod.explore_row_id(skill_name)
+        default_status = PlanRowStatus.PENDING if skill_name in selected_skills else PlanRowStatus.DEFERRED_ROTATION
         exploration_rows.append(
             plan_models_mod.PlanRow(
                 id=check_id,
                 skill=skill_name,
                 scope=scope_by_skill.get(skill_name, ""),
-                status=previous_status_by_row.get(("explore", check_id), default_status),
+                status=previous_status_by_row.get((PlanSection.EXPLORE, check_id), default_status),
                 last_tested=last_tested_by_skill.get(skill_name, ""),
-                origin="exploration",
+                origin=plan_models_mod.PlanRowOrigin.EXPLORATION,
                 target=default_asset,
             )
         )
@@ -312,7 +312,7 @@ def _regression_rows(
         # previous build never overrides them — and a carried `out-of-scope` never overrides a row this
         # build put in play. What a carried status IS for: a row already worked earlier in this same run.
         settled = plan_models_mod.SETTLED_PLAN_ROW_STATUSES
-        carried = previous_status_by_row.get(("regression", row.id))
+        carried = previous_status_by_row.get((PlanSection.REGRESSION, row.id))
         if row.status not in settled and carried and carried not in settled:
             row.status = carried
         if not row.target:
@@ -391,12 +391,12 @@ def _tracker_regression_rows(runs_dir, run_id, previous_status_by_row):
                     skill=skill,
                     scope=f"Re-test Jira issue {key} on {asset}",
                     rationale="; ".join(details),
-                    status=previous_status_by_row.get(("regression", row_id), plan_models_mod.PENDING),
+                    status=previous_status_by_row.get((PlanSection.REGRESSION, row_id), PlanRowStatus.PENDING),
                     # Jira is not a run in the local history store; keeping this blank avoids a broken
                     # source-run link while the regression row id, item key and URL retain provenance.
                     source_run="",
                     source_date=str(issue.get("updated") or ""),
-                    origin="regression",
+                    origin=plan_models_mod.PlanRowOrigin.REGRESSION,
                     target=asset,
                 )
             )
@@ -441,7 +441,7 @@ def _source_checkouts(run_id, layout, target_spec):
         return layout_mod.target_source_checkouts(
             layout.instance_root,
             target_spec.repos,
-            skill_arguments_mod.source_repository_names(target_spec),
+            target_spec.source_repository_names(),
         )
     except layout_mod.SourceLocationRefused as refused:
         observability.get_logger().bind(run_id=run_id).warning("source checkouts unresolved", reason=str(refused))
@@ -463,16 +463,86 @@ def _performable(check_skill_path, plan_values):
     def answer(skill, repository):
         binding = (skill, repository)
         if binding not in answered:
-            answered[binding] = not _unperformable_reason(
-                skill, check_skill_path, dataclasses.replace(plan_values, repository=repository)
-            )
+            answered[binding] = not unperformable_reason(skill, check_skill_path, plan_values, repository)
         return answered[binding]
 
     return answer
 
 
-def _unperformable_reason(skill, check_skill_path, plan_values):
-    """Return a missing-skill/input reason, or ``""`` when the row may be performed."""
+#: `RunValues` as `plan/plan-values.json` holds it: the dataclass itself, so the file carries exactly the
+#: fields the argument map reads and no second declaration of them.
+_PLAN_VALUES = pydantic.TypeAdapter(skill_arguments_mod.RunValues)
+
+
+class PlanValuesUnavailable(ValueError):
+    """A run has no plan-time values this engine can read, so nothing can be judged against them."""
+
+
+def bind_plan_values(runs_dir, run_id, layout, target_spec):
+    """Bind this run's plan-time values once, persist them, and answer with what was persisted.
+
+    Resolving them needs the host — whether each source checkout is a clone is a question about this
+    host's disk — while admitting check work happens wherever a ledger is written, the gateway among
+    those places. So plan-build answers it here, and the planner reads back the same file every later
+    judge reads: a judge in any process answers exactly as the planner did. The check tree is not part
+    of the record, since every judge reads the check catalog from its own tree.
+    """
+    values = dataclasses.replace(_plan_time_values(runs_dir, run_id, layout, target_spec), project_root="")
+    lifecycle_mod.atomic_store(
+        run_folder.plan_values_file(runs_dir, run_id), _PLAN_VALUES.dump_python(values, mode="json"),
+    )
+    return read_plan_values(runs_dir, run_id, layout.project_root)
+
+
+def read_plan_values(runs_dir, run_id, project_root):
+    """The values plan-build bound this run's plan-time arguments to, read against `project_root`'s checks.
+
+    Refuses a run whose plan has not been built, and a record it cannot read, by name: answering from
+    an empty record would judge every check that reads a plan-time value unperformable.
+    """
+    path = run_folder.plan_values_file(runs_dir, run_id)
+    try:
+        with open(path, "rb") as stored:
+            values = _PLAN_VALUES.validate_json(stored.read())
+    except FileNotFoundError:
+        raise PlanValuesUnavailable(
+            f"run {run_id!r} has not bound its plan-time values, so what it can perform is not yet known; "
+            f"`plan-build {run_id}` binds them and offers again every lead retained until then"
+        ) from None
+    except (OSError, pydantic.ValidationError) as error:
+        raise PlanValuesUnavailable(f"run {run_id!r} has plan-time values that cannot be read: {error}") from error
+    return dataclasses.replace(values, project_root=project_root)
+
+
+def performability_judge(layout):
+    """Why this run could never perform one piece of check work no plan row carries, or ``""``.
+
+    The admission of agent-proposed check work asks it, so a proposal is held to the rule a plan row is
+    settled by, against the values the planner settled rows with and with the proposal's own repository
+    bound. It reads only that record and the check catalog, so every process that writes a ledger can
+    ask it. Work proposed before plan-build — by recon, preparation or change analysis — finds no
+    record yet, so it is retained with that reason rather than admitted unjudged, and plan-build offers
+    it again once the record exists (`WorkflowStore.readmit_retained_proposals`).
+    """
+    check_skill_path = functools.partial(skill_arguments_mod.check_skill_path, layout.project_root)
+
+    def judge(run_id, job):
+        try:
+            values = read_plan_values(layout.runs_dir, run_id, layout.project_root)
+        except PlanValuesUnavailable as unavailable:
+            return str(unavailable)
+        return unperformable_reason(job.skill, check_skill_path, values, job.repository)
+
+    return judge
+
+
+def unperformable_reason(skill, check_skill_path, plan_values, repository=""):
+    """Why check work naming `skill` and reading `repository` can never be performed, or ``""``.
+
+    The one statement of the rule: the planner, the settler and the admission of agent-proposed work
+    all ask it, each with the repository its row or job names bound into the run's plan-time values.
+    """
+    plan_values = dataclasses.replace(plan_values, repository=repository)
     if not skill:
         # A pending row is work handed to a check runner, and a check job refuses to build unless every
         # one of its rows names a methodology — so a row naming no check is one nothing can perform.
@@ -504,21 +574,19 @@ def _settle_rows_this_run_cannot_perform(runs_dir, run_id, groups, *, check_skil
     settled = 0
     for rows in groups:
         for index, row in enumerate(rows):
-            if row.status != plan_models_mod.PENDING:
+            if row.status != PlanRowStatus.PENDING:
                 continue
             binding = (row.skill, row.repository)
             if binding not in reason_by_binding:
-                reason_by_binding[binding] = _unperformable_reason(
-                    row.skill,
-                    check_skill_path,
-                    dataclasses.replace(plan_values, repository=row.repository),
+                reason_by_binding[binding] = unperformable_reason(
+                    row.skill, check_skill_path, plan_values, row.repository,
                 )
             reason = reason_by_binding[binding]
             if not reason:
                 continue
             rows[index] = row.model_copy(
                 update={
-                    "status": plan_models_mod.CANNOT_PERFORM,
+                    "status": PlanRowStatus.CANNOT_PERFORM,
                     "rationale": f"{reason}: {row.rationale}" if row.rationale else reason,
                 }
             )
@@ -526,42 +594,28 @@ def _settle_rows_this_run_cannot_perform(runs_dir, run_id, groups, *, check_skil
     return settled
 
 
-def _change_driven_rows(runs_dir, run_id, target_name, previous_status_by_row, *, check_skill_path, default_asset=""):
-    # No default: a plan built without the resolver queues every hallucinated or stale skill id as a
-    # normal row, and nothing prints. The caller supplies it or gets a `TypeError` naming it.
+def _change_driven_rows(runs_dir, run_id, target_name, previous_status_by_row, *, default_asset=""):
+    """The change-driven section, every row pending or carried.
+
+    A row whose skill is no check (a hallucinated, stale or reference skill id) is not judged here:
+    `_settle_rows_this_run_cannot_perform`, which plan-build runs over every section, settles it
+    `cannot-perform` with the reason, as it does for any row of any other section.
+    """
     change_rows = []
     change_analysis = analysis_models_mod.ChangeAnalysis.model_validate(
         kernel_mod.jload(run_folder.change_analysis_file(runs_dir, run_id), {})
     )
     for index, prioritized_check in enumerate(change_analysis.prioritized_checks, 1):
         change_id = f"CHG-{index:02d}"
-        skill_name = prioritized_check.skill
-        # A skill id this row cannot be run as (the change-analyst hallucinated one, it is stale
-        # against a renamed file, or it names a reference skill rather than a check) would otherwise
-        # waste a runner spawn only to fail resolving its methodology mid-run; reject it here with a
-        # clear reason instead of silently dropping or queuing it.
-        if skill_name and not check_skill_path(skill_name):
-            change_rows.append(
-                plan_models_mod.PlanRow(
-                    id=change_id,
-                    target=default_asset,
-                    skill=skill_name,
-                    scope=prioritized_check.scope,
-                    rationale=f"[{skill_arguments_mod.no_such_check_reason(skill_name)}] {prioritized_check.rationale}",
-                    status="not-tested",
-                    origin="change-analysis",
-                )
-            )
-            continue
         change_rows.append(
             plan_models_mod.PlanRow(
                 id=change_id,
                 target=default_asset,
-                skill=skill_name,
+                skill=prioritized_check.skill,
                 scope=prioritized_check.scope,
                 rationale=prioritized_check.rationale,
-                status=previous_status_by_row.get(("change_driven", change_id), "pending"),
-                origin="change-analysis",
+                status=previous_status_by_row.get((PlanSection.CHANGE_DRIVEN, change_id), PlanRowStatus.PENDING),
+                origin=plan_models_mod.PlanRowOrigin.CHANGE_ANALYSIS,
             )
         )
     # Exhaustive endpoint-delta coverage: materialize a row for every changed endpoint the analyst
@@ -576,34 +630,20 @@ def _change_driven_rows(runs_dir, run_id, target_name, previous_status_by_row, *
             continue  # already covered by a judged prioritized_check
         endpoint_index += 1
         change_id = f"CHG-EP-{endpoint_index:02d}"
-        skill_name = endpoint.skill
         methods = "/".join(endpoint.methods) if endpoint.methods else ""
         scope = endpoint.scope or (f"{methods} {path}".strip() or path)
         rationale = f"changed endpoint ({endpoint.change_type or 'changed'}) {path} — exhaustive delta coverage" + (
             f" [{endpoint.source_ref}]" if endpoint.source_ref else ""
         )
-        if skill_name and not check_skill_path(skill_name):
-            change_rows.append(
-                plan_models_mod.PlanRow(
-                    id=change_id,
-                    target=default_asset,
-                    skill=skill_name,
-                    scope=scope,
-                    rationale=f"[{skill_arguments_mod.no_such_check_reason(skill_name)}] {rationale}",
-                    status="not-tested",
-                    origin="change-analysis-endpoint",
-                )
-            )
-            continue
         change_rows.append(
             plan_models_mod.PlanRow(
                 id=change_id,
                 target=default_asset,
-                skill=skill_name,
+                skill=endpoint.skill,
                 scope=scope,
                 rationale=rationale,
-                status=previous_status_by_row.get(("change_driven", change_id), "pending"),
-                origin="change-analysis-endpoint",
+                status=previous_status_by_row.get((PlanSection.CHANGE_DRIVEN, change_id), PlanRowStatus.PENDING),
+                origin=plan_models_mod.PlanRowOrigin.CHANGE_ANALYSIS_ENDPOINT,
             )
         )
     return change_rows, change_analysis
@@ -633,10 +673,11 @@ def _backlog_plan_row(backlog_row, default_asset):
         item=backlog_row.item,
         skill=backlog_row.skill,
         scope=backlog_row.scope,
+        repository=backlog_row.repository,
         rationale=backlog_row.rationale,
-        status="pending",
+        status=PlanRowStatus.PENDING,
         source_run=backlog_row.source_run,
-        origin="backlog",
+        origin=plan_models_mod.PlanRowOrigin.BACKLOG,
         target=backlog_row.scope or default_asset,
     )
 
@@ -657,13 +698,13 @@ def _budget_worklist(
     budget = check_backlog_mod.resolve_budget(target_spec, parameters, org_default=org_default)
 
     def pending(rows):
-        return [row for row in rows if row.status == plan_models_mod.PENDING]
+        return [row for row in rows if row.status == PlanRowStatus.PENDING]
 
     already_populated = sum(
         1
         for rows in (floor_rows, explore_rows, change_driven_rows)
         for row in rows
-        if row.status == plan_models_mod.DONE
+        if row.status == PlanRowStatus.DONE
     )
     floor_pending = sorted(pending(floor_rows), key=lambda row: (row.last_tested or "", row.id))
     ordered = floor_pending + pending(change_driven_rows) + list(backlog_rows) + pending(explore_rows)
@@ -671,7 +712,7 @@ def _budget_worklist(
         budget=budget, already_populated=already_populated, ordered_pending=ordered
     )
     for row in deferred:
-        row.status = plan_models_mod.DEFERRED_ROTATION
+        row.status = PlanRowStatus.DEFERRED_ROTATION
 
 
 def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
@@ -685,8 +726,7 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
     resolved_target = resolved_target_models_mod.ResolvedTarget.model_validate(resolved_target_payload)
     default_asset = resolved_target.target_host
     check_plan_file = run_folder.check_plan_file(runs_dir, run_id)
-    previous_plan = plan_models_mod.CheckPlan.model_validate(kernel_mod.jload(check_plan_file, {}))
-    previous_status_by_row = plan_status_map(previous_plan)
+    previous_status_by_row = plan_status_map(kernel_mod.jload(check_plan_file, {}))
     run_type = run_meta.get("run_type", "")
     run_state = run_state_store_mod.load_run_state(runs_dir, run_id, target_name=target_name)
 
@@ -708,9 +748,10 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
     )
     # The target's own pacing where it states one, the engine's default otherwise — read here, at the one
     # place that builds a regression set, so neither value is stated twice.
-    # One computation for both askers of the performability question: the planner, which spends the
-    # run's share of re-tests, and the settler, which closes what the run cannot perform.
-    plan_values = _plan_time_values(runs_dir, run_id, layout, target_spec)
+    # One record for every asker of the performability question: the planner, which spends the run's
+    # share of re-tests, the settler, which closes what the run cannot perform, and the admission of
+    # agent-proposed work later in the run, wherever its ledger is written.
+    bound_values = bind_plan_values(runs_dir, run_id, layout, target_spec)
     regression_rows = _regression_rows(
         target_name,
         previous_status_by_row,
@@ -718,7 +759,7 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
         in_scope=assets or (),
         assets_of=_assets_of(target_spec, layout.operator_workspace_dir),
         work_of=functools.partial(result_identity_mod.registered_check_sources, runs_dir),
-        performable=_performable(check_skill_path, plan_values),
+        performable=_performable(check_skill_path, bound_values),
         cooldown_days=target_spec.regression_setting("cooldown_days", REGRESSION_COOLDOWN_DAYS),
         max_rows=target_spec.regression_setting("max_rows_per_run", REGRESSION_MAX_ROWS_PER_RUN),
         default_asset=default_asset,
@@ -742,7 +783,6 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
         run_id,
         target_name,
         previous_status_by_row,
-        check_skill_path=check_skill_path,
         default_asset=default_asset,
     )
     # Owed leads carried from earlier runs against this target lead the explore section; then the
@@ -758,7 +798,7 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
         run_id,
         (floor_rows, explore_rows, regression_rows, change_driven_rows, backlog_rows),
         check_skill_path=check_skill_path,
-        plan_values=plan_values,
+        plan_values=bound_values,
     )
     _budget_worklist(
         floor_rows,
@@ -803,6 +843,6 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
         f"regression {len(regression_rows) - off_scope}"
         + (f" +{off_scope} settled" if off_scope else "")
         + f" · change-driven {len(change_driven_rows)} · tracker {tracker_status}"
-        + (f" · {unperformable} settled {plan_models_mod.CANNOT_PERFORM}" if unperformable else "")
+        + (f" · {unperformable} settled {PlanRowStatus.CANNOT_PERFORM}" if unperformable else "")
         + ")"
     )

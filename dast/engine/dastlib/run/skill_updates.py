@@ -1,4 +1,8 @@
-"""Validate and land Phase-9 skill proposals for both attended and unattended runs."""
+"""Validate and land Phase-9 skill proposals for both attended and unattended runs.
+
+GitPython is imported by the functions that land growth, not by this module: importing it runs `git`,
+and this module is reached by every process that reads a run's queue, the gateway's among them.
+"""
 
 from __future__ import annotations
 
@@ -7,16 +11,16 @@ import hashlib
 import os
 import subprocess
 from pathlib import Path
-from typing import Literal
 
-from git import GitError, Repo
 from pydantic import ValidationError
 
 from dastlib import kernel as kernel_mod, run_folder, secret_scrub as secret_scrub_mod
 from dastlib.domain import workflow_models as workflow_models_mod
-from dastlib.domain.agent_execution_models import SkillAuditPayload
+from dastlib.domain.agent_execution_models import SkillAuditPayload, SkillAuditVerdict
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.workflow_models import EventLevel, JobStatus, WorkflowOperation
+from dastlib.findings import check_publication as check_publication_mod
+from dastlib.run import run_state_store as run_state_store_mod
 from dastlib.workflow import handlers as handlers_mod
 
 #: Every git call here asks the local repository for one value or commits a handful of files, so its
@@ -27,15 +31,18 @@ from dastlib.workflow import handlers as handlers_mod
 GIT_SECONDS = 120
 
 
-def _git(project_root, *args, text=True):
-    """One git invocation against the local repository, bounded so it cannot hold the finalizer."""
-    return subprocess.run(
-        ["git", "-C", project_root, *args],
-        capture_output=True,
-        text=text,
-        check=False,
-        timeout=GIT_SECONDS,
+def _git(repository, *args, text=True):
+    """One git command in `repository`, bounded so it cannot hold the finalizer. A non-zero exit is
+    answered, not raised: every caller decides what that exit means."""
+    status, stdout, stderr = repository.git.execute(
+        ["git", *args],
+        with_extended_output=True,
+        with_exceptions=False,
+        kill_after_timeout=GIT_SECONDS,
+        stdout_as_string=text,
+        strip_newline_in_stdout=False,
     )
+    return subprocess.CompletedProcess(args, status, stdout, stderr)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -58,6 +65,8 @@ class RepositoryProposal:
 
 
 def _repository_proposals(proposals: list[SkillProposal]) -> tuple[RepositoryProposal, ...]:
+    from git import GitError, Repo
+
     owned = []
     for proposal in proposals:
         try:
@@ -74,7 +83,7 @@ def _repository_proposals(proposals: list[SkillProposal]) -> tuple[RepositoryPro
 #: The verdict of a proposal no ruling reached. Not one of the auditor's two, because the auditor
 #: never said it: it is this gate's answer to the absence of a ruling, and the absence of a
 #: judgement is not a judgement in the proposal's favour.
-UNAUDITED = "unaudited"
+UNAUDITED = SkillAuditVerdict.UNAUDITED
 
 
 @dataclasses.dataclass(frozen=True)
@@ -82,7 +91,7 @@ class HeldProposal:
     """One proposal the audit did not accept, with what it said — the operator's half of a run."""
 
     path: str
-    verdict: Literal["accept", "reject", "unaudited"]
+    verdict: SkillAuditVerdict
     reason: str
     defects: tuple = ()
 
@@ -134,13 +143,11 @@ def validate_proposals(*, runs_dir, project_root, run_id, payload):
     ):
         raise ValueError("Phase 9 skill-growth artifact is missing or invalid")
     root = os.path.realpath(os.path.join(project_root, ".claude", "commands"))
-    verdicts = kernel_mod.json_file_or_default(
-        run_folder.check_results_file(runs_dir, run_id), [])
     vulnerable = {
-        str(row.get("check_id") or "")
-        for row in verdicts
-        if isinstance(row, dict) and row.get("status") == VerdictStatus.VULN
-    } if isinstance(verdicts, list) else set()
+        str(row.check_id or "")
+        for row in check_publication_mod.recorded_results(runs_dir, run_id).rows
+        if row.status == VerdictStatus.VULN
+    }
     accepted = []
     destinations = set()
     for proposal in payload["proposals"]:
@@ -177,10 +184,9 @@ def validate_proposals(*, runs_dir, project_root, run_id, payload):
 # ANSWERED — an interrupted handout does not spend a round. A revision sits between consecutive
 # rulings, so a body the auditor keeps faulting is rewritten one time fewer than this.
 #
-# A round that is handed out and interrupted still spends an attempt, and the job's own
-# `RetryPolicy.max_attempts` stops it for good. So this is the bound that decides how a proposal
-# ends only while it stays under that one; raised past it, a proposal is cut off by its attempt
-# budget instead, and is then reported `unaudited` for a reason its record does not name.
+# An answered round spends none of the job's retry budget — `RetryPolicy` bounds only handouts that ended
+# without a result — so this alone decides how many rounds a proposal gets. A round that fails or is
+# interrupted is the job's own retry, bounded there.
 AUDIT_ROUNDS = 5
 
 
@@ -261,7 +267,7 @@ def rulings_for(runs_dir, run_id, proposed_path, answerable_attempts):
 
 def ruling_accepts(ruling):
     """Return whether a ruling accepts its subject."""
-    return ruling is not None and ruling.verdict == "accept"
+    return ruling is not None and ruling.verdict == SkillAuditVerdict.ACCEPT
 
 
 def revision_file(runs_dir, run_id, proposed_path, answering_attempt):
@@ -331,7 +337,7 @@ def replace_proposal_body(*, runs_dir, project_root, run_id, path, content):
     `content` is stored as given, so the caller redacts it: this writes a durable, backed-up artifact, and
     what reaches it is a body an agent authored.
     """
-    source = run_folder.artifact_file(runs_dir, run_id, "skill-growth.json")
+    source = run_folder.skill_growth_file(runs_dir, run_id)
     payload = kernel_mod.json_file_or_default(source, None)
     if not isinstance(payload, dict) or not isinstance(payload.get("proposals"), list):
         raise ValueError("the Phase 9 skill-growth artifact is missing or invalid")
@@ -358,23 +364,19 @@ def _run_blocking_reason(layout, run_id):
     """Why this run may not write the corpus now, or "" when nothing in the run stops it."""
     if os.path.exists(run_folder.stop_sentinel_file(layout.runs_dir, run_id)):
         return "the run was stopped"
-    state = kernel_mod.json_file_or_default(run_folder.run_state_file(layout.runs_dir, run_id), {})
-    if not isinstance(state, dict) or not state.get("audit_done"):
+    if not run_state_store_mod.load_run_state(layout.runs_dir, run_id).audit_done:
         return "the run did not complete its audit"
-    ledger = kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(layout.runs_dir, run_id), {})
-    jobs = ledger.get("jobs") if isinstance(ledger, dict) else None
+    ledger = workflow_models_mod.JobLedger.model_validate(
+        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(layout.runs_dir, run_id), {}))
     published = any(
-        isinstance(row, dict)
-        and row.get("job_id") == handlers_mod.PUBLISH_HANDLER_ID
-        and row.get("status") == JobStatus.COMPLETED
-        for row in (jobs if isinstance(jobs, list) else [])
+        job.job_id == handlers_mod.PUBLISH_HANDLER_ID and job.status == JobStatus.COMPLETED for job in ledger.jobs
     )
     if not published:
         return "the run did not durably publish Phase 8"
     return ""
 
 
-def _tree_blocking_reason(project_root, relatives, originals, expected):
+def _tree_blocking_reason(repository, relatives, originals, expected):
     """Why the working tree may not be transacted on now, or "" when it may.
 
     The operator's own edit to a destination is a fact about their tree rather than about this run,
@@ -385,22 +387,22 @@ def _tree_blocking_reason(project_root, relatives, originals, expected):
     # committer identity for is a standing fact of the host, so it belongs with the reasons that
     # preserve the proposal. Discovered at `git commit` it would instead be a fault, and a run on
     # that host would fail its terminal stage every time with the growth neither applied nor kept.
-    identity = _git(project_root, "var", "GIT_COMMITTER_IDENT")
+    identity = _git(repository, "var", "GIT_COMMITTER_IDENT")
     if identity.returncode != 0:
         return "this account has no git committer identity, so the landing cannot be committed"
-    staged = _git(project_root, "diff", "--cached", "--quiet", "--", *relatives)
+    staged = _git(repository, "diff", "--cached", "--quiet", "--", *relatives)
     if staged.returncode == 1:
         return "a proposed skill has staged changes; the operator's index is not ours to replace"
     if staged.returncode != 0:
         raise ValueError(f"skill update index inspection failed: {staged.stderr.strip()}")
     for relative in relatives:
-        current = Path(project_root, relative).read_bytes()
+        current = Path(repository.working_tree_dir, relative).read_bytes()
         if current not in (originals[relative], expected[relative]):
             return f"a proposed skill has uncommitted changes: {relative}"
     return ""
 
 
-def _head_bytes(project_root, relative):
+def _head_bytes(repository, relative):
     """The committed bytes of one destination, or `None` when it is untracked.
 
     An untracked destination is the same class of fact as an edited one — the tree is not in a state
@@ -408,23 +410,23 @@ def _head_bytes(project_root, relative):
     A git that cannot answer at all is a fault and raises, because "this is not a repository" and
     "that one file is not committed" ask the operator for different things.
     """
-    tracked = _git(project_root, "ls-files", "--error-unmatch", "--", relative)
+    tracked = _git(repository, "ls-files", "--error-unmatch", "--", relative)
     if tracked.returncode != 0:
-        if _git(project_root, "rev-parse", "--git-dir").returncode != 0:
+        if _git(repository, "rev-parse", "--git-dir").returncode != 0:
             raise ValueError(f"skill update cannot read the repository: {tracked.stderr.strip()}")
         return None
-    result = _git(project_root, "show", f"HEAD:{relative}", text=False)
+    result = _git(repository, "show", f"HEAD:{relative}", text=False)
     if result.returncode != 0:
         raise ValueError(f"skill update cannot read HEAD for {relative!r}")
     return result.stdout
 
 
-def _rollback(project_root, originals):
+def _rollback(repository, originals):
     paths = sorted(originals)
-    reset = _git(project_root, "reset", "-q", "HEAD", "--", *paths)
+    reset = _git(repository, "reset", "-q", "HEAD", "--", *paths)
     for relative in paths:
-        Path(project_root, relative).write_bytes(originals[relative])
-    status = _git(project_root, "status", "--porcelain", "--", *paths)
+        Path(repository.working_tree_dir, relative).write_bytes(originals[relative])
+    status = _git(repository, "status", "--porcelain", "--", *paths)
     if reset.returncode != 0 or status.returncode != 0 or status.stdout.strip():
         raise RuntimeError("skill update transaction rollback did not restore its exact paths")
 
@@ -438,7 +440,7 @@ def _write_skill(project_root, relative, content):
     kernel_mod.atomic_write(os.path.join(project_root, relative), content.decode("utf-8"))
 
 
-def _commit_updates(project_root, run_id, originals, expected):
+def _commit_updates(repository, run_id, originals, expected):
     """Replace the destinations and commit them, or restore every byte and raise.
 
     The one unit that touches the repository, so what it means to land a body — write, stage, commit,
@@ -450,26 +452,26 @@ def _commit_updates(project_root, run_id, originals, expected):
         return tuple(relatives)
     try:
         for relative in relatives:
-            _write_skill(project_root, relative, expected[relative])
-        added = _git(project_root, "add", "--", *relatives)
+            _write_skill(repository.working_tree_dir, relative, expected[relative])
+        added = _git(repository, "add", "--", *relatives)
         if added.returncode != 0:
             raise ValueError(f"skill update staging failed: {added.stderr.strip()}")
         # `-z` because this output is fed straight back as a pathspec: the line-oriented form
         # quotes a non-ASCII path and splits one containing a newline, and either names a file that
         # does not exist.
-        staged = _git(project_root, "diff", "--cached", "--name-only", "-z", "--", *relatives)
+        staged = _git(repository, "diff", "--cached", "--name-only", "-z", "--", *relatives)
         if staged.returncode != 0:
             raise ValueError(f"staged skill update inspection failed: {staged.stderr.strip()}")
         applied = tuple(path for path in staged.stdout.split("\0") if path)
         if applied:
             committed = _git(
-                project_root, "commit", "-m",
+                repository, "commit", "-m",
                 f"Apply skill updates proposed by run {run_id}", "--", *applied)
             if committed.returncode != 0:
                 raise ValueError(f"skill update commit failed: {committed.stderr.strip()}")
         return applied
     except BaseException:
-        _rollback(project_root, originals)
+        _rollback(repository, originals)
         raise
 
 
@@ -515,9 +517,11 @@ def land(*, layout, run_id, event=None):
     folder, by an operator and by a later re-attempt, and a fault that wrote nothing there is the one
     outcome neither of them could see.
     """
+    from git import GitError
+
     try:
         return _land(layout, run_id, event)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as fault:
+    except (OSError, ValueError, RuntimeError, GitError) as fault:
         _record(layout, run_id,
                 SkillGrowthResult(run_id=run_id, fault=f"{type(fault).__name__}: {fault}"), event)
         raise
@@ -525,7 +529,9 @@ def land(*, layout, run_id, event=None):
 
 def _land(layout, run_id, event):
     """Settle this run's growth, leaving every fault to the caller that records it."""
-    source = run_folder.artifact_file(layout.runs_dir, run_id, "skill-growth.json")
+    from git import Repo
+
+    source = run_folder.skill_growth_file(layout.runs_dir, run_id)
     # `json_if_present` is the reader that tells an absent artifact from an unreadable one, which is
     # the distinction this caller turns on: skill growth is optional, so an absent artifact becomes
     # an explicit empty proposal and the phase settles, while an artifact that exists and does not
@@ -563,18 +569,18 @@ def _land(layout, run_id, event):
         event(WorkflowOperation.STAGE_STARTED,
               f"Phase 9 · validating {len(expected)} skill-growth proposal(s)")
     relatives = sorted(expected)
-    originals = {relative: _head_bytes(repository_root, relative) for relative in relatives}
-    untracked = [relative for relative in relatives if originals[relative] is None]
-    if untracked:
-        return _record(layout, run_id, SkillGrowthResult(
-            run_id=run_id, held=held,
-            skipped_reason=f"a proposed skill is not tracked at HEAD: {untracked[0]}"), event)
-    blocked = _tree_blocking_reason(repository_root, relatives, originals, expected)
-    if blocked:
-        return _record(layout, run_id,
-                       SkillGrowthResult(run_id=run_id, held=held, skipped_reason=blocked), event)
-
-    committed = _commit_updates(repository_root, run_id, originals, expected)
+    with Repo(repository_root) as repository:
+        originals = {relative: _head_bytes(repository, relative) for relative in relatives}
+        untracked = [relative for relative in relatives if originals[relative] is None]
+        if untracked:
+            return _record(layout, run_id, SkillGrowthResult(
+                run_id=run_id, held=held,
+                skipped_reason=f"a proposed skill is not tracked at HEAD: {untracked[0]}"), event)
+        blocked = _tree_blocking_reason(repository, relatives, originals, expected)
+        if blocked:
+            return _record(layout, run_id,
+                           SkillGrowthResult(run_id=run_id, held=held, skipped_reason=blocked), event)
+        committed = _commit_updates(repository, run_id, originals, expected)
     applied = tuple(sorted(row.proposal.path for row in owned if row.relative in committed))
     return _record(layout, run_id,
                    SkillGrowthResult(run_id=run_id, applied=applied, held=held), event)

@@ -48,6 +48,8 @@ from dastlib import (  # noqa: E402  (import follows sys.path setup)
     settings as settings_mod,
 )
 from dastlib.domain import workflow_models as workflow_models_mod  # noqa: E402
+from dastlib.domain.agent_execution_models import AgentOutcome  # noqa: E402
+from dastlib.reporting.command_display import EngineSubcommand  # noqa: E402
 from dastlib.run import (  # noqa: E402
     driver_authority as driver_authority_mod,
     gateway_spool as gateway_spool_mod,
@@ -113,12 +115,12 @@ logger = logging.getLogger("dast-runner")
 
 _HOST_ENGINE_OPERATIONS = frozenset(
     (
-        "workflow-next",
-        "workflow-operation",
-        "workflow-finalize",
-        "workflow-terminal-issue",
-        "workflow-repair-commit",
-        "workflow-repair-diagnose",
+        EngineSubcommand.WORKFLOW_NEXT,
+        EngineSubcommand.WORKFLOW_OPERATION,
+        EngineSubcommand.WORKFLOW_FINALIZE,
+        EngineSubcommand.WORKFLOW_TERMINAL_ISSUE,
+        EngineSubcommand.WORKFLOW_REPAIR_COMMIT,
+        EngineSubcommand.WORKFLOW_REPAIR_DIAGNOSE,
     )
 )
 _DRIVER_AUTHORITIES: dict[str, object] = {}
@@ -321,7 +323,7 @@ def _queue_needs_driver(project_root, run_id):
         return False
     ledger = workflow_store_mod.WorkflowStore(os.path.dirname(directory)).ledger(run_id)
     return any(not hold.released_at for hold in ledger.holds) or any(
-        job.status == "publication_pending" for job in ledger.jobs
+        job.status == workflow_models_mod.JobStatus.PUBLICATION_PENDING for job in ledger.jobs
     )
 
 
@@ -538,7 +540,7 @@ def _drive_workflow_run(
     popen,
     run=subprocess.run,
     session_capacity: int | None = None,
-    mode: str = "unattended",
+    mode: workflow_models_mod.LaunchMode = workflow_models_mod.LaunchMode.UNATTENDED,
 ) -> int | dict:
     """Drive a workflow using the deployed runner's host operations."""
     dispatch_request = WorkflowRunRequest(
@@ -610,7 +612,7 @@ def _hand_back_what_the_run_has(
     """Invoke the one ledger-backed terminal hand-back service on every terminal path."""
     status, outcome = _engine_json(
         project_root,
-        ["workflow-finalize", run_id, *(["--stopped"] if stopped else []), "--json"],
+        [EngineSubcommand.WORKFLOW_FINALIZE, run_id, *(["--stopped"] if stopped else []), "--json"],
         run=run,
     )
     if status != 0 or not isinstance(outcome, dict) or not outcome.get("complete"):
@@ -623,8 +625,8 @@ def _record_terminal_issue(
     project_root: str,
     run_id: str,
     *,
-    classification: str,
-    impact: str,
+    classification: workflow_models_mod.OperatorClassification,
+    impact: workflow_models_mod.OperatorImpact,
     action: str,
     error: str,
     phase: str = "",
@@ -637,7 +639,7 @@ def _record_terminal_issue(
     status, _payload = _engine_json(
         project_root,
         [
-            "workflow-terminal-issue",
+            EngineSubcommand.WORKFLOW_TERMINAL_ISSUE,
             run_id,
             "--classification",
             classification,
@@ -805,7 +807,7 @@ def _fail_claim(
     decision,
     detail,
     *,
-    repeat_is_futile=None,
+    repeat_is_futile=False,
     execution_started=True,
     log_message,
 ):
@@ -823,13 +825,10 @@ def _fail_claim(
         decision.work_order.required_outputs,
     ):
         detail = f"side_effect_outcome_unknown: {detail}"
-    failure = {
-        "retryable": True,
-        "execution_failure": True,
-        "execution_started": execution_started,
-    }
-    if repeat_is_futile is not None:
-        failure["repeat_is_futile"] = repeat_is_futile
+    cause = workflow_models_mod.FailureCause(
+        futile=repeat_is_futile,
+        execution=workflow_models_mod.ExecutionFailure(started=execution_started),
+    )
     try:
         if store.accepted_agent_result(decision.run_id, decision.job_id) is not None:
             # The publication owner retains the claim and retries mechanical publication; never
@@ -841,8 +840,8 @@ def _fail_claim(
             decision.run_id,
             decision.job_id,
             decision.claim_token,
-            {"outcome": "failed", "detail": redactor(detail)},
-            **failure,
+            workflow_models_mod.JobFailure(outcome=AgentOutcome.FAILED, detail=redactor(detail)),
+            cause=cause,
         )
     except (
         workflow_store_mod.JobConflict,
@@ -929,7 +928,8 @@ def _running_agent_claims(project_root: str, scan_run_dir: str, run_id: str):
         return ()
     claims = []
     for job in ledger.jobs:
-        if job.status != "running" or job.executor != "agent":
+        if (job.status != workflow_models_mod.JobStatus.RUNNING
+                or job.executor != workflow_models_mod.JobExecutor.AGENT):
             continue
         try:
             claims.append(RecoveredJobClaim.from_job(run_id, job))
@@ -1030,8 +1030,8 @@ def _install_requested_host_packages(
             _record_terminal_issue(
                 project_root,
                 run_id,
-                classification="contract_defect",
-                impact="audit",
+                classification=workflow_models_mod.OperatorClassification.CONTRACT_DEFECT,
+                impact=workflow_models_mod.OperatorImpact.AUDIT,
                 action="Correct the job's host_packages request to a short list of distro package names",
                 error=f"host package request from job {job_id} was refused: {error}",
                 job=job_id,
@@ -1075,13 +1075,18 @@ def _finalize_settled_repair(
     run=subprocess.run,
 ) -> None:
     """Publish a successful repair or persist a failed repair's typed terminal diagnosis."""
-    status, job = _engine_json(project_root, ["workflow-job", run_id, "--job", job_id, "--json"], run=run)
+    status, job = _engine_json(
+        project_root, [EngineSubcommand.WORKFLOW_JOB, run_id, "--job", job_id, "--json"], run=run
+    )
     if status != 0 or not isinstance(job, dict):
         return
     job_status = job.get("status")
-    if job_status not in {"publication_pending", "failed"}:
+    pending = workflow_models_mod.JobStatus.PUBLICATION_PENDING
+    if job_status not in {pending, workflow_models_mod.JobStatus.FAILED}:
         return
-    operation = "workflow-repair-commit" if job_status == "publication_pending" else "workflow-repair-diagnose"
+    operation = (
+        EngineSubcommand.WORKFLOW_REPAIR_COMMIT if job_status == pending else EngineSubcommand.WORKFLOW_REPAIR_DIAGNOSE
+    )
     status, _outcome = _engine_json(
         project_root,
         [operation, run_id, "--job", job_id, "--attempt", str(attempt), "--json"],
@@ -1093,8 +1098,8 @@ def _finalize_settled_repair(
     _record_terminal_issue(
         project_root,
         run_id,
-        classification="contract_defect",
-        impact="audit",
+        classification=workflow_models_mod.OperatorClassification.CONTRACT_DEFECT,
+        impact=workflow_models_mod.OperatorImpact.AUDIT,
         action="Inspect the repair manifest and authoritative artifact; do not publish the candidate manually",
         error=f"{operation} exited {status}",
         phase=decision.phase,
@@ -1211,9 +1216,9 @@ def drive_attended(
     """Attach the shared driver to one existing attended run until its next operator gate or end."""
     run_id = snapshot_runtime_mod.validate_run_id(run_id)
     launch = launch_authority_mod.validate(runs_dir, run_id, database_path=database_path)
-    if str(launch.get("mode") or "") != "attended":
+    if launch.mode != workflow_models_mod.LaunchMode.ATTENDED:
         raise ValueError(f"run {run_id!r} is not an attended workflow")
-    target = str(launch.get("target") or "")
+    target = launch.target
     if not target:
         raise ValueError(f"run {run_id!r} has no immutable launch target")
     scan_run_dir = run_folder.run_dir(runs_dir, run_id)
@@ -1247,7 +1252,7 @@ def drive_attended(
             popen=popen,
             driver_lease=lease,
             run=engine_run,
-            mode="attended",
+            mode=workflow_models_mod.LaunchMode.ATTENDED,
         )
     finally:
         lease.close()
@@ -1326,7 +1331,7 @@ def serve(
                         if recovery_lease is not None:
                             try:
                                 with _held_driver_authority(run_id, recovery_lease):
-                                    _engine_json(project_root, ["workflow-finalize", run_id, "--json"])
+                                    _engine_json(project_root, [EngineSubcommand.WORKFLOW_FINALIZE, run_id, "--json"])
                             finally:
                                 recovery_lease.close()
                     _bridge_result_into_spool(scan_run_dir, directory)

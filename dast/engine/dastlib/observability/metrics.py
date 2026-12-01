@@ -27,11 +27,11 @@ from dastlib import (
     run_folder,
 )
 from dastlib.domain import (
-    check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
     spend_models as spend_models_mod,
     workflow_models as workflow_models_mod,
 )
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.observability import logs as logs_mod, token_usage as token_usage_mod
 
 _IDENTITY_LABELS = ("service", "environment")
@@ -282,9 +282,7 @@ def read_run_progress(runs_dir, *, steps=()):
         recorded = plan_models_mod.SurfaceCoverage.of(state.get("coverage"))
         progress.coverage_unit = recorded.unit if recorded.recorded() else ""
         progress.coverage = {stage: getattr(recorded, stage) for stage in COVERAGE_STAGES}
-    progress.checks = check_result_models_mod.RecordedCheckResults.from_list(
-        kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, live_run_id), [])
-    ).counts_by_status()
+    progress.checks = check_publication_mod.projected_recorded_results(runs_dir, live_run_id).counts_by_status()
     ledger = workflow_models_mod.JobLedger.model_validate(
         kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, live_run_id), {}) or {}
     )

@@ -15,15 +15,15 @@ from dastlib.domain.workflow_models import (
     AgentContractName,
     DerivedQueueName,
     JobExecutor,
+    JobOrigin,
     JobPurpose,
     JobStatus,
+    RequiredOutput,
 )
 from dastlib.workflow import skill_arguments
 from dastlib.workflow.errors import JobFieldInvalid, JobInvalid
 
 _SAFE_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-#: A job may not take an id the engine reserves for a verdict derived from another.
-_RESERVED_DERIVED_JOB_PREFIXES = (check_result_models.PRODVAL_PREFIX, check_result_models.FIX_COMMIT_PREFIX)
 
 
 def is_safe_job_id(value):
@@ -51,10 +51,7 @@ def validate_new_job(job, ledger, *, project_root=""):
 def _validate_identity(job):
     if not is_safe_job_id(job.job_id):
         raise JobInvalid("job_id must be a stable path-safe id of at most 128 characters")
-    if (
-        job.origin == "agent"
-        and job.job_id.upper().startswith(_RESERVED_DERIVED_JOB_PREFIXES)
-    ):
+    if job.origin == JobOrigin.AGENT and check_result_models.is_derived_check_id(job.job_id.upper()):
         raise JobInvalid("agent job_id uses an engine-reserved derived verdict prefix")
 
 
@@ -101,8 +98,8 @@ def _validate_phase_and_outputs(job):
         raise JobInvalid("every validation requirement needs a stable path-safe id")
     if len(requirement_ids) != len(set(requirement_ids)):
         raise JobInvalid("validation requirement ids must be unique within a job")
-    if "verdicts:inputs" in job.required_outputs and job.purpose != JobPurpose.CHECK:
-        raise JobInvalid("verdicts:inputs belongs only to registered check work")
+    if RequiredOutput.VERDICTS_INPUTS in job.required_outputs and job.purpose != JobPurpose.CHECK:
+        raise JobInvalid(f"{RequiredOutput.VERDICTS_INPUTS} belongs only to registered check work")
     if job.validation_asset and job.queue_name != DerivedQueueName.PRODVAL:
         raise JobInvalid("validation_asset belongs only to a PRODVAL queue job")
     if job.queue_name == DerivedQueueName.PRODVAL and not str(job.validation_asset or "").strip():
@@ -119,7 +116,7 @@ def _validate_parent(job, ledger):
 
 
 def _validate_agent_check(job):
-    if job.origin != "agent" or job.purpose != JobPurpose.CHECK:
+    if job.origin != JobOrigin.AGENT or job.purpose != JobPurpose.CHECK:
         return
     if not job.inputs or any(not str(value).strip() for value in job.inputs):
         raise JobInvalid("an agent-authored check job needs nonblank source references in inputs")
@@ -127,5 +124,7 @@ def _validate_agent_check(job):
         raise JobInvalid("an agent-authored check job needs one exact methodology skill")
     if len(job.scope) != 1 or not str(job.scope[0]).strip():
         raise JobInvalid("an agent-authored check job needs one exact asset in scope")
-    if "verdicts:inputs" not in job.required_outputs:
-        job.required_outputs = [*job.required_outputs, "verdicts:inputs"]
+    # Imported here: `engine_jobs` reaches the store, which validates every declaration through this module.
+    from dastlib.workflow.engine_jobs import check_outputs
+
+    job.required_outputs = check_outputs(job.required_outputs)

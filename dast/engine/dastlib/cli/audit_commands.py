@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+from enum import StrEnum
 
-from dastlib.findings import audit_runtime as audit_runtime_mod
+from dastlib.findings import (
+    audit_operational_commands as audit_operational_mod,
+    audit_runtime as audit_runtime_mod,
+)
 from dastlib.run import activity as activity_mod
 
 
@@ -13,12 +17,19 @@ def configure_audit(parser):
     parser.add_argument("--target", default="")
 
 
+class TokenFormat(StrEnum):
+    """How `dast tokens` prints a run's spend."""
+
+    TABLE = "table"
+    JSON = "json"
+
+
 def configure_tokens(parser):
     parser.add_argument("run_id")
     parser.add_argument(
         "--format",
-        choices=["table", "json"],
-        default="table",
+        choices=[value.value for value in TokenFormat],
+        default=TokenFormat.TABLE.value,
         help="table for a person reading a finished run, json for whatever consumes the artifact",
     )
 
@@ -32,10 +43,10 @@ def store_token_usage(runtime, run_id):
     except Exception as exc:
         print(f"token usage not recorded: {type(exc).__name__}: {exc}")
         return
-    total = payload["total"]
+    total = token_usage_mod.TokenUsageReport.of(payload).total
     print(
-        f"model spend: {total['calls']} calls, output {total['output']:,}, "
-        f"cache-write {total['cache_creation']:,}, cache-read {total['cache_read']:,}"
+        f"model spend: {total.calls} calls, output {total.output:,}, "
+        f"cache-write {total.cache_creation:,}, cache-read {total.cache_read:,}"
         + (f" ({payload['stored']})" if payload.get("stored") else "")
     )
 
@@ -43,30 +54,30 @@ def store_token_usage(runtime, run_id):
 def run_tokens(args, runtime):
     from dastlib.observability import token_usage as token_usage_mod
 
-    payload = token_usage_mod.collect(runtime.layout.runs_dir, args.run_id)
-    if args.format == "json":
-        print(json.dumps(payload, indent=1, sort_keys=True))
+    report = token_usage_mod.collect(runtime.layout.runs_dir, args.run_id)
+    if args.format == TokenFormat.JSON:
+        print(json.dumps(report.to_payload(), indent=1, sort_keys=True))
         return 0
-    total = payload["total"]
-    if not total["calls"]:
+    total = report.total
+    if not total.calls:
         print(f"{args.run_id}: no model calls attributed — transcript missing or unreadable")
         return 0
-    print(f"run {args.run_id}  ({total['calls']} model calls)")
+    print(f"run {args.run_id}  ({total.calls} model calls)")
     print(
-        f"  input {total['input']:,}   output {total['output']:,} "
-        f"(thinking {total['thinking']:,})   cache-write {total['cache_creation']:,}   "
-        f"cache-read {total['cache_read']:,}"
+        f"  input {total.input:,}   output {total.output:,} "
+        f"(thinking {total.thinking:,})   cache-write {total.cache_creation:,}   "
+        f"cache-read {total.cache_read:,}"
     )
-    for title, key in (("by phase", "by_phase"), ("by agent type", "by_agent_type")):
-        rows = sorted(payload[key].items(), key=lambda row: -row[1]["cache_read"])
+    for title, buckets in (("by phase", report.by_phase), ("by agent type", report.by_agent_type)):
+        rows = sorted(buckets.items(), key=lambda row: -row[1].cache_read)
         if not rows:
             continue
         print(f"  {title}:")
-        for name, bucket in rows:
+        for name, usage in rows:
             print(
-                f"    {name:24} calls {bucket['calls']:5}  out {bucket['output']:9,}  "
-                f"cache-write {bucket['cache_creation']:10,}  "
-                f"cache-read {bucket['cache_read']:12,}"
+                f"    {name:24} calls {usage.calls:5}  out {usage.output:9,}  "
+                f"cache-write {usage.cache_creation:10,}  "
+                f"cache-read {usage.cache_read:12,}"
             )
     return 0
 
@@ -167,7 +178,7 @@ def configure_canary_selfcheck(parser):
     parser.add_argument("run_id")
     parser.add_argument(
         "--half",
-        choices=("arm", "verify"),
+        choices=[half.value for half in audit_operational_mod.CanaryHalf],
         default="",
         help="which half this call is, instead of inferring it from the marker (a driven run needs this: "
         "a failed verify leaves nothing armed, and its retry would otherwise arm again)",

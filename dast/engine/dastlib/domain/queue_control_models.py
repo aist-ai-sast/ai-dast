@@ -108,6 +108,7 @@ class QueueEdit(BaseModel):
 
     objective: str | None = Field(default=None, min_length=1, max_length=16000)
     skill: str | None = Field(default=None, min_length=1, max_length=128)
+    repository: str | None = Field(default=None, min_length=1, max_length=256)
     scope: list[str] | None = Field(default=None, min_length=1, max_length=100)
     inputs: list[str] | None = Field(default=None, min_length=1, max_length=100)
     #: Context for whoever runs the work, carrying no authority of its own. Which rows accept it,

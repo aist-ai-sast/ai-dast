@@ -55,8 +55,8 @@ verification:inputs; job: queue-verify-<16 hex>; attempt: 0.
 That is the shape a run produces today. Two clauses appear only when the job declares them: `scope:` for a job
 that carries one — a plan row's target, a scenario work unit, or an attended objective's hosts — and
 `validation factors:` for an attended run bootstrapped with `--validation-requirement`. A job added through
-`workflow-add-job` can supply either, and its `job:` value is then the id that caller chose; the `job:` clause
-itself is always present.
+`workflow-add-job` carries the scope its work order names, and its `job:` value is the id the engine derives
+from that work order, as it does for a lead a result proposes; the `job:` clause itself is always present.
 
 Count what a stack has been doing:
 

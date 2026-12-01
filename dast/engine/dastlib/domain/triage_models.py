@@ -2,11 +2,31 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from dastlib.domain.analysis_models import PROD_STATUSES
+
+
+class SeedStatus(StrEnum):
+    """The triage statuses every board is seeded with. The vocabulary is open — `status-add` extends
+    it — so a stored status is text; these are the ones the engine itself writes or reads."""
+
+    NOT_REVIEWED = "not_reviewed"
+    DUPLICATE = "duplicate"
+    FALSE_POSITIVE = "false_positive"
+    RISK_ACCEPTED = "risk_accepted"
+    ACTION_ITEM = "action_item"
+
+
+class StatusKind(StrEnum):
+    """What a triage status carries beyond its label: nothing, a tracker issue, or a duplicate's original."""
+
+    PLAIN = "plain"
+    JIRA = "jira"
+    DUPLICATE = "duplicate"
 
 
 class TriageModel(BaseModel):
@@ -19,7 +39,7 @@ class TriageStatus(TriageModel):
     color: str = "#888"
     ord: int = 0
     open: bool = True
-    kind: str = "plain"
+    kind: str = StatusKind.PLAIN
 
     @classmethod
     def from_db_row(cls, row):
@@ -27,7 +47,7 @@ class TriageStatus(TriageModel):
 
 
 class TriageDecision(TriageModel):
-    status: str = "not_reviewed"
+    status: str = SeedStatus.NOT_REVIEWED
     jira: str = ""
     dup_of: str = ""
     note: str = ""
@@ -39,7 +59,7 @@ class TriageDecision(TriageModel):
         if not row:
             return cls()
         return cls(
-            status=str(row[0] or "not_reviewed"),
+            status=str(row[0] or SeedStatus.NOT_REVIEWED),
             jira=str(row[1] or ""),
             dup_of=str(row[2] or ""),
             note=str(row[3] or ""),
@@ -57,7 +77,7 @@ class TriageFinding(TriageModel):
     runs: list[str] = Field(default_factory=list)
     verdict: str = ""
     wb: dict[str, Any] | None = None
-    status: str = "not_reviewed"
+    status: str = SeedStatus.NOT_REVIEWED
     jira: str = ""
     dup_of: str = ""
     note: str = ""

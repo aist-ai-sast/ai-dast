@@ -14,10 +14,11 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.domain import (
-    check_result_models as check_result_models_mod,
     prod_access_models as prod_access_models_mod,
     verdict_queues as verdict_queues_mod,
 )
+from dastlib.domain.workflow_models import EventLevel, WorkflowOperation
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
 
 #: What this probe may answer; the words and what each authorises belong to `domain.prod_access_models`,
@@ -172,9 +173,8 @@ def _credential_outcome(reach):
 def probe(spec, *, runs_dir, run_id, creds_path, event=None):
     """Measure and persist access to the registry-selected production environment."""
     reach = _gathered_reach(spec, runs_dir=runs_dir, run_id=run_id, creds_path=creds_path)
-    verdicts = check_result_models_mod.RecordedCheckResults.from_list(
-        kernel_mod.jload(run_folder.check_results_file(runs_dir, run_id), [])
-    )
+    # Refusing: "nothing to measure" is written into `prod-access.json` and settles the production step.
+    verdicts = check_publication_mod.recorded_results(runs_dir, run_id)
     status, detail = _nothing_to_measure(reach, verdicts) or _credential_outcome(reach)
     payload = {
         "version": 1,
@@ -189,9 +189,10 @@ def probe(spec, *, runs_dir, run_id, creds_path, event=None):
     }
     kernel_mod.jdump(run_folder.prod_access_file(runs_dir, run_id), payload)
     if event is not None:
+        reachable = status in (AVAILABLE, NOT_REQUIRED)
         event(
-            "stage-completed" if status in (AVAILABLE, NOT_REQUIRED) else "stage-degraded",
+            WorkflowOperation.STAGE_COMPLETED if reachable else WorkflowOperation.STAGE_DEGRADED,
             f"Phase 7b · production access {status}: {detail}",
-            "INFO" if status in (AVAILABLE, NOT_REQUIRED) else "WARN",
+            EventLevel.INFO if reachable else EventLevel.WARN,
         )
     return payload

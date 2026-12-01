@@ -7,22 +7,24 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from dastlib import kernel as kernel_mod
 from dastlib.domain import agent_execution_models, workflow_models
+from dastlib.domain.agent_execution_models import AgentOutcome
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     AgentContractName,
+    EventLevel,
+    JobFailure,
+    JobSettlement,
     JobStatus,
     WorkflowOperation,
 )
 from dastlib.registry.targets import load_target_spec
 from dastlib.run import (
     repair as repair_mod,
-    skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
 from dastlib.workflow import (
-    launch_authority as launch_authority_mod,
+    application as application_mod,
     store as workflow_store_mod,
 )
 from dastlib.workflow.agent_result_models import (
@@ -43,7 +45,7 @@ class AgentResultApplicationServices:
     prepare_tool_growth: Callable[[Any, HeldAgentDecision, Any, Any], Any]
     close_tool_estate: Callable[[Any, HeldAgentDecision], Any]
     prepare_scope_and_jobs: Callable[[Any, Any, str, Any, Any], Any]
-    apply_scope_and_jobs: Callable[[Any, str, Any, Any], None]
+    apply_scope_and_jobs: Callable[[Any, str, Any], None]
     store_json: Callable[[str, Any, Callable[[str], str]], None]
 
 
@@ -62,10 +64,10 @@ class AgentResultApplication:
         job = self.services.read_job(store, result.run_id, result.job_id)
         self._announce_normalized_fields(store, job, result, withheld_fields)
         self._require_held_claim(decision, result, job)
-        if result.outcome == "waiting":
+        if result.outcome == AgentOutcome.WAITING:
             store.wait_for_operation(result.run_id, result.job_id, decision.claim_token,
                                      attempt=result.attempt, request=result.operation)
-            return "waiting"
+            return JobStatus.WAITING
 
         prepared_tool_growth = self.services.prepare_tool_growth(self.layout, decision, job, result)
         closing_the_run = job.agent_contract == AgentContractName.CLOSE
@@ -80,7 +82,7 @@ class AgentResultApplication:
                 redactor,
                 ignored_runbook_fields,
             )
-            if result.outcome == "failed":
+            if result.outcome == AgentOutcome.FAILED:
                 return self._apply_failed(context, result, prepared_tool_growth, tool_estate)
             try:
                 return self._apply_completed(context, result, prepared_tool_growth, tool_estate)
@@ -98,44 +100,8 @@ class AgentResultApplication:
         return result, ignored_runbook_fields, withheld_fields
 
     def _application_store(self, redactor):
-        def cleanup_holds(run_id, candidate_job, _path):
-            ok, _outcomes, _left = teardown_mod.verify_cleanup(
-                self.layout.runs_dir,
-                run_id,
-                candidate_job.env_rules,
-                job_id=candidate_job.job_id,
-                attempt=candidate_job.attempt,
-            )
-            return ok
-
-        def skill_growth_holds(run_id, _candidate_job, path):
-            try:
-                skill_updates_mod.validate_proposals(
-                    runs_dir=self.layout.runs_dir,
-                    project_root=self.layout.project_root,
-                    run_id=run_id,
-                    payload=kernel_mod.json_file_or_default(path, None),
-                )
-            except (OSError, ValueError):
-                return False
-            return True
-
-        return workflow_store_mod.WorkflowStore(
-            self.layout.runs_dir,
-            layout=self.layout,
-            load_spec=partial(load_target_spec, self.layout.target_specs_dir),
-            reports_dir=self.layout.reports_dir,
-            project_root=self.layout.project_root,
-            redactor=redactor,
-            required_output_validators={
-                "artifacts/cleanup.json": cleanup_holds,
-                "artifacts/skill-growth.json": skill_growth_holds,
-            },
-            authority_validator=lambda run_id: launch_authority_mod.validate(
-                self.layout.runs_dir,
-                run_id,
-                database_path=self.layout.database_path,
-            ),
+        return application_mod.workflow_store(
+            self.layout, load_spec=partial(load_target_spec, self.layout.target_specs_dir), redactor=redactor,
         )
 
     @staticmethod
@@ -145,13 +111,13 @@ class AgentResultApplication:
                 result.run_id,
                 WorkflowOperation.AGENT_RESULT_NORMALIZED,
                 "dropped fields this contract does not accept: " + ", ".join(withheld_fields),
-                level="WARN",
+                level=EventLevel.WARN,
                 phase=job.phase,
             )
 
     @staticmethod
     def _require_held_claim(decision, result, job):
-        if job.status == JobStatus.WAITING and result.outcome != "waiting":
+        if job.status == JobStatus.WAITING and result.outcome != AgentOutcome.WAITING:
             raise AgentResultInvalid("a live operation must settle before its job can publish a final result")
         if (
             job.status not in HELD_JOB_STATUSES
@@ -186,25 +152,23 @@ class AgentResultApplication:
         blockers = [
             row.detail or f"{row.resource}: {row.outcome}"
             for row in result.payload.cleanup.resources
-            if row.outcome in {"failed", "left-standing"}
+            if row.outcome and row.outcome.may_remain
         ]
         terminal_tool_gap = bool(prepared_tool_growth and prepared_tool_growth.repeated_missing)
         context.store.fail(
             context.run_id,
             context.job_id,
             context.job.claim_token,
-            {
-                "outcome": "failed",
-                "detail": context.redactor(result.detail),
-                "outputs": list(context.job.required_outputs),
-                "blockers": blockers,
-                "tool_growth": [row.model_dump(mode="json") for row in tool_estate],
-            },
-            retryable=not terminal_tool_gap,
-            execution_failure=terminal_tool_gap,
-            repeat_is_futile=self._repeat_is_futile(result),
+            JobFailure(
+                outcome=AgentOutcome.FAILED,
+                detail=context.redactor(result.detail),
+                outputs=list(context.job.required_outputs),
+                blockers=blockers,
+                tool_growth=list(tool_estate),
+            ),
+            cause=self._failure_cause(result, tool_gap=terminal_tool_gap),
         )
-        return "failed"
+        return JobStatus.FAILED
 
     def _apply_failed_result(self, context, result, prepared_tool_growth):
         from dastlib.workflow.agent_contracts import contract_for
@@ -217,32 +181,31 @@ class AgentResultApplication:
             prepared_contract = contract.applicator.prepare_failed(context, result.payload, ())
             contract.applicator.apply(context, result.payload, prepared_contract)
             partial_domain_published = True
-        failed = {
-            "outcome": "failed",
-            "detail": context.redactor(result.detail),
-            "host_packages": list(result.host_packages),
-            "partial_domain_published": partial_domain_published,
-        }
+        failed = JobFailure(
+            outcome=AgentOutcome.FAILED,
+            detail=context.redactor(result.detail),
+            host_packages=list(result.host_packages),
+            partial_domain_published=partial_domain_published,
+        )
         repair_tool_gap = False
         if context.job.agent_contract == AgentContractName.REPAIR:
             repair_result = result.payload.repair_result
             repair_tool_gap = isinstance(repair_result, agent_execution_models.EmptyPayload)
             if repair_tool_gap:
-                failed = {
-                    "outcome": "failed",
-                    "detail": context.redactor(result.detail),
-                    "host_tool_unavailable": True,
-                }
+                failed = JobFailure(
+                    outcome=AgentOutcome.FAILED,
+                    detail=context.redactor(result.detail),
+                    host_tool_unavailable=True,
+                )
             else:
-                failed = repair_result.model_dump(mode="json")
-                workflow_models.validate_repair_terminal_issue(failed)
+                failed = JobFailure(repair_terminal_issue=repair_result.repair_terminal_issue)
                 _success_path, error_path = repair_mod.submission_paths(
                     context.layout.runs_dir,
                     context.run_id,
                     context.job_id,
                     context.job.attempt,
                 )
-                self.services.store_json(error_path, failed, context.redactor)
+                self.services.store_json(error_path, repair_result.model_dump(mode="json"), context.redactor)
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)
         terminal_tool_gap = bool(
             prepared_tool_growth and prepared_tool_growth.repeated_missing and not result.host_packages
@@ -252,11 +215,9 @@ class AgentResultApplication:
             context.job_id,
             context.job.claim_token,
             failed,
-            retryable=not (repair_tool_gap or terminal_tool_gap),
-            execution_failure=repair_tool_gap or terminal_tool_gap,
-            repeat_is_futile=self._repeat_is_futile(result),
+            cause=self._failure_cause(result, tool_gap=repair_tool_gap or terminal_tool_gap),
         )
-        return "failed"
+        return JobStatus.FAILED
 
     def _apply_completed(self, context, result, prepared_tool_growth, tool_estate):
         from dastlib.workflow.agent_contracts import contract_for
@@ -270,7 +231,7 @@ class AgentResultApplication:
             context.job,
             result,
         )
-        additional_scope = tuple(row.relation.asset for row in common.relations)
+        additional_scope = tuple(row.asset for row in common.relations)
         prepared_contract = contract.applicator.prepare(context, payload, additional_scope)
         if context.job.agent_contract != AgentContractName.REPAIR:
             context.store.begin_agent_publication(
@@ -286,25 +247,30 @@ class AgentResultApplication:
             common.relations, (*common.jobs, *contract_jobs),
             (*common.rejected, *getattr(prepared_contract, "rejected", ())),
         )
-        self.services.apply_scope_and_jobs(context.store, context.run_id, context.job, common)
+        self.services.apply_scope_and_jobs(context.store, context.run_id, common)
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)
-        settlement = {
-            "outcome": "completed",
-            "detail": context.redactor(result.detail),
-            "validation_requirements": [row.model_dump(mode="json") for row in result.validation_requirements],
-            "outputs": list(context.job.required_outputs),
-            "domain_refs": list(context.job.required_outputs),
-            **({"tool_growth": [row.model_dump(mode="json") for row in tool_estate]} if tool_estate else {}),
-            **dict(applied.settlement),
-        }
+        settlement = JobSettlement(
+            outcome=AgentOutcome.COMPLETED,
+            detail=context.redactor(result.detail),
+            validation_requirements=[row.model_dump(mode="json") for row in result.validation_requirements],
+            outputs=list(context.job.required_outputs),
+            domain_refs=list(context.job.required_outputs),
+            **({"tool_growth": list(tool_estate)} if tool_estate else {}),
+        ).model_copy(update={name: getattr(applied.settlement, name) for name in applied.settlement.model_fields_set})
         context.store.complete(
             context.run_id,
             context.job_id,
             context.job.claim_token,
             settlement,
         )
-        return "completed"
+        return JobStatus.COMPLETED
 
     @staticmethod
-    def _repeat_is_futile(result):
-        return not result.host_packages
+    def _failure_cause(result, *, tool_gap):
+        """How a failed agent result ended. A tool the host already failed to supply is a terminal gap in
+        the execution rather than in the work; asking the host for a package is what a repeat would change."""
+        return workflow_models.FailureCause(
+            futile=not result.host_packages,
+            terminal=tool_gap,
+            execution=workflow_models.ExecutionFailure() if tool_gap else None,
+        )

@@ -1331,6 +1331,20 @@
             "default": null,
             "title": "Operator Note"
           },
+          "repository": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Repository"
+          },
           "scope": {
             "anyOf": [
               {

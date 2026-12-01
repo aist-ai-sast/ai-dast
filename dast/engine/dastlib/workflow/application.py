@@ -12,7 +12,7 @@ import contextlib
 import hashlib
 import io
 import os
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, replace
 
 from dastlib import (
     kernel as kernel_mod,
@@ -22,9 +22,15 @@ from dastlib import (
     scenario_services as scenario_services_mod,
     secret_scrub as secret_scrub_mod,
 )
-from dastlib.domain import host_scope as host_scope_mod, plan_models as plan_models_mod
+from dastlib.domain import (
+    host_scope as host_scope_mod,
+    plan_models as plan_models_mod,
+    stand_models as stand_models_mod,
+)
 from dastlib.domain.launch_models import normalised_resolution
+from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_control_models import QueuePage
+from dastlib.domain.workflow_models import EventLevel, LaunchMode, WorkflowOperation
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     access_preflight as access_preflight_mod,
@@ -32,12 +38,11 @@ from dastlib.run import (
     connection as connection_mod,
     lifecycle as lifecycle_mod,
     plan_state as plan_state_mod,
-    skill_updates as skill_updates_mod,
     snapshot_runtime as snapshot_runtime_mod,
     teardown as teardown_mod,
 )
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry_mod
-from dastlib.store import sync_runtime as sync_runtime_mod
+from dastlib.store import sync_restore as sync_restore_mod, sync_runtime as sync_runtime_mod
 from dastlib.workflow import (
     bootstrap_coordinator as bootstrap_coordinator_mod,
     facts as facts_mod,
@@ -46,7 +51,7 @@ from dastlib.workflow import (
     queue_descriptor as queue_descriptor_mod,
     store as workflow_store_mod,
 )
-from dastlib.workflow.engine_models import DecisionKind
+from dastlib.workflow.engine_models import BootstrapKind, BootstrapOutcome
 
 # These module names are test and integration seams used by existing callers.
 aist_export_mod = finalization_mod.aist_export_mod
@@ -64,7 +69,8 @@ class BootstrapRequest:
 
     run_id: str = ""
     target: str = ""
-    mode: str = "attended"
+    #: `None` resumes a run in the mode its launch recorded; a new launch names one.
+    mode: LaunchMode | None = LaunchMode.ATTENDED
     stand: str = ""
     run_type: str = ""
     tier: str = ""
@@ -79,25 +85,9 @@ class BootstrapRequest:
     objectives: tuple[str, ...] = ()
     validation_requirements: tuple[str, ...] = ()
 
-
-@dataclass(frozen=True)
-class BootstrapOutcome:
-    """The stable protocol response of launch preparation."""
-
-    kind: str
-    run_id: str = ""
-    target: str = ""
-    gate: str = ""
-    reasons: tuple[str, ...] = ()
-    options: tuple[str, ...] = ()
-    resumed: bool = False
-    preparation: dict = field(default_factory=dict)
-
-    def to_dict(self):
-        payload = asdict(self)
-        payload["reasons"] = list(self.reasons)
-        payload["options"] = list(self.options)
-        return payload
+    def __post_init__(self):
+        # An adapter's text becomes a member here, so a mode outside the set is refused where it enters.
+        object.__setattr__(self, "mode", LaunchMode(self.mode) if self.mode else None)
 
 
 class BootstrapRefused(RuntimeError):
@@ -123,7 +113,8 @@ def _store_for_existing_run(runtime, run_id, *, redactor):
     """Open an existing run's store to read or command it; a run that is absent stays absent.
 
     Operator commands address a run someone else started, so creating one here would turn a typo
-    into an empty run rather than into an error.
+    into an empty run rather than into an error. The host CLI and the gateway both open it, and both
+    judge an operator's correction of proposed check work as any other route admits that work.
     """
     return _build_store(runtime, run_id, validate_authority=False, redactor=redactor)
 
@@ -140,23 +131,35 @@ def _store(runtime, run_id, *, validate_authority=True, redactor=None):
 def _build_store(runtime, run_id, *, validate_authority, redactor):
     runtime = runtime.for_run(run_id)
     del run_id  # the store is per-runs-directory; the run id only selects what callers then address
+    return workflow_store(
+        runtime.layout, load_spec=runtime.load_spec, redactor=redactor, validate_authority=validate_authority,
+    )
+
+
+def workflow_store(layout, *, load_spec, redactor, validate_authority=True):
+    """The ledger store a command composes, with every service it owes the work it admits.
+
+    One composition for every route that admits work — an operator command, the CLI's job rows, the
+    gateway and the application of an agent's result — so none of them can leave a service out. The
+    admission of agent-proposed check work reads the run's plan-time values and the check catalog
+    (`plan_state.performability_judge`), both of which every one of those processes can read.
+    `validate_authority` is off where the caller addresses a run without holding its launch: an
+    operator's queue command, or a read.
+    """
     return workflow_store_mod.WorkflowStore(
-        runtime.layout.runs_dir,
-        load_spec=runtime.load_spec,
-        reports_dir=runtime.layout.reports_dir,
-        project_root=runtime.layout.project_root,
-        layout=runtime.layout,
+        layout.runs_dir,
+        load_spec=load_spec,
+        reports_dir=layout.reports_dir,
+        project_root=layout.project_root,
+        layout=layout,
         redactor=redactor,
-        required_output_validators=required_output_validators(runtime),
+        required_output_validators=teardown_mod.closer_output_validators(layout.runs_dir, layout.project_root),
         authority_validator=(
-            lambda current_run_id: launch_authority_mod.validate(
-                runtime.layout.runs_dir,
-                current_run_id,
-                database_path=runtime.layout.database_path,
-            )
-        )
-        if validate_authority
-        else None,
+            (lambda run_id: launch_authority_mod.validate(layout.runs_dir, run_id, database_path=layout.database_path))
+            if validate_authority
+            else None
+        ),
+        performability=plan_state_mod.performability_judge(layout),
     )
 
 
@@ -206,38 +209,7 @@ def control_queue(runtime, run_id, command, *, actor, redactor):
     return receipt
 
 
-def required_output_validators(runtime):
-    """Service-owned output checks injected into the ledger data store at the composition boundary."""
-
-    def cleanup(run_id, job, _path):
-        ok, _outcomes, _left = teardown_mod.verify_cleanup(
-            runtime.layout.runs_dir,
-            run_id,
-            job.env_rules,
-            job_id=job.job_id,
-            attempt=job.attempt,
-        )
-        return ok
-
-    def skill_growth(run_id, _job, path):
-        try:
-            skill_updates_mod.validate_proposals(
-                runs_dir=runtime.layout.runs_dir,
-                project_root=runtime.layout.project_root,
-                run_id=run_id,
-                payload=kernel_mod.json_file_or_default(path, None),
-            )
-        except (OSError, ValueError):
-            return False
-        return True
-
-    return {
-        "artifacts/cleanup.json": cleanup,
-        "artifacts/skill-growth.json": skill_growth,
-    }
-
-
-def _event(store, run_id, operation, message, *, level="INFO", phase="0", duration_ms=0):
+def _event(store, run_id, operation, message, *, level=EventLevel.INFO, phase=RunPhase.SPEC, duration_ms=0):
     store.record_event(run_id, operation, message, level=level, phase=phase, duration_ms=duration_ms)
 
 
@@ -274,14 +246,16 @@ def run_operator(store, run_id, phase, name, function):
     event sink directly, capture both streams, suppress them from CLI stdout/stderr and preserve every
     non-empty line in the run's durable operator log. The store redacts before writing.
     """
-    stdout = _EventStream(lambda line: _event(store, run_id, "stage-progress", f"{name}: {line}", phase=phase))
+    stdout = _EventStream(
+        lambda line: _event(store, run_id, WorkflowOperation.STAGE_PROGRESS, f"{name}: {line}", phase=phase)
+    )
     stderr = _EventStream(
         lambda line: _event(
             store,
             run_id,
-            "stage-progress",
+            WorkflowOperation.STAGE_PROGRESS,
             f"{name}: {line}",
-            level="WARN",
+            level=EventLevel.WARN,
             phase=phase,
         )
     )
@@ -331,7 +305,7 @@ def _scenario_context(runtime, run_id, integration_context, store, phase):
         runs_dir=runtime.layout.runs_dir,
         run_id=run_id,
         integration_context=integration_context,
-        event=lambda operation, message, level="INFO": _event(
+        event=lambda operation, message, level=EventLevel.INFO: _event(
             store, run_id, operation, message, level=level, phase=phase
         ),
         services=scenario_services_mod.build(),
@@ -357,10 +331,13 @@ def _load_launch(runtime, run_id):
 def _validated_launch_spec(runtime, target, run_id):
     """The target model frozen for this launch, checked against the current registry but never replaced by it."""
     runtime = runtime.for_run(run_id)
-    path = run_folder.workflow_launch_spec_file(runtime.layout.runs_dir, run_id) if run_id else ""
-    payload = kernel_mod.json_file_or_default(path, None) if path else None
-    if not isinstance(payload, dict) or not payload:
+    if not run_id:
         return runtime.load_valid_spec(target)
+    try:
+        frozen = targets_mod.launch_spec(runtime.layout.runs_dir, run_id)
+    except targets_mod.LaunchSpecUnavailable:
+        return runtime.load_valid_spec(target)
+    payload = frozen.to_dict()
     current = runtime.load_valid_spec(target)
     try:
         launch_authority_mod.require_spec_authority(
@@ -388,9 +365,7 @@ def _validated_launch_spec(runtime, target, run_id):
     # function calls `to_dict`, `resolve_environment`, `capabilities` or `scannable_stand_ids`, which
     # the model does not carry. Built from the frozen payload rather than from `current`, so the object
     # is the spec this launch was armed with.
-    return replace(
-        targets_mod.TargetSpec.from_mapping(payload), directory=current.directory, bundle=current.bundle,
-    )
+    return replace(frozen, directory=current.directory, bundle=current.bundle)
 
 
 def _resolve_dynamic_stand(runtime, target, context, run_id, *, spec, recorded=None):
@@ -514,11 +489,8 @@ def _stand_options(scenario, spec, prepared, context):
     if callable(describe):
         rows = describe(spec, prepared=prepared, context=context)
     else:
-        rows = [
-            {"stand": stand, "version": "unavailable", "deployed_at": "unavailable", "suggested": False}
-            for stand in prepared.get("stands") or ()
-        ]
-    return [dict(row) for row in rows if isinstance(row, dict) and row.get("stand")]
+        rows = [stand_models_mod.StandOption.of(stand) for stand in prepared.get("stands") or ()]
+    return [row for row in rows if row.stand]
 
 
 def _intent_row(prefix, objective):
@@ -541,7 +513,7 @@ def _merge_operator_intent(runtime, request, run_id, launch, *, mode):
     incoming_requirements = [
         row for row in (_intent_row("operator-validation", value) for value in request.validation_requirements) if row
     ]
-    if mode != "attended" and (incoming_objectives or incoming_requirements):
+    if mode != LaunchMode.ATTENDED and (incoming_objectives or incoming_requirements):
         raise BootstrapRefused(
             "unattended requests cannot supply free-form agent objectives or validation instructions",
             exit_code=3,
@@ -583,7 +555,7 @@ def _record_declared_accesses(runtime, store, run_id):
         accesses = run_operator(
             store,
             run_id,
-            "0",
+            RunPhase.SPEC,
             "declared access preflight",
             lambda: access_preflight_mod.check(runtime.settings.org),
         )
@@ -591,9 +563,9 @@ def _record_declared_accesses(runtime, store, run_id):
         _event(
             store,
             run_id,
-            "stage-degraded",
+            WorkflowOperation.STAGE_DEGRADED,
             f"declared access preflight did not complete: {type(error).__name__}: {error}",
-            level="WARN",
+            level=EventLevel.WARN,
         )
         return
     unavailable = [access.name for access in accesses or () if not access.ok]
@@ -603,11 +575,11 @@ def _record_declared_accesses(runtime, store, run_id):
         _event(
             store,
             run_id,
-            "stage-degraded",
+            WorkflowOperation.STAGE_DEGRADED,
             "declared access unavailable: "
             + ", ".join(unavailable)
             + " — any source of this run that needs one contributes nothing",
-            level="WARN",
+            level=EventLevel.WARN,
         )
 
 
@@ -626,11 +598,11 @@ def _record_unprovisionable_accounts(store, run_id, prepared):
         _event(
             store,
             run_id,
-            "stage-degraded",
+            WorkflowOperation.STAGE_DEGRADED,
             "accounts the run will not provision (operator-supplied, key absent): "
             + ", ".join(refs)
             + " — authenticated checks needing one settle inconclusive",
-            level="WARN",
+            level=EventLevel.WARN,
         )
 
 
@@ -654,7 +626,7 @@ def _probe_callback_channel(runtime, store, run_id):
         channel = run_operator(
             store,
             run_id,
-            "0",
+            RunPhase.SPEC,
             "out-of-band callback channel",
             lambda: oob_mod.probe(
                 runtime.layout.runs_dir,
@@ -668,35 +640,35 @@ def _probe_callback_channel(runtime, store, run_id):
         _event(
             store,
             run_id,
-            "stage-degraded",
+            WorkflowOperation.STAGE_DEGRADED,
             f"the callback channel could not be probed: {type(error).__name__}: {error}",
-            level="WARN",
+            level=EventLevel.WARN,
         )
         return
     if channel is not None and channel.usable:
         _event(
             store,
             run_id,
-            "stage-progress",
+            WorkflowOperation.STAGE_PROGRESS,
             f"Phase 0 · callback channel reachable: {channel.domain.split('.', 1)[-1]}",
-            level="INFO",
+            level=EventLevel.INFO,
         )
         return
     _event(
         store,
         run_id,
-        "stage-degraded",
+        WorkflowOperation.STAGE_DEGRADED,
         "no out-of-band callback channel: "
         + (channel.detail if channel is not None else "the operator returned nothing")
-        + f" — a blind check settles `{plan_models_mod.CANNOT_PERFORM}` rather than reading a"
+        + f" — a blind check settles `{plan_models_mod.PlanRowStatus.CANNOT_PERFORM}` rather than reading a"
         " missing callback as safe",
-        level="WARN",
+        level=EventLevel.WARN,
     )
 
 
 def _wait(run_id, target, gate, reason, *, options=(), preparation=None):
     return BootstrapOutcome(
-        kind=DecisionKind.WAIT_GATE,
+        kind=BootstrapKind.WAIT_GATE,
         run_id=run_id,
         target=target,
         gate=gate,
@@ -712,22 +684,21 @@ def _release_failed_bootstrap(store, run_id, connection, reason):
         released = run_operator(
             store,
             run_id,
-            "0",
+            RunPhase.SPEC,
             "connection release after non-ready bootstrap",
             lambda: connection_mod.drop_connection(connection),
         )
-        if not isinstance(released, dict) or not released.get("ok"):
-            detail = released.get("detail") if isinstance(released, dict) else released
-            raise RuntimeError(f"connection release returned unsuccessful: {detail}")
+        if not released.ok:
+            raise RuntimeError(f"connection release returned unsuccessful: {released.detail}")
     except BaseException as release_error:
         # Preserve the launch refusal while making the failed release visible to the only operator log.
         with contextlib.suppress(BaseException):
             _event(
                 store,
                 run_id,
-                "bootstrap-release-failed",
+                WorkflowOperation.BOOTSTRAP_RELEASE_FAILED,
                 f"Phase 0 could not release {connection} after {reason}: {release_error}",
-                level="ERROR",
+                level=EventLevel.ERROR,
             )
 
 
@@ -761,23 +732,25 @@ def restore_and_prepare(runtime, run_id):
     """Phase 1 mechanical handler: restore, then the scenario's one post-restore operation."""
     runtime = runtime.for_run(run_id)
     runs_dir = runtime.layout.runs_dir
-    checkpoint = run_folder.workflow_checkpoint_file(runs_dir, run_id, "phase-1-prepared")
-    restore_checkpoint = run_folder.workflow_checkpoint_file(runs_dir, run_id, "phase-1-restored")
+    checkpoint = run_folder.workflow_checkpoint_file(runs_dir, run_id, run_folder.Checkpoint.PHASE_1_PREPARED)
+    restore_checkpoint = run_folder.workflow_checkpoint_file(runs_dir, run_id, run_folder.Checkpoint.PHASE_1_RESTORED)
     with lifecycle_mod.transaction(runs_dir, run_id):
         if isinstance(lifecycle_mod.load_json(checkpoint, None), dict):
             return 0
-        restore = lifecycle_mod.load_json(restore_checkpoint, None)
-    launch = _load_launch(runtime, run_id)
-    launch_authority_mod.validate(runs_dir, run_id, database_path=runtime.layout.database_path)
-    if not launch.get("phase_0_prepared"):
-        raise BootstrapRefused("Phase 1 cannot begin before Phase 0 deterministic preparation")
+        restored = lifecycle_mod.load_json(restore_checkpoint, None)
+    restore = sync_restore_mod.RestoreResult.model_validate(restored) if isinstance(restored, dict) else None
+    # Refuses a launch Phase 0 has not finished preparing, so Phase 1 cannot begin before it.
+    launch = launch_authority_mod.validate(runs_dir, run_id, database_path=runtime.layout.database_path)
     store = _store(runtime, run_id)
-    if not isinstance(restore, dict) or not restore.get("ok"):
-        _event(store, run_id, "stage-started", "Phase 1 · canonical history restore started", phase="1")
+    if restore is None or not restore.ok:
+        _event(
+            store, run_id, WorkflowOperation.STAGE_STARTED, "Phase 1 · canonical history restore started",
+            phase=RunPhase.AUTH,
+        )
         restore = run_operator(
             store,
             run_id,
-            "1",
+            RunPhase.AUTH,
             "canonical restore",
             lambda: sync_runtime_mod.cmd_restore(
                 argparse.Namespace(force=False, run="", hydrate_run=""),
@@ -785,35 +758,33 @@ def restore_and_prepare(runtime, run_id):
                 history_db=runtime.history_db(),
             ),
         )
-        if not isinstance(restore, dict) or not restore.get("ok"):
+        if not isinstance(restore, sync_restore_mod.RestoreResult) or not restore.ok:
             raise BootstrapRefused("canonical restore returned no successful postcondition")
-        restore_status = str(restore.get("status") or "unknown")
-        restore_detail = str(restore.get("detail") or "")
         _event(
             store,
             run_id,
-            "stage-degraded" if restore.get("degraded") else "stage-completed",
-            f"Phase 1 · canonical history restore {restore_status}" + (f": {restore_detail}" if restore_detail else ""),
-            level="WARN" if restore.get("degraded") else "INFO",
-            phase="1",
+            WorkflowOperation.STAGE_DEGRADED if restore.degraded else WorkflowOperation.STAGE_COMPLETED,
+            f"Phase 1 · canonical history restore {restore.status}" + (f": {restore.detail}" if restore.detail else ""),
+            level=EventLevel.WARN if restore.degraded else EventLevel.INFO,
+            phase=RunPhase.AUTH,
         )
         with lifecycle_mod.transaction(runs_dir, run_id):
-            lifecycle_mod.atomic_store(restore_checkpoint, restore)
-    scenario = scenarios_registry_mod.resolve(str(launch.get("scenario_type") or ""))
+            lifecycle_mod.atomic_store(restore_checkpoint, restore.model_dump(mode="json"))
+    scenario = scenarios_registry_mod.resolve(launch.scenario_type)
     context = dict(_load_context(runtime, BootstrapRequest(run_id=run_id)))
-    context[scenarios_base.SCENARIO_INPUTS_KEY] = dict(launch.get("scenario_inputs") or {})
+    context[scenarios_base.SCENARIO_INPUTS_KEY] = dict(launch.scenario_inputs)
     result = run_operator(
         store,
         run_id,
-        "1",
-        f"{launch.get('scenario_type') or 'scenario'} post-restore preparation",
+        RunPhase.AUTH,
+        f"{launch.scenario_type or 'scenario'} post-restore preparation",
         lambda: scenario.prepare_restored(
-            _validated_launch_spec(runtime, str(launch.get("target") or ""), run_id),
-            context=_scenario_context(runtime, run_id, context, store, "1"),
+            _validated_launch_spec(runtime, launch.target, run_id),
+            context=_scenario_context(runtime, run_id, context, store, RunPhase.AUTH),
             launch=scenarios_base.LaunchPreparation(
-                hosts=tuple(str(row) for row in launch.get("hosts") or ()),
-                scoped_assets_path=str(launch.get("scoped_assets_path") or ""),
-                engagement_assets=tuple(str(row) for row in launch.get("engagement_assets") or ()),
+                hosts=tuple(launch.hosts),
+                scoped_assets_path=launch.scoped_assets_path,
+                engagement_assets=tuple(launch.engagement_assets),
             ),
         ),
     )
@@ -826,7 +797,7 @@ def restore_and_prepare(runtime, run_id):
                 "hosts": list(result.hosts),
                 "scoped_assets_path": result.scoped_assets_path,
                 "engagement_assets": list(result.engagement_assets),
-                "restore": restore,
+                "restore": restore.model_dump(mode="json"),
                 "completed_at": kernel_mod.now_iso(),
             },
         )
@@ -837,9 +808,7 @@ def arm_snapshot(runtime, run_id):
     """Phase 2 mechanical handler: validate launch-spec stability and create the existing snapshot."""
     runtime = runtime.for_run(run_id)
     launch = launch_authority_mod.validate(runtime.layout.runs_dir, run_id, database_path=runtime.layout.database_path)
-    if not launch:
-        raise BootstrapRefused("snapshot has no durable launch facts")
-    target = str(launch.get("target") or "")
+    target = launch.target
     try:
         launch_authority_mod.require_spec_authority(
             runtime.layout.runs_dir,
@@ -851,24 +820,24 @@ def arm_snapshot(runtime, run_id):
         )
     except launch_authority_mod.SpecAuthorityDrift as drift:
         raise BootstrapRefused(str(drift)) from drift
-    prepared = launch.get("prepared") or {}
+    prepared = launch.prepared
     store = _store(runtime, run_id)
     status = run_operator(
         store,
         run_id,
-        "2",
+        RunPhase.SNAPSHOT,
         "snapshot",
         lambda: snapshot_runtime_mod.cmd_snapshot(
             argparse.Namespace(
-                stand=str(prepared.get("stand") or ""),
-                type=str(prepared.get("run_type") or ""),
-                hosts=host_scope_mod.scope_naming(launch.get("hosts")),
-                connection=str(launch.get("connection") or ""),
+                stand=prepared.stand,
+                type=prepared.run_type,
+                hosts=host_scope_mod.scope_naming(launch.hosts),
+                connection=launch.connection,
                 findings="",
-                note=str(launch.get("note") or ""),
+                note=launch.note,
                 target=target,
-                tier=str(prepared.get("tier") or ""),
-                env_rules=str(prepared.get("env_rules") or ""),
+                tier=prepared.tier,
+                env_rules=prepared.env_rules,
                 run_id=run_id,
             ),
             settings=runtime.settings,

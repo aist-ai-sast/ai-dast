@@ -24,7 +24,8 @@ doctrine is an assignment requirement, not optional background material.
 - Treat posture signals and advisories as correlation inputs, never confirmed vulnerabilities by themselves.
 - Explore cross-layer chains and surfaces outside the first application gate within supplied authority.
 - Return every non-obvious angle as a settled evidence-backed row or a pending `new_checks` row with exact
-  item, skill and asset. Candidate findings and validation candidates also use pending `new_checks`: the host
+  item, skill and asset, and the `repository` a source-reading lead reads (`dast-agent-execution`).
+  Candidate findings and validation candidates also use pending `new_checks`: the host
   registers a check claimant and the normal verify queue challenges its resulting verdict, so no candidate is
   left as an unqueued discovery note. The host assigns pending ids and registers jobs.
 - Do not propose a `new_checks` row for a finding already covered on the same asset and skill — by a

@@ -78,7 +78,7 @@ class BuildKit:
         return receipt.model_copy(update={"image_id": image_id, "state": OperationState.QUEUED})
 
     def _arguments(self, receipt, request, profile):
-        contexts = {name: path for path, name, _identity in self.inputs}
+        contexts = {granted.destination: granted.source for granted in self.inputs}
         contexts["/recipe"] = self.directory / "recipe"
         context = contexts.get(request.build.context)
         if context is None or not context.is_dir():

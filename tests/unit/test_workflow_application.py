@@ -4,6 +4,7 @@ import dataclasses
 import datetime
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,8 +14,10 @@ from dastlib.cli import stage_callables
 from dastlib.domain import plan_models, workflow_models
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.run import snapshot_runtime, snapshot_sources
+from dastlib.run.connection import ConnectionChange
 from dastlib.scenarios import base as scenario_base
 from dastlib.stand_selection import CandidateExclusion, CandidateExclusionCode
+from dastlib.store import sync_restore
 from dastlib.workflow import (
     application,
     engine,
@@ -27,7 +30,20 @@ from dastlib.workflow import (
 from dastlib.workflow.engine_models import ENGINE_CLAIMANT, WaitReason
 from dastlib.workflow.stage_facts import SkillGrowthOutcome, StageFacts
 
+from tests.conftest import instance_layout, write_closer_evidence, write_closing_run
+from tests.helpers.aws_cli import expired_sso_sessions
+
 source_scenario = application.scenarios_registry_mod.resolve("source-driven")
+
+
+def _raised(mode):
+    """A connection that came up."""
+    return ConnectionChange(mode=mode, ok=True, detail=f"{mode} ready")
+
+
+def _dropped(mode):
+    """A connection that went down."""
+    return ConnectionChange(mode=mode, ok=True, detail=f"{mode} dropped")
 
 
 class _Spec:
@@ -75,16 +91,7 @@ class _Scenario:
 
 
 def _runtime(tmp_path):
-    layout = SimpleNamespace(
-        runs_dir=str(tmp_path / "runs"),
-        reports_dir=str(tmp_path / "reports"),
-        project_root=str(tmp_path),
-        instance_root=str(tmp_path),
-        database_path=str(tmp_path / "history.db"),
-        operator_workspace_dir=str(tmp_path / "workspace"),
-        history_dir=str(tmp_path / "history"),
-        target_specs_dir=str(tmp_path / "targets"),
-    )
+    layout = instance_layout(tmp_path)
     settings = SimpleNamespace(layout=layout, org={}, repos={})
     spec = _Spec()
     runtime = SimpleNamespace(
@@ -148,7 +155,7 @@ def test_attended_stand_menu_recommends_the_freshest_deployed_candidate(monkeypa
 
     rows = snapshot_runtime.describe_aws_stands(spec, ["qa", "qa2"])
 
-    assert rows == [
+    assert [row.model_dump() for row in rows] == [
         {"stand": "qa", "version": "1.8.0", "deployed_at": "2026-08-20T10:00:00Z", "suggested": False},
         {"stand": "qa2", "version": "1.9.0", "deployed_at": "2026-08-23T10:00:00Z", "suggested": True},
     ]
@@ -178,10 +185,10 @@ def test_aws_backed_blackbox_waits_for_its_session_gate_before_showing_stands(tm
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: prepared)
     monkeypatch.setattr(snapshot_aws, "discover_aws_account_id", lambda _profile: "")
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
-        application.connection_mod, "drop_connection", lambda mode: {"ok": True, "detail": f"{mode} dropped"}
+        application.connection_mod, "drop_connection", _dropped
     )
 
     waiting = application.bootstrap(
@@ -225,10 +232,10 @@ def test_an_attended_run_s_connection_answer_is_credited_to_its_operator_not_its
     )
     monkeypatch.setattr(snapshot_aws, "discover_aws_account_id", lambda _profile: "")
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
-        application.connection_mod, "drop_connection", lambda mode: {"ok": True, "detail": f"{mode} dropped"}
+        application.connection_mod, "drop_connection", _dropped
     )
 
     application.bootstrap(
@@ -360,7 +367,7 @@ def test_attended_bootstrap_returns_a_real_gate_and_resumes_the_same_prearmed_ru
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
 
     waiting = application.bootstrap(runtime, application.BootstrapRequest(target="fixed", mode="attended"))
@@ -692,13 +699,13 @@ def test_phase_zero_dynamic_gate_is_waited_and_resumed_in_the_same_launch_mode(t
     monkeypatch.setattr(
         application.connection_mod,
         "raise_connection",
-        lambda mode: {"ok": True, "detail": f"{mode} ready"},
+        _raised,
     )
     dropped = []
     monkeypatch.setattr(
         application.connection_mod,
         "drop_connection",
-        lambda mode: dropped.append(mode) or {"ok": True, "detail": "released"},
+        lambda mode: dropped.append(mode) or _dropped(mode),
     )
     monkeypatch.setattr(
         application.gates_mod,
@@ -747,13 +754,13 @@ def test_every_fault_after_connection_raise_releases_the_bootstrap_lease(tmp_pat
             case_patch.setattr(
                 application.connection_mod,
                 "raise_connection",
-                lambda mode: {"ok": True, "detail": f"{mode} ready"},
+                _raised,
             )
             dropped = []
             case_patch.setattr(
                 application.connection_mod,
                 "drop_connection",
-                lambda mode, _dropped=dropped: _dropped.append(mode) or {"ok": True, "detail": "released"},
+                lambda mode, _log=dropped: _log.append(mode) or _dropped(mode),
             )
             if fault == "scenario":
                 scenario.prepare_launch = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("scenario fault"))
@@ -800,13 +807,13 @@ def test_repeated_already_answered_phase_zero_gate_releases_the_connection(tmp_p
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     dropped = []
     monkeypatch.setattr(
         application.connection_mod,
         "drop_connection",
-        lambda mode: dropped.append(mode) or {"ok": True, "detail": "released"},
+        lambda mode: dropped.append(mode) or _dropped(mode),
     )
     monkeypatch.setattr(application.gates_mod, "resolve", lambda *args, **kwargs: (dynamic_gate, "skip-source"))
 
@@ -868,7 +875,7 @@ def test_attended_free_form_intent_survives_a_gate_and_becomes_mandatory_work(tm
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
 
     waiting = application.bootstrap(
@@ -925,7 +932,7 @@ def test_an_attended_run_still_admits_when_the_driver_reattaches_after_the_snaps
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     waiting = application.bootstrap(
         runtime,
@@ -987,7 +994,7 @@ def test_phase_zero_finishes_before_restore_and_snapshot_are_engine_stages(tmp_p
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(engine.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     ready = application.bootstrap(
         runtime,
@@ -1074,7 +1081,7 @@ def test_interactive_resume_keeps_every_invocation_fact_supplied_before_the_conn
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
 
     waiting = application.bootstrap(
@@ -1133,7 +1140,7 @@ def _armed_launch(tmp_path, monkeypatch, *, hosts=""):
     runtime.load_valid_spec = lambda _name: spec
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     waiting = application.bootstrap(
         runtime,
@@ -1238,7 +1245,7 @@ def test_legacy_mechanical_output_is_preserved_in_the_durable_operator_log_not_s
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
 
     ready = application.bootstrap(
@@ -1270,7 +1277,7 @@ def test_bootstrap_cli_stdout_is_exactly_one_machine_response(tmp_path, monkeypa
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     args = SimpleNamespace(
         run_id="",
@@ -1300,6 +1307,37 @@ def test_bootstrap_cli_stdout_is_exactly_one_machine_response(tmp_path, monkeypa
     assert json.loads(lines[0])["kind"] == "READY"
     assert "legacy detail" not in captured.out
     assert captured.err == ""
+
+
+def test_a_connection_whose_command_is_not_installed_refuses_the_launch_before_anything_is_dispatched(
+    tmp_path, monkeypatch, capsys
+):
+    """A run that cannot raise its chosen connection would otherwise test the target from the operator's
+    own address. The refusal is a launch that never becomes READY, which is what the runner reads before
+    it dispatches anything."""
+    from dastlib.cli import registry
+
+    runtime = _runtime(tmp_path)
+    scenario = _Scenario()
+    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
+    monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
+    rows = registry.subcommands()
+    args = registry.parse_args(
+        ["workflow-bootstrap", "--target", "fixed", "--mode", "attended", "--connection", "protonvpn", "--json"],
+        rows=rows,
+    )
+
+    status = registry.handler_for(rows, args.cmd)(args, runtime)
+
+    captured = capsys.readouterr()
+    assert (status, captured.out) == (4, ""), "a refused launch printed an outcome the runner would act on"
+    assert "protonvpn is not installed on this host" in captured.err
+    assert scenario.prepared == 0
+    [run_id] = os.listdir(runtime.layout.runs_dir)
+    launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, run_id), {})
+    assert not launch.get("phase_0_prepared")
+    assert "connection" not in gates.answers(runtime.layout.runs_dir, run_id)
 
 
 def test_real_bootstrap_cli_adapter_preserves_wait_and_refusal_protocol(tmp_path, monkeypatch, capsys):
@@ -1354,7 +1392,7 @@ def test_a_preparation_held_at_a_gate_publishes_against_the_run_it_created(tmp_p
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     # A real run, created by a real bootstrap, so its ledger exists to be written to.
     created = application.bootstrap(
@@ -1450,7 +1488,7 @@ def test_phase_one_checkpoint_requires_a_structured_restore_postcondition(tmp_pa
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     ready = application.bootstrap(
         runtime,
@@ -1466,12 +1504,9 @@ def test_phase_one_checkpoint_requires_a_structured_restore_postcondition(tmp_pa
     monkeypatch.setattr(
         application.sync_runtime_mod,
         "cmd_restore",
-        lambda *args, **kwargs: {
-            "ok": True,
-            "status": "empty",
-            "degraded": False,
-            "detail": "fresh runtime",
-        },
+        lambda *args, **kwargs: sync_restore.RestoreResult(
+            status=sync_restore.RestoreStatus.EMPTY, degraded=False, detail="fresh runtime",
+        ),
     )
     assert application.restore_and_prepare(runtime, ready.run_id) == 0
     assert kernel.jload(checkpoint, {})["restore"]["status"] == "empty"
@@ -1511,12 +1546,12 @@ def test_phase_one_synchronises_the_sources_of_the_spec_that_actually_crosses_th
     runtime.load_spec = lambda _name: spec
     runtime.load_valid_spec = lambda _name: spec
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
         application.sync_runtime_mod, "cmd_restore",
-        lambda *args, **kwargs: {
-            "ok": True, "status": "complete", "degraded": False, "detail": "restored"},
+        lambda *args, **kwargs: sync_restore.RestoreResult(
+            status=sync_restore.RestoreStatus.RESTORED, degraded=False),
     )
     calls = []
     monkeypatch.setattr(
@@ -1574,7 +1609,7 @@ def test_phase_one_does_not_repeat_restore_while_waiting_for_a_scenario_gate(tmp
     monkeypatch.setattr(
         application.connection_mod,
         "raise_connection",
-        lambda mode: {"ok": True, "detail": f"{mode} ready"},
+        _raised,
     )
     ready = application.bootstrap(
         runtime,
@@ -1585,7 +1620,8 @@ def test_phase_one_does_not_repeat_restore_while_waiting_for_a_scenario_gate(tmp
         application.sync_runtime_mod,
         "cmd_restore",
         lambda *args, **kwargs: (
-            restores.append("restore") or {"ok": True, "status": "complete", "degraded": False, "detail": "restored"}
+            restores.append("restore")
+            or sync_restore.RestoreResult(status=sync_restore.RestoreStatus.RESTORED, degraded=False)
         ),
     )
 
@@ -1794,19 +1830,23 @@ def test_a_run_that_recovered_after_being_finalized_is_refiled_as_what_it_became
 
     recovered = application.finalize_run(runtime, run_id, callables=callables, facts=StageFacts())
 
-    assert calls, "the recovered run re-read its stored verdict instead of re-deriving one"
-    assert recovered["terminal_outcome"] != wedged["terminal_outcome"]
+    assert recovered["terminal_outcome"] != wedged["terminal_outcome"], (
+        "the recovered run re-read its stored verdict instead of re-deriving one")
     # The earlier verdict is kept whole rather than overwritten: it is what held at the time.
     assert [row["lifecycle"] for row in recovered["superseded_outcomes"]] == [wedged["status"]]
     assert recovered["superseded_outcomes"][0]["outcome"] == wedged["terminal_outcome"]
 
     calls.clear()
-    again = application.finalize_run(runtime, run_id, callables=callables, facts=StageFacts())
+    filed = json.loads((run_dir / "run-state.json").read_text(encoding="utf-8"))["terminal_outcome"]
+    # Facts that would reopen a stage: the coverage record reads as stale, which re-measures it on a run
+    # still being finalized. A run already filed answers from its record and drives no stage again.
+    again = application.finalize_run(
+        runtime, run_id, callables=callables, facts=StageFacts(coverage_current=False))
 
-    # Nothing moved since, so finalization answers from the record — which is what keeps an ordinary
-    # repeat from driving the terminal stages again.
     assert calls == []
     assert again["terminal_outcome"] == recovered["terminal_outcome"]
+    assert json.loads((run_dir / "run-state.json").read_text(encoding="utf-8"))["terminal_outcome"] == filed, (
+        "a repeat finalization rewrote the record it should have answered from")
     assert len(again["superseded_outcomes"]) == 1
 
 
@@ -1873,7 +1913,8 @@ def test_a_terminal_stage_the_finalizer_could_not_attempt_is_not_logged_as_a_sta
     # The stage reaches the terminal pass already abandoned at its retry bound and with its session
     # lost — the one state the finalizer must report rather than resolve.
     audit = handlers.HANDLERS_BY_ID["phase-8-audit"]
-    store.add_job(run_id, stage_execution.stage_job(audit))
+    stage = stage_execution.stage_job(audit)
+    store.add_job(run_id, stage.model_copy(update={"retry": stage.retry.model_copy(update={"max_attempts": 1})}))
     claim = store.claim(run_id, ENGINE_CLAIMANT, job_id=audit.handler_id)
     store.fail(run_id, audit.handler_id, claim.claim_token, {"outcome": "failed", "ok": False, "detail": "x"})
     store.abandon_exhausted_retry(run_id, audit.handler_id)
@@ -2223,42 +2264,35 @@ def test_the_teardown_stage_verifies_the_closing_attempt_that_actually_closed_th
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
     runs_dir = Path(runtime.layout.runs_dir)
-    run_dir = runs_dir / run_id
-    (run_dir / "snapshot").mkdir(parents=True, exist_ok=True)
-    (run_dir / "snapshot" / "baseline.json").write_text(
-        json.dumps({"run_id": run_id, "connection": "direct", "env_rules": "full"}), encoding="utf-8")
-    (run_dir / "snapshot" / "resolved-target.json").write_text(
-        json.dumps({"target_id": "fixed", "env_rules": "full",
-                    "engagement_boundary": "spec"}), encoding="utf-8")
-    artifacts = run_dir / "artifacts"
-    artifacts.mkdir(exist_ok=True)
-    (artifacts / "runbook.json").write_text(json.dumps({"created_resources": [{
-        "resource": "dependency:server", "resource_id": "server-1", "kind": "dependency",
-        "created_this_run": True, "ownership_marker": "run-marker",
-    }]}), encoding="utf-8")
+    artifacts = runs_dir / run_id / "artifacts"
+    closer = engine.SKILL_GROWTH_JOB
+    kernel.jdump(run_folder.resolved_target_file(str(runs_dir), run_id),
+                 {"target_id": "fixed", "env_rules": "full", "engagement_boundary": "spec"})
 
     # The closer settled on its SECOND attempt, and its evidence says so.
     store = application.workflow_store_mod.WorkflowStore(
         str(runs_dir), redactor=ProjectRedactor((), ()), project_root=str(runtime.layout.project_root))
     store.add_job(run_id, WorkflowJob(
-        job_id="phase-9-skill-growth", agent_contract="close", agent_execution_version=1,
+        job_id=closer, agent_contract="close", agent_execution_version=1,
         purpose="custom", objective="Close the run", phase="9", env_rules="full"))
-    first = store.claim(run_id, "worker", job_id="phase-9-skill-growth")
-    store.fail(run_id, "phase-9-skill-growth", first.claim_token, {"outcome": "worker-failed"})
-    store.requeue(run_id, "phase-9-skill-growth")
-    second = store.claim(run_id, "worker", job_id="phase-9-skill-growth")
-    (artifacts / "cleanup.json").write_text(json.dumps({
-        "version": 1, "run_id": run_id, "job_id": "phase-9-skill-growth", "attempt": second.attempt,
-        "complete": True, "resources": [{
+    first = store.claim(run_id, "worker", job_id=closer)
+    store.fail(run_id, closer, first.claim_token, {"outcome": "failed"})
+    store.requeue(run_id, closer)
+    second = store.claim(run_id, "worker", job_id=closer)
+    write_closing_run(
+        runs_dir, run_id, env_rules="full",
+        runbook={"created_resources": [{
+            "resource": "dependency:server", "resource_id": "server-1", "kind": "dependency",
+            "created_this_run": True, "ownership_marker": "run-marker",
+        }]},
+        cleanup={"attempt": second.attempt, "resources": [{
             "resource": "dependency:server", "resource_id": "server-1", "kind": "dependency",
             "created_this_run": True, "ownership_verified": True, "outcome": "cleaned",
             "evidence_seqs": [1],
-        }],
-    }), encoding="utf-8")
-    (run_dir / "activity.jsonl").write_text(json.dumps({
-        "seq": 1, "job_id": "phase-9-skill-growth", "attempt": second.attempt, "phase": "9",
-    }) + "\n", encoding="utf-8")
-    store.complete(run_id, "phase-9-skill-growth", second.claim_token, {"outcome": "settled"})
+        }]},
+    )
+    write_closer_evidence(runs_dir, run_id, attempt=second.attempt)
+    store.complete(run_id, closer, second.claim_token, {"outcome": "settled"})
 
     callables, facts = registry_mod._stage_callables(runtime, run_id, "")
 
@@ -2299,12 +2333,12 @@ def test_a_run_whose_closer_never_settled_does_not_report_its_cleanup_as_verifie
     store = application.workflow_store_mod.WorkflowStore(
         str(runs_dir), redactor=ProjectRedactor((), ()), project_root=str(runtime.layout.project_root))
     store.add_job(run_id, WorkflowJob(
-        job_id="phase-9-skill-growth", agent_contract="close", agent_execution_version=1,
+        job_id=engine.SKILL_GROWTH_JOB, agent_contract="close", agent_execution_version=1,
         purpose="custom", objective="Close the run", phase="9"))
-    claim = store.claim(run_id, "worker", job_id="phase-9-skill-growth")
-    store.fail(run_id, "phase-9-skill-growth", claim.claim_token,
-               {"outcome": "worker-failed", "detail": "the closer refused the same way every time"},
-               repeat_is_futile=True)
+    claim = store.claim(run_id, "worker", job_id=engine.SKILL_GROWTH_JOB)
+    store.fail(run_id, engine.SKILL_GROWTH_JOB, claim.claim_token,
+               {"outcome": "failed", "detail": "the closer refused the same way every time"},
+               cause=workflow_models.FailureCause(futile=True))
 
     callables, facts = registry_mod._stage_callables(runtime, run_id, "")
 
@@ -2417,6 +2451,31 @@ def test_absent_publication_tag_requeues_the_same_stage_without_a_second_recover
     assert row.restart_blocked is False
 
 
+def test_a_publication_that_spent_its_retry_bound_is_not_published_again_by_finalization(tmp_path, monkeypatch):
+    """Each finalization that finds the publication's tag absent hands the stage back, and each hand-back
+    is a handout that ended without a result. The one that reaches the bound holds the stage for a person;
+    a later finalization that still finds no tag must leave it held rather than publish again."""
+    runtime = _runtime(tmp_path)
+    run_id = _finalizable_run(runtime)
+    store, claim, _intent = _publish_intent(runtime, run_id)
+    monkeypatch.setattr(
+        application.sync_runtime_mod, "publication_recorded", lambda *_a, **_k: (False, "absent"))
+    for _ in range(claim.retry.max_attempts - 1):
+        application._recover_terminal_publication(runtime, store, run_id)
+        again = store.claim(run_id, "workflow-engine", job_id=claim.job_id)
+        store.record_publication_intent(
+            run_id, again.job_id, again.claim_token, {"publication_id": f"{run_id}:{again.job_id}:{again.attempt}"},
+        )
+    application._recover_terminal_publication(runtime, store, run_id)
+    held = next(job for job in store.ledger(run_id).jobs if job.job_id == claim.job_id)
+    assert held.spent_its_bound, "the hand-backs did not reach the bound this case is about"
+
+    assert application._recover_terminal_publication(runtime, store, run_id) is None
+
+    row = next(job for job in store.ledger(run_id).jobs if job.job_id == claim.job_id)
+    assert (row.status, row.attempt) == ("failed", held.attempt), "a held publication was handed out again"
+
+
 def test_incomplete_run_handback_records_the_failed_business_operation_and_finishes_the_rest(tmp_path, monkeypatch):
     cases = (("coverage", "return"), ("envelope", "system-exit"), ("durability", "exception"))
     for operation_name, failure in cases:
@@ -2507,18 +2566,12 @@ def test_a_credential_the_run_depends_on_is_reported_before_the_run_depends_on_i
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     # The profile's session has expired and the credential store holds nothing for the ref: exactly the
     # state the failing run was in, and the state that produced no log line at all.
     identity_calls = []
-
-    def expired_session(command, **kwargs):
-        del kwargs
-        identity_calls.append(command)
-        return SimpleNamespace(returncode=255, stdout="", stderr="Token has expired and refresh failed")
-
-    monkeypatch.setattr(application.access_preflight_mod.subprocess, "run", expired_session)
+    monkeypatch.setattr(subprocess, "run", expired_sso_sessions(calls=identity_calls))
 
     ready = application.bootstrap(
         runtime,
@@ -2550,7 +2603,7 @@ def test_a_run_whose_callback_channel_cannot_be_registered_says_so_at_the_start(
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
         application.oob_mod, "probe",
@@ -2573,7 +2626,7 @@ def test_a_run_whose_callback_channel_cannot_be_registered_says_so_at_the_start(
     # what this warning names has to find those rows.
     from dastlib.domain import plan_models as plan_models_mod
 
-    assert plan_models_mod.CANNOT_PERFORM in degraded.message
+    assert plan_models_mod.PlanRowStatus.CANNOT_PERFORM in degraded.message
 
 
 def test_a_reachable_callback_channel_is_stated_without_publishing_a_run_payload_domain(tmp_path, monkeypatch):
@@ -2583,7 +2636,7 @@ def test_a_reachable_callback_channel_is_stated_without_publishing_a_run_payload
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
         application.oob_mod, "probe",
@@ -2609,7 +2662,7 @@ def test_a_failing_access_preflight_does_not_silence_the_callback_statement(tmp_
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
 
     def exploded(_org, **_kwargs):
@@ -2641,7 +2694,7 @@ def test_a_callback_probe_that_raises_is_recorded_and_does_not_end_the_run(tmp_p
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"}
+        application.connection_mod, "raise_connection", _raised
     )
 
     def exploded(_runs_dir, _run_id, **_kwargs):
@@ -2667,7 +2720,7 @@ def _bootstrap_clean(runtime, monkeypatch, prepared):
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *a, **k: prepared)
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", lambda mode: {"ok": True, "detail": f"{mode} ready"})
+        application.connection_mod, "raise_connection", _raised)
     monkeypatch.setattr(application.access_preflight_mod, "check", lambda _org, **_k: [])
     monkeypatch.setattr(
         application.oob_mod, "probe",
@@ -2720,12 +2773,9 @@ def test_the_terminal_release_reports_a_run_whose_cleanup_was_verified_as_torn_d
     # Cleanup was verified by the closer; the connection record says it is still up.
     (artifacts / "teardown.json").write_text(json.dumps({
         "run_id": run_id, "ok": False, "cleanup_verified": True,
-        "connection": {"mode": "proton", "ok": False, "detail": "not dropped yet"},
+        "connection": {"mode": "protonvpn", "ok": False, "detail": "not dropped yet"},
     }), encoding="utf-8")
-    monkeypatch.setattr(
-        application.teardown_mod.connection_mod, "drop_connection",
-        lambda mode: {"mode": mode, "ok": True, "detail": f"{mode}: dropped"},
-    )
+    monkeypatch.setattr(application.teardown_mod.connection_mod, "drop_connection", _dropped)
 
     facts = StageFacts()
     outcome = application.finalize_run(

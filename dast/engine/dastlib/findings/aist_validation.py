@@ -244,8 +244,8 @@ def _report_metadata(report, errors, *, terminal_status):
         errors.append("terminal report requires the complete delivery quality group")
     elif quality_present and quality_present != QUALITY_FIELDS:
         errors.append("delivery quality fields must be present as one complete group")
-    delivery = metadata.get("delivery_quality", "complete")
-    audit_state = metadata.get("audit_state", "complete")
+    delivery = metadata.get("delivery_quality", plan_models_mod.DeliveryQuality.COMPLETE)
+    audit_state = metadata.get("audit_state", plan_models_mod.AuditState.COMPLETE)
     complete = metadata.get("findings_complete", True)
     if delivery not in DELIVERY_QUALITIES:
         errors.append("delivery_quality is invalid")
@@ -281,9 +281,9 @@ def validate_report(report, *, terminal_status="", source_verified=False):
         return ReportValidation(
             False,
             False,
-            "unavailable",
+            plan_models_mod.AuditState.UNAVAILABLE,
             False,
-            "partial",
+            plan_models_mod.DeliveryQuality.PARTIAL,
             ("report envelope must contain a findings list or repository sections",),
         )
     metadata = report.get("dast_run_metadata")

@@ -15,13 +15,13 @@ class VerificationArtifact(ArtifactModel):
     prod_scope_hypothesis: Text = ""
     follow_up: Text = ""
 
-    def matches(self, *, item, target, source_verdict_id, verdict_rows):
+    def matches(self, *, item, target, source_verdict_id, results: RecordedCheckResults):
         """Whether this artifact verifies the assigned result, by identity or by legacy address."""
         if self.item != item or not self.verdict.strip():
             return False
         # Verification challenges a check's own verdict, so the results derived from one are not
         # candidates and do not make its label ambiguous.
-        sources = RecordedCheckResults.from_list(verdict_rows).source_verdicts()
+        sources = results.source_verdicts()
         if source_verdict_id:
             # The artifact is addressed by what IT carries. Lending it the job's asset would let an
             # artifact that names no target be accepted for a label two assets share.

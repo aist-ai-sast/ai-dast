@@ -73,11 +73,12 @@ def _authored_trace_from_finding(finding):
     if not flow:
         return None
     label = finding.severity.label.strip()
-    impact_line = (finding.impact[0] if finding.impact else finding.summary).strip()
+    lede = (finding.lede or finding.summary).strip()
+    impact_line = (finding.impact[0] if finding.impact else lede).strip()
     conclusion = (f"{label} — {impact_line}" if label else impact_line)[:280] or "confirmed"
     return analysis_models_mod.DecisionTrace(
         verdict="vuln",
-        summary=finding.summary.strip()[:220],
+        summary=lede[:220],
         flow=flow,
         conclusion=conclusion,
         origin=analysis_models_mod.ORIGIN_AUTHORED,
@@ -205,9 +206,8 @@ def backfill_decisions(
                 existing_key,
                 existing_trace.model_copy(update={"origin": analysis_models_mod.ORIGIN_AUTHORED}),
             )
-    results = check_result_models.RecordedCheckResults.from_list(
-        kernel_mod.json_file_or_default(run_folder.check_results_file(runs_dir, run_id), [])
-    )
+    # Refusing: the traces this pass resolves against these verdicts are written into `decisions.json`.
+    results = check_publication.recorded_results(runs_dir, run_id)
     authored = _authored_traces_from_reports(reports_dir, run_id, traces, results)
     seq_meta = _activity_seq_meta(runs_dir, run_id)
     agent_index = run_insights_mod.agent_index(runs_dir, run_id)

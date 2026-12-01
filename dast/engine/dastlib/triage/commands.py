@@ -11,8 +11,29 @@ from __future__ import annotations
 import os
 import re
 import sys
+from enum import StrEnum
 
+from dastlib.domain.triage_models import SeedStatus
 from dastlib.triage import accounts as accounts_mod, board as board_mod
+
+
+class TriageAction(StrEnum):
+    """The `dast triage` subcommands; the parser declares one subparser per member."""
+
+    STATUS_LIST = "status-list"
+    STATUS_ADD = "status-add"
+    LIST = "list"
+    SHOW = "show"
+    SET = "set"
+    LINK = "link"
+    DUP = "dup"
+    EXPORT = "export"
+    IMPORT = "import"
+    REFRESH = "refresh"
+    BOARD = "board"
+    USERADD = "useradd"
+    USERLIST = "userlist"
+    USERDEL = "userdel"
 
 
 def _print_status_rows(db_connection):
@@ -73,13 +94,13 @@ def _ensure_status_exists(db_connection, status_key):
 
 
 def _finding_update_kwargs(db_connection, args):
-    if args.taction == "set":
+    if args.taction == TriageAction.SET:
         _ensure_status_exists(db_connection, args.status)
         updates = {"status": args.status}
-    elif args.taction == "link":
-        updates = {"status": "action_item", "jira": args.jira}
+    elif args.taction == TriageAction.LINK:
+        updates = {"status": SeedStatus.ACTION_ITEM, "jira": args.jira}
     else:
-        updates = {"status": "duplicate", "dup_of": board_mod.resolve_fid(db_connection, args.of)}
+        updates = {"status": SeedStatus.DUPLICATE, "dup_of": board_mod.resolve_fid(db_connection, args.of)}
     if getattr(args, "note", ""):
         updates["note"] = args.note
     return updates
@@ -152,18 +173,18 @@ def _refresh(args, *, layout, history_db, load_spec, reindex):
 
 
 def cmd_triage(args, *, layout, history_db, load_spec, reindex):
-    action = args.taction
-    if action == "refresh":
+    action = TriageAction(args.taction)
+    if action is TriageAction.REFRESH:
         return _refresh(args, layout=layout, history_db=history_db, load_spec=load_spec, reindex=reindex)
 
     db_connection = history_db.connect()
     try:
         board_mod.triage_seed(db_connection)
-        if action == "status-list":
+        if action is TriageAction.STATUS_LIST:
             _print_status_rows(db_connection)
-        elif action == "status-add":
+        elif action is TriageAction.STATUS_ADD:
             _add_status(db_connection, args, layout=layout, load_spec=load_spec)
-        elif action == "list":
+        elif action is TriageAction.LIST:
             rows = board_mod.triage_rows(
                 db_connection,
                 runs_dir=layout.runs_dir,
@@ -173,24 +194,24 @@ def cmd_triage(args, *, layout, history_db, load_spec, reindex):
                 status=args.status or None,
             )
             _print_findings(rows)
-        elif action == "show":
+        elif action is TriageAction.SHOW:
             _show_findings(db_connection, args, layout=layout, load_spec=load_spec)
-        elif action in ("set", "link", "dup"):
+        elif action in (TriageAction.SET, TriageAction.LINK, TriageAction.DUP):
             _mutate_finding(db_connection, args, layout=layout, load_spec=load_spec)
-        elif action == "export":
+        elif action is TriageAction.EXPORT:
             print("exported", board_mod.triage_export(db_connection, reports_dir=layout.reports_dir))
-        elif action == "import":
+        elif action is TriageAction.IMPORT:
             board_mod.triage_import(db_connection, reports_dir=layout.reports_dir)
             board_mod.triage_export(db_connection, reports_dir=layout.reports_dir)
             board_mod.triage_board_write(db_connection, layout=layout, load_spec=load_spec)
             print("imported triage.json -> db (and re-exported + board)")
-        elif action == "board":
+        elif action is TriageAction.BOARD:
             print("wrote", board_mod.triage_board_write(db_connection, layout=layout, load_spec=load_spec))
-        elif action == "useradd":
+        elif action is TriageAction.USERADD:
             _add_user(db_connection, args)
-        elif action == "userlist":
+        elif action is TriageAction.USERLIST:
             _list_users(db_connection)
-        elif action == "userdel":
+        elif action is TriageAction.USERDEL:
             _delete_user(db_connection, args)
     finally:
         db_connection.close()

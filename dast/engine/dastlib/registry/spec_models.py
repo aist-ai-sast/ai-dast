@@ -9,7 +9,9 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, 
 
 from dastlib.domain.file_models import FileName
 from dastlib.domain.git_ref import valid_git_ref
+from dastlib.domain.plan_models import PlanSection
 from dastlib.domain.stand_models import DEFAULT_STAND_PRIORITY
+from dastlib.domain.target_context_models import EnvRules
 from dastlib.source_archives import SourceArchive
 
 
@@ -151,7 +153,8 @@ class EnvironmentTier(OpenSpecModel):
     stands: list[str] | None = None
     host_template: str | None = None
     host: str | None = None
-    rules: Literal["full", "controlled-write", "read-only", "off-limits"] | None = None
+    #: Lax for the reason `SourcePin.method` states: the spec carries the YAML string `EnvRules` names.
+    rules: EnvRules | None = Field(default=None, strict=False)
 
     @field_validator("stands")
     @classmethod
@@ -184,6 +187,27 @@ class AuthMethod(OpenSpecModel):
     note: str | None = None
 
 
+class AccountPrivilege(StrEnum):
+    """The privilege a spec account row declares, which `account_low` / `account_high` resolve by."""
+
+    LOW = "low"
+    HIGH = "high"
+
+
+class AccountProvisioning(StrEnum):
+    """Who brings a spec account into being: the run itself, or the operator."""
+
+    SELF_SERVICE = "self-service"
+    OPERATOR_SUPPLIED = "operator-supplied"
+
+
+class AccountScope(StrEnum):
+    """Whether a spec account's credential key is per environment or one for the whole target."""
+
+    ENVIRONMENT = "environment"
+    TARGET = "target"
+
+
 class AuthAccount(OpenSpecModel):
     #: `tier` names the environment this account exists in; a row without one applies to whichever
     #: tier a run resolves. `scope: target` opts out of environment scope entirely, for an account
@@ -207,8 +231,9 @@ class AuthAccount(OpenSpecModel):
         "the legacy ref@environment (or target-scoped ref) naming convention; values stay outside the target.",
     )
     role: str | None = None
-    privilege: Literal["low", "high"] | None = None
-    provisioning: Literal["self-service", "operator-supplied"] | None = None
+    #: Members as `Literal`s throughout this row, so the published spec schema states the values inline.
+    privilege: Literal[AccountPrivilege.LOW, AccountPrivilege.HIGH] | None = None
+    provisioning: Literal[AccountProvisioning.SELF_SERVICE, AccountProvisioning.OPERATOR_SUPPLIED] | None = None
     required: bool = Field(
         default=False,
         description="The run requires this account. Missing operator-supplied credentials block launch; "
@@ -218,7 +243,7 @@ class AuthAccount(OpenSpecModel):
     description: str | None = None
     provisioned: dict | None = None
     tier: str | None = None
-    scope: Literal["environment", "target"] | None = None
+    scope: Literal[AccountScope.ENVIRONMENT, AccountScope.TARGET] | None = None
 
 
 class Auth(OpenSpecModel):
@@ -652,6 +677,13 @@ class BaseTargetSpec(StrictClosedSpecModel):
     @classmethod
     def _valid_product_family(cls, value: str) -> str:
         return _identifier(value, label="product_family")
+
+
+#: The spec field that declares each plan section a spec author writes checks for.
+SECTION_FIELDS = {PlanSection.FLOOR: "required_checks", PlanSection.EXPLORE: "explore"}
+if not set(SECTION_FIELDS.values()) <= set(BaseTargetSpec.model_fields):
+    raise RuntimeError("every authored plan section names a field of BaseTargetSpec")
+
 
 class DeployedProductTargetSpec(BaseTargetSpec):
     """The shape of a spec for one deployed product: a revision to pin to, and how it is built.

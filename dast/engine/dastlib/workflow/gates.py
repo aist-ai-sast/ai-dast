@@ -15,23 +15,28 @@ from __future__ import annotations
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod, policy as policy_mod
+from dastlib.domain.workflow_models import LaunchMode, WorkflowOperation
+from dastlib.registry import targets as targets_mod
 from dastlib.run import lifecycle as lifecycle_mod
 from dastlib.scenarios import base as scenarios_base_mod, registry as scenarios_registry_mod
+
+#: How the run reaches the target, which Phase 0 answers before raising it.
+CONNECTION_GATE = scenarios_base_mod.ScenarioGate(
+    name="connection",
+    tag=scenarios_base_mod.GateTag.OPERATOR_INPUT,
+    why="ProtonVPN / Tor / direct, answered before anything reaches the target",
+    policy_key="connection",
+    policy_field="mode",
+    takes_value=True,
+    before_phase=plan_models_mod.RunPhase.SPEC,
+)
 
 #: The gates the CORE puts to a person, which no scenario may remove: how the run reaches the target, and
 #: whether the person approved the stand, the floor and the breadth it is about to test. They are declared
 #: here, as data, because a gate stated only in a contract is one the engine cannot raise, and a run whose
 #: approval lives in prose is approved by whoever read the prose.
 UNIVERSAL_GATES = (
-    scenarios_base_mod.ScenarioGate(
-        name="connection",
-        tag=scenarios_base_mod.GateTag.OPERATOR_INPUT,
-        why="ProtonVPN / Tor / direct, answered before anything reaches the target",
-        policy_key="connection",
-        policy_field="mode",
-        takes_value=True,
-        before_phase="0",
-    ),
+    CONNECTION_GATE,
     scenarios_base_mod.ScenarioGate(
         name="operator-confirmation",
         tag=scenarios_base_mod.GateTag.OPERATOR_INPUT,
@@ -42,7 +47,7 @@ UNIVERSAL_GATES = (
         policy_key="stand_confirmation",
         policy_field="mode",
         takes_value=True,
-        before_phase="1",
+        before_phase=plan_models_mod.RunPhase.AUTH,
     ),
 )
 
@@ -60,9 +65,9 @@ def _refuse_unregistrable_gates():
 
 _refuse_unregistrable_gates()
 
-#: The launch modes, which decide who may answer a gate. Declared here because the gate is the only thing
-#: they change; everything else about a run is the same in both.
-MODES = ("attended", "unattended")
+#: The launch modes, which decide who may answer a gate — the gate is the only thing they change. Values,
+#: not members, for a reader that prints them as a choice list.
+MODES = tuple(mode.value for mode in LaunchMode)
 
 
 GateRequest = scenarios_base_mod.GateRequest
@@ -79,7 +84,10 @@ def for_run(runs_dir, run_id, *, load_spec=None):
     run already in flight.
     """
     del load_spec
-    armed = kernel_mod.json_file_or_default(run_folder.workflow_launch_spec_file(runs_dir, run_id), {}) or {}
+    try:
+        armed = targets_mod.launch_spec(runs_dir, run_id).to_dict()
+    except targets_mod.LaunchSpecUnavailable:
+        armed = {}
     scenario_type = scenarios_registry_mod.scenario_type_for(armed) if armed else ""
     declared = {row.name: row for row in UNIVERSAL_GATES}
     if not scenario_type:
@@ -180,7 +188,7 @@ def resolve(runs_dir, run_id, request, *, mode, load_spec=None):
         recorded = answer_for(runs_dir, run_id, gate.name)
         if recorded:
             return gate, recorded
-        if mode == "attended":
+        if mode == LaunchMode.ATTENDED:
             raise GateUnanswerable(
                 f"gate {gate.name!r} needs the operator's answer — record it with "
                 f"`dast gate-answer <run-id> --gate {gate.name} --answer <value>`; "
@@ -204,7 +212,7 @@ def resolve(runs_dir, run_id, request, *, mode, load_spec=None):
             f"gate {gate.name!r} declares no degrade value, so it cannot be passed without meeting it"
         )
     registered, has_context = registered_answer(runs_dir, run_id, gate)
-    if mode == "attended":
+    if mode == LaunchMode.ATTENDED:
         # The policy is not consulted in this mode, so naming it would send an operator to edit a key that
         # changes nothing here: what lets an attended run past is the recorded answer.
         raise GateUnanswerable(
@@ -253,8 +261,32 @@ def record_degradation(runs_dir, run_id, gate, *, answer, detail="", event=None)
         lifecycle_mod.atomic_store(path, state.model_dump(by_alias=True, exclude_unset=True))
     if event is not None:
         event(
-            "stage-degraded",
+            WorkflowOperation.STAGE_DEGRADED,
             f"{gate.name} [{recorded.answer_source}; {recorded.policy_path}={recorded.answer}]: "
             f"{detail or 'the run continued with this declared degradation'}",
         )
     return recorded
+
+
+def settle(runs_dir, run_id, request, *, mode, load_spec=None, event=None):
+    """Resolve one gate request and record what let the run past it, returning `(gate, answer)`.
+
+    A gate that takes a value is recorded as answered, credited by `policy.answer_source` under this
+    run's mode; any other is recorded as degraded, `event` announcing it. Raises `GateUnanswerable`,
+    recording nothing, when this mode has no answer.
+    """
+    gate, answer = resolve(runs_dir, run_id, request, mode=mode, load_spec=load_spec)
+    if gate.takes_value:
+        record_answer(
+            runs_dir,
+            run_id,
+            gate.name,
+            answer=answer,
+            source=policy_mod.answer_source(
+                policy_mod.run_policy(runs_dir, run_id), gate, attended=mode == LaunchMode.ATTENDED
+            ),
+            detail=request.detail,
+        )
+    else:
+        record_degradation(runs_dir, run_id, gate, answer=answer, detail=request.detail, event=event)
+    return gate, answer

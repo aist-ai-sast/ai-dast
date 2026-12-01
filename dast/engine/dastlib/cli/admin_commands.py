@@ -9,6 +9,7 @@ from collections.abc import Callable
 
 from dastlib import aist_export as aist_export_mod
 from dastlib.cli import commands as cli_commands
+from dastlib.domain.triage_models import StatusKind
 from dastlib.gateway import commands as integrator_commands_mod, supervisor as gateway_supervisor_mod
 from dastlib.run import skill_updates as skill_updates_mod
 from dastlib.triage import commands as triage_commands_mod
@@ -27,40 +28,59 @@ def configure_targets(parser):
     parser.add_argument("--force", action="store_true", help="scaffold: overwrite an existing target.yaml")
 
 
+def _subparsers_from(parser, actions, *, dest, arguments):
+    """One subparser per member of `actions`, in declaration order, each given its `arguments` entry."""
+    commands = parser.add_subparsers(dest=dest, required=True)
+    for action in actions:
+        child = commands.add_parser(action)
+        if action in arguments:
+            arguments[action](child)
+
+
+def _status_add_arguments(parser):
+    parser.add_argument("label")
+    parser.add_argument("--color", default="#0d7f8f")
+    parser.add_argument("--open", action="store_true")
+    parser.add_argument("--kind", default=StatusKind.PLAIN.value, choices=[kind.value for kind in StatusKind])
+
+
+def _list_arguments(parser):
+    parser.add_argument("--status", default="")
+    parser.add_argument("--program", default="")
+
+
+def _finding_change_arguments(flag):
+    """A change to one finding: its id, the value `flag` carries, and a note."""
+
+    def configure(parser):
+        parser.add_argument("fid")
+        parser.add_argument(flag, required=True)
+        parser.add_argument("--note", default="")
+
+    return configure
+
+
+def _positional(name):
+    def configure(parser):
+        parser.add_argument(name)
+
+    return configure
+
+
+_TRIAGE_ARGUMENTS = {
+    triage_commands_mod.TriageAction.STATUS_ADD: _status_add_arguments,
+    triage_commands_mod.TriageAction.LIST: _list_arguments,
+    triage_commands_mod.TriageAction.SHOW: _positional("key"),
+    triage_commands_mod.TriageAction.SET: _finding_change_arguments("--status"),
+    triage_commands_mod.TriageAction.LINK: _finding_change_arguments("--jira"),
+    triage_commands_mod.TriageAction.DUP: _finding_change_arguments("--of"),
+    triage_commands_mod.TriageAction.USERADD: _positional("name"),
+    triage_commands_mod.TriageAction.USERDEL: _positional("name"),
+}
+
+
 def configure_triage(parser):
-    commands = parser.add_subparsers(dest="taction", required=True)
-    commands.add_parser("status-list")
-    status_add = commands.add_parser("status-add")
-    status_add.add_argument("label")
-    status_add.add_argument("--color", default="#0d7f8f")
-    status_add.add_argument("--open", action="store_true")
-    status_add.add_argument("--kind", default="plain", choices=["plain", "jira", "duplicate"])
-    listing = commands.add_parser("list")
-    listing.add_argument("--status", default="")
-    listing.add_argument("--program", default="")
-    show = commands.add_parser("show")
-    show.add_argument("key")
-    setting = commands.add_parser("set")
-    setting.add_argument("fid")
-    setting.add_argument("--status", required=True)
-    setting.add_argument("--note", default="")
-    link = commands.add_parser("link")
-    link.add_argument("fid")
-    link.add_argument("--jira", required=True)
-    link.add_argument("--note", default="")
-    duplicate = commands.add_parser("dup")
-    duplicate.add_argument("fid")
-    duplicate.add_argument("--of", required=True)
-    duplicate.add_argument("--note", default="")
-    commands.add_parser("export")
-    commands.add_parser("import")
-    commands.add_parser("refresh")
-    commands.add_parser("board")
-    useradd = commands.add_parser("useradd")
-    useradd.add_argument("name")
-    commands.add_parser("userlist")
-    userdel = commands.add_parser("userdel")
-    userdel.add_argument("name")
+    _subparsers_from(parser, triage_commands_mod.TriageAction, dest="taction", arguments=_TRIAGE_ARGUMENTS)
 
 
 def run_triage(args, runtime, *, reindex: Callable):
@@ -73,36 +93,46 @@ def run_triage(args, runtime, *, reindex: Callable):
     )
 
 
-def configure_integrator(parser):
+def _register_arguments(parser):
     from dastlib.gateway.integrators import INTEGRATION_CAPABILITIES
 
-    commands = parser.add_subparsers(dest="iaction", required=True)
-    register = commands.add_parser("register")
-    register.add_argument("--name", required=True)
-    register.add_argument(
+    parser.add_argument("--name", required=True)
+    parser.add_argument(
         "--cidr", required=True, help="comma-separated CIDR allowlist, e.g. the AIST VPN egress subnet"
     )
-    register.add_argument("--targets", required=True, help="comma-separated allowed target names")
-    register.add_argument("--policy", required=True, help="YAML file with a top-level autonomous_policy: mapping")
-    register.add_argument("--expires-at", dest="expires_at", default="", help="ISO8601 UTC expiry, empty = never")
-    register.add_argument("--capability", action="append", choices=INTEGRATION_CAPABILITIES, default=[])
-    commands.add_parser("list")
-    show_policy = commands.add_parser("show-policy")
-    show_policy.add_argument("public_id")
-    update = commands.add_parser("update")
-    update.add_argument("public_id")
-    update.add_argument("--cidr", default="")
-    update.add_argument(
+    parser.add_argument("--targets", required=True, help="comma-separated allowed target names")
+    parser.add_argument("--policy", required=True, help="YAML file with a top-level autonomous_policy: mapping")
+    parser.add_argument("--expires-at", dest="expires_at", default="", help="ISO8601 UTC expiry, empty = never")
+    parser.add_argument("--capability", action="append", choices=INTEGRATION_CAPABILITIES, default=[])
+
+
+def _update_arguments(parser):
+    from dastlib.gateway.integrators import INTEGRATION_CAPABILITIES
+
+    parser.add_argument("public_id")
+    parser.add_argument("--cidr", default="")
+    parser.add_argument(
         "--targets", default=None, help="replace target access; empty string revokes all current targets",
     )
-    update.add_argument("--policy", default="")
-    update.add_argument("--expires-at", dest="expires_at", default=None)
-    update.add_argument("--capability", action="append", choices=INTEGRATION_CAPABILITIES, default=None)
-    update.add_argument("--clear-capabilities", action="store_true")
-    rotate = commands.add_parser("rotate")
-    rotate.add_argument("public_id")
-    revoke = commands.add_parser("revoke")
-    revoke.add_argument("public_id")
+    parser.add_argument("--policy", default="")
+    parser.add_argument("--expires-at", dest="expires_at", default=None)
+    parser.add_argument("--capability", action="append", choices=INTEGRATION_CAPABILITIES, default=None)
+    parser.add_argument("--clear-capabilities", action="store_true")
+
+
+_INTEGRATOR_ARGUMENTS = {
+    integrator_commands_mod.IntegratorAction.REGISTER: _register_arguments,
+    integrator_commands_mod.IntegratorAction.SHOW_POLICY: _positional("public_id"),
+    integrator_commands_mod.IntegratorAction.UPDATE: _update_arguments,
+    integrator_commands_mod.IntegratorAction.ROTATE: _positional("public_id"),
+    integrator_commands_mod.IntegratorAction.REVOKE: _positional("public_id"),
+}
+
+
+def configure_integrator(parser):
+    _subparsers_from(
+        parser, integrator_commands_mod.IntegratorAction, dest="iaction", arguments=_INTEGRATOR_ARGUMENTS
+    )
 
 
 def run_integrator(args, runtime):
@@ -132,7 +162,7 @@ def run_apply_skill_growth(args, runtime):
 
 def configure_export_findings(parser):
     parser.add_argument("run_id")
-    parser.add_argument("--format", required=True, choices=["generic-aist"])
+    parser.add_argument("--format", required=True, choices=[value.value for value in aist_export_mod.ExportFormat])
 
 
 def run_export_findings(args, runtime):

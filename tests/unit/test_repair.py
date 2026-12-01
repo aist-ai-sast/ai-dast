@@ -887,7 +887,7 @@ def test_repair_failure_refuses_arbitrary_or_extra_result_fields(tmp_path):
                     "action": "fix the schema owner",
                     "authority_boundary": "engine source is read-only",
                 },
-                "copied_secret": "not permitted",
+                "detail": "not permitted",
             },
         )
 

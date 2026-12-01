@@ -11,10 +11,9 @@ whether the answer is yes or no, before a reduced pool can be mistaken for the w
 from __future__ import annotations
 
 import dataclasses
-import json
-import subprocess
 
-from dastlib import atlassian as atlassian_mod, kernel as kernel_mod, org_config as org_config_mod
+from dastlib import atlassian as atlassian_mod, org_config as org_config_mod
+from dastlib.run import snapshot_aws as snapshot_aws_mod
 
 #: How long one identity call may take. An identity endpoint that has not answered by then is
 #: unavailable for this purpose whatever it is doing, and the run has an answer to record either way.
@@ -61,28 +60,59 @@ def _atlassian_refs(org):
     return [(ref, sorted(services)) for ref, services in sorted(by_ref.items())]
 
 
+@dataclasses.dataclass(frozen=True)
+class AwsReach:
+    """Which AWS account one declared profile reaches, and whether a session for it answers now.
+
+    `account` is known even without a session where the profile's own configuration names it — an SSO
+    profile whose login expired still says which account a login would reach. Empty when neither a
+    session nor the configuration says.
+    """
+
+    profile: str
+    account: str
+    live: bool
+    detail: str
+
+
+def aws_reach(profile, *, run=None):
+    """Ask the profile's session which account it is, and its configuration when no session answers.
+
+    The CLI's own failure text is kept: it names which of the many causes it was — an expired SSO
+    session, an unknown profile, a denied role — and that is what decides who fixes it.
+    """
+    inventory = snapshot_aws_mod.AWSInventory(profile, run=run, timeout=IDENTITY_TIMEOUT_SECONDS)
+    account = str(inventory.account_id() or "")
+    if account:
+        return AwsReach(profile, account, True, f"account {account}")
+    detail = inventory.last_failure or "the identity call named no account"
+    return AwsReach(profile, inventory.configured("sso_account_id"), False, detail)
+
+
+def aws_access_for(org, account, *, run=None):
+    """The access that reaches one AWS account, said the way a person acts on it.
+
+    A declared profile is named only when it is known to reach that account: by its live session, or —
+    without one — by the account its own configuration names, which only an SSO profile states.
+    Otherwise the account itself is named, so a person is never sent to log in to a profile that cannot
+    help.
+    """
+    try:
+        profiles = _aws_profiles(org)
+    except org_config_mod.AwsProfilesInvalid as error:
+        return f"a credential for AWS account {account}; the declared AWS profiles cannot be read: {error}"
+    reaching = sorted(profile for profile in profiles if aws_reach(profile, run=run).account == account)
+    if reaching:
+        return f"a session for declared AWS profile {' or '.join(reaching)} (account {account})"
+    return f"a credential for AWS account {account}, which no declared AWS profile is known to reach"
+
+
 def _check_aws(profile, *, run=None):
-    # Resolved at the call rather than captured as a default: a default binds the function this module
-    # imported, so a caller — or a test — replacing `subprocess.run` would be running against the real
-    # CLI while believing it had substituted one.
-    run = run or subprocess.run
-    try:
-        completed = run(
-            ["aws", "sts", "get-caller-identity", "--profile", profile, "--output", "json"],
-            capture_output=True, text=True, timeout=IDENTITY_TIMEOUT_SECONDS, check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return Access(f"aws:{profile}", False, f"the identity call did not complete: {error}")
-    if completed.returncode != 0:
-        # The CLI's own message names which of the many causes it was — an expired SSO session, an
-        # unknown profile, a denied role — and that is what decides who fixes it.
-        return Access(f"aws:{profile}", False, kernel_mod.one_line(
-            completed.stderr or f"exit {completed.returncode}", 200))
-    try:
-        identity = json.loads(completed.stdout)
-    except ValueError as error:
-        return Access(f"aws:{profile}", False, f"the identity response was not JSON: {error}")
-    return Access(f"aws:{profile}", True, f"account {identity.get('Account') or 'unknown'}")
+    reach = aws_reach(profile, run=run)
+    detail = reach.detail
+    if not reach.live and reach.account:
+        detail = f"{detail} (configured for account {reach.account})"
+    return Access(f"aws:{profile}", reach.live, detail)
 
 
 def _check_atlassian(org, ref, services):

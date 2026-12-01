@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dastlib.domain import plan_models as plan_models_mod
+from dastlib.domain.workflow_models import EventLevel
 from dastlib.workflow import facts as facts_mod, gates as gates_mod
 from dastlib.workflow.engine_models import Decision, DecisionKind, StageFailed
 
@@ -19,7 +20,7 @@ def universal_gates(store, run_id, phase, *, mode, load_spec):
         if gates_mod.answer_for(store.runs_dir, run_id, gate.name):
             continue
         try:
-            resolved, answer = gates_mod.resolve(
+            gates_mod.settle(
                 store.runs_dir,
                 run_id,
                 gates_mod.GateRequest(gate.name, detail="the core requires it"),
@@ -34,14 +35,6 @@ def universal_gates(store, run_id, phase, *, mode, load_spec):
                 gate=gate.name,
                 reasons=(str(unanswered), gate.why),
             )
-        gates_mod.record_answer(
-            store.runs_dir,
-            run_id,
-            resolved.name,
-            answer=answer,
-            source="registered",
-            detail="answered by the registered policy",
-        )
     return None
 
 
@@ -55,12 +48,15 @@ def settle_step_gate(store, run_id, step, phase, *, detail, mode, load_spec):
     except ValueError as undeclared:
         raise StageFailed(step.id, str(undeclared)) from undeclared
     try:
-        gate, answer = gates_mod.resolve(
+        gates_mod.settle(
             store.runs_dir,
             run_id,
             gates_mod.GateRequest(step.requires_gate, detail=detail),
             mode=mode,
             load_spec=load_spec,
+            event=lambda operation, message: store.record_event(
+                run_id, operation, message, phase=phase, level=EventLevel.WARN
+            ),
         )
     except gates_mod.GateUnanswerable as unanswered:
         return Decision(
@@ -70,25 +66,5 @@ def settle_step_gate(store, run_id, step, phase, *, detail, mode, load_spec):
             stage=step.id,
             gate=step.requires_gate,
             reasons=(str(unanswered),),
-        )
-    if gate.takes_value:
-        gates_mod.record_answer(
-            store.runs_dir,
-            run_id,
-            gate.name,
-            answer=answer,
-            source="registered",
-            detail=detail,
-        )
-    else:
-        gates_mod.record_degradation(
-            store.runs_dir,
-            run_id,
-            gate,
-            answer=answer,
-            detail=detail,
-            event=lambda operation, message: store.record_event(
-                run_id, operation, message, phase=phase, level="WARN"
-            ),
         )
     return None

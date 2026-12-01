@@ -122,6 +122,21 @@ def _identifier(value: object, punctuation: str) -> bool:
     )
 
 
+class RunEventCode(StrEnum):
+    """The `code` an `integration_run_events` row carries when no contract error names it. The
+    integrator reads these values, so they are fixed."""
+
+    RUN_ACCEPTED = "RUN_ACCEPTED"
+    STAND_SELECTION_STARTED = "STAND_SELECTION_STARTED"
+    STAND_SELECTION_NOT_APPLICABLE = "STAND_SELECTION_NOT_APPLICABLE"
+    STAND_RESOLVED_LIVE = "STAND_RESOLVED_LIVE"
+    STAND_SELECTED = "STAND_SELECTED"
+    RUN_STARTED = "RUN_STARTED"
+    STOP_REQUESTED = "STOP_REQUESTED"
+    SUPERVISOR_LOG = "SUPERVISOR_LOG"
+    RUN_TERMINAL = "RUN_TERMINAL"
+
+
 class ContractErrorCode(StrEnum):
     INVALID_REQUEST = "INVALID_REQUEST"
     UNSUPPORTED_CONTRACT = "UNSUPPORTED_CONTRACT"
@@ -178,6 +193,10 @@ class DastRunState(StrEnum):
             self.COMPLETED_WITH_DEGRADATION,
             self.FAILED_WITH_PARTIAL_RESULTS,
         }
+
+
+#: The states in which a run still holds provider capacity: every state that is not terminal.
+IN_FLIGHT_STATES = frozenset(state for state in DastRunState if not state.terminal)
 
 
 class DastTriggerType(StrEnum):

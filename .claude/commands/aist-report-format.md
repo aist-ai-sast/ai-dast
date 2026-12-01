@@ -61,8 +61,8 @@ A section needs a revision, and an unread head is an ordinary state of an unsync
 send a sectioned report the platform would refuse whole, the export falls back to the flat shape with
 every finding and records `delivery_quality: degraded`. A run loses the split, never the delivery.
 
-Which repository a finding is published under is the engine's, from the plan row's own `repository` and
-failing that the first declared key. No finding carries a repository field: AIST stores no column for
+Which repository a finding is published under is the engine's, from the `repository` of the work that
+registered its verdict — a plan row, or a check an agent proposed — and failing that the first declared key. No finding carries a repository field: AIST stores no column for
 one and refuses a report that sends it. Nothing here is a report writer's decision; what a spec author
 owes is `onboard-target`'s.
 

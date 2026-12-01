@@ -14,7 +14,9 @@ from dastlib.domain.launch_models import (
     WorkflowLaunch,
     normalised_resolution,
 )
-from dastlib.domain.workflow_models import LaunchMode
+from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.stand_models import StandOption
+from dastlib.domain.workflow_models import EventLevel, LaunchMode, WorkflowOperation
 from dastlib.run import (
     connection as connection_mod,
     run_prep as run_prep_mod,
@@ -23,6 +25,7 @@ from dastlib.run import (
 )
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import gates as gates_mod, launch_authority as launch_authority_mod
+from dastlib.workflow.engine_models import BootstrapKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +46,7 @@ class BootstrapServices:
     record_declared_accesses: Callable[..., None]
     record_unprovisionable_accounts: Callable[..., None]
     probe_callback_channel: Callable[..., None]
-    stand_options: Callable[..., list[dict[str, Any]]]
+    stand_options: Callable[..., list[StandOption]]
     release_failed_bootstrap: Callable[..., None]
     wait: Callable[..., Any]
     outcome: type
@@ -99,9 +102,10 @@ class BootstrapCoordinator:
             return self.services.wait(
                 run.run_id,
                 inputs.target,
-                "connection",
-                "the operator must choose direct, protonvpn or tor before Phase 0 reaches the target",
-                options=("direct", "protonvpn", "tor"),
+                gates_mod.CONNECTION_GATE.name,
+                f"the operator must choose {', '.join(policy_mod.CONNECTION_MODES)} before Phase 0 reaches "
+                "the target",
+                options=policy_mod.CONNECTION_MODES,
                 preparation=run.prepared.model_dump(by_alias=True, exclude_unset=True),
             )
         if run.launch.phase_0_prepared:
@@ -266,7 +270,7 @@ class BootstrapCoordinator:
         self.services.event(
             store,
             run_id,
-            "bootstrap-resolved",
+            WorkflowOperation.BOOTSTRAP_RESOLVED,
             f"Launch resolved: target={inputs.target}, scenario={prepared.scenario_type}, "
             f"tier={prepared.tier}, depth={prepared.run_type}",
         )
@@ -292,19 +296,17 @@ class BootstrapCoordinator:
     def _validate_durable_launch(self, run_id, launch, inputs):
         if launch.phase_0_prepared:
             try:
-                launch = WorkflowLaunch.model_validate(
-                    launch_authority_mod.validate(
-                        self.runtime.layout.runs_dir,
-                        run_id,
-                        database_path=self.runtime.layout.database_path,
-                    )
+                launch = launch_authority_mod.validate(
+                    self.runtime.layout.runs_dir,
+                    run_id,
+                    database_path=self.runtime.layout.database_path,
                 )
             except launch_authority_mod.LaunchAuthorityDrift as drift:
                 raise self.services.refused(str(drift), exit_code=3) from drift
-        recorded_mode = str(launch.mode or "")
+        recorded_mode = launch.mode
         if recorded_mode and recorded_mode != inputs.mode:
             raise self.services.refused(
-                f"launch mode cannot change after run creation ({recorded_mode!r} != {inputs.mode!r})",
+                f"launch mode cannot change after run creation ({str(recorded_mode)!r} != {str(inputs.mode)!r})",
                 exit_code=3,
             )
         if not recorded_mode:
@@ -351,11 +353,17 @@ class BootstrapCoordinator:
             str(run.launch.connection or ""),
         )
         if not connection:
-            connection = gates_mod.answer_for(self.runtime.layout.runs_dir, run.run_id, "connection")
-        if not connection and run.inputs.mode == "unattended":
-            policy = run.inputs.context.get("autonomous_policy") or {}
-            connection = str((policy.get("connection") or {}).get("mode") or "")
+            connection = gates_mod.answer_for(
+                self.runtime.layout.runs_dir, run.run_id, gates_mod.CONNECTION_GATE.name
+            )
+        if not connection and run.inputs.mode == LaunchMode.UNATTENDED:
+            registered, _carried = self._policy(run).answer(gates_mod.CONNECTION_GATE)
+            connection = str(registered or "")
         return connection
+
+    @staticmethod
+    def _policy(run):
+        return policy_mod.RunPolicy.from_context(run.inputs.context)
 
     def _resume(self, run, connection):
         recorded = str(run.launch.connection or "")
@@ -368,14 +376,14 @@ class BootstrapCoordinator:
             raised = self.services.run_operator(
                 run.store,
                 run.run_id,
-                "0",
+                RunPhase.SPEC,
                 "connection resume",
                 lambda: connection_mod.raise_connection(recorded or connection),
             )
-            if not raised.get("ok"):
-                raise self.services.refused(f"connection did not resume: {raised.get('detail')}")
+            if not raised.ok:
+                raise self.services.refused(f"connection did not resume: {raised.detail}")
             return self.services.outcome(
-                kind="READY",
+                kind=BootstrapKind.READY,
                 run_id=run.run_id,
                 target=run.inputs.target,
                 resumed=True,
@@ -390,34 +398,31 @@ class BootstrapCoordinator:
             raised = self.services.run_operator(
                 run.store,
                 run.run_id,
-                "0",
+                RunPhase.SPEC,
                 "connection raise",
                 lambda: connection_mod.raise_connection(connection),
             )
-            if not raised.get("ok"):
-                raise self.services.refused(f"connection did not come up: {raised.get('detail')}")
+            if not raised.ok:
+                raise self.services.refused(f"connection did not come up: {raised.detail}")
             # The mode decides who answered: an attended gateway run carries a registered policy too,
             # and crediting that policy would attribute the operator's own answer to an integrator
             # that never gave it.
-            connection_gate = gates_mod.declared_gate(
-                gates_mod.for_run(self.runtime.layout.runs_dir, run.run_id), "connection"
-            )
             gates_mod.record_answer(
                 self.runtime.layout.runs_dir,
                 run.run_id,
-                "connection",
+                gates_mod.CONNECTION_GATE.name,
                 answer=connection,
                 source=policy_mod.answer_source(
-                    policy_mod.RunPolicy.from_context(run.inputs.context),
-                    connection_gate,
+                    self._policy(run),
+                    gates_mod.CONNECTION_GATE,
                     attended=run.inputs.mode == LaunchMode.ATTENDED,
                 ),
-                detail=f"raised for Phase 0: {raised.get('detail')}",
+                detail=f"raised for Phase 0: {raised.detail}",
             )
             self.services.event(
                 run.store,
                 run.run_id,
-                "connection-ready",
+                WorkflowOperation.CONNECTION_READY,
                 f"Phase 0 connection ready: {connection}",
             )
             self.services.record_declared_accesses(self.runtime, run.store, run.run_id)
@@ -443,7 +448,7 @@ class BootstrapCoordinator:
                 stand_options = self.services.run_operator(
                     run.store,
                     run.run_id,
-                    "0",
+                    RunPhase.SPEC,
                     f"{run.scenario.scenario_type} stand menu",
                     lambda: self.services.stand_options(
                         run.scenario,
@@ -454,12 +459,12 @@ class BootstrapCoordinator:
                             run.run_id,
                             run.inputs.context,
                             run.store,
-                            "0",
+                            RunPhase.SPEC,
                         ),
                     ),
                 )
             except gates_mod.GateRequest as gate_request:
-                waiting = self._resolve_stand_gate(run, connection, gate_request)
+                waiting = self._settle_gate(run, connection, gate_request, waiting_for="AWS session gate wait")
                 if waiting is not None:
                     return waiting
                 attempts += 1
@@ -487,23 +492,32 @@ class BootstrapCoordinator:
             preparation=run.prepared.model_dump(by_alias=True, exclude_unset=True),
         )
 
-    def _resolve_stand_gate(self, run, connection, gate_request):
+    def _settle_gate(self, run, connection, gate_request, *, waiting_for):
+        """Settle a gate Phase 0 met, or release the connection and return the wait it leaves.
+
+        A gate this run cannot answer is a wait, not a refusal. Any other failure is announced and
+        refused here; releasing the connection on that path is the caller's, whose own fault path
+        already releases it.
+        """
         try:
-            gate, answer = gates_mod.resolve(
+            gates_mod.settle(
                 self.runtime.layout.runs_dir,
                 run.run_id,
                 gate_request,
                 mode=run.inputs.mode,
                 load_spec=self.runtime.load_spec,
+                event=lambda operation, message: self.services.event(
+                    run.store, run.run_id, operation, message, level=EventLevel.WARN
+                ),
             )
         except gates_mod.GateUnanswerable as unanswered:
-            self.services.release_failed_bootstrap(run.store, run.run_id, connection, "AWS session gate wait")
+            self.services.release_failed_bootstrap(run.store, run.run_id, connection, waiting_for)
             self.services.event(
                 run.store,
                 run.run_id,
-                "gate-waiting",
+                WorkflowOperation.GATE_WAITING,
                 f"Phase 0 waits for {gate_request.gate_name}: {gate_request.detail}",
-                level="WARN",
+                level=EventLevel.WARN,
             )
             return self.services.wait(
                 run.run_id,
@@ -512,16 +526,15 @@ class BootstrapCoordinator:
                 str(unanswered),
                 preparation=run.prepared.model_dump(by_alias=True, exclude_unset=True),
             )
-        gates_mod.record_degradation(
-            self.runtime.layout.runs_dir,
-            run.run_id,
-            gate,
-            answer=answer,
-            detail=gate_request.detail,
-            event=lambda operation, message: self.services.event(
-                run.store, run.run_id, operation, message, level="WARN"
-            ),
-        )
+        except BaseException as refusal:
+            self.services.event(
+                run.store,
+                run.run_id,
+                WorkflowOperation.BOOTSTRAP_FAILED,
+                f"Phase 0 could not persist gate {gate_request.gate_name}: {refusal}",
+                level=EventLevel.ERROR,
+            )
+            raise self.services.refused(f"Phase 0 gate outcome could not be persisted: {refusal}") from refusal
         return None
 
     def _prepare_scenario_launch(self, run, connection):
@@ -533,7 +546,7 @@ class BootstrapCoordinator:
                 prepared_launch = self.services.run_operator(
                     run.store,
                     run.run_id,
-                    "0",
+                    RunPhase.SPEC,
                     f"{run.prepared.scenario_type} preparation",
                     lambda: run.scenario.prepare_launch(
                         run.inputs.spec,
@@ -542,7 +555,7 @@ class BootstrapCoordinator:
                             run.run_id,
                             run.inputs.context,
                             run.store,
-                            "0",
+                            RunPhase.SPEC,
                         ),
                         target_host=run.prepared.target_host,
                         invocation_scope=scope,
@@ -558,7 +571,13 @@ class BootstrapCoordinator:
                     )
                 return prepared_launch
             except gates_mod.GateRequest as gate_request:
-                waiting = self._resolve_scenario_gate(run, connection, gate_request)
+                try:
+                    waiting = self._settle_gate(run, connection, gate_request, waiting_for="gate wait")
+                except BaseException:
+                    self.services.release_failed_bootstrap(
+                        run.store, run.run_id, connection, "gate outcome write failure"
+                    )
+                    raise
                 if waiting is not None:
                     return waiting
                 attempts += 1
@@ -575,69 +594,12 @@ class BootstrapCoordinator:
                 self.services.event(
                     run.store,
                     run.run_id,
-                    "bootstrap-failed",
+                    WorkflowOperation.BOOTSTRAP_FAILED,
                     f"Phase 0 preparation failed: {detail}",
-                    level="ERROR",
+                    level=EventLevel.ERROR,
                 )
                 raise self.services.refused(f"scenario Phase 0 preparation failed: {detail}") from refusal
 
-    def _resolve_scenario_gate(self, run, connection, gate_request):
-        try:
-            gate, answer = gates_mod.resolve(
-                self.runtime.layout.runs_dir,
-                run.run_id,
-                gate_request,
-                mode=run.inputs.mode,
-                load_spec=self.runtime.load_spec,
-            )
-        except gates_mod.GateUnanswerable as unanswered:
-            self.services.release_failed_bootstrap(run.store, run.run_id, connection, "gate wait")
-            self.services.event(
-                run.store,
-                run.run_id,
-                "gate-waiting",
-                f"Phase 0 waits for {gate_request.gate_name}: {gate_request.detail}",
-                level="WARN",
-            )
-            return self.services.wait(
-                run.run_id,
-                run.inputs.target,
-                gate_request.gate_name,
-                str(unanswered),
-                preparation=run.prepared.model_dump(by_alias=True, exclude_unset=True),
-            )
-        try:
-            if gate.takes_value:
-                gates_mod.record_answer(
-                    self.runtime.layout.runs_dir,
-                    run.run_id,
-                    gate.name,
-                    answer=answer,
-                    source="registered",
-                    detail=gate_request.detail,
-                )
-            else:
-                gates_mod.record_degradation(
-                    self.runtime.layout.runs_dir,
-                    run.run_id,
-                    gate,
-                    answer=answer,
-                    detail=gate_request.detail,
-                    event=lambda operation, message: self.services.event(
-                        run.store, run.run_id, operation, message, level="WARN"
-                    ),
-                )
-        except BaseException as refusal:
-            self.services.release_failed_bootstrap(run.store, run.run_id, connection, "gate outcome write failure")
-            self.services.event(
-                run.store,
-                run.run_id,
-                "bootstrap-failed",
-                f"Phase 0 could not persist gate {gate_request.gate_name}: {refusal}",
-                level="ERROR",
-            )
-            raise self.services.refused(f"scenario Phase 0 gate outcome could not be persisted: {refusal}") from refusal
-        return None
 
     def _seal_ready(self, run, connection, prepared_launch):
         try:
@@ -665,12 +627,12 @@ class BootstrapCoordinator:
             self.services.event(
                 run.store,
                 run.run_id,
-                "bootstrap-ready",
+                WorkflowOperation.BOOTSTRAP_READY,
                 f"Phase 0 deterministic preparation complete: {len(prepared_launch.hosts)} "
                 "scoped host(s); research may now be dispatched",
             )
             return self.services.outcome(
-                kind="READY",
+                kind=BootstrapKind.READY,
                 run_id=run.run_id,
                 target=run.inputs.target,
                 preparation=run.prepared.model_dump(by_alias=True, exclude_unset=True),

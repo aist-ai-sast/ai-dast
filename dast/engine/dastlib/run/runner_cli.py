@@ -9,7 +9,16 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
+
+
+class RunnerCommand(StrEnum):
+    """The host runner's subcommands; the parser declares one subparser per member."""
+
+    SERVE = "serve"
+    DRIVE = "drive"
+    CHECK_IN_FLIGHT = "check-in-flight"
 
 
 @dataclass(frozen=True)
@@ -45,10 +54,10 @@ def main(
         default_poll_seconds=default_poll_seconds,
         default_stop_grace_seconds=default_stop_grace_seconds,
     )
-    check_parser = commands.add_parser("check-in-flight", help="name active runs and start nothing")
+    check_parser = commands.add_parser(RunnerCommand.CHECK_IN_FLIGHT, help="name active runs and start nothing")
     _add_locations(check_parser)
     args = parser.parse_args(argv)
-    if args.command == "check-in-flight":
+    if args.command == RunnerCommand.CHECK_IN_FLIGHT:
         return _check_in_flight(args, services.runs_in_flight)
 
     env = {
@@ -70,7 +79,7 @@ def main(
     except services.scan_cli_unavailable as error:
         logging.getLogger("dast-runner").error("Refusing to serve: %s", error)
         return 78
-    if args.command == "drive":
+    if args.command == RunnerCommand.DRIVE:
         return _drive(args, scan_cli, settings, services)
 
     logging.getLogger("dast-runner").info(
@@ -110,14 +119,16 @@ def _add_runtime_options(command, default_poll_seconds, default_stop_grace_secon
 
 
 def _configure_serve(commands, *, default_poll_seconds, default_stop_grace_seconds):
-    parser = commands.add_parser("serve", help="watch the gateway spool")
+    parser = commands.add_parser(RunnerCommand.SERVE, help="watch the gateway spool")
     _add_locations(parser)
     _add_runtime_options(parser, default_poll_seconds, default_stop_grace_seconds)
     parser.add_argument("--once", action="store_true", help="make a single pass and exit")
 
 
 def _configure_drive(commands, *, default_poll_seconds, default_stop_grace_seconds):
-    parser = commands.add_parser("drive", help="drive one existing attended run to its next gate or terminal state")
+    parser = commands.add_parser(
+        RunnerCommand.DRIVE, help="drive one existing attended run to its next gate or terminal state"
+    )
     parser.add_argument("run_id")
     _add_locations(parser)
     _add_runtime_options(parser, default_poll_seconds, default_stop_grace_seconds)

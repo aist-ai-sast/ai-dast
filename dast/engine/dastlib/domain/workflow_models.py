@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from dastlib.domain.domain_base import (
     ArtifactModel,
@@ -25,8 +26,9 @@ from dastlib.domain.domain_base import (
     Texts,
 )
 from dastlib.domain.operation_models import OwnedOperation
-from dastlib.domain.plan_models import SurfaceCoverage
-from dastlib.domain.queue_control_models import QueueHold, QueueReceipt, RunAnnotation
+from dastlib.domain.plan_models import GateDegradation, SurfaceCoverage
+from dastlib.domain.queue_control_models import HoldKind, QueueHold, QueueReceipt, QueueState, RunAnnotation
+from dastlib.domain.target_context_models import EnvRules
 
 
 class JobStatus(StrEnum):
@@ -84,10 +86,19 @@ RESTART_POLICIES = tuple(policy.value for policy in RestartPolicy)
 AGENT_EXECUTION_VERSION = 1
 
 
-#: The value `origin` carries for work an agent proposed. It is spelled here rather than read off
-#: `JobExecutor`, which answers a different question — who runs a job, not where it came from — and
-#: shares this spelling by coincidence.
-AGENT_ORIGIN = "agent"
+class JobOrigin(StrEnum):
+    """Who declared one ledger job: where the work came from, not who runs it.
+
+    Distinct from `JobExecutor`, which answers who runs a job and shares two spellings by coincidence.
+    `FLOOR` and `SCENARIO` are plan work the engine mints from the run's floor and from a scenario's own
+    sections or steps; `OPERATOR` is work a person authored on a running run.
+    """
+
+    ENGINE = "engine"
+    AGENT = "agent"
+    SCENARIO = "scenario"
+    FLOOR = "floor"
+    OPERATOR = "operator"
 
 
 def is_agent_proposed_check(job) -> bool:
@@ -97,14 +108,16 @@ def is_agent_proposed_check(job) -> bool:
     what the budget gate refuses on. Both halves must read the same rule or the count and the refusal
     disagree, which is why this is a predicate rather than an expression written at each.
     """
-    return job.origin == AGENT_ORIGIN and job.purpose == JobPurpose.CHECK and not job.plan_rows
+    return job.origin == JobOrigin.AGENT and job.purpose == JobPurpose.CHECK and not job.plan_rows
 
 
 def retry_stage_command(run_id, stage):
-    """How an operator releases a stage its restart policy will not release by itself.
+    """How an operator releases a stage the run holds: one its restart policy will not release by itself,
+    or one that spent its retry bound.
 
-    One spelling, because three places say it: the decision that waits on the stage, the error the
-    recovery writes against it, and the status that lists it apart from work the dispatcher requeues.
+    One spelling, because several places say it: the decision that waits on the stage, the error the
+    recovery writes against it, the operator action at its bound, and the status that lists it apart from
+    work the dispatcher requeues.
     """
     return f"dast workflow-retry-stage {run_id} --stage {stage} --acknowledge-possible-prior-effect"
 
@@ -258,14 +271,57 @@ def running_agent_jobs(jobs):
             if row.executor == JobExecutor.AGENT and row.status == JobStatus.RUNNING]
 
 
+class CoreJob(StrEnum):
+    """The ids of the agent jobs every run may owe, which `engine_jobs.CORE_JOBS` declares."""
+
+    ACCOUNT_PROVISION = "phase-1-provision-accounts"
+    ENVIRONMENT_PREPARATION = "phase-3-environment-preparation"
+    DISCOVERY = "phase-6-discovery"
+    SKILL_GROWTH = "phase-9-skill-growth"
+
+
+class OutputKind(StrEnum):
+    """The addressed forms a job's declared output or a scenario step's completion takes:
+    `<kind>:<value>`. Any other output is a bare token its result acknowledges."""
+
+    ARTIFACT = "artifact"
+    RUN_STATE = "run-state"
+    VERDICTS = "verdicts"
+
+    def of(self, value) -> str:
+        """The address of `value` in this form."""
+        return f"{self}:{value}"
+
+    @classmethod
+    def split(cls, address) -> tuple[OutputKind | None, str]:
+        """An address as its kind and value, or `(None, address)` for one in no addressed form."""
+        kind, separator, value = str(address).partition(":")
+        if separator and kind in set(cls):
+            return cls(kind), value
+        return None, str(address)
+
+
+class RequiredOutput(StrEnum):
+    """The outputs a job declares whose owner the engine reads to settle it."""
+
+    VERDICTS_INPUTS = OutputKind.VERDICTS.of("inputs")
+    VERIFICATION_INPUTS = "verification:inputs"
+    PROD_VALIDATION_INPUTS = "prod-validation:inputs"
+    FINDINGS_INPUTS = "findings:inputs"
+    TRACKER_RECORD_INPUTS = "tracker-record:inputs"
+
+
 def may_have_external_side_effects(agent_contract, env_rules, required_outputs=()):
     """Whether a lost attempt must reconcile externally observable state before retrying."""
     if agent_contract in READING_CONTRACTS:
         return False
     return (
         agent_contract in STATEFUL_CONTRACTS
-        or env_rules != "read-only"
-        or (agent_contract == AgentContractName.REPORT and "tracker-record:inputs" in required_outputs)
+        or env_rules != EnvRules.READ_ONLY
+        or (
+            agent_contract == AgentContractName.REPORT
+            and RequiredOutput.TRACKER_RECORD_INPUTS in required_outputs
+        )
     )
 
 
@@ -304,6 +360,7 @@ def handouts_of(ledger_payload, job_id):
 LIFECYCLE_FIELDS = (
     "status",
     "attempt",
+    "failed_attempts",
     "futile_attempts",
     "not_before",
     "publication_failures",
@@ -353,9 +410,21 @@ class WorkflowOperation(StrEnum):
     AGENT_RESULT_NORMALIZED = "agent-result-normalized"
     REPAIR_PUBLISHED = "repair-published"
     TERMINAL_ISSUE = "terminal-issue"
+    #: The finalizer filed the run's terminal verdict; work completed after it is what can outgrow it.
+    RUN_FILED = "run-filed"
     TERMINAL_ISSUE_STORAGE_FAILED = "terminal-issue-storage-failed"
-    #: An operator tombstone: the job settled without coverage. The strings come from the
-    #: `JobStatus` members `store_control` records the transition under.
+    ADMISSION_REJECTED = "admission-rejected"
+    SCOPE_ADMITTED = "scope-admitted"
+    QUEUE_CONTROL = "queue-control"
+    VERDICT_RECORDED = "verdict-recorded"
+    VERDICT_UPDATED = "verdict-updated"
+    VERIFICATION_RECORDED = "verification-recorded"
+    FINDING_DISPUTED = "finding-disputed"
+    FINDING_STORED = "finding-stored"
+    SKILL_AUDIT_RECORDED = "skill-audit-recorded"
+    SKILL_REVISION_RECORDED = "skill-revision-recorded"
+    #: An operator tombstone: the job settled without coverage. `store_control._DISPOSITIONS` pairs each
+    #: with the `JobStatus` the job is left in.
     CANCELLED = "cancelled"
     DELAYED = "delayed"
 
@@ -385,6 +454,11 @@ class OperatorImpact(StrEnum):
     NONE = "none"
 
 
+#: The part of the operator vocabulary a repair agent may claim in its terminal diagnosis.
+REPAIR_CLASSIFICATIONS = (OperatorClassification.ENGINE_DEFECT, OperatorClassification.CONTRACT_DEFECT)
+REPAIR_IMPACTS = (OperatorImpact.AUDIT, OperatorImpact.DELIVERY, OperatorImpact.FINDINGS, OperatorImpact.SOURCE)
+
+
 class EventLevel(StrEnum):
     """How loudly one workflow event reaches the operator."""
 
@@ -394,6 +468,34 @@ class EventLevel(StrEnum):
 
 
 WORKFLOW_OPERATIONS = tuple(operation.value for operation in WorkflowOperation)
+
+
+class SettlementOutcome(StrEnum):
+    """The `outcome` a job result file records for work the engine performed itself — a stage, a scenario
+    step, a wave barrier — and for a repair's publication manifest.
+
+    The other vocabulary that field carries is `AgentOutcome`, which an agent session's result records.
+    """
+
+    SETTLED = "settled"
+    FAILED = "failed"
+    WAITING_GATE = "waiting-gate"
+
+
+class AgentOutcome(StrEnum):
+    """How one agent session ended.
+
+    `WAITING` is not terminal: the session registers an experiment for the host to run and is
+    continued once with its result. The other two settle the attempt.
+    """
+
+    COMPLETED = "completed"
+    FAILED = "failed"
+    WAITING = "waiting"
+
+
+#: What a repair publication's `before_sha256` says for a destination that does not exist yet.
+ABSENT_DESTINATION = "absent"
 
 
 class RepairResultInvalid(ValueError):
@@ -431,6 +533,21 @@ class RepairPublication(BaseModel):
     reason: str
 
 
+class RepairWork(BaseModel):
+    """What a failed mechanical stage asks its repair job to do, as the stage's `failure_work` states it.
+
+    Only these fields are the stage's to state; the repair job's lifecycle, authority and destinations
+    are the engine's.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    purpose: JobPurpose
+    objective: str
+    inputs: tuple[str, ...]
+    required_outputs: tuple[str, ...]
+
+
 def _contained_relative(value, *, field: str) -> str:
     relative = str(value or "").replace("\\", "/")
     if (
@@ -450,7 +567,7 @@ def validate_repair_publications(result) -> tuple[RepairPublication, ...]:
         raise RepairResultInvalid(
             "successful repair result must contain exactly outcome, outputs and repair_publications"
         )
-    if result["outcome"] != "settled":
+    if result["outcome"] != SettlementOutcome.SETTLED:
         raise RepairResultInvalid("successful repair outcome must be settled")
     if not isinstance(result["outputs"], list) or not all(
         isinstance(value, str) and value for value in result["outputs"]
@@ -471,8 +588,8 @@ def validate_repair_publications(result) -> tuple[RepairPublication, ...]:
                 f"repair_publications[{index}] must contain exactly staged_path, destination, before_sha256 and reason"
             )
         before = str(row["before_sha256"] or "")
-        if before != "absent" and not re.fullmatch(r"[0-9a-f]{64}", before):
-            raise RepairResultInvalid("before_sha256 must be a lowercase sha256 or 'absent'")
+        if before != ABSENT_DESTINATION and not re.fullmatch(r"[0-9a-f]{64}", before):
+            raise RepairResultInvalid(f"before_sha256 must be a lowercase sha256 or {ABSENT_DESTINATION!r}")
         reason = str(row["reason"] or "").strip()
         if not reason or len(reason) > 500:
             raise RepairResultInvalid("repair publication reason must contain 1..500 characters")
@@ -490,34 +607,128 @@ def validate_repair_publications(result) -> tuple[RepairPublication, ...]:
     return tuple(validated)
 
 
-def validate_repair_terminal_issue(result) -> dict | None:
-    """Validate a typed out-of-authority diagnosis recorded by a failed repair job."""
-    issue = result.get("repair_terminal_issue") if isinstance(result, dict) else None
-    if issue is None:
-        return None
-    if set(result) != {"repair_terminal_issue"}:
-        raise RepairResultInvalid("failed repair result must contain only repair_terminal_issue")
-    required = {"classification", "impact", "error", "action", "authority_boundary"}
-    if not isinstance(issue, dict) or set(issue) != required:
-        raise RepairResultInvalid(
-            "repair_terminal_issue must contain exactly classification, impact, error, action and authority_boundary"
-        )
-    classification = str(issue["classification"] or "")
-    impact = str(issue["impact"] or "")
-    if classification not in {"engine_defect", "contract_defect"} or impact not in {
-        "audit",
-        "delivery",
-        "findings",
-        "source",
-    }:
-        raise RepairResultInvalid("repair_terminal_issue classification or impact is not permitted")
-    validated = {"classification": classification, "impact": impact}
-    for field in ("error", "action", "authority_boundary"):
-        value = str(issue[field] or "").strip()
-        if not value or len(value) > 2_000:
-            raise RepairResultInvalid(f"repair_terminal_issue {field} must contain 1..2000 characters")
-        validated[field] = value
-    return validated
+def _diagnosis_sentence(value: str) -> str:
+    """One sentence of a repair's diagnosis, trimmed; the operator action it becomes holds 1..2000 characters.
+
+    A validator rather than a schema length, because the agent's result schema is generated from this
+    model and must not carry a constraint the model's transport does not honour.
+    """
+    stripped = value.strip()
+    if not stripped or len(stripped) > 2_000:
+        raise ValueError("must contain 1..2000 characters")
+    return stripped
+
+
+_DiagnosisSentence = Annotated[str, AfterValidator(_diagnosis_sentence)]
+
+
+class RepairTerminalIssue(BaseModel):
+    """A failed repair's diagnosis of a defect outside its authority, which a person settles.
+
+    The one validator of that diagnosis: the agent's result schema, the failure the store records and
+    the operator action recorded from it all read this model.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    classification: Literal[*REPAIR_CLASSIFICATIONS]
+    impact: Literal[*REPAIR_IMPACTS]
+    error: _DiagnosisSentence
+    action: _DiagnosisSentence
+    authority_boundary: _DiagnosisSentence
+
+
+class EstateDisposition(StrEnum):
+    """What the tool estate review does with one tool row a session reported."""
+
+    PROPOSE = "propose"
+    ALREADY_PINNED = "already-pinned"
+    DROPPED = "dropped"
+
+
+@dataclass(frozen=True)
+class ToolEstateAssessment:
+    """One tool a session lacked, and what the estate review proposes for it; a closing job's result carries
+    every row."""
+
+    job_id: str
+    binary: str
+    package: str
+    needed_for: str
+    proposal: str
+    disposition: EstateDisposition
+    reason: str
+
+
+#: Either outcome vocabulary a job result records: an agent session's, or the engine's own settlement's.
+ResultOutcome = AgentOutcome | SettlementOutcome
+
+
+class _JobResult(BaseModel):
+    """The one file a job's result is written to, as the field each settling site states.
+
+    Every field is optional because each site states a different part of it. A field nobody set is absent
+    from the file, so a site's result keeps the keys it states and no other.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    def written(self) -> dict[str, Any]:
+        """The mapping this result is written as: only the fields a settling site set."""
+        return self.model_dump(mode="json", exclude_unset=True)
+
+
+class JobSettlement(_JobResult):
+    """What a job that settled — or whose accepted answer is pending publication — records as its result.
+
+    `agent_publication` and `publication_intent` are what the host already accepted for the job, carried
+    across a later turn's result; `repair_commit` is written only by the host's repair publication.
+    """
+
+    outcome: ResultOutcome | None = None
+    detail: str | None = None
+    outputs: list[str] | None = None
+    ok: bool | None = None
+    wave: int | None = None
+    validation_requirements: list[ValidationRequirement] | None = None
+    domain_refs: list[str] | None = None
+    tool_growth: list[ToolEstateAssessment] | None = None
+    operator_objective_result: dict[str, Any] | None = None
+    repair_publications: list[RepairPublication] | None = None
+    repair_commit: dict[str, Any] | None = None
+    agent_publication: dict[str, Any] | None = None
+    publication_intent: dict[str, str] | None = None
+
+
+class JobFailure(_JobResult):
+    """What a failed handout records as its result.
+
+    `execution_failure` marks a session or process that failed rather than the work, and `recovery` the
+    command that releases a claim found stale. `agent_publication` is the accepted answer a failed local
+    publication retains; `repair_terminal_issue` is a repair's diagnosis, and stands alone.
+    """
+
+    outcome: ResultOutcome | None = None
+    detail: str | None = None
+    error: str | None = None
+    outputs: list[str] | None = None
+    ok: bool | None = None
+    blockers: list[str] | None = None
+    tool_growth: list[ToolEstateAssessment] | None = None
+    host_packages: list[str] | None = None
+    partial_domain_published: bool | None = None
+    host_tool_unavailable: bool | None = None
+    repair_terminal_issue: RepairTerminalIssue | None = None
+    execution_failure: bool | None = None
+    execution_started: bool | None = None
+    recovery: str | None = None
+    agent_publication: dict[str, Any] | None = None
+    publication_failures: int | None = None
+
+    @property
+    def reason(self) -> str:
+        """The sentence this failure gives for itself, or ``""``: what a person and the next attempt read."""
+        return self.error or self.detail or ""
 
 
 class PlanSummary(ArtifactModel):
@@ -542,12 +753,6 @@ class FindingSummary(ArtifactModel):
     inconclusive: Count = 0
 
 
-class GateOutcome(ArtifactModel):
-    gate: Text = ""
-    outcome: Text = ""
-    detail: Text = ""
-
-
 class TokenSummary(ArtifactModel):
     sessions: Count = 0
     calls: Count = 0
@@ -570,7 +775,6 @@ class CompletionStatus(ArtifactModel):
     #: different things — one waits for the dispatcher, the other for a person.
     required_jobs_blocked: Count = 0
     scenario_postconditions_complete: Flag = False
-    open_applicable_gates: Count = 0
     checkpoint_recorded: Flag = False
     complete: Flag = False
     reasons: Texts = []
@@ -588,18 +792,32 @@ class ValidationRequirement(ArtifactModel):
     detail: Text = ""
 
 
+class RetryBound(StrEnum):
+    """Which count of a job's failures reached its `RetryPolicy` bound: its futile handouts, all its
+    failed handouts, or its failed local publications of an accepted answer."""
+
+    FUTILE = "futile"
+    FAILURES = "failures"
+    PUBLICATION = "publication"
+
+
 class RetryPolicy(ArtifactModel):
-    """What restart does to an interrupted claim, and how many futile attempts the job may cost.
+    """What restart does to an interrupted claim, and how many failed attempts the job may cost.
 
-    One rule rather than a list of cases: an attempt counts against the bound when its cause is known to
-    reproduce, and the site that settles the attempt is the one that knows — so that site says so,
-    through `store.fail`'s `repeat_is_futile`. A cause nobody classified is handed back, because an
-    attempt is a whole agent session paid in full and abandoning work that may well settle costs more
-    than repeating it. Naming the causes here instead would put a second authority over a decision the
-    settling sites own, and it disagrees with them the moment either side gains a case.
+    Two bounds, both over handouts that ended WITHOUT a result: `max_futile_attempts` over those another
+    attempt would reproduce, `max_attempts` over all of them. A handout that produced an answer spends
+    neither, so a job handed out again because its answer went stale keeps its whole budget.
 
-    At the bound the job becomes terminal under `on_restart: fail`, which the dispatcher already
-    understands, and a person is told.
+    An attempt counts as futile when its cause is known to reproduce, and the site that settles the attempt
+    is the one that knows — so that site says so, through `store.fail`'s `repeat_is_futile`. A cause nobody
+    classified is handed back, because an attempt is a whole agent session paid in full and abandoning
+    work that may well settle costs more than repeating it. Naming the causes here instead would put a
+    second authority over a decision the settling sites own.
+
+    `exhausted_bound` is the one statement of the rule; every bound reader asks it — a job of its own
+    handouts, and the publication retry and the repair wave of the counts they keep against the same
+    `max_attempts`. The store transition that counts a job's failure to its bound makes the job terminal
+    under `on_restart: fail` and records an operator action, whatever kind of job it is.
     """
 
     #: Kept as text, not as `RestartPolicy`, because this model is loaded from a durable ledger: a
@@ -610,6 +828,15 @@ class RetryPolicy(ArtifactModel):
     max_attempts: Count = 8
     backoff_seconds: Count = 30
     max_backoff_seconds: Count = 300
+
+    def exhausted_bound(self, *, failures: int, futile: int) -> RetryBound | None:
+        """The bound ``failures`` failed handouts, ``futile`` of them reproducible, reached; `None` while
+        another attempt is owed."""
+        if futile >= self.max_futile_attempts:
+            return RetryBound.FUTILE
+        if failures >= self.max_attempts:
+            return RetryBound.FAILURES
+        return None
 
     def backoff_for(self, failures: int) -> int:
         """Seconds to withhold work after ``failures`` consecutive failures of one kind.
@@ -644,13 +871,18 @@ class WorkflowJob(ArtifactModel):
     #: `job_id`, so an id altered on the way to disk reads as a row that was never declared and the same
     #: work is minted again on every pass. `objective` and the other authored prose stay redacted.
     job_id: Identifier[Text] = ""
-    executor: Identifier[Text] = "agent"
+    #: `executor`, `purpose`, `env_rules`, `origin`, `phase` and `status` stay text, as
+    #: `RetryPolicy.on_restart` does, because this row is loaded from a durable ledger: a stored value
+    #: outside its enum loads rather than the whole ledger failing to parse. Of these, `job_validation`
+    #: refuses only a new job's `status` and `phase` outside their sets; any other unknown value compares
+    #: equal to no member. Each defaults to, and every comparison uses, a member.
+    executor: Identifier[Text] = JobExecutor.AGENT
     #: The closed execution contract selects one profile, input projection, result schema and applicator.
     #: It is explicit rather than inferred from purpose/phase/job id. Mechanical work leaves both fields at
     #: their zero values.
     agent_contract: Identifier[Text] = ""
     agent_execution_version: Count = 0
-    purpose: Identifier[Text] = "custom"
+    purpose: Identifier[Text] = JobPurpose.CUSTOM
     objective: Text = ""
     #: Context an operator added after the work was declared. It reaches the session that runs this
     #: job beside the run's annotations, and carries no authority: it replaces no part of the
@@ -681,6 +913,10 @@ class WorkflowJob(ArtifactModel):
     #: section and the id. `work_unit` is the scenario-defined grouping a job covers several rows under.
     plan_section: Identifier[Text] = ""
     work_unit: Identifier[Text] = ""
+    #: The declared source repository check work that is not a plan row reads. A plan row states its own,
+    #: which a job executing rows reads from the rows; on a target naming several repositories a check
+    #: that reads source cannot bind one without it.
+    repository: Identifier[Text] = ""
 
     def detached(self) -> WorkflowJob:
         """A validated copy, so a caller holding it cannot reach the row the ledger owns.
@@ -692,15 +928,46 @@ class WorkflowJob(ArtifactModel):
 
     def check_targets(self, assigned_rows):
         """Concrete assets, independent of the opaque work-unit key in a grouped job's scope."""
-        values = (row.get("target") or "" for row in assigned_rows) if self.plan_rows else self.scope
+        values = (row.target for row in assigned_rows) if self.plan_rows else self.scope
         return tuple(dict.fromkeys(str(value) for value in values))
+
+    @property
+    def exhausted_bound(self) -> RetryBound | None:
+        """The retry bound this job's failed handouts reached, or `None` while another is owed."""
+        return self.retry.exhausted_bound(failures=self.failed_attempts, futile=self.futile_attempts)
+
+    def counted_against(self, bound: RetryBound) -> int:
+        """How many of this job's failures count toward `bound`."""
+        return {
+            RetryBound.FUTILE: self.futile_attempts,
+            RetryBound.FAILURES: self.failed_attempts,
+            RetryBound.PUBLICATION: self.publication_failures,
+        }[bound]
+
+    @property
+    def spent_its_bound(self) -> bool:
+        """Failed work whose handouts reached a retry bound: terminal until a person acts on it."""
+        return self.status == JobStatus.FAILED and self.exhausted_bound is not None
+
+    @property
+    def awaits_retry(self) -> bool:
+        """Failed required work its restart policy hands back to the dispatcher.
+
+        Work that is not required is not retried: the run does not depend on it.
+        """
+        return self.status == JobStatus.FAILED and self.required and self.retry.on_restart == RestartPolicy.REQUEUE
+
+    @property
+    def handed_out_again(self) -> bool:
+        """Whether the dispatcher will hand this job out again without a person acting on it."""
+        return self.status in OPEN_JOB_STATUSES or (self.awaits_retry and self.exhausted_bound is None)
 
     required_outputs: Identifier[Texts] = []
     validation_requirements: Rows[ValidationRequirement] = []
     parent_job_id: Identifier[Text] = ""
     deferred_from_run: Identifier[Text] = ""
     deferred_from_job: Identifier[Text] = ""
-    origin: Identifier[Text] = "engine"
+    origin: Identifier[Text] = JobOrigin.ENGINE
     required: Flag = True
     phase: Identifier[Text] = ""
     queue_name: Identifier[Text] = ""
@@ -708,15 +975,20 @@ class WorkflowJob(ArtifactModel):
     source_verdict_id: Identifier[Text] = ""
     #: Opaque scenario-defined resource identity. Jobs with the same non-empty key do not overlap.
     concurrency_key: Identifier[Text] = ""
-    status: Identifier[Text] = "pending"
+    status: Identifier[Text] = JobStatus.PENDING
     disposition: Identifier[Text] = ""
     disposition_reason: Text = ""
     not_before: Text = ""
     publication_failures: Count = 0
     operations: list[OwnedOperation] = Field(default_factory=list)
+    #: Every handout, whatever it ended in. It names the attempt's session and per-attempt artifacts, so it
+    #: is identity, never a retry bound: a job reopened because its answer went stale is handed out again.
     attempt: Count = 0
-    #: Attempts whose outcome another attempt would reproduce. Counted apart from `attempt`, which
-    #: counts claims of every kind, so an interruption never spends the retry bound.
+    #: Handouts that ended without a result — a failure, a claim found interrupted, or one its holder gave
+    #: back. What `RetryPolicy.max_attempts` bounds.
+    failed_attempts: Count = 0
+    #: Failed handouts whose outcome another attempt would reproduce, a subset of `failed_attempts`. An
+    #: interruption is never one, so it spends only the wider bound.
     futile_attempts: Count = 0
     #: Phase-6 dispatch wave assigned atomically with the first claim. Zero means not handed out yet.
     #: It is lifecycle bookkeeping, not an instruction the agent may choose or change.
@@ -759,13 +1031,48 @@ class WorkflowEvent(ArtifactModel):
 
     event_id: Identifier[Text] = ""
     timestamp: Text = ""
-    level: Identifier[Text] = "INFO"
+    level: Identifier[Text] = EventLevel.INFO
     operation: Identifier[Text] = ""
     #: The one authored field of an event, and the only one redaction has anything to find in.
     message: Text = ""
     job_id: Identifier[Text] = ""
     phase: Identifier[Text] = ""
     duration_ms: Count = 0
+
+
+class ExecutionFailure(BaseModel):
+    """The session or process failed rather than the work, and whether it had started on the target."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: Whether the lost process may have acted on the stand. Carried with the job and reported; the next
+    #: attempt is handed out as it always is.
+    started: bool = True
+
+
+class FailureCause(BaseModel):
+    """How a failed handout ended, as only the site settling it can tell. `store.fail` reads it whole.
+
+    `futile`: another attempt would reproduce the outcome, so it spends the same-way bound.
+    `terminal`: no later attempt can succeed, so the job stops at once under `on_restart: fail`.
+    `execution`: set when the session or process failed rather than the work.
+    `awaits_answer`: the handout stopped to ask a person a question — a gate — rather than failing, so it
+    spends no attempt against the retry bound and the next one does not wait out the backoff.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    futile: bool = False
+    terminal: bool = False
+    execution: ExecutionFailure | None = None
+    awaits_answer: bool = False
+
+
+class JobRefusal(ArtifactModel):
+    """One refusal an attempt of a job was given, kept for the attempts after it."""
+
+    attempt: Count = 0
+    detail: Text = ""
 
 
 class RejectedProposal(ArtifactModel):
@@ -794,6 +1101,14 @@ class JobLedger(ArtifactModel):
     holds: Rows[QueueHold] = []
     operator_requests: Rows[QueueReceipt] = []
     annotations: Rows[RunAnnotation] = []
+
+    @property
+    def standing_operator_pauses(self) -> tuple[QueueHold, ...]:
+        """The operator pauses not yet released: the only holds that stop this run issuing work.
+
+        A hold of another kind stops nothing and is read only so the ledger that carries it loads.
+        """
+        return tuple(hold for hold in self.holds if hold.kind == HoldKind.OPERATOR and not hold.released_at)
 
 
 class ScopeRelation(ArtifactModel):
@@ -829,6 +1144,19 @@ class ScopeRelations(ArtifactModel):
     relations: Rows[ScopeRelation] = []
 
 
+class WorkflowProgress(StrEnum):
+    """Where a run's work stands, as its status reports it while its queue is issuing work."""
+
+    RUNNING = "running"
+    BLOCKED = "blocked"
+    COMPLETE = "complete"
+
+
+#: Where a run stands as its status reports it: its progress, or the queue's own state once an operator
+#: pause stops it issuing work.
+RunOutcome = WorkflowProgress | Literal[QueueState.PAUSING, QueueState.PAUSED]
+
+
 class WorkflowStatus(ArtifactModel):
     """A run's fully computed workflow status projection."""
 
@@ -838,11 +1166,13 @@ class WorkflowStatus(ArtifactModel):
     scenario_type: Text = ""
     phase: Text = ""
     phase_name: Text = ""
-    outcome: Text = "running"
+    #: Typed: this model is only ever projected, never read back from a stored artifact.
+    outcome: RunOutcome = WorkflowProgress.RUNNING
     plan: PlanSummary = Field(default_factory=PlanSummary)
     verdicts: VerdictSummary = Field(default_factory=VerdictSummary)
     findings: FindingSummary = Field(default_factory=FindingSummary)
-    gates: Rows[GateOutcome] = []
+    #: The gates this run passed by degrading, as the run records them; a gate still open is a wait.
+    gates: Rows[GateDegradation] = []
     coverage: SurfaceCoverage = Field(default_factory=SurfaceCoverage)
     tokens: TokenSummary = Field(default_factory=TokenSummary)
     artifacts: Texts = []

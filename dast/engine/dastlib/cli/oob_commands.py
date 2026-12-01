@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from enum import StrEnum
 
 from dastlib import (
     kernel as kernel_mod,
@@ -16,19 +17,27 @@ from dastlib import (
 from dastlib.workflow import store as workflow_store_mod
 
 
+class OobAction(StrEnum):
+    """The `dast oob` actions, in the order the parser offers them."""
+
+    BIND = "bind"
+    HOST = "host"
+    POLL = "poll"
+    STATUS = "status"
+    STAGE = "stage"
+    UNSTAGE = "unstage"
+    CONNECTIONS = "connections"
+    HASHES = "hashes"
+
+
+#: The actions read from the relay's own capture rather than from the job's callback channel.
+_CAPTURE_ACTIONS = frozenset((OobAction.HASHES, OobAction.CONNECTIONS))
+
+
 def configure_oob(parser):
     parser.add_argument(
         "action",
-        choices=[
-            "bind",
-            "host",
-            "poll",
-            "status",
-            "stage",
-            "unstage",
-            "connections",
-            "hashes",
-        ],
+        choices=[action.value for action in OobAction],
         help=(
             "poll: what arrived on this job's channel — the action a check runs. host: that job's "
             "callback host. bind: register it (the packet build does this already). status: whether "
@@ -82,7 +91,7 @@ def run_oob(
 ):
     """Return 3 for no interaction and 4 for an unusable callback channel."""
     runs_dir = runtime.layout.runs_dir
-    if args.action == "unstage":
+    if args.action == OobAction.UNSTAGE:
         return _unstage(args, runtime, workflow_store)
     if not args.job:
         print(
@@ -95,7 +104,7 @@ def run_oob(
     except oob_mod.OobError as error:
         print(str(error), file=sys.stderr)
         return 4
-    if args.action in {"hashes", "connections"}:
+    if args.action in _CAPTURE_ACTIONS:
         return capture(args, runtime)
     redactor = secret_scrub_mod.project_redactor(runtime.layout.project_root, runtime.layout.database_path)
     server, token = oob_settings(runtime)
@@ -141,7 +150,7 @@ def _unstage(args, runtime, workflow_store):
 
 def _perform_channel_action(args, runtime, *, server, token, redactor, print_found):
     runs_dir = runtime.layout.runs_dir
-    if args.action == "stage":
+    if args.action == OobAction.STAGE:
         org = org_config_mod.load_org_config(runtime.layout.project_root)
         print(
             oob_mod.stage(
@@ -156,7 +165,7 @@ def _perform_channel_action(args, runtime, *, server, token, redactor, print_fou
             )
         )
         return None
-    if args.action == "bind":
+    if args.action == OobAction.BIND:
         channel = oob_mod.bind(
             runs_dir,
             args.run_id,
@@ -165,9 +174,9 @@ def _perform_channel_action(args, runtime, *, server, token, redactor, print_fou
             token=token,
             redactor=redactor,
         )
-    elif args.action == "status":
+    elif args.action == OobAction.STATUS:
         channel = oob_mod.read_channel(runs_dir, args.run_id, args.job)
-    elif args.action == "host":
+    elif args.action == OobAction.HOST:
         print(oob_mod.host(runs_dir, args.run_id, args.job))
         return None
     else:
@@ -221,7 +230,7 @@ def run_oob_capture(args, runtime, *, workflow_store):
 
 
 def _captured_rows(action, transport, *, since, until):
-    if action == "hashes":
+    if action == OobAction.HASHES:
         return oob_mod.Interactions(
             oob_mod.ntlm_hashes(
                 transport=transport,

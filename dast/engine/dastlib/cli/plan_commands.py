@@ -7,7 +7,11 @@ import sys
 
 from dastlib.domain.plan_models import PHASES, PLAN_SECTIONS, SETTABLE_PLAN_ROW_STATUSES
 from dastlib.run import plan_state as plan_state_mod
-from dastlib.workflow import gates as workflow_gates_mod, skill_arguments as skill_arguments_mod
+from dastlib.workflow import (
+    application as application_mod,
+    gates as workflow_gates_mod,
+    skill_arguments as skill_arguments_mod,
+)
 
 
 def _configure_explore_plan(parser):
@@ -44,13 +48,23 @@ def _run_plan_build(args, runtime):
     # The CHECK-namespace resolver, not the any-kind skill index: a plan row's skill becomes a check job
     # invoked as `/checks:<name>`, so the planner and the packet builder answer "is this a check" with
     # the same function.
-    return plan_state_mod.cmd_plan_build(
+    status = plan_state_mod.cmd_plan_build(
         args,
         layout=runtime.layout,
         load_spec=runtime.load_spec,
         history_db=runtime.history_db(),
         check_skill_path=lambda skill: skill_arguments_mod.check_skill_path(runtime.layout.project_root, skill),
     )
+    if status:
+        return status
+    # Leads proposed before this run knew what it can perform were retained for that reason alone; now
+    # that the plan has bound it, each is judged again. A run built by hand has no ledger to offer from.
+    store = application_mod._store_for_existing_run(
+        runtime, args.run_id, redactor=application_mod.host_redactor(runtime),
+    )
+    for job_id in store.readmit_retained_proposals(args.run_id):
+        print(f"plan-build: admitted retained lead {job_id}")
+    return None
 
 
 def _configure_plan_mark(parser):
@@ -61,7 +75,9 @@ def _configure_plan_mark(parser):
         choices=list(PLAN_SECTIONS),
     )
     parser.add_argument("--id", required=True)
-    parser.add_argument("--status", required=True, choices=list(SETTABLE_PLAN_ROW_STATUSES))
+    parser.add_argument(
+        "--status", required=True, choices=[status.value for status in SETTABLE_PLAN_ROW_STATUSES],
+    )
 
 
 def _run_plan_mark(args, runtime):

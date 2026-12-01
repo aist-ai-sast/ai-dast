@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from enum import StrEnum
 
 
 def backup_repository(settings):
@@ -73,6 +74,12 @@ def classify_repository_failure(settings, fallback):
         return fallback
     detail = (probe.stderr or probe.stdout or "").strip().splitlines()
     return "repository unreachable: " + (detail[0] if detail else f"exit={probe.returncode}")
+
+
+class ResticMessage(StrEnum):
+    """The `message_type` of the one restic `--json` line this engine reads: the closing summary."""
+
+    SUMMARY = "summary"
 
 
 def restic_result_label(command_result, ok="ok"):

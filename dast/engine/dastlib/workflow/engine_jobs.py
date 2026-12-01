@@ -9,12 +9,23 @@ import re
 from pydantic import ConfigDict, field_validator
 
 from dastlib.domain import plan_models as plan_models_mod, workflow_models as workflow_models_mod
-from dastlib.domain.workflow_models import JobStatus, WorkflowJob
+from dastlib.domain.plan_models import PlanSection, RunPhase
+from dastlib.domain.workflow_models import (
+    AgentContractName,
+    CoreJob,
+    JobExecutor,
+    JobOrigin,
+    JobPurpose,
+    RequiredOutput,
+    WorkflowJob,
+)
+from dastlib.run import teardown as teardown_mod
 from dastlib.workflow import (
     engine_models as engine_models_mod,
     facts as facts_mod,
     stage_facts as stage_facts_mod,
 )
+from dastlib.workflow.agent_result_policy import AGENT_CHECK_PHASE
 
 DECISION_KINDS = engine_models_mod.DECISION_KINDS
 ENGINE_CLAIMANT = engine_models_mod.ENGINE_CLAIMANT
@@ -23,13 +34,13 @@ ENGINE_CLAIMANT = engine_models_mod.ENGINE_CLAIMANT
 #: so this borrows the depth phase from the section that names it rather than restating "6" — a second
 #: place stating which phase depth runs in is what drifts. `agent_result.AGENT_CHECK_PHASE` borrows it the
 #: same way, for work that likewise creates no plan row.
-OPERATOR_OBJECTIVE_PHASE = plan_models_mod.SECTION_PHASE["explore"]
+OPERATOR_OBJECTIVE_PHASE = plan_models_mod.SECTION_PHASE[PlanSection.EXPLORE]
 
-#: The closing job that proposes skill growth, and the phase it belongs to — read from the row that
-#: declares them rather than restated, for `OPERATOR_OBJECTIVE_PHASE`'s reason. A proposed body is
+#: The closing job that proposes skill growth. Its phase, `SKILL_AUDIT_PHASE`, is read from the row
+#: that declares it rather than restated, for `OPERATOR_OBJECTIVE_PHASE`'s reason. A proposed body is
 #: challenged in the phase that proposed it, so the ruling exists before the same phase's stage applies
 #: what it accepted.
-SKILL_GROWTH_JOB = "phase-9-skill-growth"
+SKILL_GROWTH_JOB = CoreJob.SKILL_GROWTH
 
 #: The mechanical checkpoint between two Phase-6 waves: the composition root supplies one callable that
 #: durably syncs the run tree. A failure is recorded as a failed required job and the run continues —
@@ -95,11 +106,11 @@ def agent_jobs(ledger, phase):
         # source hypotheses. Unknown/agent-created research stays beside discovery rather than being
         # pushed behind the declared channels, so the engine does not turn research into a closed list.
         channel = {
-            "floor": 0,
-            "explore": 1,
-            "change_driven": 3,
+            PlanSection.FLOOR: 0,
+            PlanSection.EXPLORE: 1,
+            PlanSection.CHANGE_DRIVEN: 3,
         }.get(getattr(job, "plan_section", ""), 2)
-        if job.job_id == "phase-6-discovery":
+        if job.job_id == CoreJob.DISCOVERY:
             channel = 2
         return plan_models_mod.PHASES.index(job.phase), channel
 
@@ -107,7 +118,7 @@ def agent_jobs(ledger, phase):
         (
             job
             for job in ledger.jobs
-            if job.executor != ENGINE_CLAIMANT
+            if job.executor != JobExecutor.ENGINE
             and job.phase in plan_models_mod.PHASES
             and plan_models_mod.PHASES.index(job.phase) <= reached
         ),
@@ -166,7 +177,7 @@ class CoreJobRow(WorkflowJob):
             )
         return WorkflowJob.model_validate(
             self.model_dump(exclude={"applies"}, exclude_unset=True)
-            | {"origin": "engine", "required": True, **authority}
+            | {"origin": JobOrigin.ENGINE, "required": True, **authority}
         )
 
 
@@ -179,28 +190,28 @@ CORE_JOBS = (
         # The agent provisioner and the mechanical verifier are deliberately different ledger rows.
         # Sharing an id would let the agent's completed result make `_run_stage` skip the credential-store
         # verification entirely.
-        job_id="phase-1-provision-accounts",
-        agent_contract="account-provision",
+        job_id=CoreJob.ACCOUNT_PROVISION,
+        agent_contract=AgentContractName.ACCOUNT_PROVISION,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
-        purpose="troubleshoot",
+        purpose=JobPurpose.TROUBLESHOOT,
         objective="Provision and self-verify every credential ref named as missing in "
         "`work/launch.json` under this run's environment rules. Store secrets only in the "
         "configured credential store and preserve any existing runbook records.",
-        phase="1",
+        phase=RunPhase.AUTH,
         inputs=["work/launch.json"],
         required_outputs=["account-preconditions-result"],
         applies="missing_account_refs",
     ),
     CoreJobRow(
-        job_id="phase-3-environment-preparation",
-        agent_contract="environment-preparation",
+        job_id=CoreJob.ENVIRONMENT_PREPARATION,
+        agent_contract=AgentContractName.ENVIRONMENT_PREPARATION,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
-        purpose="troubleshoot",
+        purpose=JobPurpose.TROUBLESHOOT,
         objective="Prepare the complete test environment: resolve every unmet `depends_on`, populate "
         "the product fixtures/resources needed for meaningful depth, and write exact run-owned "
         "resource identities to `artifacts/runbook.json`; reuse but never claim pre-existing "
         "resources",
-        phase="3",
+        phase=RunPhase.PRECONDITIONS,
         inputs=["snapshot/resolved-target.json"],
         required_outputs=["artifacts/runbook.json"],
         validation_requirements=[workflow_models_mod.ValidationRequirement(
@@ -214,29 +225,29 @@ CORE_JOBS = (
         applies="needs_environment_preparation",
     ),
     CoreJobRow(
-        job_id="phase-6-discovery",
-        agent_contract="discovery",
+        job_id=CoreJob.DISCOVERY,
+        agent_contract=AgentContractName.DISCOVERY,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
-        purpose="discover",
+        purpose=JobPurpose.DISCOVER,
         objective="Sweep CVE sources for this run's pinned build and tech stack, exercise the "
         "methodologies the live surface calls for, and record what was checked",
-        phase="6",
+        phase=RunPhase.DEPTH,
         required_outputs=["artifacts/discovery.json"],
     ),
     CoreJobRow(
         job_id=SKILL_GROWTH_JOB,
-        agent_contract="close",
+        agent_contract=AgentContractName.CLOSE,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         # One Phase-9 agent keeps product-specific cleanup beside the runbook knowledge it requires and
         # performs the final skill-growth judgement in the same context. Python subsequently validates the
         # structured cleanup result and drops the connection; neither side writes the other's artifact.
-        purpose="custom",
+        purpose=JobPurpose.CUSTOM,
         objective="Perform Phase 9 as `.claude/agents/dast-closer.md` states it: clean only resources "
         "the runbook ledger proves were created by this run, record evidenced outcomes in "
         "`artifacts/cleanup.json`, and decide which CONFIRMED techniques merit skill growth",
-        phase="9",
+        phase=RunPhase.TEARDOWN,
         inputs=["artifacts/runbook.json", "artifacts/discovery.json", "artifacts/tool-growth/"],
-        required_outputs=["artifacts/cleanup.json", "artifacts/skill-growth.json"],
+        required_outputs=list(teardown_mod.CLOSER_OUTPUTS),
     ),
 )
 
@@ -255,21 +266,49 @@ def core_jobs(authority, facts, *, phase=""):
     )
 
 
+def check_outputs(required_outputs):
+    """What check work owes: the outputs it declared, plus the verdicts on its inputs every check owes."""
+    owed = list(required_outputs)
+    if RequiredOutput.VERDICTS_INPUTS not in owed:
+        owed.append(RequiredOutput.VERDICTS_INPUTS)
+    return owed
+
+
 def check_job(*, job_id, **business_fields):
     """Build executable check work while leaving its source in charge of identity and scope decisions."""
     payload = dict(business_fields)
-    required_outputs = WorkflowJob(
-        required_outputs=payload.pop("required_outputs", ())
-    ).required_outputs
-    if "verdicts:inputs" not in required_outputs:
-        required_outputs.append("verdicts:inputs")
+    required_outputs = check_outputs(WorkflowJob(required_outputs=payload.pop("required_outputs", ())).required_outputs)
     payload.update(
-        purpose="check",
-        agent_contract="check",
+        purpose=JobPurpose.CHECK,
+        agent_contract=AgentContractName.CHECK,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         required_outputs=required_outputs,
     )
     return WorkflowJob(job_id=job_id, **payload)
+
+
+def agent_check_job(*, parent_job_id, objective, skill, scope, inputs, repository=""):
+    """Check work an agent proposed beyond its run's plan: one shape, whichever result proposed it.
+
+    Its id is the store's to derive from this content (`agent_job_id`), so it is left blank here, and a
+    blank repository is left unset so it does not enter that content.
+    """
+    return check_job(
+        job_id="",
+        objective=objective,
+        skill=skill,
+        scope=list(scope),
+        inputs=list(inputs),
+        **({"repository": repository} if repository else {}),
+        parent_job_id=parent_job_id,
+        origin=JobOrigin.AGENT,
+        phase=AGENT_CHECK_PHASE,
+    )
+
+
+def _plan_origin(section):
+    """The origin plan work of one section is minted under: the floor's own, or a scenario's."""
+    return JobOrigin.FLOOR if section == PlanSection.FLOOR else JobOrigin.SCENARIO
 
 
 def plan_row_job(section, row, authority):
@@ -279,7 +318,7 @@ def plan_row_job(section, row, authority):
         objective=f"Execute plan row {row.id} of the {section} section",
         inputs=[row.id],
         scope=[row.target] if row.target else [],
-        origin="floor" if section == "floor" else "scenario",
+        origin=_plan_origin(section),
         phase=plan_models_mod.SECTION_PHASE[section],
         required=True,
         # The row's own address, as fields rather than as a sentence: `dast plan-row` takes the section and
@@ -299,7 +338,7 @@ def planned_jobs(plan, authority, *, phase=""):
             continue
         units = {}
         for row in plan.section_rows(section):
-            if row.status == JobStatus.PENDING:
+            if row.status == plan_models_mod.PlanRowStatus.PENDING:
                 units.setdefault(("unit", row.work_unit) if row.work_unit else ("row", row.id), []).append(row)
         for rows in units.values():
             jobs.append(plan_work_unit_job(section, rows, authority) if rows[0].work_unit
@@ -322,7 +361,7 @@ def plan_work_unit_job(section, rows, authority):
         objective=f"Execute {len(rows)} plan rows for work unit {unit}",
         inputs=row_ids,
         scope=[unit],
-        origin="floor" if section == "floor" else "scenario",
+        origin=_plan_origin(section),
         phase=plan_models_mod.SECTION_PHASE[section],
         required=True,
         plan_section=section,

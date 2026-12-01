@@ -1,13 +1,109 @@
 """Parse shell display text for report activity rows."""
 
 import shlex
+from enum import StrEnum
 from pathlib import PurePosixPath
+
+
+class EngineSubcommand(StrEnum):
+    """The `dast` subcommands named outside the CLI registry: those a logged command line is read for, and
+    those the host runner invokes. The registry declares each under this name, so a renamed subcommand
+    stops matching here rather than silently going unread or uninvoked."""
+
+    CHECK = "check"
+    AUDIT = "audit"
+    STATE_SET = "state-set"
+    GATE_DEGRADED = "gate-degraded"
+    RECORD_COVERAGE = "record-coverage"
+    SNAPSHOT = "snapshot"
+    PLAN_BUILD = "plan-build"
+    SET_ANALYSIS = "set-analysis"
+    EXPORT_FINDINGS = "export-findings"
+    SYNC = "sync"
+    WORKFLOW_NEXT = "workflow-next"
+    WORKFLOW_OPERATION = "workflow-operation"
+    WORKFLOW_FINALIZE = "workflow-finalize"
+    WORKFLOW_TERMINAL_ISSUE = "workflow-terminal-issue"
+    WORKFLOW_REPAIR_COMMIT = "workflow-repair-commit"
+    WORKFLOW_REPAIR_DIAGNOSE = "workflow-repair-diagnose"
+    WORKFLOW_JOB = "workflow-job"
 
 
 def is_engine_executable(value: str) -> bool:
     """Recognize current entry points and installation-prefixed legacy DAST commands in activity."""
     name = PurePosixPath(value).name.removesuffix(".py")
     return name in {"dast", "dast_engine"} or name.endswith("_dast")
+
+
+def _command_arguments(command):
+    # Newline is a separator here, so a `\`-continuation must be joined before lexing: posix shlex eats the
+    # backslash and the bare newline left behind would cut a wrapped `dast check` before its `--item`.
+    # The join is unquoted and approximate: it rewrites a backslash-newline inside a single-quoted value, which
+    # the shell keeps, and joins with a space where the shell joins with nothing. Both mangle an argument rather
+    # than invent one, so such a row goes unattributed by this path instead of matching the wrong verdict.
+    # A line whose quoting never closes is read again with quoting off: its words still name the subcommand,
+    # and its quoted arguments keep their quote characters, so they match no verdict either.
+    for quoting in (True, False):
+        lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars=";&|\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        if not quoting:
+            lexer.quotes = lexer.escape = ""
+        try:
+            return list(lexer)
+        except ValueError:
+            continue
+    return []
+
+
+def _command_segments(arguments):
+    segments = []
+    current = []
+    for argument in arguments:
+        if argument and all(character in ";&|\n" for character in argument):
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        current.append(argument)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _engine_in_segment(arguments):
+    index = 0
+    while index < len(arguments):
+        name, separator, _value = arguments[index].partition("=")
+        if not separator or not name.isidentifier():
+            break
+        index += 1
+    if index >= len(arguments):
+        return "", []
+    executable = PurePosixPath(arguments[index]).name.removesuffix(".py")
+    if executable in {"python", "python3"}:
+        index += 1
+        if index >= len(arguments):
+            return "", []
+        executable = PurePosixPath(arguments[index]).name.removesuffix(".py")
+    if not is_engine_executable(executable) or index + 1 >= len(arguments):
+        return "", []
+    return arguments[index + 1], arguments[index + 2 :]
+
+
+def engine_invocations(command):
+    """Every engine subcommand one logged command line invokes, as `(subcommand, arguments)`, in order.
+
+    Every one, because a session routinely chains them (`dast check … && dast state-set …`), and a reader
+    taking only the first misses the rest.
+    """
+    invocations = []
+    for segment in _command_segments(_command_arguments(command or "")):
+        subcommand, arguments = _engine_in_segment(segment)
+        if subcommand:
+            invocations.append((subcommand, arguments))
+    return invocations
 
 _VERB = {
     "curl": "HTTP request",

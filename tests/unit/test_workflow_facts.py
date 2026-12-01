@@ -154,6 +154,7 @@ _EVERY_FACT_CHANGED = {
     "scenario_counts_surface": False,
     "tracker_status": "partial",
     "report_tracker_required": True,
+    "coverage_current": False,
     "plan_rows": 7,
     "floor_rows": 3,
     "envelope_assembled": True,
@@ -185,7 +186,7 @@ def test_a_refresh_takes_the_artifact_facts_again_and_leaves_what_a_stage_record
     assert {name for name in declared if getattr(stale, name) == getattr(fresh, name)} == {
         "has_workflow_launch", "durability_required", "has_tracker",
         "needs_environment_preparation", "needs_envelope", "missing_account_refs",
-        "report_tracker_required",
+        "report_tracker_required", "coverage_current",
     }
 
 

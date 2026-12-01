@@ -14,7 +14,7 @@ from dastlib.domain.execution_state import OperationState
 from dastlib.domain.file_models import RelativePath
 from dastlib.domain.operation_models import OperationExecution
 from dastlib.preparation.executor import PreparationExecutor
-from dastlib.preparation.models import PreparationSettings
+from dastlib.preparation.models import PreparationInput, PreparationSettings
 from dastlib.run import snapshot_sources
 from dastlib.scenarios import registry as scenarios
 from dastlib.workflow import launch_authority
@@ -24,6 +24,11 @@ from dastlib.workflow.operations import stop_requested
 _SOURCE_PATH = TypeAdapter(RelativePath)
 
 
+def _namespace(run_id, job_id):
+    """The executor namespace one job's preparations run and leave their evidence under."""
+    return f"run:{run_id}:job:{job_id}"
+
+
 class RunPreparation:
     def __init__(self, store, run_id, job_id, claim_token, *, attempt):
         if store.layout is None or store.load_spec is None:
@@ -31,7 +36,7 @@ class RunPreparation:
         self.store, self.run_id, self.job_id = store, run_id, job_id
         self.claim_token, self.attempt = claim_token, attempt
         self.layout = store.layout
-        self.namespace = f"run:{run_id}:job:{job_id}"
+        self.namespace = _namespace(run_id, job_id)
         config = org_config.load_org_config(self.layout.instance_root) or {}
         self.repos = config.get("repos") or {}
         self.creds_path = config.get("creds_path")
@@ -52,7 +57,7 @@ class RunPreparation:
         launch = launch_authority.validate(
             self.layout.runs_dir, self.run_id, database_path=self.layout.database_path,
         )
-        target = launch["target"]
+        target = launch.target
         launch_authority.require_spec_authority(
             self.layout.runs_dir, self.run_id, target, load_spec=self.store.load_spec,
             database_path=self.layout.database_path, moment="before isolated execution",
@@ -61,8 +66,7 @@ class RunPreparation:
             self.layout.runs_dir, self.run_id, target, load_spec=self.store.load_spec,
             database_path=self.layout.database_path,
         )
-        prepared = launch["prepared"]
-        accounts = tuple(spec.account_keys(stand=prepared.get("stand", ""), tier=prepared.get("tier", "")))
+        accounts = tuple(spec.account_keys(stand=launch.prepared.stand, tier=launch.prepared.tier))
         if not set(request.credential_refs) <= set(accounts):
             raise JobInvalid("recipe requested credentials outside the admitted target and environment")
         return spec, accounts
@@ -75,18 +79,18 @@ class RunPreparation:
         )
         if bundle is not None:
             bundle.verify()
-            available["target"] = (Path(bundle.directory), "/target", bundle.revision)
+            available["target"] = PreparationInput(Path(bundle.directory), "/target", bundle.revision)
         for job in self.store.ledger(self.run_id).jobs:
             for operation in job.operations:
                 if operation.preparation is None:
                     continue
-                namespace = f"run:{self.run_id}:job:{job.job_id}"
-                for name, path, digest in self.executor.evidence_files(namespace, operation.preparation):
-                    ref = f"{operation.operation_id}:{name}"
-                    available[ref] = (path, f"/resources/{operation.operation_id}/{name}", digest)
-        heads = kernel.json_file_or_default(
-            run_folder.run_file(self.layout.runs_dir, self.run_id, "snapshot", "source-heads.json"), {},
-        )
+                namespace = _namespace(self.run_id, job.job_id)
+                for evidence in self.executor.evidence_files(namespace, operation.preparation):
+                    ref = f"{operation.operation_id}:{evidence.name}"
+                    available[ref] = PreparationInput(
+                        evidence.path, f"/resources/{operation.operation_id}/{evidence.name}", evidence.digest,
+                    )
+        heads = kernel.json_file_or_default(run_folder.source_heads_file(self.layout.runs_dir, self.run_id), {})
         sources = snapshot_sources.pinned_source_inputs(spec, heads)
         boundary = scenarios.resolve(scenarios.scenario_type_for(spec.to_dict())).read_boundary(self.layout)
         if any(Path(self.layout.target_sources_dir).resolve().is_relative_to(Path(path).resolve())
@@ -105,7 +109,7 @@ class RunPreparation:
                     source.materialize(
                         spec, destination, project_root=self.layout.instance_root, repos=self.repos,
                     )
-                    available[ref] = (destination, f"/sources/{source.name}", source.identity)
+                    available[ref] = PreparationInput(destination, f"/sources/{source.name}", source.identity)
             yield [available[ref] for ref in request.resource_refs]
 
     def prepare(self, request):
@@ -145,7 +149,8 @@ class RunPreparation:
         """Expose verified, secret-free evidence and binary outputs; keep executor state private."""
         run = Path(run_folder.run_dir(self.layout.runs_dir, self.run_id))
         published = []
-        for name, source, _digest in self.executor.evidence_files(self.namespace, receipt):
+        for evidence in self.executor.evidence_files(self.namespace, receipt):
+            name, source = evidence.name, evidence.path
             destination = run / "artifacts" / "operations" / operation_id / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as output:

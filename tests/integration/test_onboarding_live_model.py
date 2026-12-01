@@ -211,13 +211,8 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
     # A later scan has no onboarding conversation: its ordinary Phase 3 packet must
     # resolve the model's published preparation instructions from the pinned bundle.
     run_id = "fixture-handoff-" + uuid.uuid4().hex[:12]
-    for name, value in isolated_dast.env.items():
-        if name.startswith("DAST_"):
-            monkeypatch.setenv(name, value)
-    isolated_dast.run(
-        "workflow-bootstrap", run_id, "--target", target_name, "--mode", "attended",
-        "--connection", "direct", "--stand", "test", "--tier", "test", "--type", "deep", "--env-rules", "full",
-    )
+    isolated_dast.export_env(monkeypatch)
+    isolated_dast.bootstrap(run_id, target_name)
     isolated_dast.arm(run_id, target_name, tier="test", env_rules="full")
     projection = _Projection(
         runs_dir=worker.runtime.layout.runs_dir, run_id=run_id,

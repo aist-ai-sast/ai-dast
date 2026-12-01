@@ -97,7 +97,9 @@ reports failure rather than rendering a clean result.
 A finding report is written to be read by somebody triaging dozens of them:
 
 - what and where — the asset and the component
-- a summary a triager can take in at a glance
+- a summary a triager can take in at a glance — two or three sentences of its own, not the opening of
+  the description, shown first when the report carries one
+- a description: the full account, in paragraphs
 - the concrete impact: what an attacker can do, to whom, and what follows
 - a severity, scored on the standard CVSS base metrics, and not inflated
 - the shortest reproduction that works, step by step
@@ -106,6 +108,21 @@ A finding report is written to be read by somebody triaging dozens of them:
 
 Each reproduction step is linked back to the exact recorded command it came from. That is the
 difference between a report a reader has to believe and one they can check.
+
+The short summary belongs to the report alone. The report delivered to the integrator carries the full
+account as the finding's description, and has no field for the summary.
+
+A defect should be written up once. When a verdict [left part of what it
+examined](check-lifecycle.md#why-the-same-thing-is-not-tested-twice--and-not-wrongly-skipped) to
+another verdict of the run, the session writing its report is told which parts another report owns,
+and is directed to refer to that finding instead of writing them up again. A part is passed on only
+when its owning verdict qualifies for a report at the moment this report's input is built. If the
+owner does not — downgraded since, for instance — that part stays with the report of the verdict that
+examined it.
+
+That fallback holds only when the examining verdict is reported itself, and it may not be: its own
+status is decided by the parts it kept, not the ones it left. When neither verdict is reported, no
+report covers the part that was left.
 
 Severity is assessed from the perspective of the programme receiving it. A finding that reads
 dramatically but cannot be exploited to any real effect is worth less than an unglamorous

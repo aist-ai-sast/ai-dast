@@ -14,33 +14,45 @@ text that reaches the durable backup like any other stored finding text.
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass, fields
 from datetime import datetime
+from enum import StrEnum
 
 from dastlib import kernel, org_config, run_folder
 from dastlib.domain import plan_models as plan_models_mod
-from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.check_result_models import VERDICT_STATUSES
 from dastlib.domain.queue_control_models import HandoffState, QueueHandoff
 from dastlib.domain.workflow_models import (
     LIFECYCLE_FIELDS,
     AgentContractName,
-    JobExecutor,
+    JobOrigin,
     JobStatus,
+    RequiredOutput,
     WorkflowJob,
     is_agent_proposed_check,
 )
+
+
+class LeadOrigin(StrEnum):
+    """Where a carried backlog lead came from, stored as the row's `origin`."""
+
+    BACKLOG = "backlog"
+    DISCOVERY = "discovery"
+    #: Work an operator delayed in one run, offered whole to a later compatible run.
+    OPERATOR_DELAY = "operator-delay"
 
 #: The plan sections whose rows count against the per-run budget: the floor and the discretionary work
 #: (exploration, change-driven), but NOT regression, which paces itself through its own cooldown. Named
 #: once here so the two gates that enforce the budget — plan-build's trim and discovery's room — count
 #: the same categories against it.
-BUDGET_SECTIONS = ("floor", "explore", "change_driven")
+BUDGET_SECTIONS = (
+    plan_models_mod.PlanSection.FLOOR, plan_models_mod.PlanSection.EXPLORE, plan_models_mod.PlanSection.CHANGE_DRIVEN,
+)
 
 #: The verdicts that mean a drained lead was actually TESTED, so its backlog row is reconciled out
-#: rather than carried again. `not-tested` is excluded on purpose: a lead that came back not-tested was
-#: not tested, so the backlog keeps it for a later run — which is the carry-forward this table exists
-#: for. Derived from the canonical `CHECK_STATUSES` by that one exclusion so it cannot drift from it.
-_SETTLED_VERDICTS = tuple(v for v in plan_models_mod.CHECK_STATUSES if v != VerdictStatus.NOT_TESTED)
+#: rather than carried again: the statuses that are a verdict. A lead that came back `not-tested` was not
+#: tested, so the backlog keeps it for a later run — which is the carry-forward this table exists for.
+_SETTLED_VERDICTS = VERDICT_STATUSES
 
 
 def resolve_budget(target_spec, parameters, *, org_default):
@@ -92,16 +104,19 @@ def remaining_capacity(runs_dir, run_id, ledger, *, project_root="", spec=None, 
         plan = plan_models_mod.CheckPlan.model_validate(
             kernel.json_file_or_default(run_folder.check_plan_file(runs_dir, run_id), {}),
         )
-    populated = sum(row.status in (plan_models_mod.PENDING, plan_models_mod.DONE)
+    populated = sum(row.status in (plan_models_mod.PlanRowStatus.PENDING, plan_models_mod.PlanRowStatus.DONE)
                     for section in BUDGET_SECTIONS for row in plan.section_rows(section))
     populated += sum(is_agent_proposed_check(job) for job in ledger.jobs)
     return max(budget - populated, 0)
 
 
-def backlog_check_id(target, *, skill, scope, item):
+def backlog_check_id(target, *, skill, scope, item, repository=""):
     """A deterministic id for a carried lead, so the same lead spilled twice is one row and a drained
-    lead's later verdict reconciles against it by id."""
-    digest = hashlib.sha1(f"{target}|{skill}|{scope}|{item}".encode()).hexdigest()[:12]
+    lead's later verdict reconciles against it by id. The repository enters the id only when named, so a
+    lead about one repository is a different lead from the same question about another, and a lead naming
+    none is addressed by its target, skill, scope and item alone."""
+    address = f"{target}|{skill}|{scope}|{item}" + (f"|{repository}" if repository else "")
+    digest = hashlib.sha1(address.encode()).hexdigest()[:12]
     return f"BKL-{digest}"
 
 
@@ -116,9 +131,16 @@ class BacklogRow:
     skill: str = ""
     scope: str = ""
     rationale: str = ""
-    origin: str = "backlog"
+    origin: str = LeadOrigin.BACKLOG
     source_run: str = ""
     created_at: str = ""
+    #: The declared source repository a lead that reads source is about, carried into its plan row.
+    repository: str = ""
+
+
+#: The backlog columns a `BacklogRow` is read from — its own field names, so a field added to the row is
+#: selected by name rather than shifting every later column by position.
+_BACKLOG_ROW_COLUMNS = tuple(field.name for field in fields(BacklogRow))
 
 
 def _has_backlog_table(conn):
@@ -155,13 +177,13 @@ def drain(history_db, target):
         )
         conn.commit()
         rows = conn.execute(
-            "SELECT target, check_id, item, skill, scope, rationale, origin, source_run, created_at "
+            f"SELECT {', '.join(_BACKLOG_ROW_COLUMNS)} "  # noqa: S608 - column names are this module's constant
             "FROM check_backlog WHERE target=? AND work_order_json='' ORDER BY created_at, check_id",
             (target,),
         ).fetchall()
     finally:
         conn.close()
-    return [BacklogRow(*row) for row in rows]
+    return [BacklogRow(**dict(zip(_BACKLOG_ROW_COLUMNS, row, strict=True))) for row in rows]
 
 
 def append(history_db, rows):
@@ -174,14 +196,10 @@ def append(history_db, rows):
     conn = history_db.connect()
     try:
         conn.executemany(
-            "INSERT INTO check_backlog(target, check_id, item, skill, scope, rationale, origin, "
-            "source_run, created_at) VALUES (?,?,?,?,?,?,?,?,?) "
+            f"INSERT INTO check_backlog({', '.join(_BACKLOG_ROW_COLUMNS)}) "  # noqa: S608 - this module's columns
+            f"VALUES ({', '.join('?' for _ in _BACKLOG_ROW_COLUMNS)}) "
             "ON CONFLICT(target, check_id) DO NOTHING",
-            [
-                (row.target, row.check_id, row.item, row.skill, row.scope, row.rationale,
-                 row.origin, row.source_run, row.created_at)
-                for row in rows
-            ],
+            [astuple(row) for row in rows],
         )
         conn.commit()
     finally:
@@ -252,7 +270,7 @@ def offer_delayed(history_db, store, run_id):
                 "source_run, created_at, work_order_json, compatibility_json) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(target, check_id) DO NOTHING",
                 (target, key, job.objective, job.skill, json.dumps(job.scope), job.disposition_reason,
-                 "operator-delay", run_id, job.updated_at, json.dumps(payload), compatibility),
+                 LeadOrigin.OPERATOR_DELAY, run_id, job.updated_at, json.dumps(payload), compatibility),
             )
             conn.commit()
         finally:
@@ -449,7 +467,7 @@ def _carried_job(offer):
     """
     return offer.work_order.model_copy(update={
         "job_id": offer.key,
-        "origin": JobExecutor.AGENT,
+        "origin": JobOrigin.AGENT,
         "parent_job_id": "",
         "plan_rows": [],
         "plan_section": "",
@@ -461,7 +479,7 @@ def _carried_job(offer):
         "deferred_from_run": offer.source_run,
         "deferred_from_job": offer.work_order.job_id,
         "required_outputs": (
-            ["verdicts:inputs"] if offer.work_order.agent_contract == AgentContractName.CHECK
+            [RequiredOutput.VERDICTS_INPUTS] if offer.work_order.agent_contract == AgentContractName.CHECK
             else offer.work_order.required_outputs
         ),
     })

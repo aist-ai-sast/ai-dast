@@ -78,6 +78,29 @@ class ActivityRow:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ActivityEvidence:
+    """Who produced one stored trail row: the job, its attempt and the phase it ran in.
+
+    The one reader of those three fields, so every caller judges "is this row that attempt's" alike.
+    `attempt` is the number `ActivityRow` stores, or `None` for a row holding anything else, which is
+    then no attempt's evidence.
+    """
+
+    job_id: str
+    attempt: int | None
+    phase: str
+
+    @classmethod
+    def of(cls, row: dict[str, Any]) -> ActivityEvidence:
+        attempt = row.get("attempt")
+        return cls(
+            job_id=str(row.get("job_id") or ""),
+            attempt=attempt if type(attempt) is int else None,
+            phase=str(row.get("phase") or ""),
+        )
+
+
 @dataclass(frozen=True)
 class AppendResult:
     appended: bool

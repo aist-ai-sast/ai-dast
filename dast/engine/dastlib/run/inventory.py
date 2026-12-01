@@ -14,7 +14,7 @@ from dastlib import run_folder
 
 #: What a row means by `rows`: one line, or one element of a list. A mapping is not counted — its length is
 #: its number of keys, which is not what a caller asking "how many verdicts" means.
-_COUNTED_KINDS = ("jsonl", "json")
+_COUNTED_KINDS = (run_folder.ArtifactKind.JSONL, run_folder.ArtifactKind.JSON)
 
 
 def _rows_in(path, kind):
@@ -22,7 +22,7 @@ def _rows_in(path, kind):
     if kind not in _COUNTED_KINDS:
         return None
     try:
-        if kind == "jsonl":
+        if kind == run_folder.ArtifactKind.JSONL:
             with open(path, encoding="utf-8", errors="replace") as handle:
                 return sum(1 for line in handle if line.strip())
         with open(path, encoding="utf-8") as handle:
@@ -46,7 +46,7 @@ def _describe(runs_dir, run_id, entry):
     answer = {"artifact": entry.name, "present": os.path.exists(path)}
     if not answer["present"]:
         return answer
-    if entry.kind == "dir":
+    if entry.kind == run_folder.ArtifactKind.DIR:
         answer["files"] = _files_in(path, entry.kind)
         return answer
     try:

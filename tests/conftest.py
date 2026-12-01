@@ -15,10 +15,10 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from dastlib import layout as layout_mod, oob as oob_mod
+from dastlib import kernel as kernel_mod, layout as layout_mod, oob as oob_mod, run_folder
+from dastlib.domain.workflow_models import CoreJob
 from dastlib.run import (
     driver_authority as driver_authority_mod,
-    skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
 from dastlib.secret_scrub import ProjectRedactor
@@ -96,6 +96,24 @@ def network_estate_spec(name: str = "probe-estate", **overrides) -> dict:
         "network_checks": [{"id": "NET-TLS", "skill": "crypto-tls"}],
         **overrides,
     }
+
+
+def network_services_spec(**fields):
+    """A network target whose one network check is `network-services`, as the product loads it."""
+    from dastlib.registry.targets import TargetSpec
+
+    return TargetSpec.from_mapping(
+        {"scenario_type": "network", "network_checks": [{"skill": "network-services"}], **fields}
+    )
+
+
+def write_asset_pool(workspace_dir, assets):
+    """Write the network recon pool a perimeter run selects its assets from, at the product's own address."""
+    from dastlib.scenarios.network import assets as assets_mod
+
+    path = Path(assets_mod.pool_file(str(workspace_dir)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"all": list(assets)}), encoding="utf-8")
 
 
 def load_script(path: Path, name: str):
@@ -217,6 +235,34 @@ class DastWorkspace:
         spec_dir.mkdir(exist_ok=True)
         (spec_dir / "target.yaml").write_text(spec_yaml, encoding="utf-8")
         return spec_dir
+
+    def overlay_org(self, *, drop=(), name="org.yaml", **sections) -> Path:
+        """Run this workspace as the organisation it runs as now, with `sections` set and `drop` removed.
+
+        Layered on the file `DAST_ORG_CONFIG` names, so a second overlay keeps what the first set. Answers
+        the file written, which is under this workspace and is what `DAST_ORG_CONFIG` names from now on.
+        """
+        config = yaml.safe_load(Path(self.env["DAST_ORG_CONFIG"]).read_text(encoding="utf-8")) or {}
+        for section in drop:
+            config.pop(section, None)
+        config.update(sections)
+        path = self.root / name
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        self.env["DAST_ORG_CONFIG"] = str(path)
+        return path
+
+    def export_env(self, monkeypatch) -> None:
+        """Point this test process at the workspace the way a `dast` subprocess already is pointed."""
+        for name, value in self.env.items():
+            if name.startswith("DAST_"):
+                monkeypatch.setenv(name, value)
+
+    def bootstrap(self, run_id: str, target: str) -> None:
+        """Bootstrap `run_id` against `target` as an attended, direct, test-tier deep run under `full`."""
+        self.run(
+            "workflow-bootstrap", run_id, "--target", target, "--mode", "attended", "--connection", "direct",
+            "--stand", "test", "--tier", "test", "--type", "deep", "--env-rules", "full",
+        )
 
     def arm(self, run_id: str, target: str, *, run_type: str = "deep", tier: str = "prod",
             env_rules: str = "read-only") -> Path:
@@ -425,36 +471,61 @@ def write_check_plan(run_dir, rows=(), *, explore=(), regression=(), change_driv
     plan_persistence.store_plan(str(run_dir.parent), run_dir.name, plan)
 
 
-def check_handout(runs_dir, run_id, job, *, profile="dast-check-runner"):
-    """The handout the engine would build for one claimed check, with its result slots reserved.
+def completed_check_job(runs_dir, run_id, *, check_id, asset, item="", skill="", origin="", repository="",
+                        status="completed"):
+    """Add one agent check job to the run's ledger, by default as work the run finished.
 
-    Publication is checked against the slots a job's own packet reserved, so a test that settles a
-    check hands the same packet rather than a stub.
+    An agent-authored check is addressed by the exact `item` its verdict records; without one the job is
+    addressed by its own id, as a plan check is. Appended, so a case needing several jobs calls this once
+    for each and the ledger holds them in that order.
+    """
+    from dastlib.domain.workflow_models import JobLedger, WorkflowJob
+
+    path = Path(run_folder.workflow_jobs_file(str(runs_dir), run_id))
+    held = JobLedger.model_validate_json(path.read_text(encoding="utf-8")).jobs if path.exists() else []
+    job = WorkflowJob(
+        job_id=check_id, agent_contract="check", agent_execution_version=1, phase="6", purpose="check",
+        scope=[asset], inputs=[item or check_id], objective=item, status=status, skill=skill, origin=origin,
+        repository=repository,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(JobLedger(run_id=run_id, jobs=[*held, job]).model_dump_json(), encoding="utf-8")
+    return job
+
+
+def check_handout(runs_dir, run_id, job, *, objective=None, authority=None, prepared_context=None,
+                  scenario_contract="rules"):
+    """The packet the engine would hand out for one claimed job, with its result slots reserved.
+
+    Publication is checked against the slots a job's own packet reserved, so a test that settles a job
+    hands the same packet rather than a stub. The profile is the one the job's contract declares; a case
+    states only what its own packet carries beyond the job: an objective other than the job's, the
+    authority it was granted, the context prepared for it.
     """
     from dastlib.domain import agent_execution_models as execution_models
-    from dastlib.workflow import result_identity
+    from dastlib.workflow import agent_contracts, result_identity
 
     return execution_models.AgentExecutionInput(
         identity=execution_models.AgentExecutionIdentity(
             run_id=run_id, job_id=job.job_id, attempt=job.attempt,
-            agent_contract=job.agent_contract, agent_profile=profile,
+            agent_contract=job.agent_contract, agent_profile=agent_contracts.contract_for(job.agent_contract).profile,
         ),
         assignment=execution_models.AgentAssignment(
-            purpose=job.purpose or "check",
-            objective=job.objective,
+            purpose=job.purpose or job.agent_contract,
+            objective=job.objective if objective is None else objective,
             scope=list(job.scope),
             inputs=list(job.inputs),
             required_outputs=list(job.required_outputs),
             result_slots=result_identity.assigned_result_slots(str(runs_dir), run_id, job),
         ),
-        authority=execution_models.AgentAuthority(),
-        scenario=execution_models.AgentScenario(type="source-driven", contract="rules"),
+        authority=authority or execution_models.AgentAuthority(),
+        scenario=execution_models.AgentScenario(type="source-driven", contract=scenario_contract),
         target=execution_models.AgentTarget(target_id="qa-target"),
-        prepared_context={},
+        prepared_context=prepared_context or {},
         result_contract=execution_models.AgentResultContract(
             schema_id=f"dast.agent-result.{job.agent_contract}.v1"
         ),
-    ).model_dump_json()
+    )
 
 
 def pytest_configure(config):
@@ -637,18 +708,52 @@ def write_sealed_launch(runs_dir, run_id, *, database_path=None, **payload):
     return launch
 
 
+def instance_layout(root, *, runs_dir=None, target_specs_dir=None, project_root=None):
+    """The product's `ProjectLayout` for an instance rooted at `root`: the suite's one builder of it.
+
+    `root` is the history directory too, so the run tree and the database sit where the product puts
+    them under one. `project_root` is the engine checkout when a case reads its check catalogue from
+    somewhere other than the instance. Every derived location — the preparation directory, the source
+    read boundary — is the product's own property, so a case asserting one states what the product
+    derives rather than what a fixture chose.
+    """
+    root = Path(root)
+    project = Path(project_root) if project_root is not None else root
+    return layout_mod.ProjectLayout(
+        history_dir=str(root),
+        runs_dir=str(runs_dir if runs_dir is not None else root / "runs"),
+        database_path=str(root / "history.db"),
+        project_root=str(project),
+        instance_root=str(root),
+        reports_dir=str(root / "reports"),
+        target_specs_dir=str(target_specs_dir if target_specs_dir is not None else root / "targets"),
+        target_schema_path=str(root / "dast" / "schema" / "target.schema.json"),
+        report_templates_dir=str(project / "dast" / "report-templates"),
+        operator_workspace_dir=str(root / "workspace"),
+        triage_deploy_dir=str(project / "deployment" / "triage"),
+        target_sources_dir=str(root / layout_mod.TARGET_SOURCES_DIRNAME),
+    )
+
+
+def bind_plan_values(layout, run_id, spec=None):
+    """What plan-build binds for a run whose case opens after it, through plan-build's own binding step.
+
+    A run in Phase 5 or later has built its plan, and agent-proposed check work is admitted against what
+    that build bound. A case writing the plan by hand has to bind it the same way, or it states a run
+    no route reaches: one past plan-build with nothing to admit work against.
+    """
+    from dastlib.registry.targets import TargetSpec
+    from dastlib.run import plan_state
+
+    return plan_state.bind_plan_values(
+        str(layout.runs_dir), run_id, layout, spec or TargetSpec.from_mapping({"name": "fixture"}),
+    )
+
+
 def registry_runtime(tmp_path):
     """The composition root a CLI row is handed, as `_stage_callables` reads it."""
     return argparse.Namespace(
-        layout=argparse.Namespace(
-            runs_dir=str(tmp_path / "runs"),
-            reports_dir=str(tmp_path / "reports"),
-            project_root=str(tmp_path),
-            instance_root=str(tmp_path),
-            database_path=str(tmp_path / "history.db"),
-            target_specs_dir=str(tmp_path / "targets"),
-            operator_workspace_dir=str(tmp_path / "workspace"),
-        ),
+        layout=instance_layout(tmp_path),
         settings=argparse.Namespace(org={}),
         load_spec=lambda _name: None,
     )
@@ -669,6 +774,59 @@ def prepare_registry_run(runtime, run_id):
     write_run_state(runs_dir, run_id, phase="2", audit_done=False)
 
 
+#: The Phase-9 job and attempt a closing-run fixture is closed by, named once so a fixture and the call
+#: that verifies it state the same one.
+PHASE_NINE_CLOSER = {"job_id": CoreJob.SKILL_GROWTH, "attempt": 1}
+
+
+def write_closer_evidence(runs_dir, run_id, *, attempt=1, seq=1):
+    """The activity row a Phase-9 closer attempt records, which its cleanup claims cite by `seq`."""
+    with open(run_folder.activity_log_file(str(runs_dir), run_id), "a", encoding="utf-8") as log:
+        log.write(json.dumps({"seq": seq, "job_id": PHASE_NINE_CLOSER["job_id"], "attempt": attempt,
+                              "phase": "9"}) + "\n")
+
+
+def write_closing_run(runs_dir, run_id, *, mode="direct", env_rules="", runbook=None, cleanup=None):
+    """A run folder at its close: the connection it raised, its rules, its ledger and the closer's cleanup.
+
+    The rules are stated where a run states them — the launch record's preparation — because
+    `artifact_facts.env_rules` reads the baseline first, `snapshot_baseline_meta` writes none there, and
+    a fixture stating them in the baseline is answered by a branch no run reaches.
+    """
+    kernel_mod.jdump(Path(run_folder.snapshot_dir(str(runs_dir), run_id)) / "baseline.json",
+                     {"run_id": run_id, "connection": mode})
+    kernel_mod.jdump(run_folder.workflow_launch_file(str(runs_dir), run_id),
+                     {"run_id": run_id, "prepared": {"env_rules": env_rules}})
+    if runbook is not None:
+        kernel_mod.jdump(run_folder.runbook_file(str(runs_dir), run_id), runbook)
+    if cleanup is not None:
+        kernel_mod.jdump(run_folder.cleanup_file(str(runs_dir), run_id),
+                         {"version": 1, "run_id": run_id, **PHASE_NINE_CLOSER, **cleanup})
+    return str(runs_dir), run_id
+
+
+def write_unreachable_object_run(runs_dir, run_id, *, outcome, evidence_attempt=1, owner_account="",
+                                 detail="no available credential reaches the bucket's account",
+                                 objects=("object",)):
+    """A `full` run whose created objects in one bucket no credential reaches, each closed with `outcome`
+    and citing the closer's own evidence at `evidence_attempt`. The closer describes every object of the
+    bucket the same way, so only the resource names tell them apart."""
+    def created(name):
+        return {"resource": f"upload:{name}", "resource_id": f"upload/run-{name}", "kind": "storage object",
+                "created_this_run": True}
+
+    write_closing_run(
+        runs_dir, run_id, env_rules="full",
+        runbook={"created_resources": [{**created(name), "ownership_marker": "run-marker"} for name in objects]},
+        cleanup={"resources": [{
+            **created(name), "ownership_verified": False, "action": "none - no credential reaches it",
+            "outcome": outcome, "detail": detail, "owner_account": owner_account, "evidence_seqs": [1],
+        } for name in objects]},
+    )
+    write_closer_evidence(runs_dir, run_id, attempt=evidence_attempt)
+    return str(runs_dir), run_id
+
+
 def workflow_store(runs_dir, **fields):
     """A store that may write: a job result is redacted at the write, so a writer needs the redactor.
 
@@ -677,32 +835,11 @@ def workflow_store(runs_dir, **fields):
     """
     project_root = str(pathlib.Path(runs_dir).parent)
 
-    def cleanup(run_id, job, _path):
-        ok, _outcomes, _left = teardown_mod.verify_cleanup(
-            str(runs_dir), run_id, job.env_rules, job_id=job.job_id, attempt=job.attempt
-        )
-        return ok
-
-    def skill_growth(run_id, _job, path):
-        try:
-            skill_updates_mod.validate_proposals(
-                runs_dir=str(runs_dir),
-                project_root=project_root,
-                run_id=run_id,
-                payload=json.loads(pathlib.Path(path).read_text(encoding="utf-8")),
-            )
-        except (OSError, ValueError):
-            return False
-        return True
-
     return WorkflowStore(
         str(runs_dir),
         project_root=project_root,
         redactor=ProjectRedactor((), ()),
-        required_output_validators={
-            "artifacts/cleanup.json": cleanup,
-            "artifacts/skill-growth.json": skill_growth,
-        },
+        required_output_validators=teardown_mod.closer_output_validators(str(runs_dir), project_root),
         **fields,
     )
 

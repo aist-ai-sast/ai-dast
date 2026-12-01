@@ -94,39 +94,65 @@ assignment and probe the target again over a defect in how the answer was *writt
 the launch that attempt already started under, unchanged — so a correction is not a way to obtain
 tools, reach or context the attempt did not already have.
 
-Two bounds keep it from becoming a loop: **one correction per attempt**, and **three attempts per job**
-by default.
+Two bounds keep it from becoming a loop: **one correction per attempt**, and a limit on how many of a
+job's attempts may end without a result.
 
-### What counts toward the three
+### What a job's limits count
 
-Only an attempt that nothing between attempts would change:
+An agent job has two limits, and both count only attempts that ended **without** a result: a failure,
+a claim found stale, or a claim its holder gave back. An attempt that produced an answer spends
+neither, so a job handed out again because its earlier answer no longer holds — a review given
+another round, for instance — keeps its whole budget. A mechanical stage is held to the same limits:
+its own stage logic runs it again after a failure until it reaches one, and then it stops and is handed
+to a person like any job.
 
-| Counted | Not counted — retried as normal |
+| Limit | Default | What it counts |
+|---|---|---|
+| failing the same way | 3 | attempts that nothing between attempts would change |
+| failing at all | 8 | every attempt that ended without a result, whatever the cause |
+
+Which failures count toward the first:
+
+| Counted toward the 3 | Not counted toward the 3 — retried as normal |
 |---|---|
 | the host read a complete answer, refused it, and the correction did not repair it | an interruption, or a lost result channel |
-| the agent reported a blocker and asked for nothing that would make the next attempt different | a session that never started |
-| | a claim that moved underneath an answer |
+| the agent reported a blocker and asked for nothing that would make the next attempt different | a session whose model backend could not be configured |
+| the host found the session's launch invalid or unsafe, and never started it | a claim that moved underneath an answer |
 | | an attempt that ended naming a package for the host to install — the next attempt meets a different machine |
 
-Installing a tool a job needs is a normal retry and never what exhausts a job. What bounds that
-install: [the one privileged action a run may
+Every one of them still counts toward the 8. When an attempt ends without a result and that makes
+eight, the job is left failed rather than handed out again, and a person is told. That is what stops a
+job whose sessions keep dying, or whose infrastructure never lets an attempt finish, from being paid
+for indefinitely.
+
+An answer the host accepted but could not write down is not an attempt: only the write is repeated,
+waiting longer each time, up to the same 8. After that the job fails with its answer kept, and an
+operator action is recorded for it.
+
+Installing a tool a job needs is therefore never what exhausts the same-way limit, though each such
+attempt is one of the eight. What bounds that install: [the one privileged action a run may
 cause](../security/trust-boundaries.md#the-one-privileged-action-a-run-may-cause).
 
-### When the three are spent
+### When a limit is reached
 
-The job stops being handed out and becomes a person's:
+Whichever limit it reaches, the job stops being handed out and becomes a person's, recorded as an
+operator action. The stop is recorded first; a failure to record the action is logged as a rejected
+event on the run's ledger and does not undo it:
 
-- recorded with what those attempts ended on — one line per distinct refusal, in order. For a refused
-  result that carries both what failed it *and* what the correction turn was told, so whoever picks it
-  up sees the newest constraint, not only the oldest.
+- at the same-way limit, as a defect in the answer, with what those attempts ended on — one line per
+  distinct refusal, in order. For a refused result that carries both what failed it *and* what the
+  correction turn was told, so whoever picks it up sees the newest constraint, not only the oldest.
+- at the overall limit, as an infrastructure problem: no attempt produced a result. The record lists
+  the refusals those attempts collected, when there were any.
 - where the work may have left state on a target, the record says so, because no later attempt undoes
   it.
 - other work proceeds — only an operator's pause stops issuance — and retries use backoff rather than
   an immediate dispatch loop.
 - the run does not finish clean: required work that ended failed makes the run itself fail.
 
-The bound reaches only work the run requires and would otherwise hand back. A job the run does not
-require, and one whose policy makes failure terminal, are never re-handed out at all.
+A limit is enforced by the step that reaches it, for every job, required or not. A job the run does
+not require is not retried once it fails, and one whose policy makes failure terminal is not handed
+out again; either one that a failure brings to a limit is handed to a person like any other.
 
 ## Where the data lives
 

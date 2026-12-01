@@ -85,17 +85,14 @@ def test_run_prepares_uses_and_cleans_its_fixture_and_recovers_without_repeating
     isolated_dast, juice_shop, monkeypatch,
 ):
     isolated_dast.own_project()
-    config = yaml.safe_load(Path(isolated_dast.env["DAST_ORG_CONFIG"]).read_text())
-    config["creds_path"] = str(isolated_dast.root / "host-credentials.json")
-    config["preparation"] = {"poll_seconds": 0.1, "profiles": {"application": {
-        "description": "Isolated local application", "image": IMAGE, "network": juice_shop,
-    }}}
-    config_path = isolated_dast.root / "org.yaml"
-    config_path.write_text(yaml.safe_dump(config))
-    isolated_dast.env["DAST_ORG_CONFIG"] = str(config_path)
-    for name, value in isolated_dast.env.items():
-        if name.startswith("DAST_"):
-            monkeypatch.setenv(name, value)
+    creds_path = str(isolated_dast.root / "host-credentials.json")
+    isolated_dast.overlay_org(
+        creds_path=creds_path,
+        preparation={"poll_seconds": 0.1, "profiles": {"application": {
+            "description": "Isolated local application", "image": IMAGE, "network": juice_shop,
+        }}},
+    )
+    isolated_dast.export_env(monkeypatch)
     runtime = isolated_dast.load_runtime()
     draft = isolated_dast.root / "target-draft"
     draft.mkdir()
@@ -130,12 +127,10 @@ def test_run_prepares_uses_and_cleans_its_fixture_and_recovers_without_repeating
     helper = "/target/" + retained.with_name("account.py").relative_to(published).as_posix()
     (dependency / "account.py").write_text("raise RuntimeError('changed dependency must not affect this target')\n")
     run_id = "isolated-fixture-workflow"
-    isolated_dast.run("workflow-bootstrap", run_id, "--target", "shop", "--mode", "attended",
-                      "--connection", "direct", "--stand", "test", "--tier", "test", "--type", "deep",
-                      "--env-rules", "full")
+    isolated_dast.bootstrap(run_id, "shop")
     store = WorkflowStore(runtime.layout.runs_dir, layout=runtime.layout, load_spec=runtime.load_spec,
                           project_root=runtime.layout.project_root,
-                          redactor=ProjectRedactor([], [], credential_path=config["creds_path"]))
+                          redactor=ProjectRedactor([], [], credential_path=creds_path))
     fixture_operation = None
     observations = []
     for mode, contract, phase, count in (

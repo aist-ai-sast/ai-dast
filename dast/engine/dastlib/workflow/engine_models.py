@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
-from dastlib.domain.workflow_models import LIFECYCLE_FIELDS, WorkflowJob
+from dastlib.domain.workflow_models import LIFECYCLE_FIELDS, RunOutcome, WorkflowJob
 
 
 class DecisionKind(StrEnum):
@@ -32,6 +32,33 @@ class DecisionKind(StrEnum):
 #: a tuple of its members renders as `<DecisionKind.RUN_AGENT: 'RUN_AGENT'>` wherever it reaches text.
 DECISION_KINDS: tuple[str, ...] = tuple(kind.value for kind in DecisionKind)
 ENGINE_CLAIMANT = "engine"
+
+
+class BootstrapKind(StrEnum):
+    """What launch preparation answered: the run is ready to be dispatched, or it waits at a gate the
+    way a dispatcher decision does."""
+
+    READY = "READY"
+    WAIT_GATE = DecisionKind.WAIT_GATE.value
+
+
+class BootstrapOutcome(BaseModel):
+    """The protocol response of launch preparation: what `workflow-bootstrap --json` prints and the
+    runner reads back."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    kind: BootstrapKind
+    run_id: str = ""
+    target: str = ""
+    gate: str = ""
+    reasons: tuple[str, ...] = ()
+    options: tuple[str, ...] = ()
+    resumed: bool = False
+    preparation: dict[str, Any] = Field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
 
 
 class WaitReason(StrEnum):
@@ -107,7 +134,8 @@ class Decision(BaseModel):
     result_schema: dict[str, Any] | None = None
     job_ids: tuple[str, ...] = ()
     stage: str = ""
-    outcome: str = ""
+    #: The run's status outcome on a `DONE` decision; blank on every other kind.
+    outcome: RunOutcome | Literal[""] = ""
     complete: bool = False
     call_again: bool = False
     performed: tuple[dict[str, Any], ...] = ()

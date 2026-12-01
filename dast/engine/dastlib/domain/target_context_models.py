@@ -7,10 +7,21 @@ this module is the fields and their on-disk spellings, and nothing else.
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 from pydantic import Field
 
 from dastlib.domain.domain_base import ArtifactModel, Flag, Rows, Text, Texts
 from dastlib.source_archives import SourceArchive
+
+
+class EnvRules(StrEnum):
+    """What a run may do to one environment tier, as the target spec declares it and a job carries it."""
+
+    FULL = "full"
+    CONTROLLED_WRITE = "controlled-write"
+    READ_ONLY = "read-only"
+    OFF_LIMITS = "off-limits"
 
 
 class RuntimeEnvironmentContext(ArtifactModel):

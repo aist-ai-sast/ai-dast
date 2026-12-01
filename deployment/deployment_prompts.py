@@ -20,6 +20,7 @@ import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ from deployment_config import (
     DeploymentConfigError,
     GatewayDeploymentConfig,
 )
-from gateway_config import _INTEGRATION_CAPABILITIES
+from gateway_config import _INTEGRATION_CAPABILITIES, TLSMode
 
 
 class DeploymentPromptAborted(RuntimeError):
@@ -231,8 +232,16 @@ def target_opt_in_help(repository_root: Path, name: str) -> str:
     )
 
 
+class ProfileState(StrEnum):
+    """What `collect_target_facts.sh` reports for one AWS profile; `UNKNOWN` is a profile it did not list."""
+
+    VALID = "valid"
+    EXPIRED = "expired"
+    UNKNOWN = "unknown"
+
+
 def aws_profile_help(profile: str, state: str, *, runner_user: str) -> str:
-    if state == "valid":
+    if state == ProfileState.VALID:
         return ""
     return (
         f"AWS profile {profile!r} reports {state!r}. Log in once as {runner_user} on the target "
@@ -283,7 +292,7 @@ def _parse_list(value: str) -> list[str]:
 
 
 def _provided_certificate(answers: dict[str, Any]) -> bool:
-    return answers.get("dast_gateway_tls_mode") == "provided_certificate"
+    return answers.get("dast_gateway_tls_mode") == TLSMode.PROVIDED_CERTIFICATE
 
 
 def _wants_triage(answers: dict[str, Any]) -> bool:
@@ -328,8 +337,9 @@ QUESTIONS: tuple[Question, ...] = (
         "dast_gateway_tls_mode",
         "TLS mode",
         _parse_text,
-        default=lambda _answers: "internal_ca",
-        choices=lambda _answers, _facts: ("internal_ca", "provided_certificate"),
+        # `.value`: the answers are written by `yaml.safe_dump`, which refuses a `str` subclass.
+        default=lambda _answers: TLSMode.INTERNAL_CA.value,
+        choices=lambda _answers, _facts: tuple(mode.value for mode in TLSMode),
         note="internal_ca stands up a private ACME CA; provided_certificate uses your own PEM pair.",
     ),
     Question(
@@ -754,7 +764,7 @@ def run_interactive_session(
     for profile in answers.get("dast_gateway_aws_sso_profiles", []):
         message = aws_profile_help(
             profile,
-            facts.aws_profiles.get(profile, "unknown"),
+            facts.aws_profiles.get(profile, ProfileState.UNKNOWN.value),
             runner_user=str(answers["dast_runner_user"]),
         )
         if message:

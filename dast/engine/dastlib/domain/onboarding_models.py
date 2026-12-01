@@ -6,6 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dastlib.domain.file_models import RelativePath
+from dastlib.domain.plan_models import PlanSection
 from dastlib.domain.source_models import SourceOrigin
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
 
@@ -162,7 +163,9 @@ class ProposalCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     target: str
-    category: Literal["floor", "explore"]
+    #: The plan section the check is proposed for. Members as a `Literal`, so the published proposal
+    #: schema states the values inline.
+    category: Literal[PlanSection.FLOOR, PlanSection.EXPLORE]
     id: str = ""
     skill: str
     scope: str = ""

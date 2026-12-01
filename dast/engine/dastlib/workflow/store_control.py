@@ -27,10 +27,12 @@ from dastlib.domain.queue_control_models import (
 from dastlib.domain.queue_edit_fields import submittable_fields
 from dastlib.domain.workflow_models import (
     OPERATOR_EDITABLE_CONTRACTS,
+    EventLevel,
     JobExecutor,
     JobStatus,
     WorkflowEvent,
     WorkflowJob,
+    WorkflowOperation,
 )
 from dastlib.workflow import (
     engine_jobs,
@@ -55,16 +57,19 @@ class WorkflowControlMixin:
                 report_tracker_required=report_tracker_required, results=results,
             )
 
+    def queue_settled(self, run_id, queue_name):
+        """Whether one derived queue owes this run nothing more — `QueueUpdater.settled`'s answer."""
+        return self._queue_updater.settled(run_id, self.ledger(run_id), queue_name)
+
     def queue_blocked(self, run_id, *, ledger=None):
         """Whether an operator pause stops new issuance.
 
-        Only an operator pause does, because only an operator can lift one. The other `HoldKind`
-        members are no longer minted and survive solely so an older ledger still reads. A pause
-        cannot prevent an explicitly requested run stop and its cleanup.
+        Only an operator pause does, because only an operator can lift one. A pause cannot prevent an
+        explicitly requested run stop and its cleanup.
         """
         current = ledger if ledger is not None else self.ledger(run_id)
         return bool(
-            any(row.kind == HoldKind.OPERATOR and not row.released_at for row in current.holds)
+            current.standing_operator_pauses
             and not os.path.exists(run_folder.stop_sentinel_file(self.runs_dir, run_id))
         )
 
@@ -84,10 +89,9 @@ class WorkflowControlMixin:
             self._claimed(job, claim_token)
             if not job.disposition:
                 return False
-            job.status = "cancelled" if job.disposition == "cancel" else "delayed"
             job.claim_token = job.claimed_by = job.claimed_at = ""
             job.updated_at = self.now()
-            self._record_transition(ledger, job.status, job)
+            self._settle_disposition(ledger, job, job.disposition)
             self._write_ledger(run_id, ledger)
             self.reconcile_dispositions(run_id, ledger=ledger)
             return True
@@ -135,8 +139,8 @@ class WorkflowControlMixin:
                 WorkflowEvent(
                     event_id=uuid.uuid4().hex,
                     timestamp=self.now(),
-                    level="INFO",
-                    operation="queue-control",
+                    level=EventLevel.INFO,
+                    operation=WorkflowOperation.QUEUE_CONTROL,
                     job_id=item_id,
                     message=f"{actor}: {command.action} {item_id} ({status}); {command.reason}",
                 )
@@ -145,9 +149,18 @@ class WorkflowControlMixin:
             self.reconcile_dispositions(run_id, ledger=ledger)
             return QueueReceipt.model_validate(self._redacted(receipt.model_dump(mode="json")))
 
-    #: The job status each disposition leaves once the work is no longer running. One mapping, because
-    #: the operator's vocabulary and the ledger's are two vocabularies that meet only here.
-    _DISPOSITION_STATUS = {QueueAction.CANCEL: JobStatus.CANCELLED, QueueAction.DELAY: JobStatus.DELAYED}
+    #: The job status each disposition leaves once the work is no longer running, and the transition that
+    #: records it. One mapping, because the operator's vocabulary, the ledger's statuses and its event
+    #: operations are three vocabularies that meet only here.
+    _DISPOSITIONS = {
+        QueueAction.CANCEL: (JobStatus.CANCELLED, WorkflowOperation.CANCELLED),
+        QueueAction.DELAY: (JobStatus.DELAYED, WorkflowOperation.DELAYED),
+    }
+
+    def _settle_disposition(self, ledger, job, action):
+        """Leave `job` in the status its disposition names, recorded under that disposition's operation."""
+        job.status, operation = self._DISPOSITIONS[action]
+        self._record_transition(ledger, operation, job)
 
     def _apply_queue_command(self, run_id, ledger, command, actor):
         """Apply one validated operator command and return `(item_id, receipt status)`."""
@@ -213,13 +226,44 @@ class WorkflowControlMixin:
             rejected.proposal.model_dump(mode="json")
             | self._accepted_changes(rejected.proposal, command.changes)
         )
+        return self._admit_retained(run_id, ledger, rejected, candidate), QueueReceiptStatus.ADMITTED
+
+    def _admit_retained(self, run_id, ledger, rejected, candidate):
+        """Judge `candidate` for one retained lead and, when admitted, resolve the lead into it.
+
+        `validate_job_addition` answers with the job the ledger already holds when the id names identical
+        work, so that work is not added twice: the lead resolves into the existing job.
+        """
         candidate = self.validate_job_addition(run_id, candidate)
-        ledger.jobs.append(candidate)
+        if not any(row.job_id == candidate.job_id for row in ledger.jobs):
+            ledger.jobs.append(candidate)
+            self._record_transition(ledger, WorkflowOperation.ADDED, candidate)
         ledger.rejected_proposals[ledger.rejected_proposals.index(rejected)] = rejected.model_copy(update={
             "resolved_at": self.now(), "admitted_job_id": candidate.job_id,
         })
-        self._record_transition(ledger, "added", candidate)
-        return candidate.job_id, QueueReceiptStatus.ADMITTED
+        return candidate.job_id
+
+    def readmit_retained_proposals(self, run_id):
+        """Offer every retained lead to admission again, as written, and return the ids admitted.
+
+        A lead proposed before the run built its plan is retained, because what the run can perform is
+        not known until then — recon, preparation and change analysis all run before plan-build. Plan-build
+        calls this once it is known, so such a lead becomes work without anyone restating it. A lead
+        retained for any other reason is judged by the same rules and stays retained unless they now
+        admit it. Each admission is written before the next is judged, so the check budget counts it.
+        """
+        if not os.path.exists(run_folder.workflow_jobs_file(self.runs_dir, run_id)):
+            return ()
+        admitted = []
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            for rejected in [row for row in ledger.rejected_proposals if not row.resolved_at]:
+                try:
+                    admitted.append(self._admit_retained(run_id, ledger, rejected, rejected.proposal))
+                except (JobInvalid, JobConflict):
+                    continue
+                self._write_ledger(run_id, ledger)
+        return tuple(admitted)
 
     def _materialize_planned(self, run_id, ledger, item_id):
         """Add declared-but-unmaterialized work, so an operator can act on it before it is handed out."""
@@ -244,8 +288,7 @@ class WorkflowControlMixin:
         if job.status in (JobStatus.RUNNING, JobStatus.WAITING):
             # Held work settles only once its executor confirms what it did; nothing is covered yet.
             return QueueReceiptStatus.STOP_REQUESTED
-        job.status = self._DISPOSITION_STATUS[action]
-        self._record_transition(ledger, job.status, job)
+        self._settle_disposition(ledger, job, action)
         return (
             QueueReceiptStatus.APPLIED if action is QueueAction.CANCEL
             else QueueReceiptStatus.HANDOFF_PENDING
@@ -316,7 +359,6 @@ class WorkflowControlMixin:
                 if step.seed_agent_job and facts.step_applies(scenario, step, spec=spec)
             )
             tracker_required = run_facts.report_tracker_required
-            results = self._queue_updater.recorded_results(run_id) if results is None else results
             for queue in queue_updates.owed_queues(scenario, spec):
                 jobs.extend(self.planned_queue_jobs(
                     run_id, queue, report_tracker_required=tracker_required, ledger=ledger, results=results,

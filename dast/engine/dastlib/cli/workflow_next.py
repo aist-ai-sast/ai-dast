@@ -7,8 +7,16 @@ import json
 import os
 from collections.abc import Callable
 
-from dastlib import dispatch as dispatch_mod, kernel as kernel_mod, run_folder, secret_scrub as secret_scrub_mod
-from dastlib.domain.workflow_models import AgentContractName
+from dastlib import dispatch as dispatch_mod, secret_scrub as secret_scrub_mod
+from dastlib.domain.agent_execution_models import AgentOutcome
+from dastlib.domain.workflow_models import (
+    AgentContractName,
+    FailureCause,
+    JobFailure,
+    OperatorClassification,
+    OperatorImpact,
+    RepairTerminalIssue,
+)
 from dastlib.registry import targets as targets_mod
 from dastlib.run import repair as repair_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
@@ -85,19 +93,14 @@ class WorkflowNext:
             self.args.run_id,
             database_path=self.runtime.layout.database_path,
         )
-        target_name = str(launch.get("target") or "")
+        target_name = launch.target
         self._validate_target_and_mode(launch, target_name)
         if getattr(self.args, "recover_operations", False):
             self.store.recover_operations(self.args.run_id)
-        spec_payload = kernel_mod.json_file_or_default(
-            run_folder.workflow_launch_spec_file(self.runtime.layout.runs_dir, self.args.run_id),
-            None,
-        )
-        if not isinstance(spec_payload, dict) or not spec_payload:
-            raise workflow_store_mod.WorkflowRunInvalid(
-                f"run {self.args.run_id!r} has no immutable workflow target spec"
-            )
-        spec = targets_mod.TargetSpec.from_mapping(spec_payload)
+        try:
+            spec = targets_mod.launch_spec(self.runtime.layout.runs_dir, self.args.run_id)
+        except targets_mod.LaunchSpecUnavailable as refusal:
+            raise workflow_store_mod.WorkflowRunInvalid(str(refusal)) from refusal
         bundle = launch_authority_mod.bundle_for_run(
             self.runtime.layout.runs_dir, self.args.run_id, database_path=self.runtime.layout.database_path,
         )
@@ -107,7 +110,7 @@ class WorkflowNext:
             spec, bundle=bundle,
             directory=bundle.directory if bundle else os.path.join(self.runtime.layout.target_specs_dir, target_name),
         )
-        scenario = self._scenario(spec_payload)
+        scenario = self._scenario(spec)
         callables, facts = self.services.stage_callables(
             self.runtime,
             self.args.run_id,
@@ -135,19 +138,19 @@ class WorkflowNext:
             raise workflow_store_mod.JobInvalid(
                 f"workflow-next target {self.args.target!r} differs from run target {target_name!r}"
             )
-        admitted_mode = str(launch.get("mode") or "")
+        admitted_mode = launch.mode
         if not admitted_mode:
             raise workflow_store_mod.WorkflowRunInvalid(
                 f"run {self.args.run_id!r} has no immutable workflow launch mode"
             )
         if self.args.mode != admitted_mode:
             raise workflow_store_mod.WorkflowRunInvalid(
-                f"workflow-next mode {self.args.mode!r} differs from immutable launch mode {admitted_mode!r}"
+                f"workflow-next mode {self.args.mode!r} differs from immutable launch mode {str(admitted_mode)!r}"
             )
 
-    def _scenario(self, spec_payload):
+    def _scenario(self, spec):
         try:
-            scenario = scenarios_registry_mod.resolve(scenarios_registry_mod.scenario_type_for(spec_payload))
+            scenario = scenarios_registry_mod.resolve(scenarios_registry_mod.scenario_type_for(spec.to_dict()))
         except scenarios_registry_mod.UnknownScenario as refusal:
             raise workflow_store_mod.WorkflowRunInvalid(str(refusal)) from refusal
         mode_dispatch = dispatch_mod.mode_for_scenario(scenario, self.args.mode)
@@ -206,11 +209,8 @@ class WorkflowNext:
                         self.args.run_id,
                         decision.job_id,
                         decision.claim_token,
-                        {
-                            "outcome": "failed",
-                            "detail": f"agent input build failed: {error}",
-                        },
-                        retryable=False,
+                        JobFailure(outcome=AgentOutcome.FAILED, detail=f"agent input build failed: {error}"),
+                        cause=FailureCause(terminal=True),
                     )
                     settled_this_job = True
             except (workflow_store_mod.JobConflict, workflow_store_mod.JobNotFound):
@@ -225,21 +225,19 @@ class WorkflowNext:
         )
 
     def _settle_unbuildable_repair(self, decision, error):
-        issue = {
-            "repair_terminal_issue": {
-                "classification": "engine_defect",
-                "impact": "source",
-                "error": f"repair input build failed: {error}",
-                "action": ("Restore one unambiguous authoritative repair source before running a replacement repair"),
-                "authority_boundary": ("The repair model may not guess or rebuild an authoritative source."),
-            }
-        }
+        issue = RepairTerminalIssue(
+            classification=OperatorClassification.ENGINE_DEFECT,
+            impact=OperatorImpact.SOURCE,
+            error=f"repair input build failed: {error}",
+            action="Restore one unambiguous authoritative repair source before running a replacement repair",
+            authority_boundary="The repair model may not guess or rebuild an authoritative source.",
+        )
         self.store.fail(
             self.args.run_id,
             decision.job_id,
             decision.claim_token,
-            issue,
-            retryable=False,
+            JobFailure(repair_terminal_issue=issue),
+            cause=FailureCause(terminal=True),
         )
         repair_mod.record_terminal_diagnosis(self.store, self.args.run_id, decision.job_id, decision.attempt)
 

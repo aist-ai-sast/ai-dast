@@ -9,8 +9,10 @@ from typing import Any
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
+from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import OperatorClassification, OperatorImpact
 from dastlib.run import lifecycle as lifecycle_mod
+from dastlib.workflow import handlers as handlers_mod
 
 #: The written form of each, for the validator's refusal and for callers that hold text.
 CLASSIFICATIONS = frozenset(item.value for item in OperatorClassification)
@@ -43,6 +45,9 @@ class OperatorAction:
     audit_impact: str = ""
     delivery_impact: str = ""
     issue_id: str = ""
+    #: What this action is about, when several actions share stage, job and error — one per resource a
+    #: cleanup leaves to a person. It enters the identity only; `action_summary` is where a person reads it.
+    subject: str = ""
     recorded_at: str = field(default_factory=kernel_mod.now_iso)
 
     def validated(self) -> OperatorAction:
@@ -77,14 +82,42 @@ class OperatorAction:
         payload = {key: value for key, value in payload.items() if value not in ("", [], ())}
         issue_id = self.issue_id.strip()
         if not issue_id:
+            identity = {key: payload.get(key) for key in ("classification", "impact", "stage", "job_id", "error")}
+            if self.subject:
+                # A subject-less action is identified by the five fields above alone, as its stored id is.
+                identity["subject"] = self.subject
             canonical = json.dumps(
-                {key: payload.get(key) for key in ("classification", "impact", "stage", "job_id", "error")},
+                identity,
                 sort_keys=True,
                 separators=(",", ":"),
             )
             issue_id = "issue-" + hashlib.sha256(canonical.encode()).hexdigest()[:16]
         payload["issue_id"] = _bounded(issue_id, 128)
         return payload
+
+
+def cleanup_handoff(resource: str, detail: str, job_id: str, access: str = "") -> OperatorAction:
+    """The action handing a person one run-created resource that Phase 9 recorded `unverified`, not removed.
+
+    `detail` is what blocked the closer; `access`, when the engine knows it, names what reaches the
+    resource. One action per resource, because `resource` is its subject.
+    """
+    summary = f"Remove, or confirm the absence of, run-created resource {resource}"
+    return OperatorAction(
+        classification=OperatorClassification.AUTHORITY_REQUIRED,
+        impact=OperatorImpact.CLEANUP,
+        action_summary=f"{summary}, with {access}" if access else summary,
+        error=detail,
+        subject=resource,
+        phase=RunPhase.TEARDOWN,
+        stage=handlers_mod.TEARDOWN_HANDLER_ID,
+        job_id=job_id,
+        authority_boundary=(
+            "The access available to this run cannot remove the resource (read-only, or a removal the provider "
+            "refused for permission), cannot prove its state, or finds its run marker missing or not this run's, "
+            "and the run removed nothing"
+        ),
+    )
 
 
 def records(runs_dir: str, run_id: str) -> tuple[dict[str, Any], ...]:
@@ -119,7 +152,7 @@ def record(runs_dir: str, run_id: str, action: OperatorAction, *, redactor, even
         event(
             workflow_models_mod.WorkflowOperation.TERMINAL_ISSUE,
             f"{row['issue_id']} [{row['classification']}/{row['impact']}]: {row['action_summary']}",
-            level="ERROR",
+            level=workflow_models_mod.EventLevel.ERROR,
         )
     return dict(row)
 

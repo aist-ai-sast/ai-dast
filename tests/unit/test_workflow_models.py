@@ -12,7 +12,6 @@ def test_each_completion_obligation_independently_prevents_completion(isolated_d
         handlers_complete=True,
         required_jobs_open=0,
         scenario_postconditions_complete=True,
-        open_applicable_gates=0,
         checkpoint_recorded=True,
     )
     assert evaluate_completion(**complete).complete is True
@@ -21,7 +20,6 @@ def test_each_completion_obligation_independently_prevents_completion(isolated_d
         "handlers_complete": False,
         "required_jobs_open": 1,
         "scenario_postconditions_complete": False,
-        "open_applicable_gates": 1,
         "checkpoint_recorded": False,
     }
     for field, mutation in mutations.items():
@@ -37,7 +35,6 @@ def test_terminal_state_is_derived_from_completion_once():
         handlers_complete=True,
         required_jobs_open=0,
         scenario_postconditions_complete=True,
-        open_applicable_gates=0,
         checkpoint_recorded=True,
     )
     incomplete = complete.model_copy(update={"complete": False, "reasons": ["missing work"]})

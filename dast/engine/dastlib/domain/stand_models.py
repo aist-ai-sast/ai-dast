@@ -9,9 +9,28 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from dastlib.domain.domain_base import ArtifactModel, Flag, Text
+
 #: The rank a stand that declares no priority takes. Ascending: a lower value wins a tie, so a stand
 #: outranks the default only by declaring below 100.
 DEFAULT_STAND_PRIORITY = 100
+
+#: What a stand option says for a deployed version or deploy time it could not measure.
+UNMEASURED = "unavailable"
+
+
+class StandOption(ArtifactModel):
+    """One row of the attended stand menu. `suggested` marks the one the menu proposes."""
+
+    stand: Text = ""
+    version: Text = UNMEASURED
+    deployed_at: Text = UNMEASURED
+    suggested: Flag = False
+
+    @classmethod
+    def of(cls, stand, *, version="", deployed_at=""):
+        """A menu row, with an unmeasured fact stated as `UNMEASURED`."""
+        return cls(stand=stand, version=version or UNMEASURED, deployed_at=deployed_at or UNMEASURED)
 
 
 @dataclass(frozen=True, slots=True)

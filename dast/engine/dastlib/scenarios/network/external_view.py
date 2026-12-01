@@ -3,134 +3,93 @@
 from __future__ import annotations
 
 import concurrent.futures
-import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from enum import StrEnum
 
 from dastlib import kernel as kernel_mod
 from dastlib.recon import internet_view as internet_view_mod
+from dastlib.run import snapshot_aws as snapshot_aws_mod
 from dastlib.scenarios.network import (
     assets as assets_mod,
-    discovery_tools as discovery_tools_mod,
     models as models_mod,
 )
 
 
-def _aws_regions(profile):
-    result = discovery_tools_mod.run_external_tool(
-        [
-            "aws",
-            "ec2",
-            "describe-regions",
-            "--profile",
-            profile,
-            "--region",
-            "us-east-1",
-            "--query",
-            "Regions[].RegionName",
-            "--output",
-            "json",
-        ]
-    )
-    if result is None or result.returncode != 0:
-        print(f"perimeter-external-view: AWS profile '{profile}' unavailable — skipping cross-check")
-        return None
-    try:
-        return json.loads(result.stdout)
-    except ValueError:
-        return None
+class Exclusion(StrEnum):
+    """Why a resolved name was left out of the external view, in the order the view counts them."""
+
+    INTERNAL_ONLY = "internal-only"
+    CDN_SHARED = "cdn-shared"
+    TARPIT = "tarpit"
+    NO_PORTS = "no-ports"
+    LOOKUP_FAILED = "lookup-failed"
+    UNRESOLVED = "unresolved"
 
 
-def _aws_region_values(profile, region, arguments, sink):
-    result = discovery_tools_mod.run_external_tool(
-        ["aws", *arguments, "--profile", profile, "--region", region, "--output", "json"]
-    )
-    if result is None or result.returncode != 0:
-        return
-    try:
-        values = json.loads(result.stdout) or []
-    except ValueError:
-        return
-    for value in values:
+def _lowered(values):
+    """The strings of one AWS answer, lower-cased; a nested list contributes its strings too."""
+    found = set()
+    for value in values or []:
         if isinstance(value, str):
-            sink.add(value.lower())
+            found.add(value.lower())
         elif isinstance(value, list):
-            sink.update(entry.lower() for entry in value if isinstance(entry, str))
+            found.update(entry.lower() for entry in value if isinstance(entry, str))
+    return found
 
 
-def _aws_cloudfront_aliases(profile):
-    result = discovery_tools_mod.run_external_tool(
-        [
-            "aws",
-            "cloudfront",
-            "list-distributions",
-            "--profile",
-            profile,
-            "--output",
-            "json",
-            "--query",
-            "DistributionList.Items[].Aliases.Items[]",
-        ]
-    )
-    if result is None or result.returncode != 0:
-        return set()
-    try:
-        return {alias.lower() for alias in (json.loads(result.stdout) or []) if isinstance(alias, str)}
-    except ValueError:
-        return set()
+#: The regional AWS calls that publish an address or an internet-facing name: service, operation,
+#: request parameters, projection, and whether the answer is an address (else a load-balancer name).
+_REGIONAL_PUBLIC_SURFACE = (
+    ("ec2", "describe-instances",
+     {"Filters": [{"Name": "instance-state-name", "Values": ["running"]}]},
+     "Reservations[].Instances[].PublicIpAddress", True),
+    ("ec2", "describe-addresses", None, "Addresses[].PublicIp", True),
+    ("elbv2", "describe-load-balancers", None, "LoadBalancers[?Scheme=='internet-facing'].DNSName", False),
+    ("elb", "describe-load-balancers", None, "LoadBalancerDescriptions[?Scheme=='internet-facing'].DNSName", False),
+)
 
 
 def _aws_public_addresses(profiles):
     """Return public addresses and aliases declared by the configured AWS accounts."""
     addresses, alb_dns, cloudfront_aliases = set(), set(), set()
     for profile in profiles or []:
-        regions = _aws_regions(profile)
+        inventory = snapshot_aws_mod.AWSInventory(profile)
+        regions = inventory.query("ec2", "describe-regions", region="us-east-1", projection="Regions[].RegionName")
         if regions is None:
+            print(
+                f"perimeter-external-view: AWS profile '{profile}' unavailable — skipping cross-check"
+                + (f": {inventory.last_failure}" if inventory.last_failure else "")
+            )
             continue
         for region in regions:
-            for args, sink in (
-                (
-                    [
-                        "ec2",
-                        "describe-instances",
-                        "--filters",
-                        "Name=instance-state-name,Values=running",
-                        "--query",
-                        "Reservations[].Instances[].PublicIpAddress",
-                    ],
-                    addresses,
-                ),
-                (["ec2", "describe-addresses", "--query", "Addresses[].PublicIp"], addresses),
-                (
-                    [
-                        "elbv2",
-                        "describe-load-balancers",
-                        "--query",
-                        "LoadBalancers[?Scheme=='internet-facing'].DNSName",
-                    ],
-                    alb_dns,
-                ),
-                (
-                    [
-                        "elb",
-                        "describe-load-balancers",
-                        "--query",
-                        "LoadBalancerDescriptions[?Scheme=='internet-facing'].DNSName",
-                    ],
-                    alb_dns,
-                ),
-            ):
-                _aws_region_values(profile, region, args, sink)
-        cloudfront_aliases.update(_aws_cloudfront_aliases(profile))
+            for service, operation, parameters, projection, is_address in _REGIONAL_PUBLIC_SURFACE:
+                answer = inventory.query(
+                    service, operation, region=region, parameters=parameters, projection=projection,
+                )
+                (addresses if is_address else alb_dns).update(_lowered(answer))
+        cloudfront_aliases.update(
+            _lowered(inventory.query("cloudfront", "list-distributions",
+                                     projection="DistributionList.Items[].Aliases.Items[]"))
+        )
     return addresses, alb_dns, cloudfront_aliases
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedName:
+    """One candidate name's public DoH answer. `addrs` is None when every resolver failed, and empty
+    when the name resolves to no address."""
+
+    cnames: list[str]
+    addrs: list[str] | None
 
 
 @dataclass(frozen=True)
 class ExternalViewCollection:
     names: tuple[str, ...]
-    resolved: dict
+    resolved: dict[str, ResolvedName]
     observed: dict
     public_ips: tuple[str, ...]
     internal_only: tuple[str, ...]
@@ -155,14 +114,14 @@ def _collect_external_view(names, *, workers):
     resolved = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for name, (cnames, addresses) in zip(names, pool.map(internet_view_mod.resolve_public, names), strict=True):
-            resolved[name] = {"cnames": cnames or [], "addrs": addresses}
+            resolved[name] = ResolvedName(cnames or [], addresses)
     public_ips = tuple(
         sorted(
             {
                 address
                 for entry in resolved.values()
-                for address in (entry["addrs"] or [])
-                if assets_mod.address_kind(address) == "public"
+                for address in (entry.addrs or [])
+                if assets_mod.address_kind(address) == assets_mod.AddressKind.PUBLIC
             }
         )
     )
@@ -170,7 +129,8 @@ def _collect_external_view(names, *, workers):
         sorted(
             name
             for name, entry in resolved.items()
-            if entry["addrs"] and all(assets_mod.address_kind(address) != "public" for address in entry["addrs"])
+            if entry.addrs
+            and all(assets_mod.address_kind(address) != assets_mod.AddressKind.PUBLIC for address in entry.addrs)
         )
     )
     print(
@@ -212,27 +172,28 @@ def _exposure_filters(config):
 
 
 def _endpoint_for(name, entry, *, observed, matcher, keyword_re, aws_addresses, cloudfront_aliases):
-    public = [address for address in (entry["addrs"] or []) if address in observed and observed[address]]
+    public = [address for address in (entry.addrs or []) if address in observed and observed[address]]
     if not public:
-        if not entry["addrs"]:
-            return None, "unresolved"
-        if any(address in observed for address in entry["addrs"]):
-            return None, "lookup-failed"
+        if not entry.addrs:
+            return None, Exclusion.UNRESOLVED
+        if any(address in observed for address in entry.addrs):
+            return None, Exclusion.LOOKUP_FAILED
         return None, ""
     ports, vulns, cpes, kinds = set(), set(), set(), set()
+    host = assets_mod.HostKind.HOST
     for address in public:
         info = observed[address] or {}
         kind = assets_mod.host_kind(info.get("ports"), info.get("hostnames"), info.get("cpes"), matcher)
         kinds.add(kind)
-        if kind == "host":
+        if kind == host:
             ports.update(info.get("ports") or [])
             vulns.update(info.get("vulns") or [])
             cpes.update(info.get("cpes") or [])
-    if "host" not in kinds:
-        return None, "cdn-shared" if "cdn-shared" in kinds else "tarpit"
+    if host not in kinds:
+        return None, Exclusion.CDN_SHARED if assets_mod.HostKind.CDN_SHARED in kinds else Exclusion.TARPIT
     if not ports:
-        return None, "no-ports"
-    endpoint = {
+        return None, Exclusion.NO_PORTS
+    advertised = {
         "name": name,
         "ips": public,
         "ports": sorted(ports),
@@ -244,20 +205,12 @@ def _endpoint_for(name, entry, *, observed, matcher, keyword_re, aws_addresses, 
         "cloudfront_alias": name in cloudfront_aliases,
         "keyword": bool(keyword_re.search(name)),
     }
-    endpoint["score"] = assets_mod.exposure_score(endpoint)
-    return endpoint, ""
+    return models_mod.PerimeterEndpoint(**advertised, score=assets_mod.exposure_score(advertised)), ""
 
 
 def _project_endpoints(collection, config, *, aws_addresses, cloudfront_aliases):
     matcher, keyword_re = _exposure_filters(config)
-    excluded = {
-        "internal-only": len(collection.internal_only),
-        "cdn-shared": 0,
-        "tarpit": 0,
-        "no-ports": 0,
-        "lookup-failed": 0,
-        "unresolved": 0,
-    }
+    excluded = {reason: 0 for reason in Exclusion} | {Exclusion.INTERNAL_ONLY: len(collection.internal_only)}
     endpoints = []
     for name, entry in collection.resolved.items():
         endpoint, reason = _endpoint_for(
@@ -274,16 +227,16 @@ def _project_endpoints(collection, config, *, aws_addresses, cloudfront_aliases)
                 excluded[reason] += 1
         else:
             endpoints.append(endpoint)
-    by_addresses = {}
-    for endpoint in sorted(endpoints, key=lambda row: (-row["score"], row["name"])):
-        key = tuple(sorted(endpoint["ips"]))
-        if key in by_addresses:
-            by_addresses[key]["aliases"].append(endpoint["name"])
+    fronting, aliases = {}, {}
+    for endpoint in sorted(endpoints, key=lambda row: (-row.score, row.name)):
+        key = tuple(sorted(endpoint.ips))
+        if key in fronting:
+            aliases[key].append(endpoint.name)
         else:
-            by_addresses[key] = {**endpoint, "aliases": []}
+            fronting[key], aliases[key] = endpoint, []
     collapsed = [
-        models_mod.PerimeterEndpoint(**endpoint).model_dump(by_alias=True, exclude_unset=True)
-        for endpoint in sorted(by_addresses.values(), key=lambda row: (-row["score"], row["name"]))
+        endpoint.model_copy(update={"aliases": aliases[key]}).model_dump(by_alias=True, exclude_unset=True)
+        for key, endpoint in sorted(fronting.items(), key=lambda row: (-row[1].score, row[1].name))
     ]
     return endpoints, collapsed, excluded
 
@@ -334,7 +287,7 @@ def cmd_perimeter_external_view(a, context):
         {
             "generated_at": kernel_mod.now_iso(),
             "candidates": len(names),
-            "resolved": collection.resolved,
+            "resolved": {name: asdict(entry) for name, entry in collection.resolved.items()},
             "observed_ports": collection.observed,
             "internal_only": list(collection.internal_only),
             "excluded": excluded,

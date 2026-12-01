@@ -16,7 +16,6 @@ import collections
 
 from dastlib.domain import queue_edit_fields
 from dastlib.domain.queue_control_models import (
-    HoldKind,
     QueueAction,
     QueueCounts,
     QueuePage,
@@ -35,6 +34,8 @@ from dastlib.domain.workflow_models import (
     JobStatus,
     running_agent_jobs,
 )
+from dastlib.findings import check_publication
+from dastlib.registry import targets
 from dastlib.run import session_registry
 from dastlib.workflow import facts, queue_descriptor, queue_subjects, skill_arguments
 from dastlib.workflow.engine_models import WaitReason
@@ -100,7 +101,7 @@ def queue_state(ledger) -> QueueState:
     accepted answer being written down — because `paused` while any of them is open says the run is
     quiescent when it is not.
     """
-    if not any(row.kind == HoldKind.OPERATOR and not row.released_at for row in ledger.holds):
+    if not ledger.standing_operator_pauses:
         return QueueState.ACTIVE
     if any(row.status in HELD_JOB_STATUSES for row in ledger.jobs):
         return QueueState.PAUSING
@@ -152,7 +153,7 @@ class WorkflowQueueProjectionMixin:
         frozen = mutations_frozen(run_state)
         # One parse of this run's verdicts for the whole page: the planned rows and the subjects on
         # the rows that survive are then two readings of one artifact rather than of two moments.
-        results = self._queue_updater.recorded_results(run_id)
+        results = check_publication.projected_recorded_results(self.runs_dir, run_id)
         planned = self._planned_queue_jobs(run_id, ledger, results=results)
         subjects = queue_subjects.SubjectResolver(self.runs_dir, run_id, results=results)
         entries = [
@@ -226,11 +227,20 @@ class WorkflowQueueProjectionMixin:
             queue_edit_fields.SCOPE.name: lambda: self.permitted_assets(run_id)[
                 :skill_arguments.MAX_ADVERTISED_CHECKS
             ],
+            queue_edit_fields.REPOSITORY.name: lambda: self._declared_repositories(run_id),
         }
         missing = [field.name for field in queue_edit_fields.ENUM_FIELDS if field.name not in resolve]
         if missing:
             raise JobInvalid(f"no admissible values are resolved for {', '.join(missing)}")
         return {field.name: resolve[field.name]() for field in queue_edit_fields.ENUM_FIELDS}
+
+    def _declared_repositories(self, run_id):
+        """The repositories a check of this run may read, as the spec it was launched with declares them."""
+        try:
+            spec = targets.launch_spec(self.runs_dir, run_id)
+        except targets.LaunchSpecUnavailable:
+            return []
+        return list(spec.source_repository_names())
 
     def _allowed_actions(self, job):
         """What the state of this job permits, named by the same rules the command path applies.

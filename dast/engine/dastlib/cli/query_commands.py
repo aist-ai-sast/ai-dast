@@ -6,7 +6,7 @@ import json
 import sys
 
 from dastlib.domain import schemas as schemas_mod
-from dastlib.domain.plan_models import CHECK_STATUSES, PLAN_ROW_STATUSES, PLAN_SECTIONS
+from dastlib.domain.plan_models import CHECK_STATUSES, PLAN_SECTIONS, PlanRowStatus
 from dastlib.findings import audit_runtime as audit_runtime_mod
 from dastlib.run import inventory as inventory_mod, plan_state as plan_state_mod
 
@@ -58,7 +58,7 @@ def configure_plan_rows(parser):
     parser.add_argument(
         "--status",
         default="",
-        choices=["", *PLAN_ROW_STATUSES],
+        choices=["", *(status.value for status in PlanRowStatus)],
         help="narrow to one row status — omit for every row of the section",
     )
 

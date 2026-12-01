@@ -573,8 +573,9 @@ def build(*, run_id, run_state, capabilities, session_capacity, poll_interval_se
           enum_values) -> QueueDescriptor:
     """One run's queue descriptor, digest included.
 
-    `enum_values` are this run's admissible values for each enum field — the check skills and the
-    assets it may reach. They live here, once, and each row's field names the key it uses.
+    `enum_values` are this run's admissible values for each enum field — the check skills, the assets
+    it may reach and the source repositories it declares. They live here, once, and each row's field
+    names the key it uses.
 
     `run_state` is the run's own lifecycle, which decides whether the run-level actions are offered
     at all. It is a digested field, unlike `run_actions` itself: a lifecycle is not who is asking,

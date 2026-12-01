@@ -25,12 +25,20 @@ from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import (
     AgentContractName,
+    JobExecutor,
+    JobFailure,
+    JobOrigin,
+    JobPurpose,
+    JobSettlement,
     JobStatus,
+    LaunchMode,
     RestartPolicy,
     RetryPolicy,
+    SettlementOutcome,
     WorkflowJob,
 )
 from dastlib.findings import check_publication
+from dastlib.registry import targets as targets_mod
 from dastlib.run import lifecycle as lifecycle_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
@@ -70,7 +78,7 @@ CORE_JOBS = engine_jobs_mod.CORE_JOBS
 SKILL_AUDIT_PHASE = engine_jobs_mod.SKILL_AUDIT_PHASE
 
 def advance(
-    store, run_id, *, callables, facts, mode="unattended", load_spec=None, stages=handlers_mod.STAGES,
+    store, run_id, *, callables, facts, mode=LaunchMode.UNATTENDED, load_spec=None, stages=handlers_mod.STAGES,
     closing=False, operations_only=False,
 ):
     """Drive the current phase and return the caller's single next action."""
@@ -349,12 +357,14 @@ def _refuse_a_run_this_dispatcher_did_not_drive(store, run_id, phase, stages, *,
             f"run {run_id!r} has an armed target spec that cannot be read, so what it was armed with is unknown"
         )
     launch = kernel_mod.json_file_or_default(run_folder.workflow_launch_file(store.runs_dir, run_id), None)
-    if not armed and (closing or plan_models_mod.PHASES.index(phase) < plan_models_mod.PHASES.index("2")):
-        launch_spec = kernel_mod.json_file_or_default(
-            run_folder.workflow_launch_spec_file(store.runs_dir, run_id), None
-        )
-        if isinstance(launch, dict) and launch.get("phase_0_prepared") and isinstance(launch_spec, dict):
-            return
+    if not armed and (closing or plan_models_mod.PHASES.index(phase) < plan_models_mod.PHASES.index(RunPhase.SNAPSHOT)):
+        try:
+            targets_mod.launch_spec(store.runs_dir, run_id)
+        except targets_mod.LaunchSpecUnavailable:
+            pass
+        else:
+            if isinstance(launch, dict) and launch.get("phase_0_prepared"):
+                return
     if not armed:
         raise RunNotDriven(
             f"run {run_id!r} was never armed: it carries neither a complete pre-armed launch nor a "
@@ -400,10 +410,6 @@ def run_stage(store, run_id, handler, invoked_at, callables, facts, performed, *
         load_spec=load_spec,
         decision_for_claim=_decision_for_claim,
     )
-
-
-def _settle_reduced(store, run_id, handler, outcome, facts, performed):
-    return stage_execution_mod.settle_reduced(store, run_id, handler, outcome, facts, performed)
 
 
 #: The queue whose work each phase derives from what the run has recorded, and the verdict statuses that
@@ -607,30 +613,33 @@ def _wave_repair(store, run_id, wave, missing):
             return Decision(
                 kind=DecisionKind.WAIT_WORK,
                 run_id=run_id,
-                phase="6",
+                phase=RunPhase.DEPTH,
                 reasons=(f"decision-trace repair for Phase 6 wave {wave} is in flight",),
                 job_ids=(open_repair.job_id,),
             )
         return _claim_decision(store, run_id, open_repair, wave=wave)
     if repairs:
         previous = repairs[-1]
-        if len(repairs) >= previous.retry.max_attempts or previous.restart_blocked:
+        # A repair is minted each time the guard still fails, so their number is the guard's failures.
+        exhausted = previous.retry.exhausted_bound(failures=len(repairs), futile=0) is not None
+        if exhausted or previous.restart_blocked:
             return Decision(
                 kind=DecisionKind.WAIT_WORK,
                 run_id=run_id,
-                phase="6",
+                phase=RunPhase.DEPTH,
                 wait_reason=WaitReason.REPAIR_BLOCKED,
                 job_ids=(previous.job_id,),
                 reasons=("Decision publication repair is bounded; reconcile its recorded failure before retrying",),
             )
         if not job_is_due(previous, store.now()):
-            return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase="6", wait_reason=WaitReason.RETRY_BACKOFF,
+            return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=RunPhase.DEPTH,
+                            wait_reason=WaitReason.RETRY_BACKOFF,
                             job_ids=(previous.job_id,), reasons=("Decision repair retry is delayed",))
     job = WorkflowJob(
         job_id=f"{prefix}{len(repairs) + 1}",
-        agent_contract="repair",
+        agent_contract=AgentContractName.REPAIR,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
-        purpose="troubleshoot",
+        purpose=JobPurpose.TROUBLESHOOT,
         objective=(
             f"Before Phase 6 wave {wave + 1}, record an adequate authored decision trace for each "
             "confirmed finding produced so far. Preserve the verdicts and use their real evidence. "
@@ -638,9 +647,9 @@ def _wave_repair(store, run_id, wave, missing):
         ),
         inputs=[row.key for row in missing],
         required_outputs=["decision-traces"],
-        origin="engine",
+        origin=JobOrigin.ENGINE,
         required=True,
-        phase="6",
+        phase=RunPhase.DEPTH,
         wave_barrier_repair=True,
         repair_scope=workflow_models_mod.REPAIR_SCOPE,
         repair_source="check_results.json and decisions.json",
@@ -747,7 +756,7 @@ def _wave_progress(store, run_id, wave):
             Decision(
                 kind=DecisionKind.WAIT_WORK,
                 run_id=run_id,
-                phase="6",
+                phase=RunPhase.DEPTH,
                 reasons=(f"{len(wave.running)} job(s) in Phase 6 wave {wave.current_wave} in flight{held}",),
                 job_ids=tuple(job.job_id for job in wave.running),
             ),
@@ -773,29 +782,17 @@ def _prepare_wave_barrier(store, run_id, current_wave):
         run_id,
         WorkflowJob(
             job_id=barrier_id,
-            executor=ENGINE_CLAIMANT,
-            purpose="mechanical",
+            executor=JobExecutor.ENGINE,
+            purpose=JobPurpose.MECHANICAL,
             objective=f"Validate and durably sync Phase 6 wave {current_wave}",
-            origin="engine",
+            origin=JobOrigin.ENGINE,
             required=True,
-            phase="6",
+            phase=RunPhase.DEPTH,
             retry=RetryPolicy(on_restart=RestartPolicy.FAIL),
         ),
         interrupted_before=store.now(),
     )
-    if barrier.status != JobStatus.FAILED or not barrier.restart_blocked:
-        return barrier, None
-    return barrier, Decision(
-        kind=DecisionKind.WAIT_WORK,
-        run_id=run_id,
-        phase="6",
-        stage=barrier_id,
-        reasons=(
-            f"{barrier_id} may already have committed its durable snapshot; after the operator "
-            "checks the destination, explicitly acknowledge a retry with "
-            f"`{workflow_models_mod.retry_stage_command(run_id, barrier_id)}`",
-        ),
-    )
+    return barrier, stage_execution_mod.held_decision(run_id, RunPhase.DEPTH, barrier)
 
 
 def _perform_wave_barrier(store, run_id, barrier, *, current_wave, callables, performed):
@@ -813,9 +810,9 @@ def _perform_wave_barrier(store, run_id, barrier, *, current_wave, callables, pe
         lambda: callables[WAVE_BARRIER](),
         outcome_for=outcome_for,
         result_for=lambda outcome: (
-            {"outcome": "settled", "wave": current_wave}
+            JobSettlement(outcome=SettlementOutcome.SETTLED, wave=current_wave)
             if outcome.ok
-            else {"outcome": "failed", "detail": outcome.detail}
+            else JobFailure(outcome=SettlementOutcome.FAILED, detail=outcome.detail)
         ),
     )
     outcome = executed.outcome
@@ -833,7 +830,7 @@ def _phase_work(
     facts,
     callables=None,
     performed=None,
-    mode="unattended",
+    mode=LaunchMode.UNATTENDED,
     load_spec=None,
 ):
     """Mint and hand out the agent work this run owes. Returns a decision to answer with, or None when
@@ -912,25 +909,19 @@ def _handed_back_jobs(jobs):
     out again before Python verifies it and disconnects. Jobs that chose a non-requeue policy stay
     terminal and make completion honestly false.
     """
-    return [
-        job for job in jobs
-        if job.status == JobStatus.FAILED and job.required and job.retry.on_restart == RestartPolicy.REQUEUE
-    ]
-
-
-def _retry_is_affordable(job):
-    """An attempt is a whole agent session paid in full, so work that has failed the same way as often as
-    its policy allows stops being handed out and becomes a person's to settle. Only attempts another
-    attempt would reproduce count; anything that may settle next time is handed back as before.
-    """
-    return job.futile_attempts < job.retry.max_futile_attempts and job.attempt < job.retry.max_attempts
+    return [job for job in jobs if job.awaits_retry]
 
 
 def _apply_retry_policy(store, run_id, handed_back):
-    """Requeue what may still settle, abandon what is exhausted, and return what is only waiting."""
+    """Requeue what may still settle and return what is only waiting.
+
+    The transition that counted a job to its retry bound already made it terminal and told a person, so
+    such a job is not handed back here. A row past its bound that is still under a requeuing policy is
+    settled by the store's same owner rather than handed out again.
+    """
     waiting_for_retry = []
     for job in handed_back:
-        if not _retry_is_affordable(job):
+        if job.exhausted_bound is not None:
             store.abandon_exhausted_retry(run_id, job.job_id)
         elif job_is_due(job, store.now()):
             store.requeue(run_id, job.job_id)
@@ -949,7 +940,7 @@ def _earlier_phase_still_open(jobs):
     """
     return any(
         job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.WAITING)
-        and plan_models_mod.PHASES.index(job.phase) < plan_models_mod.PHASES.index("6")
+        and plan_models_mod.PHASES.index(job.phase) < plan_models_mod.PHASES.index(RunPhase.DEPTH)
         for job in jobs
     )
 
@@ -1014,14 +1005,14 @@ def _mint_operator_objective_jobs(store, run_id, phase):
             run_id,
             WorkflowJob(
                 job_id=str(row["id"]),
-                agent_contract="research",
+                agent_contract=AgentContractName.RESEARCH,
                 agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
-                purpose="custom",
+                purpose=JobPurpose.CUSTOM,
                 objective=str(row["objective"]),
                 scope=scope,
                 inputs=[],
                 required_outputs=["operator-objective-result"],
-                origin="operator",
+                origin=JobOrigin.OPERATOR,
                 required=True,
                 phase=OPERATOR_OBJECTIVE_PHASE,
             ),

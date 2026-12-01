@@ -7,6 +7,8 @@ import hashlib
 import ipaddress
 import os
 import re
+from dataclasses import dataclass
+from enum import StrEnum
 
 from dastlib import kernel as kernel_mod
 from dastlib.domain import host_scope as host_scope_mod
@@ -175,12 +177,28 @@ _STAND_LABEL = re.compile(
 )
 
 
+class AddressKind(StrEnum):
+    """Whether a resolved address is routable from the Internet."""
+
+    PUBLIC = "public"
+    PRIVATE = "private"
+    INVALID = "invalid"
+
+
+class HostKind(StrEnum):
+    """What an Internet-facing address is: one of our testable hosts, a shared edge, or a tarpit."""
+
+    HOST = "host"
+    CDN_SHARED = "cdn-shared"
+    TARPIT = "tarpit"
+
+
 def address_kind(value):
     """Classify a resolved address as routable from the Internet or not."""
     try:
         address = ipaddress.ip_address(str(value).strip())
     except ValueError:
-        return "invalid"
+        return AddressKind.INVALID
     if (
         address.is_private
         or address.is_loopback
@@ -189,8 +207,8 @@ def address_kind(value):
         or address.is_multicast
         or address.is_unspecified
     ):
-        return "private"
-    return "public"
+        return AddressKind.PRIVATE
+    return AddressKind.PUBLIC
 
 
 def shared_edge_matcher(extra_patterns=()):
@@ -203,14 +221,14 @@ def host_kind(ports, hostnames=(), cpes=(), matcher=None):
     """Whether an address is one of our testable hosts, a shared edge, or a tarpit."""
     port_set = {int(p) for p in (ports or []) if str(p).isdigit() or isinstance(p, int)}
     if len(port_set) > TARPIT_PORT_COUNT:
-        return "tarpit"
+        return HostKind.TARPIT
     if len(port_set & CLOUDFLARE_PORTS) >= CLOUDFLARE_PORT_QUORUM:
-        return "cdn-shared"
+        return HostKind.CDN_SHARED
     matcher = matcher or shared_edge_matcher()
     haystack = " ".join(list(hostnames or []) + list(cpes or [])).lower()
     if haystack and matcher.search(haystack):
-        return "cdn-shared"
-    return "host"
+        return HostKind.CDN_SHARED
+    return HostKind.HOST
 
 
 def service_role(name):
@@ -260,6 +278,13 @@ def exposure_score(entry):
 # Other scenarios pin one or two fixed hosts and need none of this.
 
 
+class CoverageDepth(StrEnum):
+    """How thoroughly earlier runs covered one asset: its floor checks only, or beyond them."""
+
+    FLOOR = "floor"
+    DEEP = "deep"
+
+
 def asset_slug_of_check_id(check_id, suffixes):
     """Return the asset in ``NET-<asset>-<declared-skill>``, if present."""
     if not check_id or not str(check_id).startswith("NET-"):
@@ -279,22 +304,32 @@ def assets_from_check_ids(check_ids, skills):
     return {slug for slug in (asset_slug_of_check_id(check_id, suffixes) for check_id in check_ids or ()) if slug}
 
 
-def coverage_from_check_ids(rows, skills):
+@dataclass(frozen=True, slots=True)
+class AssetCoverage:
+    """What earlier runs covered on one asset: when last, with how many distinct checks, and how deep."""
+
+    last_covered: str
+    checks: int
+    depth: CoverageDepth
+
+
+def coverage_from_check_ids(rows, skills) -> dict[str, AssetCoverage]:
     """Fold network verdict ids into per-asset coverage."""
     suffixes = skill_suffixes(skills)
-    coverage = {}
+    check_ids, last_covered = {}, {}
     for check_id, run_date in rows or []:
         slug = asset_slug_of_check_id(check_id, suffixes)
         if not slug:
             continue
-        entry = coverage.setdefault(slug, {"last_covered": "", "checks": 0, "check_ids": set()})
-        entry["check_ids"].add(str(check_id))
-        entry["last_covered"] = max(entry["last_covered"], str(run_date or ""))
+        check_ids.setdefault(slug, set()).add(str(check_id))
+        last_covered[slug] = max(last_covered.get(slug, ""), str(run_date or ""))
     floor_width = max(len(suffixes), 1)
-    for entry in coverage.values():
-        entry["checks"] = len(entry.pop("check_ids"))
-        entry["depth"] = "deep" if entry["checks"] > floor_width else "floor"
-    return coverage
+    return {
+        slug: AssetCoverage(
+            last_covered[slug], len(ids), CoverageDepth.DEEP if len(ids) > floor_width else CoverageDepth.FLOOR,
+        )
+        for slug, ids in check_ids.items()
+    }
 
 
 def _days_between(earlier, later):
@@ -318,15 +353,15 @@ def rank_by_coverage(candidates, coverage, today, recheck_after_days=90, deep_re
     ranked = []
     for candidate in candidates or []:
         name = candidate.get("name") or ""
-        record = coverage.get(asset_slug(name)) or {}
-        last = record.get("last_covered") or ""
+        record = coverage.get(asset_slug(name))
+        last = record.last_covered if record else ""
         changed_at = candidate.get("fingerprint_changed_at") or ""
         age = _days_between(last, today) if last else None
         if not last:
             tier, reason = 0, "never covered"
         elif changed_at and changed_at > last:
             tier, reason = 0, f"changed {changed_at} after cover {last}"
-        elif record.get("depth") == "deep":
+        elif record.depth == CoverageDepth.DEEP:
             past = age is not None and age >= deep_recheck_after_days
             tier = 2 if past else 3
             reason = f"deep-covered {last} ({age}d)"
@@ -340,8 +375,8 @@ def rank_by_coverage(candidates, coverage, today, recheck_after_days=90, deep_re
                 "coverage_tier": tier,
                 "coverage_reason": reason,
                 "last_covered": last,
-                "prior_checks": record.get("checks", 0),
-                "prior_depth": record.get("depth", ""),
+                "prior_checks": record.checks if record else 0,
+                "prior_depth": record.depth if record else "",
                 "score": candidate.get("score", exposure_score(candidate)),
             }
         )

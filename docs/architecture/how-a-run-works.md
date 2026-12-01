@@ -133,5 +133,10 @@ not support is downgraded, and the run fails rather than rendering a clean resul
 — evidence on one machine only is evidence that can be lost. It can be switched off deliberately
 ([backup and recovery](../operations/backup-and-recovery.md#persisting-is-a-hard-requirement)).
 
-Then the run drops the network path it raised, releases what it created on the stand, and records the
-techniques that produced confirmed findings.
+Then the run releases what it created on the stand and records the techniques that produced confirmed
+findings. Only once that cleanup is verified does it drop the network path it raised. On a `full` tier,
+something it created that the access available to this run cannot remove (read-only access, or a
+removal the provider refused for permission), cannot prove the state of, or finds carrying a run marker
+missing or not this run's, is not removed and is handed to an operator, one action per resource; on its own that degrades the run rather
+than failing it. On any other tier everything it created stays where it is — [what the run cleans
+up](../operations/run-a-scan.md#what-the-run-cleans-up-and-what-it-hands-to-you).

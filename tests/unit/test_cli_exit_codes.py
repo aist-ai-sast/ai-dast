@@ -946,9 +946,7 @@ def test_the_cli_refuses_to_run_as_root_in_a_tree_another_account_owns(isolated_
     """
     import dast_engine
 
-    for name, value in isolated_dast.env.items():
-        if name.startswith("DAST_"):
-            monkeypatch.setenv(name, value)
+    isolated_dast.export_env(monkeypatch)
 
     asked_about = []
 

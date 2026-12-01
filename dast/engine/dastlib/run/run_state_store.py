@@ -45,7 +45,7 @@ def initial_run_state(run_id, target=""):
         run_id=run_id,
         target_name=target,
         updated_at=kernel_mod.now_iso(),
-        phase="2",
+        phase=plan_models_mod.RunPhase.SNAPSHOT,
         wave=0,
         runbook_done=False,
         change_analysis_done=False,
@@ -86,7 +86,7 @@ def initialise_workflow_artifacts(
             )
         if not os.path.exists(state_path):
             state = plan_models_mod.RunState.model_validate(initial_run_state(run_id, target=target))
-            state.phase = "0"
+            state.phase = plan_models_mod.RunPhase.SPEC
             state.updated_at = kernel_mod.now_iso()
             lifecycle_mod.atomic_store(state_path, state.model_dump(by_alias=True, exclude_unset=True))
     return plan_path, state_path
@@ -117,6 +117,8 @@ def initialise_run_state(runs_dir, run_id, target=""):
         state.degradations = carried.degradations
         if carried.coverage.unit:
             state.coverage = carried.coverage
+        if carried.coverage_counted:
+            state.coverage_counted = carried.coverage_counted
     return state.model_dump(by_alias=True, exclude_unset=True)
 
 

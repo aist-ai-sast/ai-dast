@@ -30,6 +30,15 @@ DEFAULT_OUTPUT = REPOSITORY / "contracts" / "examples" / "queue"
 # package has to be importable before them rather than only inside `generate()`.
 sys.path.insert(0, str(REPOSITORY / "dast" / "engine"))
 
+from dastlib.domain.agent_execution_models import AgentOutcome  # noqa: E402
+from dastlib.domain.plan_models import PlanRowOrigin, PlanRowStatus, RunPhase, RunType  # noqa: E402
+from dastlib.domain.target_context_models import EnvRules  # noqa: E402
+from dastlib.domain.workflow_models import (  # noqa: E402
+    AgentContractName,
+    DerivedQueueName,
+    JobPurpose,
+    RequiredOutput,
+)
 from dastlib.integration_contract import DastRunState  # noqa: E402
 
 #: The caller every example is rendered for: an integrator holding every queue capability, so the
@@ -54,7 +63,7 @@ class MomentName(StrEnum):
 class Moment:
     """One point of a run the queue is shown at: where the run is, and what state it is in."""
 
-    phase: str
+    phase: RunPhase
     name: MomentName
     summary: str
     #: The run's own lifecycle at this moment. A terminal one is read-only: the example shows the
@@ -70,14 +79,17 @@ class Moment:
 #: early, mid-depth, at verification, at production cross-validation, at audit and once the run is
 #: over. Every example still carries work in several statuses, because a real queue always does.
 MOMENTS = (
-    Moment("4", MomentName.PLAN, "The plan is built and nothing has been handed out yet."),
-    Moment("6", MomentName.DEPTH,
+    Moment(RunPhase.PLAN, MomentName.PLAN, "The plan is built and nothing has been handed out yet."),
+    Moment(RunPhase.DEPTH, MomentName.DEPTH,
            "Checks are running; one agent-authored lead is waiting for the research environment."),
-    Moment("6", MomentName.DEPTH_HELD, "An operator has paused the queue while a check is still running."),
-    Moment("7", MomentName.VERIFY, "Checks have settled and verifications of their findings are queued."),
-    Moment("7b", MomentName.PROD_VALIDATION, "A confirmed finding is being re-tested against production."),
-    Moment("8", MomentName.AUDIT, "Reporting work is queued; the investigation is done."),
-    Moment("9", MomentName.FINISHED,
+    Moment(RunPhase.DEPTH, MomentName.DEPTH_HELD,
+           "An operator has paused the queue while a check is still running."),
+    Moment(RunPhase.VERIFY, MomentName.VERIFY,
+           "Checks have settled and verifications of their findings are queued."),
+    Moment(RunPhase.PROD_VALIDATION, MomentName.PROD_VALIDATION,
+           "A confirmed finding is being re-tested against production."),
+    Moment(RunPhase.AUDIT, MomentName.AUDIT, "Reporting work is queued; the investigation is done."),
+    Moment(RunPhase.TEARDOWN, MomentName.FINISHED,
            "The run is over. Its queue is the record of what it covered and what it did not, and "
            "the only control left is the pause an operator can still release.",
            lifecycle=DastRunState.SUCCEEDED),
@@ -86,13 +98,12 @@ MOMENTS = (
 #: Job ids `_populate` creates. `ADDRESSED_ITEM` is named outside it as well — by the item read
 #: and by the refusal cases — so none of them may name a row the run never created.
 ADDRESSED_ITEM = "research-headers"
-LEAD_JOB = "agent-lead-tenant-boundary"
-QUEUED_LEAD_JOB = "agent-lead-session-reuse"
 VERIFY_JOB = "verify-finding-7"
+#: The settled research job every agent-authored lead in these examples was found while working.
+LEADS_FOUND_BY = "research-surface"
 
 #: The one verdict the derived work in these examples is raised from, named here because the
 #: verdict, its decision and the jobs that point at it must all name the same result.
-VERDICT_CHECK_ID = "ATHZ-order-export"
 VERDICT_ITEM = "Cross-tenant read of orders through the export endpoint"
 
 
@@ -155,13 +166,9 @@ def _spec_facts(runtime, target_id):
         # A target whose default tier names no reachable host still gets an example; the queue this
         # renders is synthetic, and every row in it needs one asset to be about.
         environment = dataclasses.replace(environment, host=f"https://{target_id}.example")
-    rows = [row for row in (spec.to_dict().get("required_checks") or [])
-            if row.get("id") and row.get("skill")]
+    rows = [row for row in spec.required_check_rows() if row.id and row.skill]
     return spec, stand, environment, rows[:3]
 
-#: What a plan row raised by the target's own `required_checks` records as its origin — the value
-#: `run/plan_state.py` writes when the engine builds that floor.
-_FLOOR_ORIGIN = "required"
 
 
 def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment, phase: str, rows):
@@ -175,7 +182,7 @@ def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment,
     """
     from dastlib import kernel as kernel_mod, run_folder
     from dastlib.domain.plan_models import CheckPlan, PlanRow
-    from dastlib.run import resolved_target as resolved_target_mod
+    from dastlib.run import plan_state as plan_state_mod, resolved_target as resolved_target_mod
     from dastlib.scenarios import registry as scenarios_registry
 
     runs, host, tier = str(runs_dir), environment.host, environment.tier
@@ -188,8 +195,8 @@ def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment,
     plan = CheckPlan(
         run_id=run_id, target_name=spec.name, target_host=host, tier=tier,
         floor=[
-            PlanRow(id=row["id"], item=row.get("scope", ""), target=host, skill=row["skill"],
-                    status="pending", **{"from": _FLOOR_ORIGIN})
+            PlanRow(id=row.id, item=row.scope or "", target=host, skill=row.skill,
+                    status=PlanRowStatus.PENDING, **{"from": PlanRowOrigin.REQUIRED})
             for row in rows
         ],
     )
@@ -202,15 +209,18 @@ def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment,
     kernel_mod.jdump(run_folder.armed_target_spec_file(runs, run_id), {
         "checks": {"max_per_run": 50},
         "environments": {"default_tier": tier, tier: {
-            "host": host, "rules": str(environment.block.get("rules") or "full"),
+            "host": host, "rules": str(environment.block.get("rules") or EnvRules.FULL),
         }},
     })
     kernel_mod.jdump(run_folder.resolved_target_file(runs, run_id),
                      resolved_target_mod.resolved_target_payload(
                          spec.name, run_id, stand, load_spec=runtime.load_spec,
-                         run_type="deep", tier=tier, target_scope=host,
+                         run_type=RunType.DEEP, tier=tier, target_scope=host,
                          env_rules=str(environment.block.get("rules", "")),
                      ))
+    # Bound by plan-build's own owner, from the resolved target above: every agent-authored lead the
+    # queue holds is admitted against these, as a real run's is.
+    plan_state_mod.bind_plan_values(runs, run_id, runtime.layout, spec)
 
 
 def _populate(store, run_id, *, host, moment, rows):
@@ -220,7 +230,7 @@ def _populate(store, run_id, *, host, moment, rows):
     seventh branch inside one function.
     """
     name = moment.name
-    skill = rows[0]["skill"] if rows else "idor"
+    skill = rows[0].skill if rows else "idor"
     _add_settled_work(store, run_id, host=host)
     if name in (MomentName.DEPTH, MomentName.DEPTH_HELD):
         _add_depth_leads(store, run_id, host=host, skill=skill)
@@ -238,10 +248,11 @@ def _add_settled_work(store, run_id, *, host):
     Every example carries the statuses a reader must render: one answered, one that failed, one
     withdrawn and one offered to the next run.
     """
+    from dastlib.domain.queue_control_models import QueueAction
     from dastlib.domain.workflow_models import WorkflowJob
 
     for job_id, objective, inputs in (
-        ("research-surface", "Map the authenticated surface this run will work from",
+        (LEADS_FOUND_BY, "Map the authenticated surface this run will work from",
          ["recon-sitemap", "recon-openapi"]),
         ("research-auth-flow", "Record how the login flow issues and refreshes its session",
          ["recon-login-form"]),
@@ -251,19 +262,19 @@ def _add_settled_work(store, run_id, *, host):
          ["recon-openapi"]),
     ):
         store.add_job(run_id, WorkflowJob(
-            job_id=job_id, agent_contract="research", agent_execution_version=1,
-            objective=objective, phase="6", scope=[host], inputs=inputs,
+            job_id=job_id, agent_contract=AgentContractName.RESEARCH, agent_execution_version=1,
+            objective=objective, phase=RunPhase.DEPTH, scope=[host], inputs=inputs,
             operator_note=("Use the read-only account; the stand shares it with the partner tenant"
-                           if job_id == "research-surface" else ""),
+                           if job_id == LEADS_FOUND_BY else ""),
         ))
-    answered = store.claim(run_id, "host-runner", job_id="research-surface")
+    answered = store.claim(run_id, "host-runner", job_id=LEADS_FOUND_BY)
     with store.held_claim(run_id, answered.job_id, answered.claim_token, attempt=answered.attempt):
-        store.complete(run_id, answered.job_id, answered.claim_token, {"outcome": "completed"})
+        store.complete(run_id, answered.job_id, answered.claim_token, {"outcome": AgentOutcome.COMPLETED})
     lost = store.claim(run_id, "host-runner", job_id="research-auth-flow")
-    store.fail(run_id, lost.job_id, lost.claim_token, {"outcome": "abandoned"})
+    store.fail(run_id, lost.job_id, lost.claim_token, {"outcome": AgentOutcome.FAILED})
     for job_id, action, reason in (
-        (ADDRESSED_ITEM, "cancel", "Already covered by the floor rows for this asset"),
-        ("research-exports", "delay", "Continue in the next run against this target"),
+        (ADDRESSED_ITEM, QueueAction.CANCEL, "Already covered by the floor rows for this asset"),
+        ("research-exports", QueueAction.DELAY, "Continue in the next run against this target"),
     ):
         store.control_queue(run_id, {
             "action": action, "item_id": job_id, "request_id": f"{action}-{job_id}",
@@ -271,34 +282,32 @@ def _add_settled_work(store, run_id, *, host):
         }, actor="operator:on-call")
 
 
+def _lead(store, *, objective, skill, host, item):
+    """One agent-authored lead, built as a result's proposal is: the engine's shape and derived id."""
+    from dastlib.workflow import agent_check_admission
+
+    return agent_check_admission.proposed_check(
+        store, parent_job_id=LEADS_FOUND_BY, objective=objective, skill=skill, scope=[host], inputs=[item],
+    )
+
+
 def _add_depth_leads(store, run_id, *, host, skill):
     """The three states an agent-authored lead reaches: claimed, admitted-unclaimed and refused."""
-    from dastlib.workflow.engine_jobs import check_job
-
-    lead = check_job(
-        job_id=LEAD_JOB, objective="Probe the tenant boundary an earlier "
-        "response hinted at", skill=skill, scope=[host], inputs=["recon-endpoint-12"],
-        origin="agent", phase="6",
-    )
+    lead = _lead(store, objective="Probe the tenant boundary an earlier response hinted at",
+                 skill=skill, host=host, item="recon-endpoint-12")
     # A second admitted lead, left unclaimed: an operator can still steer an agent-authored
     # check, so this row publishes the full edit form.
-    queued = check_job(
-        job_id=QUEUED_LEAD_JOB, objective="Check whether the session survives the tenant "
-        "switch the same response hinted at", skill=skill, scope=[host],
-        inputs=["recon-endpoint-12"], origin="agent", phase="6",
-    )
+    queued = _lead(store, objective="Check whether the session survives the tenant switch the same "
+                   "response hinted at", skill=skill, host=host, item="recon-endpoint-12")
     store.add_scope_relations_and_jobs(
         run_id, [], [store.prepare_proposal(run_id, row) for row in (lead, queued)],
     )
-    refused = check_job(
-        job_id="agent-lead-unresolvable", objective="Follow the same boundary into a second "
-        "service", skill="no-such-check", scope=[host], inputs=["recon-endpoint-19"],
-        origin="agent", phase="6",
-    )
+    refused = _lead(store, objective="Follow the same boundary into a second service",
+                    skill="no-such-check", host=host, item="recon-endpoint-19")
     store.add_scope_relations_and_jobs(
         run_id, [], [], rejected=[store.prepare_proposal(run_id, refused)],
     )
-    held = store.claim(run_id, "host-runner", job_id=LEAD_JOB)
+    held = store.claim(run_id, "host-runner", job_id=lead.job_id)
     del held
 
 
@@ -309,22 +318,21 @@ def _add_verdict_arc(store, run_id, *, host, skill):
     it is doing with the finding. The job is added first because the verdict's registered source
     is this job's own origin.
     """
-    from dastlib.workflow.engine_jobs import check_job
-
-    store.add_job(run_id, check_job(
-        job_id=VERDICT_CHECK_ID, objective=f"Probe the {skill} surface across tenants",
-        phase="6", scope=[host], inputs=[VERDICT_CHECK_ID], origin="agent", skill=skill,
+    check = store.add_job(run_id, _lead(
+        store, objective=f"Probe the {skill} surface across tenants", skill=skill, host=host, item=VERDICT_ITEM,
     ))
-    _record_verdict(store, run_id, host=host, skill=skill)
-    answered = store.claim(run_id, "host-runner", job_id=VERDICT_CHECK_ID)
+    _record_verdict(store, run_id, host=host, skill=skill, check_id=check.job_id)
+    answered = store.claim(run_id, "host-runner", job_id=check.job_id)
     with store.held_claim(run_id, answered.job_id, answered.claim_token, attempt=answered.attempt):
-        store.complete(run_id, answered.job_id, answered.claim_token, {"outcome": "completed"})
+        store.complete(run_id, answered.job_id, answered.claim_token, {"outcome": AgentOutcome.COMPLETED})
 
 
 def _add_operator_pause(store, run_id):
     """The hold an operator put on the queue, which is the one control a finished run still offers."""
+    from dastlib.domain.queue_control_models import QueueAction
+
     store.control_queue(run_id, {
-        "action": "pause", "request_id": "operator-pause-1",
+        "action": QueueAction.PAUSE, "request_id": "operator-pause-1",
         "expected_revision": store.ledger(run_id).revision,
         "reason": "Holding the queue while the stand is redeployed",
     }, actor="operator:on-call")
@@ -336,29 +344,31 @@ def _add_derived_work(store, run_id, *, host, name):
 
     if name in (MomentName.VERIFY, MomentName.PROD_VALIDATION, MomentName.AUDIT):
         store.add_job(run_id, WorkflowJob(
-            job_id=VERIFY_JOB, agent_contract="verify", agent_execution_version=1,
-            purpose="validate", queue_name="verify", queue_item=VERDICT_ITEM, phase="7",
-            scope=[host], inputs=[VERDICT_ITEM], required_outputs=["verify:inputs"],
+            job_id=VERIFY_JOB, agent_contract=AgentContractName.VERIFY, agent_execution_version=1,
+            purpose=JobPurpose.VALIDATE, queue_name=DerivedQueueName.VERIFY, queue_item=VERDICT_ITEM,
+            phase=RunPhase.VERIFY,
+            scope=[host], inputs=[VERDICT_ITEM], required_outputs=[RequiredOutput.VERIFICATION_INPUTS],
             objective="Challenge the stored finding before it is reported",
         ))
     if name in (MomentName.PROD_VALIDATION, MomentName.AUDIT):
         store.add_job(run_id, WorkflowJob(
-            job_id="prodval-finding-7", agent_contract="prodval", agent_execution_version=1,
-            purpose="validate", queue_name="prodval", queue_item=VERDICT_ITEM,
-            validation_asset=host.replace("qa", "prod"), phase="7b", scope=[host],
+            job_id="prodval-finding-7", agent_contract=AgentContractName.PRODVAL, agent_execution_version=1,
+            purpose=JobPurpose.VALIDATE, queue_name=DerivedQueueName.PRODVAL, queue_item=VERDICT_ITEM,
+            validation_asset=host.replace("qa", "prod"), phase=RunPhase.PROD_VALIDATION, scope=[host],
             inputs=[VERDICT_ITEM],
             objective="Re-test the confirmed finding against production under controlled write",
         ))
     if name == MomentName.AUDIT:
         store.add_job(run_id, WorkflowJob(
-            job_id="report-finding-7", agent_contract="report", agent_execution_version=1,
-            purpose="report", queue_name="report", queue_item=VERDICT_ITEM, phase="8",
-            scope=[host], inputs=[VERDICT_ITEM], required_outputs=["tracker-record:inputs"],
+            job_id="report-finding-7", agent_contract=AgentContractName.REPORT, agent_execution_version=1,
+            purpose=JobPurpose.REPORT, queue_name=DerivedQueueName.REPORT, queue_item=VERDICT_ITEM,
+            phase=RunPhase.AUDIT,
+            scope=[host], inputs=[VERDICT_ITEM], required_outputs=[RequiredOutput.TRACKER_RECORD_INPUTS],
             objective="Write the finding up for the integrator report",
         ))
 
 
-def _record_verdict(store, run_id, *, host, skill):
+def _record_verdict(store, run_id, *, host, skill, check_id):
     """The verdict the derived work in `_populate` is raised from, and what its recorder concluded.
 
     Published through `record_check`, the owner the dispatcher and the CLI both record through, so
@@ -373,7 +383,7 @@ def _record_verdict(store, run_id, *, host, skill):
     check_publication.record_check(
         store.runs_dir, run_id,
         RecordedCheckResult(
-            target=host, item=VERDICT_ITEM, status=VerdictStatus.VULN, check_id=VERDICT_CHECK_ID,
+            target=host, item=VERDICT_ITEM, status=VerdictStatus.VULN, check_id=check_id,
             hypothesis=f"the {skill} surface resolves an id without checking the caller's tenant",
             reasoning="Reproduced with the two accounts this run provisioned.",
             evidence_seqs="412,415",
@@ -585,7 +595,7 @@ def _example(runtime, runs_dir, target, moment):
     from dastlib.gateway import queue_service
     from dastlib.secret_scrub import ProjectRedactor
     from dastlib.store.history_store import insert_integration_run
-    from dastlib.workflow.store import WorkflowStore
+    from dastlib.workflow import application
 
     target_id = target["id"]
     run_id = f"2026-10-23_{target_id}_autonomous"
@@ -600,14 +610,16 @@ def _example(runtime, runs_dir, target, moment):
         insert_integration_run(
             connection, run_id, integrator_id=integrator["id"],
             integrator_public_id=integrator["token_public_id"], target=target_id, tier=tier,
-            depth="deep", status="running", created_at="2026-10-23T00:00:00Z",
+            depth=RunType.DEEP, status=DastRunState.RUNNING, created_at="2026-10-23T00:00:00Z",
         )
         connection.commit()
     finally:
         connection.close()
 
-    store = WorkflowStore(
-        str(runs_dir), redactor=ProjectRedactor((), ()), project_root=str(REPOSITORY),
+    # The engine's own composition, judge of agent-authored work included. The run was never launched,
+    # so there is no sealed launch for the store to hold its commands to.
+    store = application.workflow_store(
+        runtime.layout, load_spec=runtime.load_spec, redactor=ProjectRedactor((), ()), validate_authority=False,
     )
     store.ensure_ledger(run_id)
     _populate(store, run_id, host=host, moment=moment, rows=rows)

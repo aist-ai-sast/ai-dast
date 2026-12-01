@@ -7,7 +7,7 @@ from dastlib import kernel, run_folder
 from dastlib.recon import collector
 from dastlib.scenarios.base import ScenarioStep
 from dastlib.secret_scrub import ProjectRedactor
-from dastlib.workflow import facts
+from dastlib.workflow.required_outputs import RequiredOutputVerifier
 
 
 def _keyless_indexes(monkeypatch, *, addresses=("198.51.100.2",), records=None):
@@ -179,11 +179,11 @@ def test_recon_step_rejects_a_torn_or_semantically_empty_artifact(tmp_path):
         completion="artifact:artifacts/recon-collection.json")
 
     kernel.jdump(path, {"hosts": [], "sources": [], "passive_only": True})
-    assert facts.step_settled(str(tmp_path), run_id, step) is False
+    assert RequiredOutputVerifier(str(tmp_path)).step_settled(run_id, step) is False
 
     kernel.jdump(path, {
         "hosts": ["example.com"],
         "sources": [{"source": "gau:example.com", "status": "unavailable"}],
         "passive_only": True,
     })
-    assert facts.step_settled(str(tmp_path), run_id, step) is True
+    assert RequiredOutputVerifier(str(tmp_path)).step_settled(run_id, step) is True
