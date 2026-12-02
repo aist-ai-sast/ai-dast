@@ -2,9 +2,11 @@
 # Clone nuclei-templates from the official repository at the configured release tag
 # so provisioning does not silently select a newer rolling template set.
 
+# Spaces around the colon are optional: nuclei writes the marker compact, while the `copy` task below
+# writes it through Ansible, which re-serialises JSON-looking content with a space after each colon.
 - name: Check existing nuclei-templates version marker
   ansible.builtin.command: >
-    grep -o '"nuclei-templates-version":"[^"]*"'
+    grep -oE '"nuclei-templates-version" *: *"[^"]*"'
     {{ tools_home }}/.config/nuclei/.templates-config.json
   register: nuclei_templates_nt_marker
   changed_when: false
