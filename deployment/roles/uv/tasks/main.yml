@@ -1,0 +1,61 @@
+---
+# uv, checksum-pinned, for the tools that need a CPython the system does not carry (plormber and GraphQLer
+# both need 3.12). Each of those roles installs its own interpreter through it: plormber as the tools user
+# into that user's home, graphqler as root into /opt/graphqler-python.
+
+- name: Check the installed uv version
+  ansible.builtin.command: /usr/local/bin/uv --version
+  register: uv_installed
+  changed_when: false
+  failed_when: false
+
+# Staged under a root-owned /opt directory, never world-writable /tmp: a predictable name in /tmp lets a
+# local account pre-plant a symlink that the root get_url/unarchive then writes through. This mirrors how
+# binary_tools stages CodeQL and the DS_Store tool.
+- name: Create the root-owned uv staging directory
+  ansible.builtin.file:
+    path: "/opt/uv-{{ uv_version }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: uv_version not in (uv_installed.stdout | default(''))
+
+- name: Download the pinned uv release tarball
+  ansible.builtin.get_url:
+    url: "https://github.com/astral-sh/uv/releases/download/{{ uv_version }}/uv-x86_64-unknown-linux-gnu.tar.gz"
+    dest: "/opt/uv-{{ uv_version }}/uv.tar.gz"
+    checksum: "sha256:{{ uv_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: uv_version not in (uv_installed.stdout | default(''))
+
+- name: Extract the uv tarball
+  ansible.builtin.unarchive:
+    src: "/opt/uv-{{ uv_version }}/uv.tar.gz"
+    dest: "/opt/uv-{{ uv_version }}"
+    remote_src: true
+    owner: root
+    group: root
+  when: uv_version not in (uv_installed.stdout | default(''))
+
+- name: Install the pinned uv binary
+  ansible.builtin.copy:
+    src: "/opt/uv-{{ uv_version }}/uv-x86_64-unknown-linux-gnu/uv"
+    dest: /usr/local/bin/uv
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  when: uv_version not in (uv_installed.stdout | default(''))
+
+- name: Verify the uv version
+  ansible.builtin.command: /usr/local/bin/uv --version
+  register: uv_after
+  changed_when: false
+
+- name: Assert uv is the pinned version
+  ansible.builtin.assert:
+    that: "uv_version in uv_after.stdout"
+    fail_msg: "uv is '{{ uv_after.stdout }}', expected {{ uv_version }}"

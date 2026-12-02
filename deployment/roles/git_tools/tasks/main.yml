@@ -475,6 +475,70 @@
     force: true
   become: true
 
+# ---------------- webcrack (JavaScript string-array deobfuscator) ----------------
+# `mobile-app` undoes a string-array obfuscator statically before grepping a bundle. The asar shape: a pinned
+# npm release into a versioned prefix. The wrapper names /usr/bin/node — the interpreter npm built its
+# native `isolated-vm` against — rather than a symlink resolved through PATH, where the tools user's nvm
+# Node 20 comes first: measured, 2.16.0 deobfuscates on Node 22 and 24 and recovers nothing on Node 20.
+- name: Create the versioned webcrack directory
+  ansible.builtin.file:
+    path: "/opt/webcrack-{{ webcrack_version }}"
+    state: directory
+    mode: "0755"
+  become: true
+
+- name: Install the pinned webcrack
+  community.general.npm:
+    name: webcrack
+    version: "{{ webcrack_version }}"
+    path: "/opt/webcrack-{{ webcrack_version }}"
+    state: present
+  become: true
+
+- name: Expose webcrack on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/webcrack
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/node /opt/webcrack-{{ webcrack_version }}/node_modules/webcrack/src/cli-wrapper.js "$@"
+
+- name: Create the webcrack release fixture directory
+  ansible.builtin.file:
+    path: /opt/webcrack-fixture
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the webcrack release fixture
+  ansible.builtin.copy:
+    src: webcrack-fixture.js
+    dest: /opt/webcrack-fixture/obfuscated.js
+    owner: root
+    group: root
+    mode: "0644"
+
+# The fixture is javascript-obfuscator 4.1.1 output (base64 string array, rotated) of a function returning
+# `dast-webcrack-roundtrip`; the marker is absent from the obfuscated file, so finding it in the output
+# directory proves the decoder ran. Invoked as `mobile-app` invokes it, with `-o`.
+- name: Verify webcrack recovers the strings of an obfuscated bundle
+  ansible.builtin.shell: |
+    set -eu
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    if grep -q dast-webcrack-roundtrip /opt/webcrack-fixture/obfuscated.js; then echo "fixture carries the marker in clear"; exit 1; fi
+    webcrack /opt/webcrack-fixture/obfuscated.js -o "$work/out" >/dev/null 2>&1 \
+      || { echo "webcrack failed on $(/usr/bin/node --version); it needs Node 22 or 24"; exit 1; }
+    grep -rq dast-webcrack-roundtrip "$work/out" \
+      || { echo "webcrack recovered nothing on $(/usr/bin/node --version); it needs Node 22 or 24"; exit 1; }
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  changed_when: false
+
 # ---------------- SSRFmap ----------------
 # `ssrf` drives its port-scan and file-read modules from a saved raw request. Its modules are loaded by
 # relative path, so the wrapper enters the clone before running it.
@@ -706,6 +770,167 @@
     - "php_filter_chain_generator --help 2>&1 | grep -qi 'chain\\|usage'"
     - "evilarc -h 2>&1 | grep -qi 'usage\\|traversal'"
     - "lfito_rce -h 2>&1 | grep -qi 'usage\\|phpinfo\\|logfile'"
+
+# ---------------- file-inclusion php://filter tooling: php-filter-chains-oracle / wrapwrap ----------------
+# `file-inclusion` reads a file through a sink that never prints it (the error-based oracle) and through one
+# that only prints a parsed field (wrapwrap's prefix/suffix chain). Neither is on PyPI or in apt.
+#   php-filter-chains-oracle imports its own package by the script's directory and needs only `requests`,
+#   which apt_tools installs for the system interpreter — a bare wrapper, the php_filter_chain_generator shape.
+- name: Clone php_filter_chains_oracle_exploit
+  ansible.builtin.git:
+    repo: "{{ php_filter_chains_oracle_repo }}"
+    dest: /opt/php_filter_chains_oracle_exploit
+    version: "{{ php_filter_chains_oracle_ref }}"
+    # Patched in place below; force re-checks out the pinned ref clean and the `replace` re-applies, the
+    # evilarc shape.
+    force: true
+
+# The bruteforcer sizes its progress output with `os.get_terminal_size()`, which raises without a terminal
+# — every agent job and every release runs without one, so the tool died on its first character.
+# `shutil.get_terminal_size` has the same signature and falls back to 80 columns.
+- name: Let php-filter-chains-oracle run without a terminal
+  ansible.builtin.replace:
+    path: /opt/php_filter_chains_oracle_exploit/filters_chain_oracle/core/bruteforcer.py
+    regexp: '^from os import get_terminal_size$'
+    replace: 'from shutil import get_terminal_size'
+
+- name: Expose php-filter-chains-oracle on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/php-filter-chains-oracle
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/php_filter_chains_oracle_exploit/filters_chain_oracle_exploit.py "$@"
+
+#   wrapwrap is written on cfreal's `ten` framework, so it gets its own venv with ten pinned.
+- name: Clone wrapwrap
+  ansible.builtin.git:
+    repo: "{{ wrapwrap_repo }}"
+    dest: /opt/wrapwrap
+    version: "{{ wrapwrap_ref }}"
+
+- name: Install wrapwrap's framework into its own venv
+  ansible.builtin.pip:
+    name: ["ten=={{ wrapwrap_ten_version }}"]
+    virtualenv: /opt/wrapwrap-venv
+    virtualenv_command: /usr/bin/python3 -m venv
+    state: present
+
+- name: Expose wrapwrap on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/wrapwrap
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/wrapwrap-venv/bin/python /opt/wrapwrap/wrapwrap.py "$@"
+
+# Both round trips run PHP itself, with the flags `file-inclusion` passes. The oracle leaks a known file
+# through a local `php -S` sink that only ever answers with or without a memory error; wrapwrap's chain,
+# applied by PHP, must return the file between the prefix and the suffix. `--help` would show neither a
+# broken iconv chain nor a missing dependency.
+- name: Install the php-filter-chains-oracle release sink
+  ansible.builtin.copy:
+    src: php-filter-oracle-sink.py
+    dest: /opt/php_filter_chains_oracle_exploit-sink.py
+    owner: root
+    group: root
+    mode: "0644"
+
+# The sink runs each request in its own PHP process: PHP 8.4 crossing its hard memory limit kills the whole
+# process, so a `php -S` sink dies on the first probe. 12 bytes is a whole number of base64 groups — the
+# oracle leaks the last group only when it is complete.
+- name: Verify php-filter-chains-oracle leaks a file through a local blind sink
+  ansible.builtin.shell: |
+    set -eu
+    server=""
+    work=$(mktemp -d)
+    trap 'kill "$server" 2>/dev/null; rm -rf "$work"' EXIT
+    printf 'dastoracle!!' > "$work/secret"
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    python3 -I /opt/php_filter_chains_oracle_exploit-sink.py "$port" &
+    server=$!
+    sleep 1
+    php-filter-chains-oracle --target "http://127.0.0.1:$port/sink" --parameter f --file "$work/secret" \
+      --verb POST --delay 0 --log "$work/oracle.log" >/dev/null 2>&1 < /dev/null || true
+    grep -q 'dastoracle!!' "$work/oracle.log" 2>/dev/null \
+      || { echo "the oracle did not leak the known file"; tail -5 "$work/oracle.log" 2>/dev/null; exit 1; }
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  changed_when: false
+
+- name: Verify wrapwrap's chain wraps a file when PHP applies it
+  ansible.builtin.shell: |
+    set -eu
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    printf 'dastwrapwrap-18byt' > "$work/secret"
+    wrapwrap "$work/secret" '{"message":"' '"}' 18 --output "$work/chain" >/dev/null < /dev/null
+    out=$(php -r 'echo file_get_contents(file_get_contents($argv[1]));' "$work/chain")
+    [ "$out" = '{"message":"dastwrapwrap-18byt"}' ] || { echo "unexpected wrapwrap output: $out"; exit 1; }
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  changed_when: false
+
+# ---------------- GWTMap (GWT-RPC method enumeration) ----------------
+# `google-web-toolkit` maps every service and method a GWT front end can call. A script plus `requests`,
+# which the system interpreter carries, so a bare wrapper.
+- name: Clone GWTMap
+  ansible.builtin.git:
+    repo: "{{ gwtmap_repo }}"
+    dest: /opt/GWTMap
+    version: "{{ gwtmap_ref }}"
+
+- name: Expose gwtmap on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/gwtmap
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/python3 /opt/GWTMap/gwtmap.py "$@"
+
+- name: Create the GWTMap release fixture directory
+  ansible.builtin.file:
+    path: /opt/GWTMap-fixture
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the GWTMap release fixture
+  ansible.builtin.copy:
+    src: gwtmap-fixture.cache.js
+    dest: /opt/GWTMap-fixture/ABCDEF0123456789ABCDEF0123456789.cache.js
+    owner: root
+    group: root
+    mode: "0644"
+
+# The check's own invocation (`-u <url> --svc --rpc --backup <dir>`) against a minimal permutation served on
+# loopback: the method has to come out of the parse, and the backup has to be written.
+- name: Verify gwtmap enumerates the method of a served permutation
+  ansible.builtin.shell: |
+    set -eu
+    server=""
+    work=$(mktemp -d)
+    trap 'kill "$server" 2>/dev/null; rm -rf "$work"' EXIT
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    python3 -m http.server "$port" --bind 127.0.0.1 --directory /opt/GWTMap-fixture >/dev/null 2>&1 &
+    server=$!
+    sleep 1
+    gwtmap -u "http://127.0.0.1:$port/ABCDEF0123456789ABCDEF0123456789.cache.js" --svc --rpc --backup "$work" > "$work/map.txt" 2>&1
+    grep -q 'SecretService.getSecret' "$work/map.txt" || { echo "gwtmap found no method"; tail -20 "$work/map.txt"; exit 1; }
+    ls "$work"/*.cache.js >/dev/null || { echo "gwtmap wrote no backup"; exit 1; }
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  changed_when: false
 
 # ---------------- graphql-advanced GraphQL tooling: graphql-cop / clairvoyance / shapeshifter ----------
 # `graphql-advanced` names all three. None is on PyPI or in apt; each is a commit-pinned clone in its own

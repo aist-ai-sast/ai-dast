@@ -1,85 +1,49 @@
 ---
-# plormber's pinned scientific stack requires CPython 3.12, provisioned here through checksum-pinned uv.
+# plormber's pinned scientific stack requires CPython 3.12, installed here through the `uv` role's binary.
 
-- name: Check the installed uv version
-  ansible.builtin.command: /usr/local/bin/uv --version
-  register: plormber_uv_ver
-  changed_when: false
-  failed_when: false
-
-# Staged under a root-owned /opt directory, never world-writable /tmp: a predictable name in /tmp lets a
-# local account pre-plant a symlink that the root get_url/unarchive then writes through. This mirrors how
-# binary_tools stages CodeQL and the DS_Store tool.
-- name: Create the root-owned uv staging directory
+# The build user owns the clone and clones it: the build backend writes `plormber.egg-info` into the
+# source tree, and git refuses a repository owned by another user ("dubious ownership"), so a root clone
+# handed over afterwards breaks the next provision's clone step.
+- name: Create the plormber source directory for the build user
   ansible.builtin.file:
-    path: "/opt/uv-{{ uv_version }}"
+    path: /opt/plormber
     state: directory
-    owner: root
-    group: root
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
     mode: "0755"
-  when: uv_version not in (plormber_uv_ver.stdout | default(''))
 
-- name: Download the pinned uv release tarball
-  ansible.builtin.get_url:
-    url: "https://github.com/astral-sh/uv/releases/download/{{ uv_version }}/uv-x86_64-unknown-linux-gnu.tar.gz"
-    dest: "/opt/uv-{{ uv_version }}/uv.tar.gz"
-    checksum: "sha256:{{ uv_sha256 }}"
-    owner: root
-    group: root
-    mode: "0644"
-  when: uv_version not in (plormber_uv_ver.stdout | default(''))
-
-- name: Extract the uv tarball
-  ansible.builtin.unarchive:
-    src: "/opt/uv-{{ uv_version }}/uv.tar.gz"
-    dest: "/opt/uv-{{ uv_version }}"
-    remote_src: true
-    owner: root
-    group: root
-  when: uv_version not in (plormber_uv_ver.stdout | default(''))
-
-- name: Install the pinned uv binary
-  ansible.builtin.copy:
-    src: "/opt/uv-{{ uv_version }}/uv-x86_64-unknown-linux-gnu/uv"
-    dest: /usr/local/bin/uv
-    remote_src: true
-    owner: root
-    group: root
-    mode: "0755"
-  when: uv_version not in (plormber_uv_ver.stdout | default(''))
-
-- name: Verify the uv version
-  ansible.builtin.command: /usr/local/bin/uv --version
-  register: plormber_uv_after
+# A host provisioned before this role cloned as the build user still holds root-owned git files
+# (`.git/FETCH_HEAD`, `.git/index`), and the build user's fetch then fails. The tree is writable by the tools
+# user, which every check runs as, so root never walks it on a routine provision and never follows a link in
+# it: `find` (which does not follow links) looks for a file another user owns, and only then is the tree
+# handed over with `follow: false`, so a planted link is lchown'd rather than its target chowned.
+- name: Find files in the plormber tree the build user does not own
+  ansible.builtin.command: find /opt/plormber -xdev ! -user {{ tools_user }} -print -quit
+  register: plormber_foreign_files
   changed_when: false
 
-- name: Assert uv is the pinned version
-  ansible.builtin.assert:
-    that: "uv_version in plormber_uv_after.stdout"
-    fail_msg: "uv is '{{ plormber_uv_after.stdout }}', expected {{ uv_version }}"
+- name: Hand an existing plormber tree to the build user
+  ansible.builtin.file:
+    path: /opt/plormber
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    recurse: true
+    follow: false
+  when: plormber_foreign_files.stdout | length > 0
 
 - name: Clone plormber at the pinned ref
   ansible.builtin.git:
     repo: "{{ plormber_repo }}"
     dest: /opt/plormber
     version: "{{ plormber_ref }}"
+  become: true
+  become_user: "{{ tools_user }}"
   register: plormber_clone
 
 - name: Check whether the plormber entrypoint is present
   ansible.builtin.stat:
     path: "{{ tools_home }}/.local/bin/plormber"
   register: plormber_entry
-
-# The build runs as tools_user and the backend writes `plormber.egg-info` in the source tree, so the
-# root-owned clone must be handed to that user first — otherwise `uv tool install` dies with
-# "could not create 'plormber.egg-info': Permission denied" and the entrypoint is never created.
-- name: Own the plormber source by the build user
-  ansible.builtin.file:
-    path: /opt/plormber
-    owner: "{{ tools_user }}"
-    group: "{{ tools_user }}"
-    recurse: true
-  when: plormber_clone.changed or not plormber_entry.stat.exists
 
 # `--reinstall` so a ref bump (a changed clone) actually rebuilds the isolated env rather than being
 # skipped. uv downloads the managed python3.12 on first use, into the tools user's own uv dir.

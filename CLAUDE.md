@@ -144,6 +144,10 @@ Use the provisioned tool environments and verify that each tool completed its in
   browser renders the pages under test, so a renderer exploit lands in the account holding the credentials
   store and the run's findings. The browser sandbox requires the host's supported user-namespace
   configuration; resolve an unavailable sandbox instead of disabling it.
+- **Headers you add stay on the target's hosts.** `new_context(extra_http_headers=…)` and
+  `set_extra_http_headers` send the header to every host the page loads from, so third-party CORS preflights
+  fail (the site looks broken) and the credential leaks to those hosts. Add it in `context.route` for the
+  target's hosts only, or send that request from curl.
 - **Selenium** — pass `Service("/usr/bin/chromedriver")` explicitly. The default `webdriver.Chrome()` asks
   Selenium Manager to discover or download a driver; use the provisioned matching driver explicitly.
 - **semgrep** — select an applicable registry pack (`r/…`, `p/…`) or local rule file. Check loaded

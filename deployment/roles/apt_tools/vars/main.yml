@@ -108,6 +108,8 @@ apt_tools_apt_security_tools:
   - "httrack"
   # jq parses scanner output and builds configs; zip rebuilds generated document payloads.
   - "jq"
+  # The checks' scope helpers derive a registrable domain from the public-suffix list it installs.
+  - "publicsuffix"
   - "zip"
   # --- document and archive handling ---
   - "poppler-utils"  # pdftotext, pdfinfo
@@ -123,6 +125,10 @@ apt_tools_apt_security_tools:
   - "phpggc"
   # --- android client review ---
   - "apktool"
+  # `mobile-app` re-signs an apktool-rebuilt APK before installing it; a device refuses an unsigned one.
+  - "apksigner"
+  # API 30+ refuses an APK whose uncompressed entries are not 4-byte aligned; aligned before signing.
+  - "zipalign"
   - "jadx"
   - "aapt"
   - "androguard"

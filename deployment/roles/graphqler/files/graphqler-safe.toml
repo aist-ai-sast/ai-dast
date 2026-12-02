@@ -1,0 +1,56 @@
+# The only configuration the `graphqler` wrapper runs GraphQLer with. Every key that sends a write or an
+# attack payload is off, and the wrapper refuses a caller's own --config, so a check cannot reach the
+# upstream defaults (mutations on, injection and misc detectors on, a 1 ms request gap).
+DEBUG = false
+WORDLIST_PATH = "/opt/graphqler/static/wordlist.txt"
+MAX_LEVENSHTEIN_THRESHOLD = 20
+
+# Target data never leaves the host: no LLM provider is called in any phase.
+USE_LLM = false
+LLM_USE_FOR_COMPILATION = false
+LLM_USE_FOR_FUZZING = false
+LLM_ENABLE_REPORTER = false
+IDOR_USE_LLM_FALLBACK = false
+UAF_USE_LLM_FALLBACK = false
+
+GRAPH_VISUALIZATION_OUTPUT = "dependency_graph.png"
+MAX_OBJECT_CYCLES = 3
+MAX_OUTPUT_SELECTOR_DEPTH = 3
+HARD_CUTOFF_DEPTH = 20
+MAX_INPUT_DEPTH = 20
+
+USE_OBJECTS_BUCKET = true
+USE_DEPENDENCY_GRAPH = true
+NO_DATA_COUNT_AS_SUCCESS = false
+# Removes mutations from the generated chains only. Mutation nodes then fall into the fuzzer's
+# "uncovered node" pass, which sends them anyway, so the wrapper also lists every mutation the schema
+# names in SKIP_NODES before any fuzzing phase.
+DISABLE_MUTATIONS = true
+ALLOW_DELETION_OF_OBJECTS = false
+# The UAF strategy ignores the mutation filter and builds create/delete chains regardless.
+SKIP_UAF_CHAIN_FUZZING = true
+
+MAX_FUZZING_ITERATIONS = 1
+MAX_TIME = 1800
+SKIP_MAXIMAL_PAYLOADS = false
+SKIP_DOS_ATTACKS = true
+SKIP_INJECTION_ATTACKS = true
+SKIP_MISC_ATTACKS = true
+SKIP_ENUMERATION_ATTACKS = true
+NOSQLI_BLIND_EXTRACTION = false
+SKIP_SUBSCRIPTIONS = true
+SUBSCRIPTION_TIMEOUT = 1
+SUBSCRIPTION_PROTOCOL = "graphql-transport-ws"
+
+SAVE_ENDPOINT_RESULTS = true
+REQUEST_TIMEOUT = 30
+TIME_BETWEEN_REQUESTS = 0.5
+
+IDOR_SECONDARY_AUTH = ""
+SKIP_IDOR_CHAIN_FUZZING = false
+IDOR_HEURISTIC_CONFIDENCE_THRESHOLD = 0.5
+
+SKIP_NODES = []
+
+[CUSTOM_HEADERS]
+Accept = "application/json"

@@ -1,0 +1,1 @@
+checks/.support/encoding-obfuscation.md

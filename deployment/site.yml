@@ -72,9 +72,12 @@
     - { role: claude_code, tags: ["os", "claude", "agent"] }
     - { role: git_tools, tags: ["os", "git", "tools"] }
     # x86_64 only: uv ships an x86_64 static binary here and fetches an x86_64 standalone python3.12 that
-    # plormber's pinned scientific stack (wheels only ≤ cp312) needs. On arm64 the pinned URL is
-    # wrong-arch, so the role is skipped there rather than aborting the provision.
+    # plormber's pinned scientific stack (wheels only ≤ cp312) and GraphQLer (requires-python <3.13)
+    # need. On arm64 the pinned URL is wrong-arch, so the three roles are skipped there rather than
+    # aborting the provision. `uv` runs first: the other two install their interpreter through it.
+    - { role: uv, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "plormber", "graphqler", "tools"] }
     - { role: plormber, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "plormber", "tools"] }
+    - { role: graphqler, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "graphqler", "tools"] }
     - { role: nuclei_templates, tags: ["os", "nuclei", "state"] }
     - { role: metasploit_db, tags: ["os", "msf", "state"] }
     - { role: browser, tags: ["os", "browser", "state"] }
@@ -87,7 +90,7 @@
 
 # Deployed stacks selected by tag:
 #
-#   os       the 11 roles above, on the tools VM
+#   os       the roles of the play above, on the tools VM
 #   gateway  the integration gateway and its TLS edge
 #   triage   the triage stack (its edge binds a different port from the gateway's)
 #   backup   the durable-backup tooling

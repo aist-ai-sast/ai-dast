@@ -21,8 +21,6 @@ go_tools_go_tools:
   # `active-directory` enumerates and sprays with this; it is pre-auth Kerberos, which leaves no 4625
   # on member servers, and the skill picks it over a login-form spray for that reason.
   - { name: kerbrute, pkg: "github.com/ropnop/kerbrute@v1.0.3" }
-  # `prototype` probes prototype pollution with it.
-  - { name: ppmap, pkg: "github.com/kleiton0x00/ppmap@v1.2.0" }
   # `prototype` audits a dependency manifest for unclaimed internal packages with it. The repo's v0.x
   # tags do not resolve as go module versions, so it is pinned by full commit SHA — a valid, deterministic
   # `go install` version query (go rewrites it to a pseudo-version at build).

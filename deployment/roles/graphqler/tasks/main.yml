@@ -1,0 +1,126 @@
+---
+# GraphQLer (per-field GraphQL authorization testing across two credentials), exposed ONLY through a
+# read-only wrapper. Upstream requires CPython 3.12, installed through the `uv` role's binary into a
+# venv built from the repository's own lock file, so every dependency is the version upstream tested.
+
+# Everything the wrapper executes is root-owned: the clone, its venv, and the uv-managed interpreter the
+# venv links to. The wrapper's guarantees hold only if the tools user — the user every check runs as — can
+# change none of the code that enforces them, so the build runs as root into root-owned paths rather than
+# in the tools user's home.
+- name: Clone GraphQLer at the pinned ref
+  ansible.builtin.git:
+    repo: "{{ graphqler_repo }}"
+    dest: /opt/graphqler
+    version: "{{ graphqler_ref }}"
+  register: graphqler_clone
+
+- name: Check whether the GraphQLer venv is present
+  ansible.builtin.stat:
+    path: /opt/graphqler/.venv/bin/python
+  register: graphqler_venv
+
+# `--frozen` installs exactly `uv.lock` and fails rather than re-resolving; `--no-dev` leaves out the test
+# and lint groups. The interpreter goes to a root-owned directory, not a home: a venv's python is a link
+# into it, and an interpreter the tools user can write is a wrapper the tools user can rewrite.
+- name: Build the GraphQLer venv from its lock file on python3.12
+  ansible.builtin.command:
+    cmd: /usr/local/bin/uv sync --frozen --no-dev --python 3.12
+    chdir: /opt/graphqler
+  environment:
+    UV_PYTHON_DOWNLOADS: automatic
+    UV_PYTHON_INSTALL_DIR: /opt/graphqler-python
+    UV_CACHE_DIR: /root/.cache/uv
+  when: graphqler_clone.changed or not graphqler_venv.stat.exists
+  changed_when: true
+
+# uv leaves some files world-writable (its `.venv/.lock`, measured); nothing under these trees is meant to
+# be writable by anyone but root.
+- name: Remove group and world write from the GraphQLer tree and its interpreter
+  ansible.builtin.command:
+    argv: [find, /opt/graphqler, /opt/graphqler-python, "!", -type, l, -perm, "/0022", -exec, chmod, go-w, "{}", +, -print]
+  register: graphqler_group_world_writable
+  changed_when: graphqler_group_world_writable.stdout | length > 0
+
+# Owner and group root, no group or world write bit, and no POSIX ACL (an ACL can grant the tools user
+# write whatever the mode bits say). The ACL test reads the extended attributes directly, so it needs no
+# `acl` package on the host.
+- name: Assert nothing the wrapper runs is writable by the tools user
+  ansible.builtin.shell: |
+    set -eu
+    found=$(find /opt/graphqler /opt/graphqler-python \( ! -user root -o ! -group root -o \( ! -type l -perm /0022 \) \) -print -quit)
+    [ -z "$found" ] || { echo "not root:root or group/world-writable: $found"; exit 1; }
+    python3 -I -c 'import os, sys
+    for top in sys.argv[1:]:
+        for root, dirs, files in os.walk(top):
+            for name in [root, *(os.path.join(root, f) for f in dirs + files)]:
+                if os.path.islink(name):
+                    continue
+                if any(a.startswith("system.posix_acl") for a in os.listxattr(name, follow_symlinks=False)):
+                    sys.exit(f"POSIX ACL on {name}")' /opt/graphqler /opt/graphqler-python
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+# Root-owned and apart from the clone; the wrapper reads its configuration only from here.
+- name: Create the GraphQLer wrapper directory
+  ansible.builtin.file:
+    path: /opt/graphqler-safe
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the read-only configuration, the wrapper and its release fixture
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "/opt/graphqler-safe/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: graphqler-safe.toml, dest: config.toml }
+    - { src: graphqler_safe.py, dest: graphqler_safe.py }
+    - { src: graphqler_fixture.py, dest: graphqler_fixture.py }
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Expose graphqler on PATH through the read-only wrapper
+  ansible.builtin.copy:
+    dest: /usr/local/bin/graphqler
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/graphqler/.venv/bin/python -I /opt/graphqler-safe/graphqler_safe.py "$@"
+
+# The round trip that matters: a full `run` against a local endpoint that counts what reaches it. It
+# fails when no query was executed (the tool did not work) or when any request carried a mutation
+# (the wrapper no longer holds). Measured upstream: `--disable-mutations` alone sent 61 mutations here.
+- name: Verify graphqler fuzzes queries and sends no mutation
+  ansible.builtin.shell: |
+    set -eu
+    fixture=""
+    work=$(mktemp -d)
+    trap 'kill "$fixture" 2>/dev/null; rm -rf "$work"' EXIT
+    port=$(/opt/graphqler/.venv/bin/python -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    /opt/graphqler/.venv/bin/python -I /opt/graphqler-safe/graphqler_fixture.py "$port" "$work/counts.json" &
+    fixture=$!
+    sleep 2
+    cd "$work"
+    graphqler --mode run --url "http://127.0.0.1:$port/graphql" --path "$work/out" --auth "Bearer dast-fixture" \
+      > "$work/run.log" 2>&1 \
+      || { tail -20 "$work/run.log"; exit 1; }
+    /opt/graphqler/.venv/bin/python -I -c 'import json, sys
+    c = json.load(open(sys.argv[1]))
+    assert c["mutation"] == 0, ("graphqler sent a mutation", c)
+    assert c["query"] > 0, ("graphqler executed no query", c)
+    print("graphqler read-only round trip OK:", c)' "$work/counts.json"
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+    PATH: "/usr/local/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false

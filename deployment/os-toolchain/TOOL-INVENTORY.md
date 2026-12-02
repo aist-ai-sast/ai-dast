@@ -80,6 +80,11 @@ Legend — **Method**: `apt` (Kali repo, pinned pkg=version) · `go` (`go instal
 | h2csmuggler | git | 7ea573a clone + PATH wrapper + a Python 3.12 TLS patch | github.com/BishopFox/h2csmuggler. The `git_tools` role replaces the removed `ssl.wrap_socket` API with `SSLContext`, preserves the tool's certificate-verification policy, adds SNI and checks the patched connection function. |
 | openredirex | git | 383aea0 clone + PATH wrapper | github.com/devanshbatham/OpenRedireX (`open-redirect` fuzzer; no PyPI distribution despite the name) |
 | corscanner | pipx | 0.9.7 | PyPI `corscanner` (`cors` scanner; one URL at a time, no credential model) |
+| php-filter-chains-oracle | git | b8105a9 clone + PATH wrapper | github.com/synacktiv/php_filter_chains_oracle_exploit (`file-inclusion` error-based blind read; release check leaks a file through a local `php -S` sink) |
+| wrapwrap | git | 3884f3a clone + venv (`ten` 0.1.8) + PATH wrapper | github.com/ambionics/wrapwrap (`file-inclusion` prefix/suffix chain; no license file upstream; release check applies the chain with PHP) |
+| gwtmap | git | 1e92122 clone + PATH wrapper | github.com/FSecureLABS/GWTMap (`google-web-toolkit` GWT-RPC method map; release check parses a served fixture permutation) |
+| webcrack | npm | 2.16.0 into `/opt/webcrack-2.16.0`, wrapper on `/usr/bin/node` | npm `webcrack` (`mobile-app` deobfuscation; needs Node 22 or 24 — fails silently on Node 20; release check recovers a marker from an obfuscated fixture) |
+| graphqler | git + uv | 8e87e41 clone, venv from upstream `uv.lock` on python3.12, read-only wrapper | github.com/omar2535/GraphQLer (`api-graphql-hunter`; the `graphqler` role's wrapper forces its shipped config and skips every mutation; release check counts mutations at a local fixture) |
 
 ## TLS / SSL
 | Tool | Method | Version | Source |
@@ -173,6 +178,7 @@ Legend — **Method**: `apt` (Kali repo, pinned pkg=version) · `go` (`go instal
 | Tool | Method | Version | Source |
 |------|--------|---------|--------|
 | gf | go | v0.0.0-20200618134122-dcd4c361f9f5 | github.com/tomnomnom/gf |
+| gf patterns | git (`go_tools`) | f686f06 → `~/.gf/*.json` | github.com/1ndianl33t/Gf-Patterns (MIT; idor/ssrf/sqli/redirect and more — gf ships none) |
 | qsreplace | go | v0.0.3 | github.com/tomnomnom/qsreplace |
 | anew | go | v0.1.1 | github.com/tomnomnom/anew |
 | unfurl | go | v0.4.3 | github.com/tomnomnom/unfurl |
@@ -220,6 +226,8 @@ The owning roles install these dependencies and compatibility settings for scann
 | apktool, jadx, aapt, androguard, adb, radare2 | apt (`apt_tools`) | kali-rolling | APK analysis and Android device interaction. |
 | cloud-enum, enum4linux-ng, massdns | apt (`apt_tools`) | kali-rolling | Named directly by the cloud, AD and subdomain checks. |
 | git-dumper | pipx (`pipx_tools`) | PyPI | Exposed `.git` → source, for `secrets` and `source-review`. |
+| apksigner, zipalign | apt (`apt_tools`) | kali-rolling | Align and re-sign an apktool-rebuilt APK for `mobile-app` (API 30+ needs 4-byte alignment); the role aligns, signs and verifies a throwaway APK. |
+| uv | binary (`uv` role) | checksum-pinned release | Provides python3.12 to `plormber` and `graphqler`, whose dependencies stop at cp312. |
 | setuptools<81 → dirsearch | pipx inject (`pipx_tools`) | PyPI | Retain `pkg_resources`, which dirsearch imports and setuptools 81 removed. |
 | Playwright venv | venv + pip (`browser`) | PyPI 1.55.0 | `~/.dast-browser-venv`, driving apt Chromium through `executable_path` with a matching Python/Node Playwright distribution. |
 | interactsh-client config | file (`go_tools`) | — | Select the configured callback server explicitly. |

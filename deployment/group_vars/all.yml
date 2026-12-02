@@ -61,7 +61,7 @@ frida_version: "17.18.0"
 frida_server_sha256: "c2bd76f2a26330f8d0c104d104cec7fe91a6f607dc930902ffeed68ba1a37b7b"
 
 # ---- Result-affecting pins ---------------------------------------------------
-nuclei_templates_version: "v10.4.4"     # release tag matching ~/.local/nuclei-templates
+nuclei_templates_version: "v10.5.2"     # release tag matching ~/.local/nuclei-templates
 chromium_version: "148.0.7778.178-1"    # MUST equal chromedriver_version
 chromedriver_version: "148.0.7778.178-1"
 
@@ -138,7 +138,7 @@ marshalsec_version: "0.0.3"
 # pin: Claude Code self-updates, so this is the install floor, not a freeze.
 claude_code_version: "2.1.332"
 
-# ---- plormber (ORM-leak extraction) via a uv-provisioned python3.12 ----------
+# ---- uv-provisioned python3.12: plormber (ORM-leak extraction) and GraphQLer ----------
 # `orm-leak` drives elttam's plormber. It is not on PyPI, and its pinned scientific stack
 # (numpy 1.26.2 / pandas 2.1.3 / scipy 1.11.3) ships wheels only through cpython 3.12 — which the base
 # system (3.13/3.14) does not provide and the signed apt repo does not carry. So the `plormber` role
@@ -149,6 +149,12 @@ uv_version: "0.12.20"
 uv_sha256: "6590717592ace991ff83a63fef799e3ad9d33ecc8f96c5d6bdd732496e79337f"
 plormber_repo: "https://github.com/elttam/plormber.git"
 plormber_ref: "b1231758eccc9609eb514ff2d77196d28d8baa26"
+# `api-graphql-hunter`'s schema-driven sweep. GraphQLer (MIT) requires-python <3.13, so it builds through
+# the same uv onto python3.12, from the repository's uv.lock. Pinned to a commit after the V2.3.8 tag: the
+# read-only wrapper in the `graphqler` role was proven against this tree, and the tag predates it by 106
+# commits. Upstream's own switches do not keep it read-only — see that role.
+graphqler_repo: "https://github.com/omar2535/GraphQLer"
+graphqler_ref: "8e87e41d4d4d95b13ed6ddf05ebb352a17aa8531"
 
 # ---- git+build tools ---------------------------------------------------------
 jwt_tool_repo: "https://github.com/ticarpi/jwt_tool"
@@ -249,6 +255,30 @@ evilarc_ref: "f561268a690a96f507798e19af6c570ea3a4cd76"
 #     (requests/termcolor/pyfiglet) -> its own venv, like SubDomainizer.
 lfito_rce_repo: "https://github.com/roughiz/lfito_rce"
 lfito_rce_ref: "285e9be726596d50f8b56fa3772a55be1f715fdc"
+# `prototype`'s ppmap, built from its tag (it ships no go.mod) with chromedp pinned below the generic API.
+ppmap_repo: "https://github.com/kleiton0x00/ppmap"
+ppmap_ref: "v1.2.0"
+ppmap_chromedp_version: "v0.9.5"
+# `web-vuln-hunter` and `open-redirect` filter URLs with `gf idor|ssrf|sqli|redirect`; gf ships no patterns.
+gf_patterns_repo: "https://github.com/1ndianl33t/Gf-Patterns"
+gf_patterns_ref: "f686f06ae647726578920084c894100d702496cc"
+#   php_filter_chains_oracle_exploit (synacktiv): the error-based blind file read. Beerware; stdlib +
+#     the system `requests`, so a bare wrapper. The repo has no tags.
+php_filter_chains_oracle_repo: "https://github.com/synacktiv/php_filter_chains_oracle_exploit"
+php_filter_chains_oracle_ref: "b8105a975f9c63b15c0614e6a24cd0a2c7b29599"
+#   wrapwrap (ambionics): the prefix/suffix chain for a sink that prints one parsed field. The repository
+#     carries no license file, the same standing as mt_rand-reverse above; it is cloned at deploy time, not
+#     redistributed. It runs on cfreal's `ten`, pinned into its own venv.
+wrapwrap_repo: "https://github.com/ambionics/wrapwrap"
+wrapwrap_ref: "3884f3ae9bede2258f91f8c4624f3ac983c4eac1"
+wrapwrap_ten_version: "0.1.8"
+# `google-web-toolkit` enumerates GWT-RPC services and methods with GWTMap (BSD-3-Clause). No tags; pinned
+# to a commit like the clones above.
+gwtmap_repo: "https://github.com/FSecureLABS/GWTMap"
+gwtmap_ref: "1e921225b8fe32981c398d2bdcaf0c5561530cc3"
+# `mobile-app` deobfuscates string-array JavaScript with webcrack (MIT), a published npm release. 2.16.0
+# declares Node 22 or 24 and builds the native isolated-vm against the Node npm runs under.
+webcrack_version: "2.16.0"
 # `graphql-advanced` GraphQL tooling — none is on PyPI or in apt, each a commit-pinned clone in its own venv.
 #   graphql-cop (dolevf): automated introspection/batching/GET-mutation detection; loads local modules by
 #     relative path, so its wrapper enters the clone. Deps in its requirements.txt.

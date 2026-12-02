@@ -144,3 +144,16 @@
     # and decodes results; zip creates document fixtures. unzip alone does not provide archive creation.
     - "jq --version 2>&1 | grep -qi jq"
     - "zip -v 2>&1 | grep -qi zip"
+    # The scope helpers read the public-suffix list; a private-section entry proves the full list is there, not
+    # only the ICANN half a stripped copy might carry.
+    - "grep -qx 'herokuapp.com' /usr/share/publicsuffix/public_suffix_list.dat"
+    # apksigner is a Java front end: PATH presence does not show it can open a keystore and write a v2
+    # signature. Align, sign and verify a minimal APK with a throwaway key, as `mobile-app` does after a
+    # rebuild; alignment is checked again after signing, which must preserve it.
+    - >-
+      d=$(mktemp -d) && cd "$d" && printf '<manifest/>' > AndroidManifest.xml && zip -q t.apk AndroidManifest.xml
+      && keytool -genkeypair -keystore k.jks -storepass dastpass -keypass dastpass -alias a -dname CN=dast
+      -keyalg RSA -keysize 2048 -validity 1 >/dev/null 2>&1
+      && zipalign -p -f 4 t.apk a.apk && zipalign -c -p 4 a.apk
+      && apksigner sign --ks k.jks --ks-pass pass:dastpass --min-sdk-version 24 --out s.apk a.apk
+      && apksigner verify --min-sdk-version 24 s.apk && zipalign -c -p 4 s.apk; r=$?; rm -rf "$d"; exit $r

@@ -43,3 +43,113 @@
 # token to reach our own server — a secret this role has no business holding. The relay's own role
 # (`oob_relay`) asserts the channel end to end, from a public resolver, which is the only vantage that
 # can see whether a target could reach it.
+
+# ---------------- ppmap ----------------
+# `prototype` probes prototype pollution with it. ppmap ships no go.mod, so `go install ppmap@<tag>` resolves
+# every dependency to its newest release; chromedp's newest has a generic API ppmap does not compile
+# against (measured: chromedp v0.24.2, "too many arguments in call to chromedp.Run"). It is built here
+# from the tag with chromedp pinned to the last release before that API, the WhiteChocolateMacademiaNut
+# shape in git_tools.
+- name: Clone ppmap at the pinned tag
+  ansible.builtin.git:
+    repo: "{{ ppmap_repo }}"
+    dest: "{{ tools_home }}/src/ppmap"
+    version: "{{ ppmap_ref }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  register: go_tools_ppmap_clone
+
+- name: Check whether ppmap is already built
+  ansible.builtin.stat:
+    path: "{{ gopath }}/bin/ppmap"
+  register: go_tools_ppmap_binary
+
+- name: Build ppmap with its dependencies pinned
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      [ -f go.mod ] || /usr/bin/go mod init ppmap
+      /usr/bin/go get github.com/chromedp/chromedp@{{ ppmap_chromedp_version }}
+      /usr/bin/go mod tidy
+      /usr/bin/go build -o {{ gopath }}/bin/ppmap .
+    chdir: "{{ tools_home }}/src/ppmap"
+    executable: /bin/bash
+  environment:
+    GOPATH: "{{ gopath }}"
+    GOFLAGS: "-mod=mod"
+    GOPROXY: "https://proxy.golang.org,direct"
+    PATH: "/usr/lib/go-1.26/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  # Reaching this task (via the when-guard) means a build happens, which writes the binary — that IS the change.
+  changed_when: true
+  when: go_tools_ppmap_clone is changed or not go_tools_ppmap_binary.stat.exists  # noqa: no-handler
+
+- name: Verify ppmap starts
+  ansible.builtin.shell: |
+    set -eu
+    # ppmap reads target URLs from stdin and waits for them even with -h, so stdin is closed and the run bounded.
+    rc=0; out=$(timeout 30 {{ gopath }}/bin/ppmap -h </dev/null 2>&1) || rc=$?
+    [ "$rc" -ne 124 ] || { echo "ppmap -h did not return with stdin closed"; exit 1; }
+    grep -qF -- '{{ ppmap_ref }}' <<< "$out" || { echo "ppmap did not start: $out"; exit 1; }
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# ---------------- gf patterns ----------------
+# gf is only a matcher: without pattern files in ~/.gf, `gf idor` prints "no such pattern" and every
+# candidate list built from it is empty. `web-vuln-hunter` pipes URLs through `gf idor|ssrf|sqli`, and
+# `open-redirect` through `gf redirect`; 1ndianl33t/Gf-Patterns (MIT) carries all four. Pinned to a commit.
+- name: Clone the gf pattern set
+  ansible.builtin.git:
+    repo: "{{ gf_patterns_repo }}"
+    dest: /opt/Gf-Patterns
+    version: "{{ gf_patterns_ref }}"
+
+- name: Create the tools user's gf pattern directory
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.gf"
+    state: directory
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0755"
+
+- name: Find the pattern files in the pinned set
+  ansible.builtin.find:
+    paths: /opt/Gf-Patterns
+    patterns: "*.json"
+  register: go_tools_gf_patterns
+
+- name: Install the gf patterns for the tools user
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ tools_home }}/.gf/{{ item.path | basename }}"
+    remote_src: true
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0644"
+  loop: "{{ go_tools_gf_patterns.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+# `gf -list` naming a pattern proves the file is where gf looks; matching a known URL proves the pattern
+# parses — a malformed file is listed and then matches nothing.
+- name: Verify gf lists and applies the patterns the checks call
+  ansible.builtin.shell: |
+    set -eu
+    listed=$(gf -list)
+    for p in idor ssrf sqli redirect; do
+      grep -qx "$p" <<< "$listed" || { echo "gf has no '$p' pattern"; exit 1; }
+    done
+    matched=$(gf idor <<< 'https://x.test/a?id=1')
+    [ "$matched" = 'https://x.test/a?id=1' ] || { echo "gf idor did not match a known id= URL"; exit 1; }
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+    PATH: "{{ gopath }}/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false

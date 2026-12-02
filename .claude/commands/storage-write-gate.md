@@ -1,0 +1,1 @@
+checks/.support/storage-write-gate.md
