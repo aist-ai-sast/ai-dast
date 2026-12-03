@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -13,6 +15,7 @@ from pydantic import ValidationError
 
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import LaunchMode, OperatorClassification, OperatorImpact
+from dastlib.observability import token_usage
 from dastlib.run.runner_models import (
     PreparedJobDecision,
     RecoveredJobClaim,
@@ -73,6 +76,7 @@ class WorkflowRunServices:
 @dataclass
 class _DispatchState:
     closing: bool
+    next_usage_capture: float = 0.0
     recover_operations: bool = True
     pending_installs: list[str] = field(default_factory=list)
     attempted_package_sets: set[frozenset[str]] = field(default_factory=set)
@@ -220,28 +224,44 @@ def _dispatch(
     closing: bool,
 ) -> dict | None:
     state = _DispatchState(closing=closing)
-    with services.session_pool(capacity) as pool:
-        while True:
-            _observe_stop(request, services, state)
-            if state.closing and pool.active:
-                _reap_completions(request, services, pool)
-                continue
-            _install_requested_packages(request, services, state)
-            if pool.model_active >= pool.capacity:
-                step = _next_step(request, services, state, pool, operations_only=True)
-                if step.action is _Action.STOP:
-                    break
-                _reap_completions(request, services, pool)
-                continue
-            step = _next_step(request, services, state, pool)
-            if step.action is _Action.CONTINUE:
-                continue
-            if step.action is _Action.RETURN:
-                _drain(request, services, pool)
-                return step.result
-            break
-        _drain(request, services, pool)
+    try:
+        with services.session_pool(capacity) as pool:
+            while True:
+                _publish_live_usage(request, state)
+                _observe_stop(request, services, state)
+                if state.closing and pool.active:
+                    _reap_completions(request, services, pool)
+                    continue
+                _install_requested_packages(request, services, state)
+                if pool.model_active >= pool.capacity:
+                    step = _next_step(request, services, state, pool, operations_only=True)
+                    if step.action is _Action.STOP:
+                        break
+                    _reap_completions(request, services, pool)
+                    continue
+                step = _next_step(request, services, state, pool)
+                if step.action is _Action.CONTINUE:
+                    continue
+                if step.action is _Action.RETURN:
+                    _drain(request, services, pool)
+                    return step.result
+                break
+            _drain(request, services, pool)
+    finally:
+        _publish_live_usage(request, state, force=True)
     return None
+
+
+def _publish_live_usage(request: WorkflowRunRequest, state: _DispatchState, *, force=False) -> None:
+    """The host can read its private transcripts; the gateway receives only the canonical report."""
+    now = time.monotonic()
+    if not force and now < state.next_usage_capture:
+        return
+    state.next_usage_capture = now + max(request.poll_seconds, 1)
+    try:
+        token_usage.write(os.path.dirname(request.scan_run_dir), request.run_id, include_economy=False)
+    except (OSError, ValueError):
+        logger.warning("run %s: usage sample unavailable", request.run_id, exc_info=True)
 
 
 def _drain(request: WorkflowRunRequest, services: WorkflowRunServices, pool: Any) -> None:

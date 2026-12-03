@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import ArtifactModel, Count, Identifier, Text
 from dastlib.domain.queue_descriptor_models import Affordance
+from dastlib.domain.queue_presentation_models import QueuePresentation, QueueRowPresentation
 from dastlib.integration_contract import DastRunState
 
 
@@ -207,6 +208,7 @@ class QueueReceipt(QueueReceiptView):
 class QueueQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    read_id: str = Field(default="", max_length=128)
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=100, ge=1, le=500)
     status: str = Field(default="", max_length=64)
@@ -305,6 +307,10 @@ class QueueRow(BaseModel):
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
+    history: list[QueueReceiptView] = []
+    history_total: int = 0
+    presentation: QueueRowPresentation = QueueRowPresentation()
+    phase: str = ""
     item_id: str
     type: QueueRowKind
     #: `JobStatus` for a job, `QueueRowStatus` for a hold or a retained lead — one vocabulary over
@@ -326,6 +332,15 @@ class QueueRow(BaseModel):
     work_subjects: list[WorkSubject] = []
 
 
+class QueueContinuation(BaseModel):
+    """An opaque provider-issued continuation, forwarded by a consumer without interpreting its parameters."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    href: str
+    parameters: dict[str, str | int | bool]
+
+
 class QueuePage(BaseModel):
     """Public projection; heterogeneous item details belong to their workflow owners."""
 
@@ -345,9 +360,11 @@ class QueuePage(BaseModel):
         description="What the command path answers: a frozen run takes no queue mutation except "
         "releasing a pause, and its rows advertise nothing else. Reads stay open.",
     )
+    presentation: QueuePresentation | None = None
     items: list[QueueRow]
     total: int
     next_offset: int | None
+    next_page: QueueContinuation | None = None
     context_revision: int
     history: list[QueueReceiptView]
     uncovered: int

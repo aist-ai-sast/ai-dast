@@ -6,7 +6,7 @@ import math
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -155,11 +155,15 @@ class OnboardingStore:
                 )
             self.append_input(task, body=f"Attached {resource.name}", resource_refs=(resource.id,))
             persist()
-            connection.execute(
-                "INSERT INTO onboarding_resources VALUES (?, ?, ?, ?)",
-                (resource.id, owner, task.id, resource.model_dump_json()),
-            )
+            self._insert_resource(connection, owner, resource)
             return self._commit_command(connection, task, command.request_id, body)
+
+    @staticmethod
+    def _insert_resource(connection, owner, resource):
+        connection.execute(
+            "INSERT INTO onboarding_resources VALUES (?, ?, ?, ?)",
+            (resource.id, owner, resource.task_id, resource.model_dump_json()),
+        )
 
     def resource(self, owner, task_id, resource_id) -> OnboardingResource:
         with self._transaction() as connection:
@@ -244,8 +248,13 @@ class OnboardingStore:
             task.revision = current.revision + 1
             self._write(connection, task)
 
-    def create(self, owner: str, request_id: str, request: OnboardingInput) -> OnboardingTask:
+    def create(
+        self, owner: str, request_id: str, request: OnboardingInput, *, task_id: str = "",
+        resources: Sequence[OnboardingResource] = (), persist: Callable[[], None] | None = None,
+    ) -> OnboardingTask:
         body = {"operation": "create", "input": request.model_dump(mode="json")}
+        if resources:
+            body["resources"] = [resource.model_dump(mode="json") for resource in resources]
         with self._transaction() as connection:
             repeated = self._command(connection, owner, request_id, body)
             if repeated is not None:
@@ -257,12 +266,21 @@ class OnboardingStore:
                 }
             )
             task = OnboardingTask(
-                id=uuid.uuid4().hex,
+                id=task_id or uuid.uuid4().hex,
                 owner=owner,
                 request=safe_request,
                 updated_at=self.now(),
-                messages=[self._message(MessageRole.OPERATOR, safe_request.prompt, safe_request.resource_refs)],
+                messages=[self._message(
+                    MessageRole.OPERATOR, safe_request.prompt or safe_request.target_url,
+                    [*safe_request.resource_refs, *(resource.id for resource in resources)],
+                )],
             )
+            if persist is not None:
+                persist()
+            for resource in resources:
+                if resource.task_id != task.id:
+                    raise OnboardingConflict("resource belongs to another task")
+                self._insert_resource(connection, owner, resource)
             return self._commit_command(connection, task, request_id, body)
 
     def _message(self, role, body, resource_refs=()) -> OnboardingMessage:

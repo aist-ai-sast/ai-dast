@@ -271,6 +271,14 @@ older research and approvals; replacements and proposal approval retain their re
 fences. DAST publishes the form and action address through
 its descriptor, so AIST does not duplicate these fields or their defaults.
 
+Initial files and credential documents can accompany the creation request. The
+consumer keeps them with its unsent form fields and submits one multipart command.
+The existing resource store persists their bytes and records them in the task's
+creation transaction before the task becomes available to the research worker.
+Retry identity covers both the input and the resource content, so a repeated
+delivery returns the existing task; changed content with the same identity is
+refused. Later uploads append to that same conversation and resource store.
+
 Credential persistence already has one host operation, `dast credentials apply`:
 private stdin carries `updates` and optional `expected` mappings to the existing
 installation store. The engine locks and merges records, refuses stale replacement,

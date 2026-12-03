@@ -72,7 +72,7 @@ ICON_TOKENS = frozenset({
 })
 
 #: Advisory emphasis only. It tells a reader where to look and never decides what a caller may do.
-SEVERITIES = frozenset({"", "attention", "bad"})
+SEVERITIES = frozenset({"", "attention", "bad", "good", "info"})
 
 #: Whether the queue still owes a decision or work on a row, or has settled it.
 GROUPS = frozenset({"", "open", "settled"})

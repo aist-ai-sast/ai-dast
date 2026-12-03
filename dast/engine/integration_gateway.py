@@ -50,6 +50,7 @@ one worker (gateway.supervisor's own run registry survives a worker restart — 
 
 import os
 import sys
+from functools import wraps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import yaml
@@ -65,13 +66,12 @@ from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.onboarding_models import (
     ApproveOnboardingCommand,
     ConfigureOnboardingCommand,
-    CreateOnboardingCommand,
     MessageOnboardingCommand,
     OnboardingDocument,
     OnboardingMutation,
     OnboardingTaskView,
 )
-from dastlib.domain.onboarding_resources import ResourceIntakeSettings, ResourceUploadQuery
+from dastlib.domain.onboarding_resources import CreateOnboardingCommand, ResourceIntakeSettings, ResourceUploadQuery
 from dastlib.domain.plan_models import CHECK_STATUSES, PHASES, RUN_STEPS
 from dastlib.domain.queue_control_models import (
     QueueAction,
@@ -172,7 +172,9 @@ def _authorize():
     """Every functional endpoint runs the full chain; `gateway.responses` owns what it is."""
     request.max_content_length = (
         ResourceIntakeSettings.model_validate(RUNTIME.settings.org.get("onboarding_resources") or {}).maximum_bytes
-        if request.endpoint == "attach_onboarding_resource_v2" else COMMAND_MAX_BYTES
+        if request.endpoint == "attach_onboarding_resource_v2" or (
+            request.endpoint == "create_onboarding_v2" and request.mimetype == "multipart/form-data"
+        ) else COMMAND_MAX_BYTES
     )
     return responses.authorize(RUNTIME)
 
@@ -559,12 +561,24 @@ def onboarding_descriptor_v2():
     return responses.v2_call(lambda: onboarding_service.descriptor(g.integrator))
 
 
-@app.route(ONBOARDING_ADDRESSES["create"].full_rule, methods=[ONBOARDING_ADDRESSES["create"].method])
-@app.doc(operation_id="createTargetOnboardingV2", security="BearerAuth")
 @app.input(CreateOnboardingCommand)
-@app.output(OnboardingTaskView, status_code=202)
-def create_onboarding_v2(json_data):
+def _create_onboarding_json(json_data):
     return responses.v2_call(lambda: onboarding_service.create(RUNTIME, g.integrator, json_data))
+
+
+@app.route(ONBOARDING_ADDRESSES["create"].full_rule, methods=[ONBOARDING_ADDRESSES["create"].method],
+           endpoint="create_onboarding_v2")
+@app.doc(operation_id="createTargetOnboardingV2", security="BearerAuth")
+@contract_spec.multipart_request
+@app.output(OnboardingTaskView, status_code=202)
+@wraps(_create_onboarding_json)
+def create_onboarding_v2():
+    if request.mimetype == "multipart/form-data":
+        return responses.v2_call(lambda: onboarding_service.create(
+            RUNTIME, g.integrator, request.form.get("command", ""),
+            [item.stream for item in request.files.getlist("attachments")],
+        ))
+    return _create_onboarding_json()
 
 
 @app.get("/integrations/v2/onboarding/tasks/<task_id>")

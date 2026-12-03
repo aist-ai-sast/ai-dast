@@ -8,6 +8,7 @@ same session registry when no readable transcript exists. Attribution uses `work
 import collections
 import dataclasses
 import datetime
+import functools
 import json
 import os
 import shlex
@@ -56,6 +57,16 @@ class Call:
 
 
 def _calls(path):
+    """Reuse unchanged transcript reads; an append, replacement or rewrite invalidates the sample."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return [], ""
+    return _read_calls(path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+
+
+@functools.lru_cache(maxsize=128)
+def _read_calls(path, signature):
     """The model calls in one transcript and the agent type it ran as, one call per message id.
 
     A streamed response occupies several records under one message id, each with the usage known so
@@ -162,6 +173,7 @@ class TokenUsageReport(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     run_id: str = ""
+    sampled_at: str = ""
     total: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
     #: Spend per phase the run was in, in the order the phases first spent.
     by_phase: dict[str, session_registry_mod.SessionUsage] = Field(default_factory=dict)
@@ -188,6 +200,7 @@ class TokenUsageReport(BaseModel):
         """`token-usage.json`'s body: each bucket's counts with its phase name or its session count."""
         return {
             "run_id": self.run_id,
+            "sampled_at": self.sampled_at,
             "total": self.total.model_dump(mode="json"),
             "by_phase": {
                 phase: {**usage.model_dump(mode="json"), "name": self.phase_label(phase)}
@@ -358,11 +371,13 @@ def economy(runs_dir, run_id, spent):
     )
 
 
-def collect(runs_dir, run_id):
+def collect(runs_dir, run_id, *, include_economy=True):
     """This run's spend as `total`, `by_phase`, `by_agent_type`, a per-agent list, and `economy`.
 
     A run with neither a readable transcript nor stored one-shot usage yields the same shape with zeros.
+    `include_economy=False` skips tool-activity analysis for consumers asking only about model usage.
     """
+    sampled_at = datetime.datetime.now(datetime.UTC).isoformat()
     nothing = session_registry_mod.SessionUsage()
     total, by_phase, by_agent_type, agents = nothing, {}, {}, []
     sources = tuple(
@@ -371,7 +386,11 @@ def collect(runs_dir, run_id):
         if (os.path.isfile(str(row.transcript or "")) or bool(row.usage and row.usage.observed()))
     )
     if not sources:
-        return TokenUsageReport(run_id=run_id, economy=economy(runs_dir, run_id, 0))
+        return TokenUsageReport(
+            run_id=run_id,
+            sampled_at=sampled_at,
+            economy=economy(runs_dir, run_id, 0) if include_economy else spend_models_mod.RunEconomy(),
+        )
 
     types, first, last = _agent_types(runs_dir, run_id)
     timeline = _timeline(runs_dir, run_id)
@@ -428,11 +447,12 @@ def collect(runs_dir, run_id):
     agents.sort(key=lambda row: -row.usage.cache_read)
     return TokenUsageReport(
         run_id=run_id,
+        sampled_at=sampled_at,
         total=total,
         by_phase=by_phase,
         by_agent_type=by_agent_type,
         agents=agents,
-        economy=economy(runs_dir, run_id, total_tokens(total)),
+        economy=economy(runs_dir, run_id, total_tokens(total)) if include_economy else spend_models_mod.RunEconomy(),
     )
 
 
@@ -458,20 +478,31 @@ def closed_phase_summary(report, phase, *, at=""):
     }
 
 
-def write(runs_dir, run_id, *, closed_phase=None, closed_at=""):
+def read(runs_dir, run_id):
+    """Read the host-published usage artifact without opening host-only transcript paths."""
+    payload = kernel_mod.json_file_or_default(run_folder.token_usage_file(runs_dir, run_id), {})
+    report = TokenUsageReport.of(payload)
+    return report if report.run_id == run_id else TokenUsageReport(run_id=run_id)
+
+
+def write(runs_dir, run_id, *, closed_phase=None, closed_at="", include_economy=True):
     """Store this run's spend as `token-usage.json` and return the payload.
 
     `closed_phase` is the phase just left and `closed_at` the stamp of the transition that left it;
     together they become `last_closed_phase`, which a reader publishes once per `closed_at`.
     """
-    collected = collect(runs_dir, run_id)
+    collected = collect(runs_dir, run_id, include_economy=include_economy)
     path = run_folder.token_usage_file(runs_dir, run_id)
     try:
 
         def update(stored):
-            payload = collected.to_payload()
+            previous = TokenUsageReport.of(stored)
+            current = previous if previous.sampled_at > collected.sampled_at else collected
+            payload = current.to_payload()
+            if not include_economy:
+                payload["economy"] = previous.economy.model_dump(by_alias=True, exclude_unset=True)
             if closed_phase is not None:
-                payload["last_closed_phase"] = closed_phase_summary(collected, closed_phase, at=closed_at)
+                payload["last_closed_phase"] = closed_phase_summary(current, closed_phase, at=closed_at)
             elif isinstance(stored, dict) and stored.get("last_closed_phase"):
                 # A refresh must not discard a transition the gateway has yet to publish.
                 payload["last_closed_phase"] = stored["last_closed_phase"]

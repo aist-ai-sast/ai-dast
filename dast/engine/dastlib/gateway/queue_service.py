@@ -1,8 +1,8 @@
 """Tenant/capability boundary for the shared workflow queue service."""
 
 from dastlib import secret_scrub
-from dastlib.domain.queue_control_models import QueueAction, QueueCommand, QueuePage
-from dastlib.gateway import integrators, query_service
+from dastlib.domain.queue_control_models import QueueAction, QueueCommand, QueuePage, QueueQuery
+from dastlib.gateway import integrators, query_service, queue_reads
 from dastlib.integration_contract import ContractErrorCode, DastContractError
 from dastlib.run.lifecycle import LifecycleArtifactInvalid
 from dastlib.workflow import application, queue_descriptor
@@ -64,19 +64,23 @@ def _withhold_unauthorized(page: QueuePage, capabilities) -> QueuePage:
     ]})
 
 
-def query(runtime, integrator, run_id, **filters):
-    """One queue page as this caller is served it, serialized for the wire.
-
-    Nothing between the store and an entry point handles a dict: this is the HTTP entry point, so
-    it serializes here, and the CLI serializes its own copy at its own edge.
-    """
+def query(runtime, integrator, run_id, *, item_id="", **filters):
+    """One authorized page, continuing the captured read even while new work is discovered."""
     _authorize(runtime, integrator, run_id, "queue:read")
-    page = _call(
-        lambda: application.query_queue(
-            runtime, run_id, redactor=_redactor(runtime), **filters
-        ),
-        runtime,
-    )
+    query = QueueQuery.model_validate(filters)
+    if query.read_id:
+        page = queue_reads.restore(runtime.history_db(), owner=integrator["id"], run_id=run_id, read_id=query.read_id)
+        read_id = query.read_id
+    else:
+        page = _call(
+            lambda: application.query_queue(
+                runtime, run_id, redactor=_redactor(runtime), limit=query.limit if item_id else None, item_id=item_id,
+                status=query.status, include_planned=query.include_planned,
+            ), runtime,
+        )
+        read_id = queue_reads.retain(runtime.history_db(), owner=integrator["id"], page=page) \
+            if len(page.items) > query.offset + query.limit else ""
+    page = queue_reads.slice_page(page, query, read_id=read_id)
     return _withhold_unauthorized(page, integrator.get("capabilities", ())).model_dump(mode="json")
 
 

@@ -135,3 +135,13 @@ def test_only_exact_proposal_can_enter_publication_and_retry_does_not_repeat_app
                          proposal_digest=proposed.proposal_digest) == publishing
     with pytest.raises(OnboardingConflict):
         store.add_message("a", task.id, "race", expected_revision=publishing.revision, body="Change scope")
+
+
+def test_target_only_onboarding_keeps_the_address_in_the_conversation_after_restart(tmp_path):
+    task = _store(tmp_path).create("owner", "create", OnboardingInput(target_url="https://example.test"))
+    reopened = _store(tmp_path)
+    claimed = reopened.claim(lease_seconds=30)
+    loaded = reopened.get(claimed.owner, claimed.task_id)
+    assert loaded.id == task.id
+    assert loaded.messages[0].body == "https://example.test"
+    assert loaded.request.prompt == ""

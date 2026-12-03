@@ -52,6 +52,7 @@ TABLE_OWNERS = {
     # Gateway state.
     "integrators": "gateway.integrators",
     "integration_run_events": "gateway.admission",
+    "integration_queue_reads": "gateway.queue_reads",
     "integration_runs": "store.history_store",
     "retracted_findings": "findings.mutation_runtime",
     "perimeter_assets": "scenarios.network.selection",

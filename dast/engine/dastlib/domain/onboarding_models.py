@@ -65,8 +65,9 @@ class OnboardingInput(BaseModel):
         description="Leave empty for a desktop client, mobile package or another artifact. "
                     "Describe the application and available materials below; DAST can ask for missing inputs.",
     )
-    prompt: str = Field(min_length=1, title="What should DAST investigate?",
-                        description="Scope, expected roles, build instructions and any known constraints.")
+    prompt: str = Field(default="", title="Additional context (optional)",
+                        description="Expected roles, build instructions or constraints. The target address is enough "
+                                    "to start; DAST asks for missing context in the conversation.")
     auto_register: bool = Field(
         default=True, title="Register accounts using temporary email and save credentials",
         description="DAST verifies login and roles with real accounts. Fixture preparation is planned here "
@@ -85,13 +86,6 @@ class MessageInput(BaseModel):
 
     body: str = Field(min_length=1, title="Continue this conversation")
     resource_refs: list[str] = Field(default_factory=list, title="Attached resource references")
-
-
-class CreateOnboardingCommand(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    request_id: str = Field(min_length=1)
-    values: OnboardingInput
 
 
 class OnboardingMutation(BaseModel):
@@ -243,6 +237,14 @@ class DocumentBlock(BaseModel):
     columns: dict[str, str] = Field(default_factory=dict)
 
 
+class DocumentFileInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    field: str
+    label: str
+    file_name_field: str
+
+
 class DocumentAction(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -251,7 +253,8 @@ class DocumentAction(BaseModel):
     method: Literal["POST", "PATCH", "DELETE"] = "POST"
     href: str
     input_key: Literal["values", ""] = "values"
-    transport: Literal["json", "file"] = "json"
+    transport: Literal["json", "file", "multipart"] = "json"
+    file_input: DocumentFileInput | None = None
     form_schema: dict[str, Any] = Field(default_factory=dict)
     ui_schema: dict[str, Any] = Field(default_factory=dict)
     confirmation: str = ""

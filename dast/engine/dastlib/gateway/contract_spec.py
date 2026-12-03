@@ -20,6 +20,7 @@ _LIMITER_MARKER = "__wrapper-limiter-instance"
 #: Set on a view by `conditional_read`, naming what its entity tag covers.
 _CONDITIONAL_ATTRIBUTE = "_dast_conditional_read"
 _BINARY_REQUEST_ATTRIBUTE = "_dast_binary_request"
+_MULTIPART_REQUEST_ATTRIBUTE = "_dast_multipart_request"
 
 CONTRACT_COMPATIBILITY = (
     "Adding a vocabulary value, an action, a field or an icon token is additive and requires no "
@@ -92,6 +93,12 @@ def binary_request(view):
     return view
 
 
+def multipart_request(view):
+    """Declare a JSON command accompanied by an ordered list of file parts."""
+    setattr(view, _MULTIPART_REQUEST_ATTRIBUTE, True)
+    return view
+
+
 def declare_response_contract(spec, *, app, limiter):
     """Add the headers and the rate-limit answers to the generated document."""
     rate_limited = set(_marked(app, _LIMITER_MARKER))
@@ -99,6 +106,7 @@ def declare_response_contract(spec, *, app, limiter):
         raise RuntimeError(f"no view carries {_LIMITER_MARKER}: the rate limits cannot be declared")
     conditional = _marked(app, _CONDITIONAL_ATTRIBUTE)
     binary_inputs = _marked(app, _BINARY_REQUEST_ATTRIBUTE)
+    multipart_inputs = _marked(app, _MULTIPART_REQUEST_ATTRIBUTE)
     # The component apiflask was configured to render every other refusal into, so renaming the
     # schema class moves this reference with it.
     error_body = {"application/json": {
@@ -109,6 +117,13 @@ def declare_response_contract(spec, *, app, limiter):
     for operations in spec["paths"].values():
         for operation in operations.values():
             identity = operation["operationId"]
+            if identity in multipart_inputs:
+                operation["requestBody"]["content"]["multipart/form-data"] = {"schema": {
+                    "type": "object", "required": ["command"], "properties": {
+                        "command": {"type": "string", "description": "JSON-encoded command"},
+                        "attachments": {"type": "array", "items": {"type": "string", "format": "binary"}},
+                    },
+                }}
             if identity in binary_inputs:
                 operation["requestBody"] = {"required": True, "content": {
                     "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},

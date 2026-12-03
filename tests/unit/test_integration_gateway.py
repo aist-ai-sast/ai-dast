@@ -7,17 +7,21 @@ import pathlib
 import socket
 import subprocess
 import urllib.request
+from types import SimpleNamespace
 
 import prometheus_client.registry as prometheus_registry
 import pytest
 from dastlib import host_run_spool as spool, integration_contract as contract_mod, run_folder
-from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.domain.workflow_models import JobExecutor, WorkflowJob
 from dastlib.gateway import (
     integrators as integrators_mod,
     stream_log as stream_log_mod,
     supervisor as run_supervisor,
 )
-from dastlib.observability import logs as logs_mod
+from dastlib.observability import logs as logs_mod, token_usage
+from dastlib.onboarding import runtime as onboarding_runtime
+from dastlib.onboarding.resources import ResourceStore
+from dastlib.run import runner_dispatch, session_registry
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store import history_store
 from dastlib.workflow.store import WorkflowStore
@@ -71,8 +75,6 @@ def _register(gateway, **overrides):
 
 
 def test_target_onboarding_is_scoped_durable_and_does_not_launch_a_process(isolated_dast, monkeypatch):
-    from dastlib.onboarding import runtime as onboarding_runtime
-
     gateway, client = _gateway(isolated_dast, monkeypatch)
     public_id, secret = _register(gateway)
     denied_headers = {"Authorization": f"Bearer {public_id}.{secret}"}
@@ -132,6 +134,51 @@ def test_target_onboarding_is_scoped_durable_and_does_not_launch_a_process(isola
     assert invalid.status_code == 400
     retained = client.get(f"/integrations/v2/onboarding/tasks/{task_id}", headers=headers)
     assert retained.json == updated.json
+
+def test_initial_files_are_admitted_together_once_before_worker_claim(isolated_dast, monkeypatch):
+    gateway, client = _gateway(isolated_dast, monkeypatch)
+    public_id, secret = _register(gateway, name="initial-files", capabilities=["targets:onboard"])
+    headers = {"Authorization": f"Bearer {public_id}.{secret}"}
+    action = client.get("/integrations/v2/onboarding/descriptor", headers=headers).json["actions"][0]
+    command = {"request_id": "initial-files", "values": {
+        "attachments": [
+            {"kind": "document", "name": "notes.txt"},
+            {"kind": "credentials", "name": "accounts.json"},
+        ],
+    }}
+    store = onboarding_runtime.store_for_runtime(gateway.RUNTIME)
+    retain = ResourceStore._retain
+    def submit(contents):
+        uploads = [(io.BytesIO(value), str(index)) for index, value in enumerate(contents)]
+        return client.post("/integrations/v2/" + action["href"], headers=headers,
+                           data={"command": json.dumps(command), "attachments": uploads},
+                           content_type="multipart/form-data")
+
+    contents = [b"Public documentation" * 8192, b'{"reader":{"password":"fixture-private-value"}}']
+    with monkeypatch.context() as patcher:
+        def fail_second(resources, resource, content):
+            if resource.kind.value == "credentials":
+                raise OSError("disk write failed")
+            retain(resources, resource, content)
+        patcher.setattr(ResourceStore, "_retain", fail_second)
+        with pytest.raises(OSError, match="disk write failed"):
+            submit(contents)
+    assert store.claim(lease_seconds=60) is None
+    response = submit(contents)
+    assert response.status_code == 202, response.text
+    assert response.json["document"]["title"]
+    assert "fixture-private-value" not in response.text
+    task_id = response.json["task_id"]
+    assert {row["name"] for row in response.json["document"]["data"]["resources"]} == {"notes.txt", "accounts.json"}
+    assert submit(contents).json["task_id"] == task_id
+    assert submit([b"changed", contents[1]]).status_code == 409
+    claim = store.claim(lease_seconds=60)
+    assert claim.task_id == task_id
+    task = store.current_claim(claim)
+    resources = ResourceStore(store)
+    assert [resources.resolve(task.owner, task.id, row.id)[1].read_bytes()
+            for row in resources.for_task(task)] == contents
+    assert store.claim(lease_seconds=60) is None
 
 
 def test_onboarding_file_stream_exceeds_command_limit_without_entering_the_dialog(isolated_dast, monkeypatch):
@@ -1712,3 +1759,125 @@ def test_a_run_reaching_a_terminal_state_is_counted_by_outcome(isolated_dast, mo
     # progress becomes unattributable, which is what the correlation exists to prevent.
     terminal = [record for record in records() if record["event"] == "run.failed"]
     assert [record["run_id"] for record in terminal] == [run_id]
+
+
+def test_queue_continuation_survives_discovery_mechanical_work_and_phase_changes(isolated_dast, monkeypatch):
+    gateway, client = _gateway(isolated_dast, monkeypatch)
+    public_id, secret = _register(gateway, capabilities=["queue:read", "queue:control"])
+    store, run_id = _queue_run(gateway, public_id)
+    headers = _auth(public_id, secret)
+    path = f"/integrations/v2/runs/{run_id}/queue"
+    first = client.get(path, headers=headers, query_string={"limit": 1}).json
+    assert first["next_page"]
+    initial = first["presentation"]
+    store.add_job(run_id, WorkflowJob(
+        job_id="discovered-child", parent_job_id="research", agent_contract="research",
+        agent_execution_version=1, phase="6", objective="Investigate the newly discovered surface",
+    ))
+    store.add_job(run_id, WorkflowJob(
+        job_id="mechanical-after-discovery", parent_job_id="research", executor=JobExecutor.ENGINE,
+        phase="6", objective="Checkpoint after the investigation",
+    ))
+    state_path = pathlib.Path(run_folder.run_state_file(store.runs_dir, run_id))
+    state_path.write_text(json.dumps({"phase": "7", "lifecycle": "running"}))
+    continued = client.get("/integrations/v2/" + first["next_page"]["href"], headers=headers,
+                           query_string=first["next_page"]["parameters"])
+    assert continued.status_code == 200
+    assert continued.json["revision"] == first["revision"]
+    assert continued.json["presentation"] == initial
+    fresh = client.get(path, headers=headers, query_string={"limit": 500}).json
+    assert fresh["revision"] > first["revision"]
+    assert fresh["presentation"]["default_phase_id"] == "7"
+    items = {row["item_id"]: row for row in fresh["items"]}
+    assert items["discovered-child"]["parent_job_id"] == "research"
+    assert "technical" in items["mechanical-after-discovery"]["presentation"]["facets"]["collection"]
+    old_phase = next(phase for phase in initial["phases"] if phase["id"] == "6")
+    new_phase = next(phase for phase in fresh["presentation"]["phases"] if phase["id"] == "6")
+    assert new_phase["remaining"]["value"] == old_phase["remaining"]["value"] + 2
+    assert new_phase["default_collection_id"] == "work"
+
+
+def test_queue_read_continuations_keep_tenant_and_current_capability_checks(isolated_dast, monkeypatch):
+    gateway, client = _gateway(isolated_dast, monkeypatch)
+    public_id, secret = _register(gateway, capabilities=["queue:read", "queue:control"])
+    store, run_id = _queue_run(gateway, public_id)
+    first = client.get(f"/integrations/v2/runs/{run_id}/queue", headers=_auth(public_id, secret),
+                       query_string={"limit": 1}).json
+    assert first["items"][0]["actions"]
+    continuation = first["next_page"]
+    other, other_secret = _register(gateway, name="other", capabilities=["queue:read"])
+    refused = client.get("/integrations/v2/" + continuation["href"], headers=_auth(other, other_secret),
+                         query_string=continuation["parameters"])
+    assert refused.status_code == 404
+    connection = gateway.RUNTIME.open_connection()
+    integrators_mod.update(connection, public_id, capabilities=["queue:read"], now=gateway.RUNTIME.now())
+    connection.close()
+    read = client.get("/integrations/v2/" + continuation["href"], headers=_auth(public_id, secret),
+                      query_string={**continuation["parameters"], "offset": 0})
+    assert read.status_code == 200
+    assert read.json["items"][0]["item_id"] == first["items"][0]["item_id"]
+    assert all(not row["actions"] and not row["allowed_actions"] for row in read.json["items"])
+
+
+def test_expired_queue_read_restarts_with_work_discovered_since_capture(isolated_dast, monkeypatch):
+    gateway, client = _gateway(isolated_dast, monkeypatch)
+    public_id, secret = _register(gateway, capabilities=["queue:read", "queue:control"])
+    store, run_id = _queue_run(gateway, public_id)
+    headers = _auth(public_id, secret)
+    path = f"/integrations/v2/runs/{run_id}/queue"
+    first = client.get(path, headers=headers, query_string={"limit": 1}).json
+    connection = gateway.RUNTIME.open_connection()
+    with connection:
+        connection.execute("UPDATE integration_queue_reads SET expires_at=0")
+    connection.close()
+    continuation = first["next_page"]
+    expired = client.get("/integrations/v2/" + continuation["href"], headers=headers,
+                         query_string=continuation["parameters"])
+    assert expired.status_code == 409
+    store.add_job(run_id, WorkflowJob(
+        job_id="discovered-after-capture", parent_job_id="research", agent_contract="research",
+        agent_execution_version=1, phase="6", objective="Investigate a new lead",
+    ))
+    fresh = client.get(path, headers=headers, query_string={"limit": 500})
+    assert fresh.status_code == 200
+    assert any(row["item_id"] == "discovered-after-capture" for row in fresh.json["items"])
+
+
+def test_active_host_usage_reaches_gateway_without_transcript_access(isolated_dast, monkeypatch, tmp_path):
+    gateway, client = _gateway(isolated_dast, monkeypatch)
+    public_id, secret = _register(gateway, capabilities=["queue:read"])
+    store, run_id = _queue_run(gateway, public_id)
+    held = store.claim(run_id, "runner", job_id="research")
+    transcript = tmp_path / "host-private" / "session.jsonl"
+    transcript.parent.mkdir(mode=0o700)
+    transcript.write_text("")
+    session_registry.register(store.runs_dir, run_id, session_id="active-session", facts=session_registry.SessionUpdate(
+        job_id=held.job_id, phase=held.phase, transcript=str(transcript), process_state="running",
+    ))
+    request = SimpleNamespace(scan_run_dir=run_folder.run_dir(store.runs_dir, run_id), run_id=run_id, poll_seconds=1)
+    state = runner_dispatch._DispatchState(closing=False)
+    initial_revision = store.ledger(run_id).revision
+    for output in (10, 200):
+        with transcript.open("a") as target:
+            target.write(json.dumps({"type": "assistant", "message": {"id": "streamed-call", "usage": {
+                "input_tokens": 5, "output_tokens": output,
+                "cache_creation_input_tokens": 20, "cache_read_input_tokens": 100,
+            }}}) + "\n")
+        runner_dispatch._publish_live_usage(request, state, force=True)
+        hidden = transcript.with_suffix(".private")
+        transcript.rename(hidden)
+        try:
+            with monkeypatch.context() as boundary:
+                boundary.setattr(token_usage, "collect", lambda *args, **kwargs: pytest.fail(
+                    "the gateway must consume the shared artifact, not collect host transcripts"))
+                response = client.get(f"/integrations/v2/runs/{run_id}/queue", headers=_auth(public_id, secret))
+        finally:
+            hidden.rename(transcript)
+        assert response.status_code == 200
+        phase = next(row for row in response.json["presentation"]["phases"] if row["id"] == held.phase)
+        assert {value["id"]: value["value"] for metric in phase["metrics"] for value in metric["values"]} == {
+            "input": 5, "output": output, "cache_creation": 20, "cache_read": 100,
+        }
+        assert response.json["revision"] == initial_revision
+        assert "Host sample:" in phase["sample"]["help"]
+        assert session_registry.lookup(store.runs_dir, run_id, session_id="active-session").usage is None

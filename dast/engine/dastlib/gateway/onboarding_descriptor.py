@@ -7,13 +7,14 @@ from dastlib import kernel
 from dastlib.domain.onboarding_models import (
     DocumentAction,
     DocumentBlock,
+    DocumentFileInput,
     MessageInput,
     OnboardingDocument,
     OnboardingInput,
     OnboardingState,
     OnboardingTask,
 )
-from dastlib.domain.onboarding_resources import OnboardingResource, ResourceInput
+from dastlib.domain.onboarding_resources import OnboardingCreationInput, OnboardingResource, ResourceInput, ResourceKind
 from dastlib.integration_contract import onboarding_href
 
 
@@ -25,20 +26,58 @@ def _seal(document: OnboardingDocument) -> OnboardingDocument:
     )
 
 
+def _input_schema(model, *, resources=(), credential_refs=()):
+    """Offer only existing task resources and host-granted credential references."""
+    schema = model.model_json_schema()
+    schema.pop("title", None)
+    choices = {
+        "resource_refs": [{"const": resource.id, "title": resource.name} for resource in resources],
+        "credential_refs": [{"const": ref, "title": ref} for ref in credential_refs],
+    }
+    for name, options in choices.items():
+        if name not in schema["properties"]:
+            continue
+        if options:
+            schema["properties"][name].update(items={"type": "string", "oneOf": options}, uniqueItems=True)
+        else:
+            schema["properties"].pop(name)
+    return schema
+
+
+def _resource_labels(schema):
+    schema["$defs"]["ResourceKind"] = {
+        "type": "string",
+        "oneOf": [
+            {"const": kind.value, "title": label}
+            for kind, label in (
+                (ResourceKind.SOURCE, "Source archive"),
+                (ResourceKind.DOCUMENT, "Documentation"),
+                (ResourceKind.ARTIFACT, "Application / artifact"),
+                (ResourceKind.CREDENTIALS, "Credentials (private JSON)"),
+            )
+        ],
+    }
+
+
 def creation_document() -> OnboardingDocument:
+    schema = _input_schema(OnboardingCreationInput)
+    _resource_labels(schema)
+    schema["$defs"]["ResourceInput"]["properties"].pop("replaces")
     document = OnboardingDocument(
         title="Add a DAST target",
         description=(
             "Describe the target. DAST will investigate it and return a proposal for your approval. "
             "AWS access is optional; unavailable cloud context is reported with its coverage limitations."
         ),
-        required_renderers=("form",),
+        required_renderers=("form", "multipart"),
         actions=(
             DocumentAction(
                 id="create",
                 label="Start investigation",
                 href=onboarding_href("create"),
-                form_schema=OnboardingInput.model_json_schema(),
+                form_schema=schema,
+                transport="multipart",
+                file_input=DocumentFileInput(field="attachments", label="Add attachment", file_name_field="name"),
                 ui_schema={"prompt": {"ui:widget": "textarea"}},
             ),
         ),
@@ -65,6 +104,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
     }
     actions = []
     attachment_schema = ResourceInput.model_json_schema()
+    _resource_labels(attachment_schema)
     attachment_schema["properties"]["replaces"]["oneOf"] = [
         {"const": "", "title": "Add a new attachment"},
         *({"const": resource.id, "title": resource.name} for resource in resources),
@@ -141,7 +181,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 label="Send to this task",
                 href=onboarding_href("message", task_id=task.id),
                 context=context,
-                form_schema=MessageInput.model_json_schema(),
+                form_schema=_input_schema(MessageInput, resources=resources),
                 ui_schema={"body": {"ui:widget": "textarea"}},
             )
         )
@@ -158,8 +198,12 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 form_schema=attachment_schema,
             )
         )
-        settings_schema = OnboardingInput.model_json_schema()
-        settings_schema["default"] = task.request.model_dump(mode="json")
+        settings_schema = _input_schema(OnboardingInput, resources=resources,
+                                        credential_refs=task.access.credential_refs)
+        settings_schema["default"] = {
+            key: value for key, value in task.request.model_dump(mode="json").items()
+            if key in settings_schema["properties"]
+        }
         actions.append(
             DocumentAction(
                 id="configure", after_block="conversation", collapsed=True,
@@ -270,7 +314,8 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
     return _seal(
         OnboardingDocument(
             title=(", ".join(target.target for target in task.proposal.targets) if task.proposal else
-                   task.request.target_url or shorten(task.request.prompt, width=100, placeholder="…")),
+                   task.request.target_url or shorten(task.request.prompt, width=100, placeholder="…")
+                   or "Target investigation"),
             description=task.request.target_url,
             poll_after_seconds=10
             if task.state

@@ -81,7 +81,7 @@ _JOB_STATUS = {
         help="Queued and unclaimed. The row's wait reason says what it is waiting for.",
     ),
     JobStatus.RUNNING: VocabularyEntry(
-        label="Running", icon="play",
+        label="Running", icon="play", severity="info",
         help="Handed out to a session that holds its claim.",
     ),
     JobStatus.WAITING: VocabularyEntry(
@@ -93,7 +93,7 @@ _JOB_STATUS = {
         help="Holding its claim while an accepted result is written down.",
     ),
     JobStatus.COMPLETED: VocabularyEntry(
-        label="Completed", icon="check",
+        label="Completed", icon="check", severity="good",
         help="Finished, and its result taken by the run.",
     ),
     JobStatus.FAILED: VocabularyEntry(
@@ -210,7 +210,7 @@ _RUN_STATE = {
         help="Choosing what this run will cover before it hands anything out.",
     ),
     DastRunState.RUNNING: VocabularyEntry(
-        label="Running", icon="play",
+        label="Running", icon="play", severity="info",
         help="Handing out work and taking its results.",
     ),
     DastRunState.STOP_REQUESTED: VocabularyEntry(
@@ -267,7 +267,7 @@ _VERDICT_STATUS = {
         help="The check found the defect it was looking for on this asset.",
     ),
     VerdictStatus.SAFE: VocabularyEntry(
-        label="Safe", icon="check",
+        label="Safe", icon="check", severity="good",
         help="The check looked and the defect is not there.",
     ),
     VerdictStatus.INCONCLUSIVE: VocabularyEntry(

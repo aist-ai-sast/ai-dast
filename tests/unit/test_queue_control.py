@@ -9,7 +9,8 @@ import pytest
 from dastlib.domain.queue_control_models import QueueAction
 from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, WorkflowJob
 from dastlib.integration_contract import DastRunState
-from dastlib.run import check_backlog
+from dastlib.observability import token_usage
+from dastlib.run import check_backlog, session_registry
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store.db_schema import apply_schema
 from dastlib.store.history_store import HistoryDatabase, insert_integration_run
@@ -783,7 +784,7 @@ def test_the_descriptor_describes_every_vocabulary_member_and_changes_only_with_
     assert {entry.id for entry in built.vocabulary.run_state if entry.group == "settled"} == set(
         FROZEN_LIFECYCLES
     ), "a run state is grouped as settled exactly when the queue freezes at it"
-    assert all(entry.severity in ("", "attention", "bad") for entry in built.vocabulary.status)
+    assert all(entry.severity in ("", "attention", "bad", "good", "info") for entry in built.vocabulary.status)
     assert set(built.action_catalog) == set(queue_descriptor.ACTION_NAMES)
     assert all(entry.icon in queue_descriptor.ICON_TOKENS for entry in built.action_catalog.values())
 
@@ -1164,6 +1165,8 @@ def test_a_row_says_which_finding_its_work_is_about_and_what_was_concluded(queue
     ], "the check that ran says what it found, not only that it finished"
     assert answered[0].conclusion == "Tenant A read tenant B's order through the export endpoint."
     assert answered[0].verdict_id == verdict_id
+    assert [entry.id for entry in rows["ATHZ-idor"].presentation.results] == ["vuln"]
+    assert rows["verify-athz"].presentation.results == []
 
     working_from = rows["verify-athz"].work_subjects
     assert [(subject.role, subject.item) for subject in working_from] == [
@@ -1383,3 +1386,64 @@ def test_a_damaged_decisions_file_is_refused_rather_than_read_as_no_conclusions(
 
     with pytest.raises(LifecycleArtifactInvalid):
         store.queue_snapshot(run_id, limit=500)
+
+
+def test_queue_summary_covers_omitted_pages_and_keeps_retries_in_remaining(queue):
+    store, run_id = queue
+    store.add_job(run_id, WorkflowJob(
+        job_id="retry", agent_contract="research", agent_execution_version=1, phase="6",
+        objective="Retry an interrupted investigation",
+    ))
+    store.add_job(run_id, WorkflowJob(
+        job_id="withdrawn", agent_contract="research", agent_execution_version=1, phase="6",
+        objective="Withdrawn investigation",
+    ))
+    retry = store.claim(run_id, "worker", job_id="retry")
+    store.fail(run_id, retry.job_id, retry.claim_token, {"detail": "interrupted"})
+    store.control_queue(run_id, command(store, run_id, "cancel", item_id="withdrawn"), actor="operator")
+    held = store.claim(run_id, "worker", job_id="research")
+    page = store.queue_snapshot(run_id, limit=1)
+    phase = next(row for row in page.presentation.phases if row.id == "6")
+    assert len(page.items) == 1 and page.next_offset == 1
+    assert phase.remaining.value == 3, "the planned discovery job is still owed alongside the two declared jobs"
+    assert {count.id: count.value for count in phase.counts} == {
+        "pending": 1, "running": 1, "failed": 1, "cancelled": 1,
+    }
+    assert held.job_id in page.presentation.active_item_ids
+    assert any(count.id == "running" and count.selection == {"status": "running"}
+               for count in page.presentation.counts)
+    assert any(group.id == "research" and group.selection == {"contract": "research"}
+               for group in page.presentation.groups)
+    store.control_queue(run_id, command(store, run_id, "cancel", item_id="research"), actor="operator")
+    item = store.queue_snapshot(run_id, item_id="research").items[0]
+    assert item.history[-1].action == "cancel" and item.history_total == 1
+
+
+def test_queue_tokens_update_during_a_claim_without_changing_command_revision(queue, tmp_path):
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    transcript = tmp_path / "active-session.jsonl"
+    transcript.write_text("")
+    session_registry.register(store.runs_dir, run_id, session_id="session", facts=session_registry.SessionUpdate(
+        job_id=held.job_id, phase=held.phase, transcript=str(transcript),
+    ))
+    before = store.queue_snapshot(run_id)
+    phase = next(row for row in before.presentation.phases if row.id == held.phase)
+    assert all(value.value is None for metric in phase.metrics for value in metric.values)
+    for output in (10, 200):
+        with transcript.open("a") as target:
+            target.write(json.dumps({
+                "type": "assistant", "timestamp": "2026-01-01T12:00:00Z",
+                "message": {"id": "same-streamed-call", "usage": {
+                    "input_tokens": 5, "output_tokens": output,
+                    "cache_creation_input_tokens": 20, "cache_read_input_tokens": 100,
+                }},
+            }) + "\n")
+        token_usage.write(store.runs_dir, run_id, include_economy=False)
+        after = store.queue_snapshot(run_id)
+        phase = next(row for row in after.presentation.phases if row.id == held.phase)
+        assert {value.id: value.value for metric in phase.metrics for value in metric.values} == {
+            "input": 5, "output": output, "cache_creation": 20, "cache_read": 100,
+        }
+        assert after.revision == before.revision
+        assert after.presentation.active_item_ids == before.presentation.active_item_ids

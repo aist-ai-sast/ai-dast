@@ -35,13 +35,16 @@ from dastlib.domain.workflow_models import (
     running_agent_jobs,
 )
 from dastlib.findings import check_publication
+from dastlib.observability import token_usage
 from dastlib.registry import targets
 from dastlib.run import session_registry
-from dastlib.workflow import facts, queue_descriptor, queue_subjects, skill_arguments
+from dastlib.workflow import facts, queue_descriptor, queue_presentation, queue_subjects, skill_arguments
 from dastlib.workflow.engine_models import WaitReason
 from dastlib.workflow.errors import JobInvalid
 from dastlib.workflow.store_core import job_is_due
 from dastlib.workflow.store_transitions import claim_obstacle
+
+MAX_ROW_HISTORY = 20
 
 
 def _lead_depth(job, jobs_by_id):
@@ -113,18 +116,21 @@ class WorkflowQueueProjectionMixin:
                        include_planned=True) -> QueuePage:
         """Bounded public queue data; claim credentials and frozen authority are never exported.
 
+        `limit=None` is the gateway's internal capture of a complete read; HTTP queries remain bounded.
         Redacted through the page's own shape: the redactor walks the serialized form, and what it
         hands back is validated again, so a redaction that disturbed the page's frame or any field a
         row declares fails here rather than at whichever consumer meets it. A row's own per-kind
         fields are extras and ride through unchecked, as they do on the wire.
         """
-        if offset < 0 or not 1 <= limit <= 500:
+        if offset < 0 or (limit is not None and not 1 <= limit <= 500):
             raise JobInvalid("offset must be nonnegative and limit must be in 1..500")
         with self._ledger_lock(run_id):
             page = self._queue_snapshot_unlocked(
                 run_id, offset=offset, limit=limit, status=status, item_id=item_id,
                 include_planned=include_planned,
             )
+        usage = token_usage.read(self.runs_dir, run_id)
+        page = page.model_copy(update={"presentation": queue_presentation.with_usage(page.presentation, usage)})
         return QueuePage.model_validate(self._redacted(page.model_dump(mode="json")))
 
     #: What a queue row says about a job. Named here so the public surface is one declaration rather
@@ -149,7 +155,8 @@ class WorkflowQueueProjectionMixin:
         reports is the run's whole graph rather than the part this page happens to list.
         """
         ledger = self._load_ledger(run_id)
-        run_state = self.strict_state(run_id).lifecycle
+        state = self.strict_state(run_id)
+        run_state = state.lifecycle
         frozen = mutations_frozen(run_state)
         # One parse of this run's verdicts for the whole page: the planned rows and the subjects on
         # the rows that survive are then two readings of one artifact rather than of two moments.
@@ -161,6 +168,23 @@ class WorkflowQueueProjectionMixin:
             *self._hold_rows(run_id, ledger),
             *self._proposal_rows(run_id, ledger, item_id),
         ]
+        vocabulary = queue_descriptor.vocabulary()
+        history = collections.defaultdict(list)
+        for receipt in ledger.operator_requests:
+            history[receipt.item_id].append(
+                QueueReceiptView.model_validate(receipt.model_dump(exclude={"fingerprint"})),
+            )
+        entries = [row.model_copy(update={
+            "history": history[row.item_id][-MAX_ROW_HISTORY:],
+            "history_total": len(history[row.item_id]),
+            "presentation": row.presentation.model_copy(update={
+                "facets": {**row.presentation.facets, queue_presentation.Facet.KIND: [
+                    row.type, queue_presentation.Collection.ALL,
+                    *([queue_presentation.Collection.WORK]
+                      if row.type in (QueueRowKind.JOB, QueueRowKind.PLANNED) else []),
+                ]},
+            }),
+        }) for row in entries]
         selected = [
             _without_frozen_actions(row, frozen=frozen)
             for row in entries
@@ -174,16 +198,17 @@ class WorkflowQueueProjectionMixin:
             state=queue_state(ledger),
             run_state=run_state,
             mutations_frozen=frozen,
-            items=selected[offset : offset + limit],
+            presentation=queue_presentation.build(entries, current=state.phase, terminal=frozen, vocabulary=vocabulary),
+            items=selected[offset : offset + limit if limit is not None else None],
             total=len(selected),
             counts=_counts(selected),
-            next_offset=offset + limit if offset + limit < len(selected) else None,
+            next_offset=offset + limit if limit is not None and offset + limit < len(selected) else None,
             context_revision=len(ledger.annotations),
             history=[
                 QueueReceiptView.model_validate(row.model_dump(exclude={"fingerprint"}))
                 for row in ledger.operator_requests
                 if item_id and row.item_id == item_id
-            ][-limit:],
+            ][-(limit or MAX_ROW_HISTORY):],
             uncovered=sum(row.status in UNCOVERED_JOB_STATUSES for row in ledger.jobs),
         )
 
@@ -196,9 +221,11 @@ class WorkflowQueueProjectionMixin:
         capacity = facts.execution_capacity(self.runs_dir, run_id)
         now = self.now()
         rows = []
+        vocabulary = queue_descriptor.vocabulary()
         for job in (*ledger.jobs, *planned):
             row = job.model_dump(mode="json", include=set(self._PUBLIC_JOB_FIELDS))
             allowed = self._allowed_actions(job)
+            work_subjects = subjects.for_job(job)
             row.update(
                 item_id=job.job_id,
                 type=QueueRowKind.PLANNED if job in planned else QueueRowKind.JOB,
@@ -210,7 +237,8 @@ class WorkflowQueueProjectionMixin:
                 actions=queue_descriptor.job_affordances(run_id, job, allowed),
                 wait_reason=self._wait_reason(ledger, job, now=now, blocked=blocked,
                                               running=running, capacity=capacity),
-                work_subjects=subjects.for_job(job),
+                work_subjects=work_subjects,
+                presentation=queue_presentation.job_presentation(job, work_subjects, vocabulary),
                 **_spend(execution.get(job.job_id, [])),
             )
             rows.append(QueueRow.model_validate(row))

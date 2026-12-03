@@ -9,13 +9,19 @@ import stat
 import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from dastlib.domain.onboarding_models import OnboardingTask
-from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind, ResourceUploadCommand
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingTask
+from dastlib.domain.onboarding_resources import (
+    CreateOnboardingCommand,
+    OnboardingResource,
+    ResourceInput,
+    ResourceKind,
+    ResourceUploadCommand,
+)
 from dastlib.onboarding.store import OnboardingConflict, OnboardingStore
 from dastlib.registry.spec_models import SourceEntry
 from dastlib.shared_files import FILE_MODE, create_directory
@@ -29,6 +35,12 @@ class ResourceMount:
     resource: OnboardingResource
     source: Path
     destination: str
+
+
+@dataclass(frozen=True)
+class StagedResource:
+    resource: OnboardingResource
+    content: Path
 
 
 class ResourceStore:
@@ -45,8 +57,16 @@ class ResourceStore:
     ):
         """Append an attachment and its conversation message exactly once after a durable copy."""
         self.store.get(owner, task_id)
+        with self._stage(owner, task_id, command.request_id, command.values, stream) as staged:
+            task = self.store.attach_resource(
+                owner, command, staged.resource, persist=lambda: self._retain(staged.resource, staged.content),
+            )
+            return staged.resource, task
+
+    @contextmanager
+    def _stage(self, owner: str, task_id: str, request_id: str, values: ResourceInput, stream: BinaryIO):
         create_directory(self.root)
-        identity = uuid.uuid5(uuid.NAMESPACE_URL, f"dast-resource:{owner}:{task_id}:{command.request_id}").hex
+        identity = uuid.uuid5(uuid.NAMESPACE_URL, f"dast-resource:{owner}:{task_id}:{request_id}").hex
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".intake-") as temporary:
             content = Path(temporary) / "content"
             with content.open("wb") as output:
@@ -59,15 +79,37 @@ class ResourceStore:
             resource = OnboardingResource(
                 id=identity,
                 task_id=task_id,
-                name=command.values.name,
-                kind=command.values.kind,
+                name=values.name,
+                kind=values.kind,
                 digest=digest,
                 size=content.stat().st_size,
-                provenance=command.values.provenance,
-                replaces=command.values.replaces,
+                provenance=values.provenance,
+                replaces=values.replaces,
             )
-            task = self.store.attach_resource(owner, command, resource, persist=lambda: self._retain(resource, content))
-            return resource, task
+            yield StagedResource(resource, content)
+
+    def create(self, owner: str, command: CreateOnboardingCommand, streams: Sequence[BinaryIO]):
+        """Admit the task only after all initial resources are durably stored in its creation transaction."""
+        if len(streams) != len(command.values.attachments):
+            raise ValueError("each attachment requires exactly one file")
+        if any(item.replaces for item in command.values.attachments):
+            raise ValueError("initial attachments cannot replace existing resources")
+        task_id = uuid.uuid5(uuid.NAMESPACE_URL, f"dast-onboarding:{owner}:{command.request_id}").hex
+        request = OnboardingInput.model_validate(command.values.model_dump(exclude={"attachments"}))
+        with ExitStack() as stack:
+            staged = [
+                stack.enter_context(self._stage(owner, task_id, f"{command.request_id}:{index}", values, stream))
+                for index, (values, stream) in enumerate(zip(command.values.attachments, streams, strict=True))
+            ]
+
+            def persist():
+                for item in staged:
+                    self._retain(item.resource, item.content)
+
+            return self.store.create(
+                owner, command.request_id, request, task_id=task_id,
+                resources=[item.resource for item in staged], persist=persist,
+            )
 
     def _retain(self, resource, content):
         destination = self.root / resource.id

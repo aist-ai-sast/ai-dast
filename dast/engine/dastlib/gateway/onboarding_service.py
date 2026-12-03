@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pydantic import ValidationError
 
 from dastlib.domain.onboarding_models import OnboardingTaskView
-from dastlib.domain.onboarding_resources import ResourceUploadCommand
+from dastlib.domain.onboarding_resources import CreateOnboardingCommand, ResourceUploadCommand
 from dastlib.domain.policy import TARGET_ONBOARDING_CAPABILITY
 from dastlib.gateway.onboarding_descriptor import creation_document, task_document
 from dastlib.integration_contract import ContractErrorCode, DastContractError
@@ -45,9 +45,16 @@ def descriptor(integrator):
     return creation_document().model_dump(mode="json")
 
 
-def create(runtime, integrator, command):
+def create(runtime, integrator, command, streams=()):
     with _store(runtime, integrator) as store:
-        return _view(store.create(str(integrator["id"]), command.request_id, command.values), store)
+        try:
+            if isinstance(command, str):
+                command = CreateOnboardingCommand.model_validate_json(command)
+            return _view(ResourceStore(store).create(str(integrator["id"]), command, streams), store)
+        except (ValidationError, ValueError) as error:
+            if isinstance(error, OnboardingConflict):
+                raise
+            raise DastContractError(ContractErrorCode.INVALID_REQUEST, "invalid initial attachments") from error
 
 
 def read(runtime, integrator, task_id):

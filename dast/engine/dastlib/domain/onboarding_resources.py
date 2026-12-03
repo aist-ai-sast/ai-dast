@@ -5,7 +5,7 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, Field
 
 from dastlib.domain.file_models import FileName
-from dastlib.domain.onboarding_models import OnboardingMutation
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingMutation
 
 
 class ResourceKind(StrEnum):
@@ -29,6 +29,17 @@ class ResourceInput(BaseModel):
 
 class ResourceUploadCommand(OnboardingMutation):
     values: ResourceInput
+
+
+class OnboardingCreationInput(OnboardingInput):
+    attachments: list[ResourceInput] = Field(default_factory=list, title="Attachments")
+
+
+class CreateOnboardingCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1)
+    values: OnboardingCreationInput
 
 
 class ResourceUploadQuery(BaseModel):

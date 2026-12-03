@@ -2,8 +2,9 @@
 
 import jsonschema
 import pytest
-from dastlib.domain.onboarding_models import OnboardingInput
-from dastlib.gateway.onboarding_descriptor import creation_document
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingTask, TaskAccess
+from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind
+from dastlib.gateway.onboarding_descriptor import creation_document, task_document
 from pydantic import ValidationError
 
 
@@ -27,3 +28,28 @@ def test_creation_form_accepts_an_artifact_target_without_inventing_an_address(t
     schema = creation_document().actions[0].form_schema
     jsonschema.Draft7Validator(schema).validate(submitted)
     assert OnboardingInput.model_validate(submitted).target_url == ""
+
+
+def test_target_address_starts_onboarding_without_requiring_repeated_instructions():
+    submitted = {"target_url": "https://example.test"}
+    schema = creation_document().actions[0].form_schema
+    jsonschema.Draft7Validator(schema).validate(submitted)
+    assert OnboardingInput.model_validate(submitted).prompt == ""
+    assert "resource_refs" not in schema["properties"]
+    assert "credential_refs" not in schema["properties"]
+
+
+def test_task_forms_offer_only_its_resources_and_granted_access():
+    task = OnboardingTask(id="task", owner="owner", updated_at=100, request=OnboardingInput(target_url="https://example.test"),
+                          access=TaskAccess(credential_refs=("test-reader",)))
+    resource = OnboardingResource(id="resource", task_id=task.id, name="instructions.txt",
+                                  kind=ResourceKind.DOCUMENT, digest="digest", size=12)
+    actions = {action.id: action for action in task_document(task, (resource,)).actions}
+    schema = actions["configure"].form_schema
+    jsonschema.Draft7Validator(schema).validate({"resource_refs": [resource.id], "credential_refs": ["test-reader"]})
+    for values in ({"resource_refs": ["another-task-resource"]}, {"credential_refs": ["ungranted-account"]}):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.Draft7Validator(schema).validate(values)
+    upload = actions["attach"]
+    jsonschema.Draft7Validator(upload.form_schema).validate({"name": "access.json", "kind": "credentials"})
+    assert upload.transport == "file" and upload.file_name_field == "name"

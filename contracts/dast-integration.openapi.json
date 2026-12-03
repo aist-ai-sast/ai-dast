@@ -96,9 +96,9 @@
             "type": "array"
           },
           "prompt": {
-            "description": "Scope, expected roles, build instructions and any known constraints.",
-            "minLength": 1,
-            "title": "What should DAST investigate?",
+            "default": "",
+            "description": "Expected roles, build instructions or constraints. The target address is enough to start; DAST asks for missing context in the conversation.",
+            "title": "Additional context (optional)",
             "type": "string"
           },
           "resource_refs": {
@@ -120,9 +120,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "prompt"
-        ],
         "title": "OnboardingInput",
         "type": "object"
       },
@@ -143,7 +140,7 @@
             "type": "string"
           },
           "values": {
-            "$ref": "#/components/schemas/CreateOnboardingCommand.OnboardingInput"
+            "$ref": "#/components/schemas/CreateOnboardingCommand.OnboardingCreationInput"
           }
         },
         "required": [
@@ -153,9 +150,16 @@
         "title": "CreateOnboardingCommand",
         "type": "object"
       },
-      "CreateOnboardingCommand.OnboardingInput": {
+      "CreateOnboardingCommand.OnboardingCreationInput": {
         "additionalProperties": false,
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/CreateOnboardingCommand.ResourceInput"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "auto_register": {
             "default": true,
             "description": "DAST verifies login and roles with real accounts. Fixture preparation is planned here and performed by the later scan.",
@@ -176,9 +180,9 @@
             "type": "array"
           },
           "prompt": {
-            "description": "Scope, expected roles, build instructions and any known constraints.",
-            "minLength": 1,
-            "title": "What should DAST investigate?",
+            "default": "",
+            "description": "Expected roles, build instructions or constraints. The target address is enough to start; DAST asks for missing context in the conversation.",
+            "title": "Additional context (optional)",
             "type": "string"
           },
           "resource_refs": {
@@ -200,11 +204,50 @@
             "type": "string"
           }
         },
-        "required": [
-          "prompt"
-        ],
-        "title": "OnboardingInput",
+        "title": "OnboardingCreationInput",
         "type": "object"
+      },
+      "CreateOnboardingCommand.ResourceInput": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/CreateOnboardingCommand.ResourceKind",
+            "description": "Source: ZIP or TAR snapshot. Credentials: a private JSON mapping of account names to records; DAST imports these into the existing credential file on its host; the conversation retains references only.",
+            "title": "Resource type"
+          },
+          "name": {
+            "minLength": 1,
+            "title": "File name",
+            "type": "string"
+          },
+          "provenance": {
+            "default": "",
+            "description": "Repository, commit or artifact origin",
+            "title": "Origin / revision",
+            "type": "string"
+          },
+          "replaces": {
+            "default": "",
+            "title": "Replace an existing attachment",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "title": "ResourceInput",
+        "type": "object"
+      },
+      "CreateOnboardingCommand.ResourceKind": {
+        "enum": [
+          "source",
+          "document",
+          "artifact",
+          "credentials"
+        ],
+        "title": "ResourceKind",
+        "type": "string"
       },
       "CreateOnboardingCommand.TargetKind": {
         "enum": [
@@ -365,6 +408,17 @@
             "title": "Context",
             "type": "object"
           },
+          "file_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OnboardingDocument.DocumentFileInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "file_name_field": {
             "default": "",
             "title": "File Name Field",
@@ -410,7 +464,8 @@
             "default": "json",
             "enum": [
               "json",
-              "file"
+              "file",
+              "multipart"
             ],
             "title": "Transport",
             "type": "string"
@@ -468,6 +523,30 @@
           "data_key"
         ],
         "title": "DocumentBlock",
+        "type": "object"
+      },
+      "OnboardingDocument.DocumentFileInput": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "file_name_field": {
+            "title": "File Name Field",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "label",
+          "file_name_field"
+        ],
+        "title": "DocumentFileInput",
         "type": "object"
       },
       "OnboardingMutation": {
@@ -558,6 +637,17 @@
             "title": "Context",
             "type": "object"
           },
+          "file_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OnboardingTaskView.DocumentFileInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "file_name_field": {
             "default": "",
             "title": "File Name Field",
@@ -603,7 +693,8 @@
             "default": "json",
             "enum": [
               "json",
-              "file"
+              "file",
+              "multipart"
             ],
             "title": "Transport",
             "type": "string"
@@ -661,6 +752,30 @@
           "data_key"
         ],
         "title": "DocumentBlock",
+        "type": "object"
+      },
+      "OnboardingTaskView.DocumentFileInput": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "file_name_field": {
+            "title": "File Name Field",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "label",
+          "file_name_field"
+        ],
+        "title": "DocumentFileInput",
         "type": "object"
       },
       "OnboardingTaskView.OnboardingDocument": {
@@ -1442,6 +1557,28 @@
             ],
             "title": "Next Offset"
           },
+          "next_page": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.QueueContinuation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "presentation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.QueuePresentation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "revision": {
             "title": "Revision",
             "type": "integer"
@@ -1591,6 +1728,39 @@
         "title": "HandoffState",
         "type": "string"
       },
+      "QueuePage.QueueContinuation": {
+        "additionalProperties": false,
+        "description": "An opaque provider-issued continuation, forwarded by a consumer without interpreting its parameters.",
+        "properties": {
+          "href": {
+            "title": "Href",
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "title": "Parameters",
+            "type": "object"
+          }
+        },
+        "required": [
+          "href",
+          "parameters"
+        ],
+        "title": "QueueContinuation",
+        "type": "object"
+      },
       "QueuePage.QueueCounts": {
         "additionalProperties": false,
         "description": "What the whole filtered queue holds, which a page bounded at 500 rows cannot be counted for.\n\n`planned` is not disjoint from `by_status`: a planned row carries a status and is counted in\nboth. `total` is every selected row.",
@@ -1651,6 +1821,316 @@
           "state"
         ],
         "title": "QueueHandoff",
+        "type": "object"
+      },
+      "QueuePage.QueueMeasure": {
+        "additionalProperties": false,
+        "description": "A count and the literal row facets selecting the work it counts.",
+        "properties": {
+          "group": {
+            "default": "",
+            "title": "Group",
+            "type": "string"
+          },
+          "help": {
+            "title": "Help",
+            "type": "string"
+          },
+          "icon": {
+            "title": "Icon",
+            "type": "string"
+          },
+          "id": {
+            "default": "",
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "selection": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "title": "Selection",
+            "type": "object"
+          },
+          "severity": {
+            "default": "",
+            "title": "Severity",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label",
+          "help",
+          "icon",
+          "value"
+        ],
+        "title": "QueueMeasure",
+        "type": "object"
+      },
+      "QueuePage.QueueMetric": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "unit": {
+            "default": "tokens",
+            "title": "Unit",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMetricValue"
+            },
+            "title": "Values",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "values"
+        ],
+        "title": "QueueMetric",
+        "type": "object"
+      },
+      "QueuePage.QueueMetricValue": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "value"
+        ],
+        "title": "QueueMetricValue",
+        "type": "object"
+      },
+      "QueuePage.QueuePhasePresentation": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          },
+          "collections": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Collections",
+            "type": "array"
+          },
+          "counts": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Counts",
+            "type": "array"
+          },
+          "default_collection_id": {
+            "title": "Default Collection Id",
+            "type": "string"
+          },
+          "group": {
+            "default": "",
+            "title": "Group",
+            "type": "string"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "help": {
+            "title": "Help",
+            "type": "string"
+          },
+          "icon": {
+            "title": "Icon",
+            "type": "string"
+          },
+          "id": {
+            "default": "",
+            "title": "Id",
+            "type": "string"
+          },
+          "indicators": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Indicators",
+            "type": "array"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "metrics": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMetric"
+            },
+            "title": "Metrics",
+            "type": "array"
+          },
+          "metrics_help": {
+            "default": "",
+            "title": "Metrics Help",
+            "type": "string"
+          },
+          "remaining": {
+            "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Results",
+            "type": "array"
+          },
+          "sample": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.QueueSample"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "severity": {
+            "default": "",
+            "title": "Severity",
+            "type": "string"
+          },
+          "total_label": {
+            "title": "Total Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "help",
+          "icon",
+          "active",
+          "indicators",
+          "remaining",
+          "total_label",
+          "counts",
+          "results",
+          "default_collection_id",
+          "collections",
+          "groups"
+        ],
+        "title": "QueuePhasePresentation",
+        "type": "object"
+      },
+      "QueuePage.QueuePresentation": {
+        "additionalProperties": false,
+        "properties": {
+          "active_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Active Item Ids",
+            "type": "array"
+          },
+          "collections": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Collections",
+            "type": "array"
+          },
+          "control_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Control Item Ids",
+            "type": "array"
+          },
+          "counts": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Counts",
+            "type": "array"
+          },
+          "default_collection_id": {
+            "title": "Default Collection Id",
+            "type": "string"
+          },
+          "default_phase_id": {
+            "title": "Default Phase Id",
+            "type": "string"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "phases": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueuePhasePresentation"
+            },
+            "title": "Phases",
+            "type": "array"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "default_phase_id",
+          "default_collection_id",
+          "active_item_ids",
+          "control_item_ids",
+          "collections",
+          "phases"
+        ],
+        "title": "QueuePresentation",
         "type": "object"
       },
       "QueuePage.QueueReceiptView": {
@@ -1735,9 +2215,34 @@
             "title": "Allowed Actions",
             "type": "array"
           },
+          "history": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueReceiptView"
+            },
+            "title": "History",
+            "type": "array"
+          },
+          "history_total": {
+            "default": 0,
+            "title": "History Total",
+            "type": "integer"
+          },
           "item_id": {
             "title": "Item Id",
             "type": "string"
+          },
+          "phase": {
+            "default": "",
+            "title": "Phase",
+            "type": "string"
+          },
+          "presentation": {
+            "$ref": "#/components/schemas/QueuePage.QueueRowPresentation",
+            "default": {
+              "facets": {},
+              "results": []
+            }
           },
           "revision": {
             "title": "Revision",
@@ -1781,6 +2286,51 @@
         "title": "QueueRowKind",
         "type": "string"
       },
+      "QueuePage.QueueRowPresentation": {
+        "additionalProperties": false,
+        "properties": {
+          "facets": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {},
+            "title": "Facets",
+            "type": "object"
+          },
+          "results": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.VocabularyEntry"
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "title": "QueueRowPresentation",
+        "type": "object"
+      },
+      "QueuePage.QueueSample": {
+        "additionalProperties": false,
+        "properties": {
+          "help": {
+            "title": "Help",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "help"
+        ],
+        "title": "QueueSample",
+        "type": "object"
+      },
       "QueuePage.QueueState": {
         "description": "Whether the queue is issuing work.",
         "enum": [
@@ -1811,6 +2361,46 @@
         ],
         "title": "VerdictStatus",
         "type": "string"
+      },
+      "QueuePage.VocabularyEntry": {
+        "additionalProperties": false,
+        "description": "One member of a closed engine vocabulary, with everything needed to render it.",
+        "properties": {
+          "group": {
+            "default": "",
+            "title": "Group",
+            "type": "string"
+          },
+          "help": {
+            "title": "Help",
+            "type": "string"
+          },
+          "icon": {
+            "title": "Icon",
+            "type": "string"
+          },
+          "id": {
+            "default": "",
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "severity": {
+            "default": "",
+            "title": "Severity",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "help",
+          "icon"
+        ],
+        "title": "VocabularyEntry",
+        "type": "object"
       },
       "QueuePage.WorkSubject": {
         "additionalProperties": false,
@@ -2414,6 +3004,27 @@
               "schema": {
                 "$ref": "#/components/schemas/CreateOnboardingCommand"
               }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "properties": {
+                  "attachments": {
+                    "items": {
+                      "format": "binary",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "command": {
+                    "description": "JSON-encoded command",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
             }
           }
         },
@@ -2454,7 +3065,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Create Onboarding V2"
+        "summary": " Create Onboarding Json"
       }
     },
     "/integrations/v2/onboarding/tasks/{task_id}": {
@@ -3257,6 +3868,17 @@
             "name": "run_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "read_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 128,
+              "title": "Read Id",
               "type": "string"
             }
           },

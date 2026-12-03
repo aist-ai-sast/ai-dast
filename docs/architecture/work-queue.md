@@ -63,6 +63,42 @@ resolved; `run_state` itself is a field of the page, not of a row.
 merely stopping is not one of them: `stop_requested` keeps the queue's full set of controls,
 because withdrawing the rest of the work is exactly what an operator wants there.
 
+## Live phase summaries and complete reads
+
+`presentation` is projected from the complete queue, before any page or status filter. It publishes
+ordered phases, the selected phase, current job identities, work collections, result badges and
+absolute metric series. A consumer renders these values; it does not infer them from job identifiers
+or logs. Each selection names literal memberships in a row's `presentation.facets`.
+
+Jobs can be discovered throughout the run. Phase totals and remaining counts are observations of
+currently known work, not a fixed denominator or a completion estimate. Remaining work includes
+retries the dispatcher still owes. Cancelled and deferred jobs are not completed. Engine-executed
+work is available in its own collection and included in phase counts; active jobs remain visible
+independently of filters. Outcome badges describe this job's recorded results, not a source verdict
+that another job supplied. A job answering several result slots can carry several outcome badges.
+
+Phase metrics come from the canonical token-usage report. The host dispatcher refreshes it during
+execution and when dispatch ends, using the existing collector over registered sessions, including
+active transcripts. The gateway reads that shared report for both queue metrics and spend log lines;
+it never needs access to the host’s private model directories. Input/output and cache-write/cache-read
+are separate series. Missing measurements are null, not zero; unreported calls are never estimated.
+The sample carries its observation time. Unchanged transcript reads are reused by file identity,
+size and modification metadata. Sampling holds no workflow lock while reading transcripts and
+does not change the command revision. A telemetry failure leaves the previous sample available
+and does not stop dispatch.
+
+A large HTTP read carries `next_page`: an address and opaque parameters for continuing that same
+read. DAST retains the redacted projection in its gateway SQLite database for two minutes; it is
+not a second workflow ledger. Expired reads are removed when another paginated read is captured.
+Every continuation rechecks run ownership and current capabilities. The run can add jobs, settle
+work and advance phases while the consumer retrieves these pages. A fresh request without the
+continuation always observes the live queue. Consumers must not assemble independent offset reads
+and assume they describe one state. An expired continuation requires a fresh read.
+
+Each row carries its recent command history and `history_total`, so a card can say when its history
+is truncated. The existing item endpoint remains available for an addressed read. Commands still
+use the existing revision check and idempotency key; retaining a read grants no authority to mutate.
+
 ## What a row is about
 
 A row names the work. `work_subjects` names the **verdicts** that work is about, which is what an

@@ -14,6 +14,7 @@ from dastlib import kernel as kernel_mod, message_blocks, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.workflow_models import EventLevel, JobStatus
 from dastlib.message_blocks import BlockType
+from dastlib.observability import token_usage as token_usage_mod
 from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
 from dastlib.run import session_registry as session_registry_mod
 
@@ -727,20 +728,16 @@ def heartbeat_line(counter, runs_dir, run_id, elapsed_seconds):
     return log_line(EventLevel.INFO, "still working: " + ", ".join(parts))
 
 
-#: How stale the heartbeat's spend figure may be. Collection walks every transcript a run registered,
-#: so it is bounded by elapsed time: the registry's own mtime cannot bound it, because the activity hook
-#: rewrites that file on every Bash call an agent makes.
+#: How stale the heartbeat's cached display of the host-published sample may be.
 _SPEND_REFRESH_SECONDS = 300
 
 
 def _heartbeat_spend(runs_dir, run_id, counter, now):
-    """Return current model spend, recollected at most once per refresh interval."""
-    from dastlib.observability import token_usage as token_usage_mod
-
+    """Return published model spend; host-only transcripts never cross the gateway boundary."""
     collected_at = counter.heartbeat_spend_at
     if collected_at is None or now - collected_at >= _SPEND_REFRESH_SECONDS:
         counter.heartbeat_spend_at = now
-        counter.heartbeat_spend_line = _spend_summary(token_usage_mod.collect(runs_dir, run_id).total)
+        counter.heartbeat_spend_line = _spend_summary(token_usage_mod.read(runs_dir, run_id).total)
     return counter.heartbeat_spend_line
 
 
@@ -757,10 +754,8 @@ def _spend_summary(total):
 
 
 def spend_lines(runs_dir, run_id):
-    """Collect current model spend lines, including runs stopped before persistence."""
-    from dastlib.observability import token_usage as token_usage_mod
-
-    report = token_usage_mod.collect(runs_dir, run_id)
+    """Render the canonical host-published spend, including the last sample before a stop."""
+    report = token_usage_mod.read(runs_dir, run_id)
     total = report.total
     if not total.calls:
         return []

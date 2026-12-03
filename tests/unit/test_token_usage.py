@@ -491,8 +491,7 @@ def test_a_subagents_spend_is_attributed_to_the_agent_type_that_spent_it(tmp_pat
 def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path, monkeypatch):
     """The operator reads runs through the integrator's log page, so the closing figures go there.
 
-    Collected rather than read from the stored artifact, because a run that was stopped never reached
-    the step that stores it — and a stopped run is exactly when the spend is asked about.
+    The host publishes the canonical sample; the gateway does not open its private transcripts.
     """
     runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-spend", [("5", 1), ("6", 2)])
     _subagent(tmp_path, "run-spend", "a1b2c3", [
@@ -505,6 +504,7 @@ def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path,
                       "agent_type": "dast-check-runner"}) + "\n"
     )
 
+    token_usage_mod.write(runs_dir, "run-spend")
     lines = stream_log_mod.spend_lines(runs_dir, "run-spend")
 
     # The figures, not just their labels: `_sized` renders a count, and a line reporting raw integers or
