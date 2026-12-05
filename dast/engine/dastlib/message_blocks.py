@@ -20,6 +20,7 @@ class BlockType(StrEnum):
     in the module that reads the blocks, is what stops two readers spelling one kind differently."""
 
     TEXT = "text"
+    THINKING = "thinking"
     TOOL_USE = "tool_use"
     TOOL_RESULT = "tool_result"
 

@@ -60,6 +60,11 @@ board matches on the stable finding key where there is one, rather than merging 
 because their titles look alike. Where an older human disposition could belong to several findings it
 stays unassigned, for a person to resolve.
 
+A primary report needs a CWE or CVE classification and an affected location: endpoints, or both a
+service and a component. The agent's output schema and the write, repair and export checks use the
+same requirements. Older stored findings remain readable. An authored answer that fails these checks
+returns to the existing session with the refusal explained before its job can fail.
+
 ## Why "inconclusive" is a first-class result
 
 Most testing systems have only two useful outcomes, and everything ambiguous quietly becomes

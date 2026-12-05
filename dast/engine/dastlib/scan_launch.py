@@ -94,24 +94,24 @@ def build_job_launch_command(
     attempt,
     *,
     scan_cli: str,
-    agent_profile: str,
+    agent_profile: str | None,
     result_schema,
+    prompt_file: str = AGENT_EXECUTION_PROMPT,
 ) -> list[str]:
-    """The one-shot argv for one prepared named-agent job.
+    """The one-shot argv and host tool policy for a prepared session.
 
     `stream-json` rather than `json`: the runner publishes each complete event as the session produces it,
     so an operator sees a multi-hour check's narration while it runs instead of at its exit. The CLI refuses
     that format under `-p` without `--verbose`.
     """
-    if not agent_profile or not isinstance(result_schema, dict) or not result_schema:
+    if agent_profile == "" or not isinstance(result_schema, dict) or not result_schema:
         raise ValueError("a job launch needs its resolved agent profile and result schema")
     return [
         scan_cli,
         "-p",
         "--session-id",
         job_session_id(run_id, job_id, attempt),
-        "--agent",
-        agent_profile,
+        *(["--agent", agent_profile] if agent_profile is not None else []),
         "--output-format",
         "stream-json",
         "--verbose",
@@ -120,7 +120,7 @@ def build_job_launch_command(
         "--json-schema",
         json.dumps(result_schema, sort_keys=True, separators=(",", ":")),
         "--append-system-prompt-file",
-        AGENT_EXECUTION_PROMPT,
+        prompt_file,
     ]
 
 

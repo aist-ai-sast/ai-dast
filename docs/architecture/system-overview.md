@@ -82,6 +82,11 @@ answer does not by itself prove the helper processes stopped. A stale terminal n
 create a fresh assignment, and a quiet evidence counter alone is not a reason to kill a running
 experiment.
 
+If a CLI keeps running after its terminal result, the same supervisor ends its namespace after the
+drain grace period. The session registry records the actual exit status and the owner's confirmed
+stop. That result can still be validated or recovered; an unexpected crash, cancellation, broken
+stream or conflicting answer cannot. Receiving a result alone never acknowledges process cleanup.
+
 ### A rejected answer earns a correction turn, not a new attempt
 
 This is the one failure handled by asking again rather than starting over. The runner **resumes that

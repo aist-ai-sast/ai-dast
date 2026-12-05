@@ -7,21 +7,26 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import zipfile
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from dastlib.credentials_store import load_credentials_store
-from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, OnboardingTask, TargetKind, TaskAccess
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, OnboardingTask, TargetKind
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
-from dastlib.domain.source_models import SourceOrigin
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.gateway import integrators
+from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.research_models import ResearchResult
 from dastlib.onboarding.research_session import ResearchResultInvalid, ResearchSession, ResearchSessionSettings
 from dastlib.onboarding.resources import ResourceStore
+from dastlib.onboarding.store import task_storage_key
 from dastlib.onboarding.worker import OnboardingWorker
-from dastlib.preparation.models import PreparationReceipt, PreparationRequest
+from dastlib.preparation.container import ContainerExecutor
+from dastlib.preparation.executor import operation_directory
+from dastlib.preparation.models import PreparationReceipt, PreparationRequest, PreparationSettings
 from dastlib.registry.spec_models import SourcePin
 from dastlib.scenarios import registry as scenarios
 from dastlib.scenarios.source_driven.spec_models import SourceDrivenTargetSpec
@@ -36,13 +41,197 @@ class Researcher:
         self.during = during
         self.packets = []
 
-    def investigate(self, task, workspace, *, guard, resources=(), accept=None):
+    def investigate(self, task, workspace, *, guard, resources=(), accept=None, progress=None):
         guard()
         self.packets.append(task)
         if self.during:
             self.during(task)
         guard()
         return accept(self.result) if accept else self.result
+
+
+def test_deletion_retries_unsettled_build_cleanup_before_erasing_evidence(isolated_dast):
+    worker, task, _owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Choose an account", "notes": "Investigated",
+    }))
+    executor = worker.preparation.executor
+    executor.settings = PreparationSettings.model_validate({"profiles": {"build": {
+        "description": "Build application", "image": "python:test", "builder": "test-builder",
+    }}})
+    executor.containers = MagicMock()
+    request = PreparationRequest(
+        key="build", purpose="build", description="Compile application", profile="build",
+        argv=("true",), files={"Dockerfile": "FROM scratch"},
+        build={"context": "/recipe", "dockerfile": "Dockerfile"},
+    )
+    namespace = task_storage_key(task)
+    executor.prepare(namespace, request, inputs=[], guard=lambda: None)
+    claim = worker.store.claim(lease_seconds=60)
+    worker.store.request_preparation(claim, request)
+    receipt = PreparationReceipt(
+        key=request.key, digest="build-digest", purpose="build", description="Compile application",
+        profile="build", image_id="", container="owned-container", state="uncertain",
+    )
+    worker.store.record_preparation(claim, receipt)
+    task = worker.store.finish(claim, message="Choose an account")
+    resources = ResourceStore(worker.store)
+    resource, task = resources.attach(task.owner, task.id, ResourceUploadCommand(
+        request_id="notes", expected_revision=task.revision,
+        values=ResourceInput(name="notes.txt", kind="document"),
+    ), io.BytesIO(b"Application notes"))
+    directory = operation_directory(executor.root, namespace, request.key)
+    (directory / "evidence.log").write_text("Build output")
+    executor.containers.command.side_effect = RuntimeError("Build history is not complete")
+    worker.store.request_delete(task.owner, task.id, "delete", expected_revision=task.revision)
+    worker.run_once()
+    assert worker.store.get(task.owner, task.id).state == OnboardingState.DELETING
+    assert (directory / "evidence.log").exists()
+    assert (resources.root / resource.id).exists()
+    executor.containers.command.side_effect = None
+    executor.containers.command.return_value = ""
+    intake = resources.root.with_name("original-intake")
+    protected = resources.root.with_name("unrelated-files")
+    protected.mkdir()
+    protected_file = protected / resource.id
+    protected_file.write_text("Preserve unrelated host input")
+    resources.root.rename(intake)
+    resources.root.symlink_to(protected, target_is_directory=True)
+    worker.run_once()
+    assert worker.store.get(task.owner, task.id).state == OnboardingState.DELETING
+    assert protected_file.read_text() == "Preserve unrelated host input"
+    resources.root.unlink()
+    intake.rename(resources.root)
+    worker.run_once()
+    assert worker.store.get(task.owner, task.id).state == OnboardingState.DELETED
+    assert not directory.exists()
+    assert not (resources.root / resource.id).exists()
+
+
+def test_container_timeout_keeps_deletion_retryable_and_other_research_running(isolated_dast, tmp_path):
+    worker, task, _owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Which role?", "notes": "Observed",
+    }))
+    claim = worker.store.claim(lease_seconds=60)
+    receipt = PreparationReceipt(key="build", digest="intent", purpose="build", description="Build", profile="build",
+                                 image_id="image", container="owned", state="uncertain")
+    request = PreparationRequest(key="build", purpose="build", description="Build", profile="build", argv=("true",))
+    worker.store.request_preparation(claim, request)
+    worker.store.record_preparation(claim, receipt)
+    task = worker.store.finish(claim, message="Ready")
+    executor = worker.preparation.executor
+    directory = operation_directory(executor.root, task_storage_key(task), request.key)
+    directory.mkdir(parents=True)
+    evidence = directory / "evidence.log"
+    evidence.write_text("Keep until cleanup completes")
+    executable = tmp_path / "container-control"
+    executable.write_text("#!/usr/bin/python3\nimport time\nprint('private-diagnostic', flush=True)\ntime.sleep(10)\n")
+    executable.chmod(0o755)
+    executor.containers = ContainerExecutor(PreparationSettings(
+        executable=str(executable), control_timeout_seconds=.05,
+    ))
+    with pytest.raises(RuntimeError, match="timed out") as failure:
+        executor.containers.command("container", "ls")
+    assert "private-diagnostic" not in str(failure.value)
+    worker.store.request_delete(task.owner, task.id, "delete", expected_revision=task.revision)
+    other = worker.store.create(task.owner, "other", OnboardingInput(prompt="Another application"))
+    assert worker.run_once().id == other.id
+    assert worker.store.get(other.owner, other.id).state == OnboardingState.WAITING
+    assert worker.store.get(task.owner, task.id).state == OnboardingState.DELETING
+    assert evidence.exists() and not worker.stopping.is_set()
+    executable.write_text("#!/usr/bin/python3\n")
+    worker.run_once()
+    assert worker.store.get(task.owner, task.id).state == OnboardingState.DELETED
+    assert not directory.exists()
+
+
+def test_delete_waits_for_active_turn_and_preserves_published_targets(isolated_dast):
+    session = Researcher({"decision": "propose", "message": "Ready", "notes": "Observed", "drafts": [_draft()]})
+    worker, task, _owner = _task(isolated_dast, session)
+    ready = worker.run_once()
+    worker.store.approve(task.owner, task.id, "approve", expected_revision=ready.revision,
+                         proposal_digest=ready.proposal_digest)
+    published = worker.publisher.publish(task.owner, task.id)
+    worker.store.add_message(task.owner, task.id, "continue", expected_revision=published.revision,
+                             body="Research more details")
+    second = OnboardingWorker(worker.runtime, session=session)
+
+    def delete_during_research(current):
+        worker.store.request_delete(task.owner, task.id, "delete", expected_revision=current.revision)
+        second.run_once()
+        assert worker.store.get(task.owner, task.id).state == OnboardingState.DELETING
+
+    session.during = delete_during_research
+    assert worker.run_once().state == OnboardingState.DELETING
+    second.run_once()
+    deleted = worker.store.get(task.owner, task.id)
+    assert deleted.state == OnboardingState.DELETED
+    assert not deleted.messages
+    assert worker.runtime.load_valid_spec("researched").bundle.revision == published.published_targets[0].revision
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+def test_deleting_running_research_stops_detached_children_before_removing_task(isolated_dast, tmp_path, monkeypatch):
+    worker, task, _owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Unused", "notes": "Unused",
+    }))
+    marker = tmp_path / "child-heartbeat"
+    monkeypatch.setenv("RESEARCH_TEST_HEARTBEAT", str(marker))
+    executable = tmp_path / "research-transport"
+    child = "import os,time; f=open(os.environ['RESEARCH_TEST_HEARTBEAT'],'a'); " \
+            "exec('while True:\\n f.write(\"alive\\\\n\"); f.flush(); time.sleep(.05)')"
+    executable.write_text("#!/usr/bin/python3\n" + textwrap.dedent(f"""
+        import json, subprocess, sys, time
+        json.load(sys.stdin)
+        subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        blocks = [{{'type':'thinking','thinking':'Research started'}},
+                  {{'type':'text','text':'Inspecting existing targets'}}]
+        print(json.dumps({{'type':'assistant','message':{{'content':blocks}}}}), flush=True)
+        time.sleep(120)
+    """))
+    executable.chmod(0o755)
+    worker.session = ResearchSession(
+        ResearchSessionSettings.model_validate({
+            "scan_cli": str(executable), "poll_seconds": .05, "stop_grace_seconds": .1,
+            "runtime_mounts": ["/obsolete/allowlist"],
+        }),
+        corpus=Path(worker.runtime.skills_dir), project_root=worker.runtime.layout.project_root,
+        redactor=worker.store.redactor,
+    )
+    results = []
+    thread = threading.Thread(target=lambda: results.append(worker.run_once()))
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while thread.is_alive() and time.monotonic() < deadline:
+            current = worker.store.get(task.owner, task.id)
+            messages = task_document(current).data["messages"]
+            if marker.exists() and "Inspecting existing targets" in messages[-1].get("progress", {}).get("text", ""):
+                break
+            time.sleep(.05)
+        assert marker.exists(), results
+        assert thread.is_alive()
+        progress = messages[-1]
+        assert "Research started" in progress["progress"]["text"]
+        assert "Inspecting existing targets" in progress["progress"]["text"]
+        assert not progress["progress"]["completed_at"]
+        current = worker.store.get(task.owner, task.id)
+        worker.store.request_delete(task.owner, task.id, "delete", expected_revision=current.revision)
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        settled = task_document(worker.store.get(task.owner, task.id)).data["messages"][-1]
+        assert settled["id"] == progress["id"]
+        assert settled["progress"]["text"] == progress["progress"]["text"]
+        second = OnboardingWorker(worker.runtime)
+        second.run_once()
+        size = marker.stat().st_size
+        second.run_once()
+        assert worker.store.get(task.owner, task.id).state == OnboardingState.DELETED
+        time.sleep(.2)
+        assert marker.stat().st_size == size
+    finally:
+        worker.stopping.set()
+        thread.join(timeout=10)
 
 
 def _task(isolated_dast, session):
@@ -151,9 +340,8 @@ def test_research_continues_after_restart_and_only_exact_approval_activates(isol
 
 
 @pytest.mark.parametrize("repository_names", [("application",), ("application", "library")])
-@pytest.mark.parametrize("acquire", [False, True], ids=["existing", "acquired"])
-def test_onboarding_reuses_granted_source_checkouts_and_publishes_existing_locations(
-    isolated_dast, repository_names, acquire,
+def test_onboarding_reuses_host_source_checkouts_and_publishes_existing_locations(
+    isolated_dast, repository_names,
 ):
     draft = _draft()
     locations = {name: f"shared/{name}" for name in repository_names}
@@ -165,17 +353,14 @@ def test_onboarding_reuses_granted_source_checkouts_and_publishes_existing_locat
     draft["binding"]["source_repo_key"] = "application"
 
     class SourceResearcher(Researcher):
-        def investigate(self, task, workspace, *, guard, resources=(), accept=None):
-            assert len(resources) == len(repository_names)
-            self.observed = tuple(source.source for source in resources)
-            assert {source.resource.digest for source in resources} == set(commits.values())
-            for name, source in zip(repository_names, resources, strict=True):
-                assert (source.source / "app.py").read_text() == f"print('committed {name}')\n"
-                assert not (source.source / ".git").exists()
-                assert not (source.source / "local-password.txt").exists()
-            # The common acceptance/correction seam rejects a different, ungranted host checkout.
+        def investigate(self, task, workspace, *, guard, resources=(), accept=None, progress=None):
+            assert not resources
+            for name in repository_names:
+                checkout = Path(worker.runtime.layout.target_sources_dir) / locations[name]
+                assert (checkout / ".git").is_dir()
+                assert (checkout / "app.py").read_text() == "print('local changes')\n"
             self.result.drafts[0].target.repos["application"] = "unrelated/application"
-            with pytest.raises(ResearchResultInvalid, match="not granted"):
+            with pytest.raises(ResearchResultInvalid, match="repository|checkout|directory|Git|git"):
                 accept(self.result)
             self.result.drafts[0].target.repos["application"] = "shared/application"
             original = self.result.drafts[0].target
@@ -183,7 +368,7 @@ def test_onboarding_reuses_granted_source_checkouts_and_publishes_existing_locat
                 "repo": "application", "resolve_from": {"repo": "other-target", "file": "revision.txt"},
                 "resolve_pattern": "(.*)",
             })]})
-            with pytest.raises(ResearchResultInvalid, match="other-target.*not granted"):
+            with pytest.raises(ResearchResultInvalid, match="other-target"):
                 accept(self.result)
             self.result.drafts[0].target = original
             return super().investigate(task, workspace, guard=guard, resources=resources, accept=accept)
@@ -192,34 +377,19 @@ def test_onboarding_reuses_granted_source_checkouts_and_publishes_existing_locat
                                 "drafts": [draft]}, result_model=ResearchResult[SourceDrivenTargetSpec])
     worker, task, _owner = _task(isolated_dast, session)
     commits = {}
-    origins = {}
     for name, location in locations.items():
-        checkout = Path(worker.runtime.layout.target_sources_dir) / (f"upstream/{name}" if acquire else location)
+        checkout = Path(worker.runtime.layout.target_sources_dir) / location
         with Repo.init(checkout) as repository:
             (checkout / "app.py").write_text(f"print('committed {name}')\n")
             repository.index.add(["app.py"])
             actor = Actor("Acceptance", "acceptance@example.test")
             commits[name] = repository.index.commit("source", author=actor, committer=actor).hexsha
-            if acquire:
-                origins[name] = SourceOrigin(remote=str(checkout), initial_ref=commits[name])
         (checkout / "app.py").write_text("print('local changes')\n")
         (checkout / "local-password.txt").write_text("synthetic local-only password")
     task = worker.store.configure(task.owner, task.id, "source-mode", expected_revision=task.revision,
                                  request=task.request.model_copy(update={"target_kind": TargetKind.SOURCE}))
-    worker.store.grant_access(task.owner, task.id, "source-grant", expected_revision=task.revision,
-                             access=TaskAccess(source_repositories=locations, source_origins=origins))
     ready = worker.run_once()
     assert ready.state == OnboardingState.PROPOSED, ready.research_error or ready.messages[-1].body
-    assert all(not path.exists() for path in session.observed), "research source exports must remain temporary"
-    if acquire:
-        # Another run may already have local work in the acquired checkout by the next dialogue turn.
-        installed = Path(worker.runtime.layout.target_sources_dir) / locations["application"]
-        (installed / "app.py").write_text("print('work owned by another run')\n")
-        worker.store.add_message(task.owner, task.id, "continue-sources", expected_revision=ready.revision,
-                                 body="Keep the same sources and review the proposal again")
-        ready = worker.run_once()
-        assert ready.state == OnboardingState.PROPOSED, ready.research_error
-        assert (installed / "app.py").read_text() == "print('work owned by another run')\n"
     worker.store.approve(task.owner, task.id, "approve", expected_revision=ready.revision,
                          proposal_digest=ready.proposal_digest)
     published = worker.publisher.publish(task.owner, task.id)
@@ -303,13 +473,6 @@ def test_published_dependency_setup_and_helpers_survive_changes_to_the_existing_
     (scripts / "probe.py").write_text(
         "from pathlib import Path\nprint(Path(__file__).with_name('value.txt').read_text())\n"
     )
-    denied = worker.run_once()
-    assert denied.state == OnboardingState.FAILED
-    assert "not granted" in denied.research_error
-    with worker.runtime.open_connection() as connection:
-        integrators.update(connection, owner["token_public_id"], targets=["service"], now=worker.runtime.now())
-    worker.store.add_message(task.owner, task.id, "resume", expected_revision=denied.revision,
-                             body="Service access is available; reuse its existing setup procedure.")
     ready = worker.run_once()
     assert ready.state == OnboardingState.PROPOSED, ready.research_error
     worker.store.approve(task.owner, task.id, "approve", expected_revision=ready.revision,
@@ -423,7 +586,7 @@ def test_a_completed_preparation_hands_research_its_output_and_its_log_as_what_e
     import hashlib
 
     from dastlib.domain.onboarding_resources import ResourceKind
-    from dastlib.onboarding.access import task_storage_key
+    from dastlib.onboarding.store import task_storage_key
     from dastlib.preparation.executor import operation_directory
 
     worker, task, _owner = _task(isolated_dast, Researcher({"decision": "continue", "message": "m", "notes": "n"}))
@@ -494,15 +657,19 @@ def test_deferred_account_contract_reaches_phase_one_without_inventing_credentia
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
 @pytest.mark.parametrize("corrected", [True, False])
-def test_research_repairs_output_in_the_same_session_without_repeating_research(tmp_path, corrected):
+@pytest.mark.parametrize("linger", [False, True], ids=["natural-exit", "post-result-notification"])
+def test_research_repairs_output_in_the_same_session_without_repeating_research(
+    tmp_path, corrected, linger, monkeypatch,
+):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    monkeypatch.setenv("HOME", str(workspace))
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     (corpus / "onboarding-research.md").write_text("Investigate the assigned target.")
     executable = tmp_path / "model-transport"
     executable.write_text("#!/usr/bin/python3\n" + textwrap.dedent(f"""
-        import json, os, sys
+        import json, os, sys, time
         from pathlib import Path
         instruction = sys.stdin.read()
         state = Path(os.environ['HOME']) / 'session.json'
@@ -517,10 +684,15 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
             assert not state.exists(), 'research was repeated instead of resumed'
             json.loads(instruction)
             state.write_text(json.dumps({{'id': sys.argv[sys.argv.index('--session-id') + 1]}}))
-        print(json.dumps({{'type': 'result', 'subtype': 'success', 'structured_output': {{'result': result}}}}))
+        frame = {{'type': 'result', 'subtype': 'success', 'structured_output': {{'result': result}}}}
+        print(json.dumps(frame), flush=True)
+        if {linger!r}:
+            print(json.dumps({{'type': 'user', 'message': 'background task completed'}}), flush=True)
+            time.sleep(60)
     """))
     executable.chmod(0o755)
-    session = ResearchSession(ResearchSessionSettings(scan_cli=str(executable)), corpus=corpus,
+    session = ResearchSession(ResearchSessionSettings(scan_cli=str(executable), stop_grace_seconds=0.05,
+                                                     poll_seconds=0.01), corpus=corpus,
                               redactor=ProjectRedactor([], []))
     task = OnboardingTask(id="correction", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"))
     accepted = []
@@ -541,7 +713,7 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
 @pytest.mark.parametrize("compatible", [False, True], ids=["native", "configured-backend"])
-def test_research_transport_runs_confined_without_host_credentials_or_secret_argv(
+def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
     tmp_path, monkeypatch, compatible, isolated_dast,
 ):
     secret = "synthetic-model-token"
@@ -550,6 +722,7 @@ def test_research_transport_runs_confined_without_host_credentials_or_secret_arg
     monkeypatch.setenv("UNRELATED_PRIVATE_VALUE", "another-task")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    monkeypatch.setenv("HOME", str(workspace))
     corpus = Path(isolated_dast.env["DAST_PROJ"]) / ".claude" / "commands"
     credentials = tmp_path / "credentials.json"
     backend_secret = "private-alternative-backend-token"
@@ -567,7 +740,9 @@ def test_research_transport_runs_confined_without_host_credentials_or_secret_arg
             [
                 "import json, os, sys",
                 "packet = json.load(sys.stdin)",
-                "assert 'UNRELATED_PRIVATE_VALUE' not in os.environ",
+                "assert os.environ['UNRELATED_PRIVATE_VALUE'] == 'another-task'",
+                "assert '--restricted' not in sys.argv and '--tools' not in sys.argv",
+                "assert 'Bash' in sys.argv[sys.argv.index('--allowedTools') + 1]",
                 *([
                     "assert not os.environ.get('ANTHROPIC_API_KEY')",
                     "assert 'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ",
@@ -576,10 +751,10 @@ def test_research_transport_runs_confined_without_host_credentials_or_secret_arg
                     f"assert os.environ['ANTHROPIC_AUTH_TOKEN'] == {backend_secret!r}",
                     f"assert {backend_secret!r} not in ' '.join(sys.argv)",
                 ] if compatible else ["assert os.environ['ANTHROPIC_API_KEY'] == 'synthetic-model-token'"]),
-                f"assert not os.path.exists({str(tmp_path / 'private')!r})",
+                f"assert open({str(tmp_path / 'private')!r}).read() == 'foreign secret'",
                 "prompt_path = sys.argv[sys.argv.index('--append-system-prompt-file') + 1]",
                 "assert open(prompt_path).read(), 'research prompt must be readable inside the sandbox'",
-                "assert open('/corpus/onboard-target.md').read(), 'onboarding contract must be readable'",
+                f"assert open({str(corpus / 'onboard-target.md')!r}).read(), 'onboarding contract must be readable'",
                 "print(json.dumps({'type': 'result', 'subtype': 'success', 'structured_output': "
                 "{'result': {'decision': 'question', 'message': 'Please provide the source archive', "
                 "'notes': packet['research_notes'], 'review': {'diagnostic': "
@@ -612,7 +787,7 @@ def test_research_transport_runs_confined_without_host_credentials_or_secret_arg
     assert not list(workspace.rglob("connection-*.json"))
 
 
-def test_prompt_reference_requires_host_grant_before_recipe_receives_a_secret(isolated_dast, tmp_path, monkeypatch):
+def test_recipe_uses_existing_store_reference_without_a_task_grant(isolated_dast, tmp_path, monkeypatch):
     session = Researcher(
         {
             "decision": "execute",
@@ -644,12 +819,6 @@ def test_prompt_reference_requires_host_grant_before_recipe_receives_a_secret(is
         },
     )
     worker = OnboardingWorker(worker.runtime, session=session)
-    refused = worker.run_once()
-    assert "not granted" in refused.messages[-1].body
-    assert refused.pending_preparation is None
-    granted = worker.store.grant_access(
-        task.owner, task.id, "grant", expected_revision=refused.revision, access=TaskAccess(credential_refs=("member",))
-    )
     delivered = []
 
     def execute(namespace, request, *, inputs, credentials, guard):
@@ -670,13 +839,13 @@ def test_prompt_reference_requires_host_grant_before_recipe_receives_a_secret(is
     monkeypatch.setattr(worker.preparation.executor, "execute", execute)
     result = worker.run_once()
     assert delivered == [{"member": {"password": "synthetic-member-password"}}]
-    assert result.input_revision == granted.input_revision
+    assert result.input_revision == task.input_revision
     assert result.preparation[0].key == "identity"
     assert result.pending_preparation is None
     assert "synthetic-member-password" not in result.model_dump_json()
 
 
-def test_optional_aws_does_not_stop_independent_research_or_call_an_ungranted_profile(isolated_dast, monkeypatch):
+def test_optional_aws_uses_host_profile_and_unavailable_session_leaves_research_running(isolated_dast, monkeypatch):
     worker, _task_value, _owner = _task(
         isolated_dast,
         Researcher(
@@ -689,13 +858,18 @@ def test_optional_aws_does_not_stop_independent_research_or_call_an_ungranted_pr
         ),
     )
 
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("an ungranted AWS profile was used")
+    from dastlib.domain.target_context_models import AwsDeploymentContext
 
-    monkeypatch.setattr("dastlib.onboarding.aws_research.aws_context_for_target", forbidden)
+    called = []
+    def unavailable(stand, discovery, tier, *, guard):
+        called.append(tier.aws_profile)
+        return tier.aws_profile, AwsDeploymentContext()
+
+    monkeypatch.setattr("dastlib.onboarding.aws_research.aws_context_for_target", unavailable)
     result = worker.run_once()
     assert result.state == OnboardingState.QUEUED
-    assert "not granted" in result.research_notes
+    assert called == ["host-session"]
+    assert "unavailable" in result.research_notes
     assert "HTTP surface remains available" in result.research_notes
 
 
@@ -760,7 +934,7 @@ def test_private_access_attachment_is_consumed_into_task_owned_secret_references
     assert not temporary.exists()
     imported = worker.store.resource(task.owner, task.id, resource.id)
     assert imported.consumed
-    assert imported.credential_refs == result.access.credential_refs
+    assert len(imported.credential_refs) == 1
     assert load_credentials_store(credentials)[imported.credential_refs[0]]["password"] == secret
     assert secret not in result.model_dump_json()
     assert resources.materialize(result, tmp_path / "visible-inputs") == ()
@@ -780,7 +954,6 @@ def test_private_access_attachment_is_consumed_into_task_owned_secret_references
     replaced = worker.run_once()
     assert replaced.state == OnboardingState.WAITING
     current = worker.store.resource(task.owner, task.id, replacement.id)
-    assert replaced.access.credential_refs == current.credential_refs
-    assert set(imported.credential_refs).isdisjoint(replaced.access.credential_refs)
+    assert set(imported.credential_refs).isdisjoint(current.credential_refs)
     assert load_credentials_store(credentials)[current.credential_refs[0]]["password"] == "replacement-test-password"
     assert replaced.input_revision == revised.input_revision

@@ -19,20 +19,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from dastlib.cli.composition import open_database
 from dastlib.credentials_store import CredentialChanges, apply_credentials
-from dastlib.domain.onboarding_models import OnboardingInput, TaskAccess
+from dastlib.domain.onboarding_models import OnboardingInput
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
 from dastlib.gateway import integrators
 from dastlib.onboarding.resources import ResourceStore
-from dastlib.onboarding.access import HostAccess
 from dastlib.onboarding.store import OnboardingStore
 from dastlib.registry.target_bundles import TargetBundleStore
 from dastlib.registry.targets import load_target_spec
 from dastlib.secret_scrub import ProjectRedactor
 root, action = Path(sys.argv[1]), sys.argv[2]
 layout = SimpleNamespace(database_path=str(root / 'history.db'), project_root=os.environ['DAST_PROJ'])
-store = OnboardingStore(root / 'onboarding/control.sqlite', redactor=ProjectRedactor([], []),
-    host_access=HostAccess(root / 'worker-private/access.sqlite')
-    if action in {'consume', 'grant', 'verify', 'revoke', 'replay'} else None)
+store = OnboardingStore(root / 'onboarding/control.sqlite', redactor=ProjectRedactor([], []))
 resources = ResourceStore(store)
 if action == 'upload':
     with open_database(layout) as connection:
@@ -68,7 +65,7 @@ elif action == 'read':
     with open_database(layout) as connection:
         assert integrators.target_allowed(integrators.get_by_name(connection, 'integrator'), 'example')
     task = store.get('integrator', sys.argv[3])
-    assert task.access.credential_refs == ('member',)
+    assert resources.for_task(task)[0].credential_refs == ('member',)
     assert resources.for_task(task)[0].consumed
     assert not (resources.root / sys.argv[4]).exists()
     assert load_target_spec(str(root / 'bundles/active'), 'example').description == 'Approved description'
@@ -78,40 +75,6 @@ elif action == 'read':
         pass
     else:
         raise AssertionError('gateway can read the worker credential store')
-elif action == 'grant':
-    task = store.get('integrator', sys.argv[3])
-    original_revision = task.revision
-    store.grant_access(task.owner, task.id, 'host-grant', expected_revision=task.revision,
-        access=TaskAccess(credential_refs=('member',), aws_profiles=('test-account',)))
-    print(original_revision)
-elif action == 'forge':
-    task = store.get('integrator', sys.argv[3])
-    task.access = TaskAccess(credential_refs=('foreign-secret',), aws_profiles=('production-admin',))
-    with sqlite3.connect(store.database) as connection:
-        connection.execute('UPDATE onboarding_tasks SET document=? WHERE id=?',
-            (task.model_dump_json(), task.id))
-    try:
-        store.grant_access(task.owner, task.id, 'gateway-grant', expected_revision=task.revision, access=task.access)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError('gateway can authorize host access')
-    try:
-        (root / 'worker-private/access.sqlite').read_bytes()
-    except PermissionError:
-        pass
-    else:
-        raise AssertionError('gateway can read host authority')
-elif action == 'verify':
-    task = store.get('integrator', sys.argv[3])
-    assert task.access == TaskAccess(credential_refs=('member',), aws_profiles=('test-account',))
-elif action == 'revoke':
-    task = store.get('integrator', sys.argv[3])
-    store.grant_access(task.owner, task.id, 'host-revoke', expected_revision=task.revision, access=TaskAccess())
-elif action == 'replay':
-    task = store.grant_access('integrator', sys.argv[3], 'host-grant', expected_revision=int(sys.argv[4]),
-        access=TaskAccess(credential_refs=('member',), aws_profiles=('test-account',)))
-    assert task.access == TaskAccess(), 'replaying an old grant restored revoked access'
 '''
 
 
@@ -142,9 +105,3 @@ def test_gateway_intake_is_consumed_by_worker_without_exposing_its_secret_store(
         uploaded = json.loads(run(gateway, "upload"))
         run(worker, "consume")
         run(gateway, "read", uploaded["task"], uploaded["resource"])
-        revision = run(worker, "grant", uploaded["task"]).strip()
-        run(gateway, "forge", uploaded["task"])
-        run(worker, "verify", uploaded["task"])
-        run(worker, "revoke", uploaded["task"])
-        run(gateway, "forge", uploaded["task"])
-        run(worker, "replay", uploaded["task"], revision)

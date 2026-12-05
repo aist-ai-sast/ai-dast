@@ -49,10 +49,11 @@ class OnboardingPublisher:
         self.validate_publication = validate_publication
 
     def pending(self) -> list[OnboardingTask]:
-        return self.store.pending_publications()
+        return self.store.pending_tasks(OnboardingState.PUBLISHING)
 
     @contextmanager
-    def _exclusive(self, task_id):
+    def exclusive(self, task_id):
+        """Serialize host execution, publication and cleanup for one task."""
         directory = self.workspace / "publication-locks"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Hash the durable id as well: this helper never accepts a caller-selected filesystem path.
@@ -112,7 +113,7 @@ class OnboardingPublisher:
             connection.close()
 
     def publish(self, owner: str, task_id: str) -> OnboardingTask:
-        with self._exclusive(task_id) as held:
+        with self.exclusive(task_id) as held:
             task = self.store.get(owner, task_id)
             if not held or task.state != OnboardingState.PUBLISHING:
                 return task

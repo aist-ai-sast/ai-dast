@@ -9,7 +9,6 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dastlib.domain.onboarding_models import ProposedTarget
-from dastlib.onboarding.access import HostAccess
 from dastlib.onboarding.git_descriptions import GitDescriptions
 from dastlib.onboarding.publication import OnboardingPublisher
 from dastlib.onboarding.store import OnboardingStore
@@ -89,20 +88,19 @@ def validate_binding_publication(bundles: TargetBundleStore, proposed: ProposedT
         raise ValueError("approved binding parameters do not match the target schema") from error
 
 
-def store_for_runtime(runtime, *, host=False) -> OnboardingStore:
+def store_for_runtime(runtime) -> OnboardingStore:
     """Gateway and host worker address the same conversation store and redaction policy."""
     layout = runtime.layout
     return OnboardingStore(
         Path(layout.onboarding_dir) / "control.sqlite",
         redactor=project_redactor(layout.project_root, layout.database_path),
-        host_access=HostAccess(Path(layout.onboarding_host_dir) / "access.sqlite") if host else None,
     )
 
 
 def publisher_for_runtime(runtime) -> OnboardingPublisher:
     layout = runtime.layout
     configuration = TargetPublicationSettings.model_validate(runtime.settings.org.get("target_publication") or {})
-    store = store_for_runtime(runtime, host=True)
+    store = store_for_runtime(runtime)
     bundles = TargetBundleStore(
         layout.target_bundles_dir,
         active=layout.target_specs_dir,

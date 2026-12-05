@@ -67,7 +67,7 @@ fixture. Use the inner daemon's bridge address for SSH-to-self and gateway bindi
 and `deployment/deploy setup-ssh` for the ephemeral SSH identity. Perform provision,
 release and rollback through `deployment/deploy`, including its refusal checks.
 Verify both systemd workers, authenticated gateway access and retained instance,
-target, conversation, grant and run state; a started container alone is not a pass.
+target, conversation and run state; a started container alone is not a pass.
 
 `docker compose -f tests/containers/compose.deployment.yaml down` stops only this
 fixture. Its named volumes retain the runner's authentication and acceptance state;
@@ -83,7 +83,8 @@ Use an isolated directory at the same absolute path on the controller and Docker
 host so the real bind mounts resolve identically:
 
 ```sh
-export DAST_PREPARATION_WORKDIR="$(mktemp -d /tmp/dast-preparation.XXXXXX)"
+mkdir -p .sdlc/work
+export DAST_PREPARATION_WORKDIR="$(mktemp -d "$PWD/.sdlc/work/preparation.XXXXXX")"
 docker compose --env-file tests/containers/model.env \
   -f tests/containers/compose.yaml -f tests/containers/compose.preparation.yaml build tests
 docker compose --env-file tests/containers/model.env \
@@ -101,6 +102,11 @@ checks the customer identity and populated basket, and logs in again from a fres
 recipe using the external credential file. Anonymous `whoami` and a wrong password
 are negative controls. The test recipe is explicit: this case verifies execution
 and credential handoff, not model research or temporary-mail delivery.
+
+Keep the shared directory outside `/tmp` when also running live-model cases. The
+ordinary session namespace replaces `/tmp`; placing the test instance there hides
+its project, prompts and source inputs from the real CLI. The controller user must
+be able to write the shared directory.
 
 The run lifecycle case publishes a target bundle, bootstraps an ordinary run and
 uses its existing delegated-operation/result acceptance path for account provisioning,
@@ -129,11 +135,11 @@ the model reads application metadata from the ZIP and proposes a durable source
 binding without inventing a Git repository or commit.
 
 The onboarding worker's existing-source handoff case covers one and two independent
-real checkouts, grants them through the ordinary task access store, investigates
-their committed snapshots and publishes the approved target. It then bootstraps a fresh ordinary
+real checkouts, investigates their existing locations without per-task grants,
+and publishes the approved target. It then bootstraps a fresh ordinary
 run and checks that its source snapshot resolves the same checkouts after research
-scratch has been removed. Dirty files stay untouched and never enter the research
-snapshot or target bundle. This case uses a deterministic research response to
+scratch has been removed. Dirty files remain visible to host research, stay untouched, and never enter the
+target bundle. This case uses a deterministic research response to
 test the engine handoff; the live-model lane below tests model behavior separately.
 
 The lane removes its application, network and operation containers on completion.
@@ -269,6 +275,13 @@ Assertions check the resulting target and integration catalog, rather than the
 wording of the model's answer. The documented application is deliberately pending
 runtime verification; this case does not prove login, fixture creation or a scan
 against a running application. Those need their own application-level acceptance.
+
+The dialogue cases also delete a task awaiting an operator reply and delete a
+published conversation while preserving its target. A separate live case observes
+the real agent's progress in one chat entry and its active process in the existing
+session registry, then deletes the running task and verifies process exit and input
+cleanup. Detached tool descendants are covered by the namespace lifecycle tests.
+Native CLI history remains under its existing retention policy.
 
 The same case can exercise the native Claude backend: omit `ANTHROPIC_BASE_URL`,
 set `DAST_LIVE_MODEL_PROVIDER=anthropic-compatible` and `DAST_LIVE_MODEL` to the

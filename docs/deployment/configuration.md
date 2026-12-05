@@ -144,9 +144,9 @@ Already running CLI processes keep their connection; selection applies to new se
 Without a `claude` block, the CLI's existing authentication and model defaults apply.
 
 Run `dast model-check` as the runner account to validate the selected configuration.
-Use `--onboarding` to check authentication with the isolated research environment;
-deployment selects this mode when `targets:onboard` is enabled. A login available
-only through the operator's ordinary home does not establish onboarding readiness.
+Deployment includes `--onboarding` when `targets:onboard` is enabled; this uses the
+same host environment and authentication as scan sessions, including the runner
+account's ordinary home or a configured dedicated authentication directory.
 The deployment uses this same command: native profiles check authentication through
 `claude auth status`; compatible profiles resolve their configured credentials without
 requiring a Claude subscription login. Ollama profiles also perform the capacity
@@ -186,42 +186,22 @@ fallback to a paid provider if a local backend fails.
 
 An explicit compatible connection is supplied through Claude's `--settings` file
 so project settings cannot silently redirect its endpoint or replace its authentication.
-The file is owner-readable, outside the research file allowlist, and removed after
-the CLI exits. Existing project hooks and permissions continue to load for scan jobs.
+The file is owner-readable and removed after the CLI exits. Existing project hooks,
+settings, MCP servers and permissions load for both scans and onboarding.
 
-A native profile can set `auth_directory` to a dedicated Claude configuration
-directory for its own login and refresh mechanism. Onboarding mounts only that
-directory, excludes it from research file reads and keeps the operator's home hidden.
-For native onboarding, configure that directory or explicit model-auth environment
-variables; an implicit login in the hidden operator home is not available to research.
+A native profile can select a dedicated `auth_directory` for the CLI's login and
+refresh mechanism. Otherwise onboarding uses the host account's existing home and
+authentication, like scan sessions.
 
 ### Source access for onboarding
 
-The host operator grants source access with the existing `onboarding grant` command.
-Its `TaskAccess` JSON replaces the task's grants, so retain any credential references
-or AWS profiles the investigation still needs. Repository paths use the ordinary
-instance `source-target` root:
-
-```json
-{
-  "source_repositories": {"application": "applications/catalog"},
-  "source_origins": {
-    "application": {
-      "remote": "git@git.example.test:applications/catalog.git",
-      "initial_ref": "main"
-    }
-  }
-}
-```
-
-`source_origins` is optional for existing checkouts. For an absent checkout the
-engine clones into temporary storage, resolves `initial_ref` through the normal
-source-sync owner, initializes submodules, and publishes the complete checkout.
-Git uses the host's existing authentication; credentials must not be embedded in
-the remote address. A prompt containing a Git URL does not grant this host access.
-Existing locations must have the granted origin; onboarding leaves their HEAD and
-working tree untouched. Research gets committed exports, and the subsequent scan
-uses the same checkout with the existing source sync/pin mechanisms.
+Onboarding researches directly through the host runner's tools and environment.
+Existing checkouts use the ordinary instance `source-target` root and Git authentication.
+The [onboarding research authority](../security/trust-boundaries.md#onboarding-research-and-preparation)
+comes from the host account; there is no `onboarding grant` step or task-specific access database.
+The obsolete `onboarding_worker.runtime_mounts` setting is ignored when reading older
+configuration. Existing checkouts and working changes remain research inputs; the subsequent scan uses
+its normal source synchronization and pinning mechanisms.
 
 ### Two more things
 
@@ -229,7 +209,7 @@ uses the same checkout with the existing source sync/pin mechanisms.
   editing the file.
 - The ordinary run backup excludes the onboarding conversation/intake directory and the host's
   private onboarding workspace, including when the operator workspace is configured inside history.
-  Uploaded credentials, host grants and recipe scratch remain on persistent local storage.
+  Uploaded credentials and recipe scratch remain on persistent local storage.
   Approved target bundles remain in the history backup. Recovering unpublished conversations
   after loss of the instance disk requires a separate protected backup of both onboarding stores;
   the run backup does not provide it.

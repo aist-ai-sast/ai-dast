@@ -2,7 +2,7 @@
 
 import jsonschema
 import pytest
-from dastlib.domain.onboarding_models import OnboardingInput, OnboardingTask, TaskAccess
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingTask
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind
 from dastlib.gateway.onboarding_descriptor import creation_document, task_document
 from pydantic import ValidationError
@@ -39,9 +39,9 @@ def test_target_address_starts_onboarding_without_requiring_repeated_instruction
     assert "credential_refs" not in schema["properties"]
 
 
-def test_task_forms_offer_only_its_resources_and_granted_access():
-    task = OnboardingTask(id="task", owner="owner", updated_at=100, request=OnboardingInput(target_url="https://example.test"),
-                          access=TaskAccess(credential_refs=("test-reader",)))
+def test_task_forms_offer_attachments_and_selected_credential_references():
+    task = OnboardingTask(id="task", owner="owner", updated_at=100,
+                          request=OnboardingInput(target_url="https://example.test", credential_refs=["test-reader"]))
     resource = OnboardingResource(id="resource", task_id=task.id, name="instructions.txt",
                                   kind=ResourceKind.DOCUMENT, digest="digest", size=12)
     actions = {action.id: action for action in task_document(task, (resource,)).actions}

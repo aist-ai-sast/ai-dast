@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1160" height="856" viewBox="0 0 1160 856" role="img" aria-labelledby="title desc">
  <title id="title">Trust boundaries and what crosses them</title>
- <desc id="desc">External callers are untrusted and cross into the network-facing container only through five checks applied in a fixed order, each failing closed, with every refusal counted and recorded. The container holds no credentials, runs with a read-only root and no capabilities, and cannot choose what executes; only two facts cross from it to the trusted side — a run identity and a target name. The operator's account on the host holds the credentials, the cloud session, the source mirrors and the tooling, and is the only thing that decides what runs. Inside that account a third boundary is drawn per process rather than around the account: a short-lived job process receives its result schema and every packet it is given from the host, including the correction packet the host sends when it refuses a result; where its scenario declares a boundary, the declared directory is left empty apart from a note, and a process that cannot be confined is refused instead of run wide open. The host runner sits outside every process, validates and publishes its structured result, hands out several jobs at once, and carries evidence-backed package requests through the single install command form the host's grant permits, started by the host's init rather than by any agent process. From there, probes reach the target under test bounded by what that environment tier permits, and evidence reaches the durable repository off the machine with our own credentials already removed.</desc>
+ <desc id="desc">External callers cross into the network-facing container through authentication, source-address, request-shape, operation-authority and rate checks, with refusals counted and recorded. The container has a read-only root and no Linux capabilities; host credentials are not mounted into it, though uploaded credentials pass through intake. Scan requests hand off a run identity and target name. Authorized onboarding also sends conversations and attachments, directing research with the operator account's access. Host services construct launches, hold credentials, cloud sessions, source mirrors and tooling, and validate results before publication. Scan jobs can have an additional per-process read boundary: hidden paths are empty apart from a note, and failure to create a required boundary refuses the job. Onboarding has no additional task-specific read boundary. The host runner remains outside agent processes, validates structured results and carries evidence-backed package requests through the host's constrained installation command. Probes reach the target under the environment tier's rules; evidence reaches the durable repository with recognized credentials removed.</desc>
  <defs>
   <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
   <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2.5;fill:none;marker-end:url(#a)}.bnd{stroke:#b86161;stroke-width:1.5;stroke-dasharray:8 6;fill:none}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
@@ -16,7 +16,7 @@
  </defs>
 
  <rect width="1160" height="856" fill="#fbfcfd"/>
- <text x="50" y="48" class="h">Three zones, a narrow crossing between each — and one more boundary inside the trusted one</text>
+ <text x="50" y="48" class="h">Three zones — authorized onboarding reaches research with the trusted host account's access</text>
 
  <rect x="50" y="80" width="1060" height="64" class="b" fill="#fdeeee" stroke="#b86161"/>
  <text x="78" y="110" class="t">Outside — external callers</text>
@@ -27,28 +27,28 @@
  <path d="M400 144L400 236" class="l"/>
  <circle cx="432" cy="176" r="13" class="chip"/><use href="#ico-shield" x="423" y="167" width="18" height="18" aria-hidden="true"/>
  <text x="458" y="200" class="t">Five checks, in a fixed order, every one failing closed</text>
- <text x="458" y="220" class="s">source address, token, request shape, target name, rate — and each refusal is counted and recorded</text>
+ <text x="458" y="220" class="s">token, source address, request shape, operation authority, rate — refusals are counted and recorded</text>
 
  <rect x="50" y="236" width="1060" height="80" class="b" fill="#eaf1f6" stroke="#3f7d92"/>
  <text x="78" y="266" class="t">The network-facing container</text>
- <text x="78" y="288" class="s">no credentials of its own · read-only root · every capability dropped · no port of its own</text>
- <text x="78" y="308" class="s">and, above all, no say in what gets executed</text>
+ <text x="78" y="288" class="s">host credentials not mounted · read-only root · every capability dropped · no port of its own</text>
+ <text x="78" y="308" class="s">admits requests and uploaded credentials; authorized onboarding can direct host research</text>
  <circle cx="1070" cy="249" r="11" class="chip"/><use href="#ico-server" x="1062" y="241" width="16" height="16" aria-hidden="true"/>
 
  <path d="M50 348L1110 348" class="bnd"/>
  <path d="M400 316L400 408" class="l"/>
  <circle cx="432" cy="348" r="13" class="chip"/><use href="#ico-queue" x="423" y="339" width="18" height="18" aria-hidden="true"/>
- <text x="458" y="372" class="t">Two facts cross, written to a file: a run identity and a target name</text>
- <text x="458" y="392" class="s">no command, no tool, no argument, no path — the trusted side builds what it runs from its own rules</text>
+ <text x="458" y="372" class="t">Scan identity and target; onboarding conversation and attachments</text>
+ <text x="458" y="392" class="s">host services construct launches; onboarding uses the same tools and credentials as host agents</text>
 
  <rect x="50" y="408" width="1060" height="252" class="b" fill="#eaf8f1" stroke="#4d9874"/>
  <text x="78" y="438" class="t">The operator's account on the host</text>
  <text x="78" y="460" class="s">the credentials, the cloud session, the source mirrors, the tooling</text>
- <text x="78" y="480" class="s">the only thing in the system that decides what actually runs</text>
+ <text x="78" y="480" class="s">onboarding retains this account's access; scan scenarios can add the per-job boundary below</text>
  <circle cx="1070" cy="421" r="11" class="chip"/><use href="#ico-user" x="1062" y="413" width="16" height="16" aria-hidden="true"/>
 
  <rect x="74" y="496" width="1012" height="148" rx="12" class="bnd"/>
- <text x="94" y="520" class="t">A third boundary, drawn per job process rather than around the account</text>
+ <text x="94" y="520" class="t">A scan's read boundary is drawn per job process rather than around the account</text>
 
  <rect x="94" y="532" width="480" height="104" class="b" fill="#ffffff" stroke="#4d9874"/>
  <text x="118" y="560" class="t">Each one-shot job process</text>
@@ -81,5 +81,5 @@
  <text x="664" y="792" class="s">an exclusion list decides what is guaranteed not to</text>
  <circle cx="1060" cy="753" r="11" class="chip"/><use href="#ico-archive" x="1052" y="745" width="16" height="16" aria-hidden="true"/>
 
- <text x="50" y="842" class="s">The dashed lines are the boundaries: the top one narrow, the middle one narrower still, the innermost drawn per job process by the scenario.</text>
+ <text x="50" y="842" class="s">Dashed lines separate accounts and per-scan read boundaries; onboarding has no separate task-specific permission store or filesystem mask.</text>
 </svg>

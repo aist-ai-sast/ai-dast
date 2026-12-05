@@ -620,6 +620,14 @@ def cancel_onboarding_v2(task_id, json_data):
     return responses.v2_call(lambda: onboarding_service.cancel(RUNTIME, g.integrator, task_id, json_data))
 
 
+@app.route(ONBOARDING_ADDRESSES["delete"].full_rule, methods=[ONBOARDING_ADDRESSES["delete"].method])
+@app.doc(operation_id="deleteTargetOnboardingV2", security="BearerAuth")
+@app.input(OnboardingMutation)
+@app.output(OnboardingTaskView, status_code=202)
+def delete_onboarding_v2(task_id, json_data):
+    return responses.v2_call(lambda: onboarding_service.delete(RUNTIME, g.integrator, task_id, json_data))
+
+
 @app.route(ONBOARDING_ADDRESSES["attach"].full_rule, methods=[ONBOARDING_ADDRESSES["attach"].method])
 @app.doc(operation_id="attachTargetOnboardingResourceV2", security="BearerAuth",
          description="Stream the raw file body; command query parameter carries the JSON upload metadata.")

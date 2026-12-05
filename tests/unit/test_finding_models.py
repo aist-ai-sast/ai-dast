@@ -1,4 +1,6 @@
-from dastlib.domain import finding_models as finding_models_mod
+import pytest
+from dastlib.domain import agent_execution_models, finding_models as finding_models_mod
+from jsonschema import Draft202012Validator
 
 _FINDING_TARGET = """\
 name: finding-web
@@ -205,6 +207,32 @@ def _inconclusive(**fields):
             **fields,
         }
     )
+
+
+@pytest.mark.parametrize("kind", ["curated", "inconclusive"])
+@pytest.mark.parametrize(("fields", "accepted"), [
+    ({}, True),
+    ({"cwe": 0}, False),
+    ({"cwe": 0, "vulnerability_ids": ["CVE-2026-1234"]}, True),
+    ({"cwe": -1}, False),
+    ({"service": "", "component_name": ""}, False),
+    ({"service": " "}, True),
+    ({"component_name": " ", "component_version": "1"}, True),
+    ({"service": "", "component_name": "", "endpoints": [
+        {"protocol": "https", "host": "fixture.example.invalid", "port": 443, "path": "login"},
+    ]}, True),
+    ({"endpoints": [{"protocol": "https", "host": " "}]}, False),
+    ({"component_name": "", "component_version": "1"}, False),
+    ({"title": " "}, False),
+])
+def test_authored_schema_and_publication_accept_the_same_finding(kind, fields, accepted):
+    finding = (_finding if kind == "curated" else _inconclusive)(**fields)
+    payload_model = (agent_execution_models.CuratedReportPayload if kind == "curated"
+                     else agent_execution_models.InconclusiveReportPayload)
+    schema = agent_execution_models.closed_json_schema(payload_model)
+    output = {"kind": kind, "finding": finding.model_dump(mode="json")}
+    assert Draft202012Validator(schema).is_valid(output) is accepted
+    assert (not finding_models_mod.integration_signal_errors(finding)) is accepted
 
 
 def test_an_ungraded_finding_is_refused_by_the_name_its_own_author_writes(isolated_dast):

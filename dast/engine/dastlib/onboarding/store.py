@@ -19,13 +19,15 @@ from dastlib.domain.onboarding_models import (
     OnboardingProposal,
     OnboardingState,
     OnboardingTask,
-    TaskAccess,
+    ResearchProgress,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind, ResourceUploadCommand
-from dastlib.onboarding.access import HostAccess
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.shared_files import create_directory, share_file
+
+# The chat keeps a bounded excerpt; the session log retains the complete redacted stream.
+PROGRESS_TEXT_LIMIT = 16 * 1024
 
 
 class OnboardingNotFound(LookupError):
@@ -36,12 +38,16 @@ class OnboardingConflict(ValueError):
     """The requested transition no longer applies to the current conversation."""
 
 
+def task_storage_key(task) -> str:
+    """A task storage namespace includes its owner and never contains caller-selected paths."""
+    return kernel.canonical_digest((task.owner, task.id)).removeprefix("sha256:")
+
+
 class OnboardingStore:
     def __init__(
-        self, database: str | Path, *, redactor: ProjectRedactor, now=time.time, host_access: HostAccess | None = None,
+        self, database: str | Path, *, redactor: ProjectRedactor, now=time.time,
     ):
         self.database = Path(database)
-        self.host_access = host_access
         self.redactor = redactor
         self.now = now
         create_directory(self.database.parent)
@@ -68,8 +74,6 @@ class OnboardingStore:
         connection = sqlite3.connect(self.database)
         try:
             connection.execute("PRAGMA trusted_schema=OFF")
-            if self.host_access is not None:
-                self.host_access.attach(connection)
             # SQLite creates databases as 0644 before umask, so the service's 0007 umask
             # cannot add group write. Its journal inherits the database's corrected mode.
             share_file(self.database)
@@ -92,8 +96,6 @@ class OnboardingStore:
         task = OnboardingTask.model_validate_json(row[0])
         if task.owner != owner or task.id != task_id:
             raise OnboardingConflict("conversation identity does not match its stored owner")
-        if self.host_access is not None:
-            task.access = self.host_access.resolve(connection, task)
         return task
 
     @staticmethod
@@ -101,7 +103,7 @@ class OnboardingStore:
         connection.execute(
             "INSERT INTO onboarding_tasks(id, owner, document) VALUES (?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET document=excluded.document",
-            (task.id, task.owner, task.model_dump_json()),
+            (task.id, task.owner, task.model_dump_json(exclude_computed_fields=True)),
         )
 
     def _command(self, connection, owner, request_id, body) -> OnboardingTask | None:
@@ -139,20 +141,13 @@ class OnboardingStore:
             task = self._load(connection, owner, resource.task_id)
             self._expected(task, command.expected_revision, allow_earlier=not resource.replaces)
             if resource.replaces:
-                replaced = self._resource(connection, owner, task.id, resource.replaces)
+                self._resource(connection, owner, task.id, resource.replaces)
                 if connection.execute(
                     "SELECT 1 FROM onboarding_resources WHERE owner=? AND task_id=? "
                     "AND json_extract(document, '$.replaces')=?",
                     (owner, task.id, resource.replaces),
                 ).fetchone():
                     raise OnboardingConflict("attachment was already replaced; reload the current inputs")
-                task.access = task.access.model_copy(
-                    update={
-                        "credential_refs": tuple(
-                            ref for ref in task.access.credential_refs if ref not in replaced.credential_refs
-                        ),
-                    }
-                )
             self.append_input(task, body=f"Attached {resource.name}", resource_refs=(resource.id,))
             persist()
             self._insert_resource(connection, owner, resource)
@@ -184,7 +179,6 @@ class OnboardingStore:
         return resource
 
     def record_imported_credentials(self, claim, resource: OnboardingResource, references):
-        authority = self._host_authority()
         with self._transaction() as connection:
             task = self._held(connection, claim)
             if task.input_revision != claim.input_revision:
@@ -196,7 +190,6 @@ class OnboardingStore:
             )
             if not changed.rowcount:
                 raise OnboardingNotFound("resource is not attached to this task")
-            authority.imported(connection, task, f"resource:{resource.id}", references)
             task.revision += 1
             self._write(connection, task)
             return task
@@ -215,12 +208,12 @@ class OnboardingStore:
             ).fetchall()
             return [self._resource(connection, *row) for row in rows]
 
-    def pending_publications(self) -> list[OnboardingTask]:
+    def pending_tasks(self, state: OnboardingState) -> list[OnboardingTask]:
         with self._transaction() as connection:
             rows = connection.execute(
                 "SELECT document FROM onboarding_tasks WHERE json_extract(document, '$.state')=? "
                 "ORDER BY json_extract(document, '$.updated_at'), id",
-                (OnboardingState.PUBLISHING,),
+                (state,),
             ).fetchall()
         return [OnboardingTask.model_validate_json(row[0]) for row in rows]
 
@@ -243,8 +236,11 @@ class OnboardingStore:
         task.updated_at = self.now()
         with self._transaction() as connection:
             current = self._load(connection, task.owner, task.id)
-            if current.state != OnboardingState.PUBLISHING or current.approved_digest != task.approved_digest:
+            if (current.state not in {OnboardingState.PUBLISHING, OnboardingState.DELETING}
+                    or current.approved_digest != task.approved_digest):
                 raise OnboardingConflict("publication no longer matches the approved task")
+            if current.state == OnboardingState.DELETING:
+                task.state = OnboardingState.DELETING
             task.revision = current.revision + 1
             self._write(connection, task)
 
@@ -301,7 +297,8 @@ class OnboardingStore:
 
     def append_input(self, task: OnboardingTask, *, body: str, resource_refs=()):
         """Apply operator input inside the caller's held task transaction."""
-        if task.state in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING}:
+        if task.state in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,
+                          OnboardingState.DELETING, OnboardingState.DELETED}:
             raise OnboardingConflict("this task is not accepting messages")
         if not body.strip() and not resource_refs:
             raise OnboardingConflict("message has no content")
@@ -381,6 +378,11 @@ class OnboardingStore:
             task.lease_token = uuid.uuid4().hex
             task.lease_until = self.now() + lease_seconds
             task.claimed_input_revision = task.input_revision
+            self._complete_progress(task)
+            task.messages.append(OnboardingMessage(
+                id=task.lease_token, role=MessageRole.DAST, body="", created_at=self.now(),
+                progress=ResearchProgress(),
+            ))
             task.revision += 1
             self._write(connection, task)
             return OnboardingClaim(
@@ -413,30 +415,32 @@ class OnboardingStore:
                 raise OnboardingConflict("operator input changed during research")
             return task
 
-    def grant_access(self, owner, task_id, request_id, *, expected_revision, access: TaskAccess):
-        """Trusted host operator entry point; no gateway command is allowed to grant secret access."""
-        authority = self._host_authority()
-        body = {
-            "operation": "grant",
-            "task_id": task_id,
-            "revision": expected_revision,
-            "access": access.model_dump(mode="json"),
-        }
+    def record_progress(self, claim: OnboardingClaim, text: str):
         with self._transaction() as connection:
-            task = self._load(connection, owner, task_id)
-            if authority.repeated(connection, owner, request_id, body):
-                return task
-            self._expected(task, expected_revision)
-            self.append_input(task, body="The DAST operator updated the available access references.")
-            authority.replace(connection, task, request_id, body, access)
-            task.updated_at = self.now()
-            self._write(connection, task)
-            return task
+            task = self._held(connection, claim)
+            for index, message in enumerate(task.messages):
+                if message.id == claim.token and message.progress is not None:
+                    progress = message.progress.model_copy(update={
+                        "text": self.redactor((message.progress.text + "\n\n" + text).strip())[-PROGRESS_TEXT_LIMIT:],
+                    })
+                    task.messages[index] = message.model_copy(update={"progress": progress})
+                    self._write(connection, task)
+                    break
 
-    def _host_authority(self) -> HostAccess:
-        if self.host_access is None:
-            raise OnboardingConflict("this operation requires the host-owned access store")
-        return self.host_access
+    def _complete_progress(self, task, body=None):
+        """Settle the existing turn message without flooding the conversation with stream fragments."""
+        found = False
+        for index, message in enumerate(task.messages):
+            if message.progress is not None and message.progress.completed_at is None:
+                values = {"progress": message.progress.model_copy(update={"completed_at": self.now()})}
+                if body is not None:
+                    values["body"] = self.redactor(body)
+                task.messages[index] = message.model_copy(update=values)
+                found = True
+        if body and not found:
+            task.messages.append(self._message(MessageRole.DAST, body))
+
+
 
     def request_preparation(self, claim: OnboardingClaim, request: PreparationRequest):
         with self._transaction() as connection:
@@ -459,8 +463,6 @@ class OnboardingStore:
     def _record_preparation(self, connection, task, receipt):
         if task.pending_preparation is None or task.pending_preparation.key != receipt.key:
             raise OnboardingConflict("preparation receipt does not match the pending operation")
-        if receipt.credential_refs:
-            self._host_authority().imported(connection, task, f"preparation:{receipt.key}", receipt.credential_refs)
         task.preparation = [item for item in task.preparation if item.key != receipt.key] + [receipt]
         task.pending_preparation = None
         task.revision += 1
@@ -470,9 +472,9 @@ class OnboardingStore:
     def abandoned_preparations(self):
         with self._transaction() as connection:
             rows = connection.execute(
-                "SELECT document FROM onboarding_tasks WHERE json_extract(document, '$.state') IN (?, ?) "
+                "SELECT document FROM onboarding_tasks WHERE json_extract(document, '$.state') IN (?, ?, ?) "
                 "AND json_type(document, '$.pending_preparation')='object'",
-                (OnboardingState.CANCELLED, OnboardingState.FAILED),
+                (OnboardingState.CANCELLED, OnboardingState.FAILED, OnboardingState.DELETING),
             ).fetchall()
         return [OnboardingTask.model_validate_json(row[0]) for row in rows]
 
@@ -480,7 +482,7 @@ class OnboardingStore:
         with self._transaction() as connection:
             task = self._load(connection, previous.owner, previous.id)
             self._expected(task, previous.revision)
-            if task.state not in {OnboardingState.CANCELLED, OnboardingState.FAILED}:
+            if task.state not in {OnboardingState.CANCELLED, OnboardingState.FAILED, OnboardingState.DELETING}:
                 raise OnboardingConflict("this task resumed before cleanup")
             return self._record_preparation(connection, task, receipt)
 
@@ -491,8 +493,7 @@ class OnboardingStore:
             task.research_notes = self.redactor(notes)
             task.research_turns += 1
             task.research_error = ""
-            if message:
-                task.messages.append(self._message(MessageRole.DAST, message))
+            self._complete_progress(task, message)
             task.state = OnboardingState.QUEUED
             task.lease_token = ""
             task.lease_until = 0
@@ -506,6 +507,7 @@ class OnboardingStore:
         with self._transaction() as connection:
             task = self._held(connection, claim)
             task.research_error = self.redactor(error)
+            self._complete_progress(task)
             task.state = (
                 OnboardingState.QUEUED if task.input_revision != claim.input_revision else OnboardingState.FAILED
             )
@@ -526,7 +528,7 @@ class OnboardingStore:
     ):
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            task.messages.append(self._message(MessageRole.DAST, message))
+            self._complete_progress(task, message)
             if notes is not None:
                 task.research_notes = self.redactor(notes)
             task.research_turns += 1
@@ -592,8 +594,51 @@ class OnboardingStore:
             self._expected(task, expected_revision, allow_earlier=True)
             if task.state == OnboardingState.PUBLISHING:
                 raise OnboardingConflict("publication must settle before cancellation")
+            if task.state in {OnboardingState.DELETING, OnboardingState.DELETED}:
+                raise OnboardingConflict("task deletion is already in progress")
             task.state = OnboardingState.CANCELLED
+            self._complete_progress(task)
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1
             return self._commit_command(connection, task, request_id, command)
+
+    def request_delete(self, owner, task_id, request_id, *, expected_revision):
+        command = {"operation": "delete", "task_id": task_id, "revision": expected_revision}
+        with self._transaction() as connection:
+            repeated = self._command(connection, owner, request_id, command)
+            if repeated is not None:
+                return repeated
+            task = self._load(connection, owner, task_id)
+            self._expected(task, expected_revision, allow_earlier=True)
+            if task.state != OnboardingState.DELETED:
+                task.state = OnboardingState.DELETING
+                task.revision += 1
+            return self._commit_command(connection, task, request_id, command)
+
+    def delete(self, previous: OnboardingTask, *, cleanup):
+        """Clean and erase a stopped task while its caller holds the task's exclusive host lock."""
+        with self._transaction() as connection:
+            task = self._load(connection, previous.owner, previous.id)
+            if task.state == OnboardingState.DELETED:
+                return task
+            if task.state != OnboardingState.DELETING or task.pending_preparation is not None:
+                raise OnboardingConflict("task is not ready for deletion")
+            resources = connection.execute(
+                "SELECT id FROM onboarding_resources WHERE owner=? AND task_id=?", (task.owner, task.id),
+            ).fetchall()
+        cleanup(task, tuple(row[0] for row in resources))
+        with self._transaction() as connection:
+            current = self._load(connection, task.owner, task.id)
+            if current.state == OnboardingState.DELETED:
+                return current
+            self._expected(current, task.revision)
+            if current.state != OnboardingState.DELETING or current.pending_preparation is not None:
+                raise OnboardingConflict("task changed during deletion")
+            connection.execute("DELETE FROM onboarding_resources WHERE owner=? AND task_id=?", (task.owner, task.id))
+            task = OnboardingTask(
+                id=task.id, owner=task.owner, revision=task.revision + 1, state=OnboardingState.DELETED,
+                request=OnboardingInput(), updated_at=self.now(),
+            )
+            self._write(connection, task)
+            return task

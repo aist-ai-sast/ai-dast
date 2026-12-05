@@ -98,7 +98,7 @@ class ProjectLayout:
 
     @property
     def onboarding_host_dir(self) -> str:
-        """Runner-private grants and execution state, absent from gateway mounts."""
+        """Runner-private onboarding execution state, absent from gateway mounts."""
         return os.path.join(self.operator_workspace_dir, "onboarding")
 
     @property

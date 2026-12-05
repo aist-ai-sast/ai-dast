@@ -3,36 +3,10 @@
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
-from dastlib.domain.file_models import RelativePath
 from dastlib.domain.plan_models import PlanSection
-from dastlib.domain.source_models import SourceOrigin
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
-
-
-class TaskAccess(BaseModel):
-    """Host-operator grants. Mentioning a reference in a prompt cannot mint one."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    credential_refs: tuple[str, ...] = ()
-    aws_profiles: tuple[str, ...] = ()
-    source_repositories: dict[RelativePath, RelativePath] = Field(
-        default_factory=dict, description="Logical repository names mapped to existing source-target paths; "
-        "granted by the host operator, using the same mapping as a target's repos declaration",
-    )
-    source_origins: dict[RelativePath, SourceOrigin] = Field(
-        default_factory=dict,
-        description="Optional acquisition origins for granted source repositories that are absent; "
-        "existing checkouts and their working trees are never replaced during onboarding",
-    )
-
-    @model_validator(mode="after")
-    def _origins_are_granted(self):
-        if self.source_origins.keys() - self.source_repositories.keys():
-            raise ValueError("source_origins must name repositories granted in source_repositories")
-        return self
 
 
 class TargetKind(StrEnum):
@@ -49,6 +23,8 @@ class OnboardingState(StrEnum):
     PUBLISHED = "published"
     CANCELLED = "cancelled"
     FAILED = "failed"
+    DELETING = "deleting"
+    DELETED = "deleted"
 
 
 class MessageRole(StrEnum):
@@ -115,6 +91,13 @@ class ApproveOnboardingCommand(OnboardingMutation):
     proposal_digest: str = Field(min_length=1)
 
 
+class ResearchProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: str = ""
+    completed_at: float | None = None
+
+
 class OnboardingMessage(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -123,6 +106,7 @@ class OnboardingMessage(BaseModel):
     body: str
     created_at: float
     resource_refs: tuple[str, ...] = ()
+    progress: ResearchProgress | None = None
 
 
 class ProposedBinding(BaseModel):
@@ -160,10 +144,44 @@ class ProposalCheck(BaseModel):
     #: The plan section the check is proposed for. Members as a `Literal`, so the published proposal
     #: schema states the values inline.
     category: Literal[PlanSection.FLOOR, PlanSection.EXPLORE]
-    id: str = ""
-    skill: str
-    scope: str = ""
-    configuration: dict[str, Any] = Field(default_factory=dict)
+    configuration: dict[str, Any]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _canonical_check(cls, value):
+        """Read serialized display columns without retaining a second copy of check facts."""
+        if not isinstance(value, dict):
+            return value
+        payload = dict(value)
+        configuration = dict(payload.get("configuration") or {})
+        for field in ("id", "skill", "scope"):
+            if field in payload:
+                column = payload.pop(field)
+                if field in configuration and configuration[field] != column:
+                    raise ValueError(f"check {field} disagrees with its configuration")
+                if field not in configuration and column != "":
+                    configuration[field] = column
+            if field in configuration and not isinstance(configuration[field], str):
+                raise ValueError(f"check {field} must be text")
+        if "skill" not in configuration:
+            raise ValueError("check configuration must name its skill")
+        payload["configuration"] = configuration
+        return payload
+
+    @computed_field
+    @property
+    def id(self) -> str:
+        return self.configuration.get("id", "")
+
+    @computed_field
+    @property
+    def skill(self) -> str:
+        return self.configuration["skill"]
+
+    @computed_field
+    @property
+    def scope(self) -> str:
+        return self.configuration.get("scope", "")
 
 
 class ProposalDescription(BaseModel):
@@ -210,11 +228,17 @@ class OnboardingTask(BaseModel):
     research_notes: str = ""
     research_error: str = ""
     research_turns: int = 0
-    access: TaskAccess = Field(default_factory=TaskAccess)
     preparation: list[PreparationReceipt] = Field(default_factory=list)
     pending_preparation: PreparationRequest | None = None
     preparation_input_revision: int = 0
     updated_at: float
+
+    @model_validator(mode="before")
+    @classmethod
+    def _retire_access_projection(cls, value):
+        if isinstance(value, dict):
+            value = {key: item for key, item in value.items() if key != "access"}
+        return value
 
 
 class OnboardingClaim(BaseModel):

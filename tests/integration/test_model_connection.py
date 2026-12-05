@@ -7,6 +7,30 @@ import pytest
 from dastlib.domain.claude_models import MODEL_ENVIRONMENT, PROVIDER_ENVIRONMENT
 
 
+@pytest.mark.parametrize("mode", [(), ("--onboarding",)], ids=["scan", "onboarding"])
+def test_model_readiness_uses_the_runner_existing_home_login(isolated_dast, tmp_path, mode):
+    isolated_dast.own_project()
+    isolated_dast.overlay_org(claude={"backend": "native", "backends": {"native": {}}})
+    for name in (*MODEL_ENVIRONMENT, *PROVIDER_ENVIRONMENT, "DAST_CLAUDE_BACKEND", "CLAUDE_CONFIG_DIR"):
+        isolated_dast.env.pop(name, None)
+    home = tmp_path / "runner-home"
+    home.mkdir()
+    (home / "native-login").write_text("logged-in")
+    isolated_dast.env["HOME"] = str(home)
+    cli = tmp_path / "native-cli"
+    cli.write_text(
+        "#!/usr/bin/python3\nfrom pathlib import Path\nimport sys\n"
+        "assert sys.argv[1:] == ['auth', 'status', '--json']\n"
+        "sys.exit(0 if (Path.home() / 'native-login').is_file() else 1)\n"
+    )
+    cli.chmod(0o755)
+    result = isolated_dast.run("model-check", "--scan-cli", str(cli), *mode)
+    assert json.loads(result.stdout) == {"configuration_valid": True}
+    (home / "native-login").unlink()
+    refused = isolated_dast.run("model-check", "--scan-cli", str(cli), *mode, check=False)
+    assert refused.returncode == 1
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(shutil.which("claude") is None, reason="requires the live-model container's Claude CLI")
 @pytest.mark.parametrize("mode", [(), ("--onboarding",)], ids=["scan", "onboarding"])

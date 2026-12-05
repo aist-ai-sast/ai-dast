@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Any, ClassVar, Literal, get_args
+from typing import Annotated, Any, ClassVar, Literal, TypeVar, get_args
 
-from pydantic import AfterValidator, BeforeValidator, Field, StringConstraints
+from jsonschema import Draft202012Validator
+from pydantic import AfterValidator, BeforeValidator, Field, GetPydanticSchema, StringConstraints
 
 from dastlib.domain import aist_envelope as aist_envelope_mod
 from dastlib.domain.aist_envelope import published
@@ -301,23 +302,56 @@ def authored_vocabulary_errors(finding: BaseFinding) -> tuple[str, ...]:
     return tuple(errors)
 
 
+#: The publication requirements are also the authored schema. Stored artifact models stay tolerant;
+#: the same rules are applied when writing, repairing and exporting a primary finding.
+_PRIMARY_FINDING_SCHEMA = {
+    "type": "object",
+    "allOf": [
+        *[
+            {"description": f"finding requires a nonblank {name}",
+             "required": [name], "properties": {name: {"type": "string", "pattern": r"\S"}}}
+            for name in ("target", "title", "asset", "summary", "source_item")
+        ],
+        {"description": "cwe must be a nonnegative integer",
+         "properties": {"cwe": {"type": "integer", "minimum": 0}}},
+        {"description": "finding requires a primary cwe or at least one CVE vulnerability_id",
+         "anyOf": [
+             {"required": ["cwe"], "properties": {"cwe": {"type": "integer", "minimum": 1}}},
+             {"required": ["vulnerability_ids"],
+              "properties": {"vulnerability_ids": {"type": "array", "minItems": 1}}},
+         ]},
+        {"description": "component_version requires component_name",
+         "if": {"required": ["component_version"],
+                "properties": {"component_version": {"type": "string", "minLength": 1}}},
+         "then": {"required": ["component_name"],
+                  "properties": {"component_name": {"type": "string", "minLength": 1}}}},
+        {"description": "finding requires endpoints or both service and component_name",
+         "anyOf": [
+             {"required": ["endpoints"], "properties": {"endpoints": {"type": "array", "minItems": 1}}},
+             {"required": ["service", "component_name"],
+              "properties": {name: {"type": "string", "minLength": 1}
+                             for name in ("service", "component_name")}},
+         ]},
+        {"description": "each endpoint requires a nonblank protocol and host",
+         "properties": {"endpoints": {"type": "array", "items": {
+             "type": "object", "allOf": [{"required": ["protocol", "host"],
+                 "properties": {name: {"type": "string", "pattern": r"\S"} for name in ("protocol", "host")}}],
+         }}}},
+    ],
+}
+
+
+_Finding = TypeVar("_Finding", bound=BaseFinding)
+AuthoredFinding = Annotated[_Finding, GetPydanticSchema(
+    get_pydantic_json_schema=lambda schema, handler: {"allOf": [handler(schema), _PRIMARY_FINDING_SCHEMA]},
+)]
+
+
 def integration_signal_errors(finding: BaseFinding) -> tuple[str, ...]:
-    """Validate the complete primary-finding contract at normal and repair write boundaries."""
-    errors = []
-    for field_name in ("target", "title", "asset", "summary", "source_item"):
-        if not getattr(finding, field_name).strip():
-            errors.append(f"finding requires a nonblank {field_name}")
-    if finding.cwe < 0:
-        errors.append("cwe must be a positive integer")
-    if finding.cwe <= 0 and not finding.vulnerability_ids:
-        errors.append("finding requires a primary cwe or at least one CVE vulnerability_id")
-    if finding.component_version and not finding.component_name:
-        errors.append("component_version requires component_name")
-    if not finding.endpoints and not (finding.service and finding.component_name):
-        errors.append("finding requires endpoints or both service and component_name")
-    for index, endpoint in enumerate(finding.endpoints):
-        if not endpoint.protocol.strip():
-            errors.append(f"endpoints[{index}] requires a nonblank protocol")
-        if not endpoint.host.strip():
-            errors.append(f"endpoints[{index}] requires a nonblank host")
-    return tuple(errors)
+    """Validate the same primary-finding requirements advertised to the author."""
+    payload = finding.model_dump(mode="json")
+    return tuple(
+        f"{rule['description']} ({error.json_path})"
+        for rule in _PRIMARY_FINDING_SCHEMA["allOf"]
+        for error in Draft202012Validator(rule).iter_errors(payload)
+    )

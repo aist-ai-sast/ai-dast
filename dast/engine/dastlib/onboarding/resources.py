@@ -234,6 +234,11 @@ class ResourceStore:
             raise ValueError("only a consumed private credential input can be discarded")
         self._discard(resource)
 
+    def discard_task(self, task, resource_ids):
+        """Remove all selected task inputs through the same guarded resource-file owner."""
+        for resource_id in resource_ids:
+            self._discard(self.store.resource(task.owner, task.id, resource_id))
+
     def discard_retired_credentials(self):
         """Recover interrupted cleanup without retaining cancelled or superseded secret uploads."""
         for resource in self.store.retired_credential_inputs():

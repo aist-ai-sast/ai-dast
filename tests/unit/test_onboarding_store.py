@@ -8,7 +8,85 @@ from dastlib.domain.onboarding_models import (
     ProposedTarget,
 )
 from dastlib.onboarding.store import OnboardingConflict, OnboardingNotFound, OnboardingStore
+from dastlib.preparation.models import PreparationReceipt, PreparationRequest
 from dastlib.secret_scrub import ProjectRedactor
+
+
+def test_progress_is_redacted_and_updates_one_turn_without_invalidating_actions(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    revision = store.get("a", task.id).revision
+    store.record_progress(claim, "Inspecting existing targets")
+    store.record_progress(claim, "Credential private-password found")
+    current = store.get("a", task.id)
+    assert current.revision == revision
+    assert len(current.messages) == 2
+    assert "Inspecting existing targets" in current.messages[-1].progress.text
+    assert "private-password" not in current.model_dump_json()
+    finished = store.finish(claim, message="Which environment should be investigated?")
+    assert len(finished.messages) == 2
+    assert finished.messages[-1].id == claim.token
+    assert finished.messages[-1].progress.completed_at == 100
+    assert finished.messages[-1].body == "Which environment should be investigated?"
+
+
+def test_delete_fences_worker_cleans_history_and_keeps_creation_retry_deleted(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    deleting = store.request_delete("a", task.id, "delete", expected_revision=task.revision)
+    assert deleting.state == OnboardingState.DELETING
+    with pytest.raises(OnboardingConflict):
+        store.finish(claim, message="A late answer")
+    with pytest.raises(OnboardingNotFound):
+        store.request_delete("other", task.id, "delete", expected_revision=task.revision)
+    cleaned = []
+    deleted = store.delete(deleting, cleanup=lambda task, ids: cleaned.append((task.id, ids)))
+    assert cleaned == [(task.id, ())]
+    assert deleted.state == OnboardingState.DELETED
+    assert not deleted.messages and not deleted.research_notes and not deleted.request.prompt
+    assert store.request_delete("a", task.id, "delete", expected_revision=task.revision) == deleted
+    assert store.create("a", "create", _request()) == deleted
+    with pytest.raises(OnboardingConflict):
+        store.add_message("a", task.id, "late", expected_revision=task.revision, body="Resume")
+
+
+def test_deletion_cleans_current_receipts_without_blocking_other_conversations(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    request = PreparationRequest(key="build", purpose="build", description="Build", profile="build", argv=("true",))
+    store.request_preparation(claim, request)
+    stale = store.request_delete("a", task.id, "delete", expected_revision=task.revision)
+    receipt = PreparationReceipt(key="build", digest="intent", purpose="build", description="Build", profile="build",
+                                 image_id="image", container="owned", state="uncertain")
+    store.settle_abandoned_preparation(stale, receipt)
+    cleaned = []
+
+    def cleanup(current, resource_ids):
+        assert current.preparation == [receipt]
+        assert not resource_ids
+        other = _store(tmp_path).create("a", "other", _request())
+        cleaned.append(other.id)
+
+    assert store.delete(stale, cleanup=cleanup).state == OnboardingState.DELETED
+    assert store.get("a", cleaned[0]).state == OnboardingState.QUEUED
+
+
+def test_existing_task_loads_without_retired_access_projection(tmp_path):
+    import json
+    import sqlite3
+
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    payload = task.model_dump(mode="json")
+    payload["access"] = {"credential_refs": ["legacy-account"], "aws_profiles": []}
+    with sqlite3.connect(store.database) as connection:
+        connection.execute("UPDATE onboarding_tasks SET document=? WHERE id=?", (json.dumps(payload), task.id))
+    assert "access" not in store.get("a", task.id).model_dump()
+    claim = store.claim(lease_seconds=30)
+    assert store.finish(claim, message="Continued").state == OnboardingState.WAITING
 
 
 def _store(tmp_path, now=lambda: 100):

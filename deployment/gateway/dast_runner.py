@@ -32,7 +32,6 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 # Resolve the engine from this deployed script's repository-relative location.
@@ -90,7 +89,6 @@ from dastlib.run.runner_session import (  # noqa: E402
     run_job_session,
 )
 from dastlib.scan_launch import (  # noqa: E402
-    AGENT_EXECUTION_PROMPT,
     ScanCliUnavailable,
     build_continuation_input,
     build_job_input,
@@ -156,59 +154,23 @@ def _claim(run_directory: str) -> bool:
     return True
 
 
-def _process_is_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists, owned by another user on this host
-    return True
 
 
-def _process_is_the_session_for(pid: int, session_id: str) -> bool:
-    """Verify a pid before any watchdog may signal its process group.
-
-    Identity is an exact argv element derived from the durable job attempt. A resumed session must also
-    carry the runner's system prompt. Unreadable process metadata fails closed as "not this session".
-    """
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            argv = handle.read().split(b"\0")
-    except OSError:
-        return False
-    # The flag AND its value, adjacent. The value alone is a bare UUID, and the same CLI takes one as the
-    # argument of `--resume` — which is what an operator inspecting a stuck run types, and whose process
-    # group this answer would then arm a signal at.
-    expected = session_id.encode()
-    if any(argv[index] == b"--session-id" and value == expected for index, value in enumerate(argv[1:])):
-        return True
-    resumed = any(argv[index] == b"--resume" and value == expected for index, value in enumerate(argv[1:]))
-    return resumed and AGENT_EXECUTION_PROMPT.encode() in argv
 
 
-class _AdoptedSession:
-    """Expose identity-checked liveness for a session this supervisor did not fork.
-
-    `poll()` returns only running/gone because an adopted process has no waitable child exit status.
-    """
-
-    def __init__(self, pid: int, session_id: str) -> None:
-        self.pid = pid
-        self._session_id = session_id
-
-    def poll(self) -> int | None:
-        if not _process_is_alive(self.pid):
-            return 0
-        return None if _process_is_the_session_for(self.pid, self._session_id) else 0
 
 
-@dataclass(frozen=True)
-class _LiveSession:
-    pid: int
-    session_id: str = ""
-    job_id: str = ""
-    attempt: int = 0
+
+
+_process_is_alive = runner_host_mod.process_is_alive
+_process_is_the_session_for = runner_host_mod.process_is_the_session_for
+_AdoptedSession = runner_host_mod.AdoptedSession
+_stop_sessions = runner_host_mod.stop_sessions
+
+
+def _live_sessions_for_run(project_root: str, run_id: str, *, runs_dir: str = ""):
+    scan_run_dir = run_folder.run_dir(runs_dir, run_id) if runs_dir else _scan_run_dir(project_root, run_id)
+    return runner_host_mod.live_sessions_for_run(os.path.dirname(scan_run_dir), run_id)
 
 
 def _claimed_unfinished_runs(runs_root: str) -> list[tuple[str, str]]:
@@ -225,34 +187,6 @@ def _claimed_unfinished_runs(runs_root: str) -> list[tuple[str, str]]:
     return unfinished
 
 
-def _live_sessions_for_run(project_root: str, run_id: str, *, runs_dir: str = ""):
-    """Every process the canonical per-run session registry proves is live."""
-    scan_run_dir = run_folder.run_dir(runs_dir, run_id) if runs_dir else _scan_run_dir(project_root, run_id)
-    rows = session_registry_mod.records(os.path.dirname(scan_run_dir), run_id)
-    found = []
-    seen = set()
-    for row in rows:
-        pid = int(row.process_id or 0)
-        job_id = str(row.job_id or "")
-        attempt = int(row.attempt or 0)
-        # Session identity follows the opening attempt; legacy rows fall back to the serving attempt.
-        session_attempt = int(row.session_attempt or 0) or attempt
-        expected_session_id = job_session_id(run_id, job_id, session_attempt) if job_id else ""
-        if pid < 1 or pid in seen:
-            continue
-        if str(row.session_id or "") != expected_session_id:
-            continue
-        if _process_is_alive(pid) and _process_is_the_session_for(pid, expected_session_id):
-            found.append(
-                _LiveSession(
-                    pid=pid,
-                    session_id=expected_session_id,
-                    job_id=job_id,
-                    attempt=attempt,
-                )
-            )
-            seen.add(pid)
-    return tuple(found)
 
 
 def _supervise_adopted_sessions(
@@ -260,7 +194,7 @@ def _supervise_adopted_sessions(
     runs_root: str,
     project_root: str,
     run_id: str,
-    sessions: tuple[_LiveSession, ...],
+    sessions: tuple[session_registry_mod.SessionRecord, ...],
     spool_dir: str,
     scan_run_dir: str,
     grace_seconds: int,
@@ -288,22 +222,6 @@ def _supervise_adopted_sessions(
         )
 
 
-def _stop_sessions(sessions, *, grace_seconds: int, poll_seconds: int) -> None:
-    """Stop every named session, then report the ones that would not exit.
-
-    Each session is independent, so one that survives SIGKILL must not leave the others running;
-    the sweep still fails afterwards, because an unconfirmed exit may not be reported as stopped.
-    """
-    survivors = []
-    for live in sessions:
-        session = _AdoptedSession(live.pid, live.session_id)
-        try:
-            runner_host_mod.stop_owned_process(session, grace_seconds=grace_seconds, poll_seconds=poll_seconds)
-        except RuntimeError as error:
-            logger.error("session %s could not be stopped: %s", live.session_id, error)
-            survivors.append(live.session_id)
-    if survivors:
-        raise RuntimeError("sessions did not exit; their claims must remain held: " + ", ".join(survivors))
 
 
 def _fail_claims_no_worker_holds(project_root, scan_run_dir, run_id, *, detail):
@@ -967,17 +885,14 @@ def _launch_one_shot_job(
         command=command,
         instruction=instruction,
         session_identity=session_identity,
-        job_id=job_id,
-        attempt=attempt,
-        phase=phase,
+        attribution=session_registry_mod.SessionAttribution(job_id=job_id, attempt=attempt, phase=phase),
         scan_run_dir=scan_run_dir,
-        spool_dir=spool_dir,
+        sentinel_path=os.path.join(spool_dir, STOP_SENTINEL_FILENAME) if watch_stop else "",
+        mirror_path=os.path.join(scan_run_dir, STOP_SENTINEL_FILENAME) if mirror_stop and watch_stop else "",
         grace_seconds=grace_seconds,
         poll_seconds=poll_seconds,
         popen=popen,
         engine_run=engine_run,
-        mirror_stop=mirror_stop,
-        watch_stop=watch_stop,
         connection=connection,
     )
     services = OneShotServices(
@@ -985,12 +900,10 @@ def _launch_one_shot_job(
         job_layout=_job_layout,
         project_redactor=secret_scrub_mod.project_redactor,
         register_session=session_registry_mod.register,
-        session_usage_from_response=(session_registry_mod.SessionUsage.from_platform_response),
         watch_for_stop=_watch_for_stop,
         thread=threading.Thread,
         open_session_log=_open_session_log,
         stream_appender=spool.stream_appender,
-        stop_sentinel_filename=STOP_SENTINEL_FILENAME,
     )
     return launch_one_shot_job(request, services)
 

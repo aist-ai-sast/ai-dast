@@ -27,14 +27,17 @@ class ContainerExecutor:
         self.settings = settings
 
     def command(self, *arguments):
-        completed = subprocess.run(
-            [self.settings.executable, *map(str, arguments)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=self.settings.control_timeout_seconds,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                [self.settings.executable, *map(str, arguments)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=self.settings.control_timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"container control operation {arguments[0]} timed out") from None
         if completed.returncode:
             # Container diagnostics may include application secrets. The receipt names the failed
             # control operation; application output is collected separately through the redactor.

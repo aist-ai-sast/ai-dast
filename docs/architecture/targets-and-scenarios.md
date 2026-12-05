@@ -39,14 +39,15 @@ activated. A missing or modified bundle is refused. Target-specific references i
 must remain inside that bundle. Legacy targets retain their existing live-spec drift checks and
 shared target-runbook references.
 
-For an existing `depends_on[].setup` such as `../service/setup.md`, onboarding first
-checks the integrator's ordinary target access. The same bundle builder retains that
+For an existing `depends_on[].setup` such as `../service/setup.md`, onboarding checks
+the integrator's research capability and resolves the target from the instance catalog.
+The same bundle builder retains that
 target's setup tree and helpers under `.dependencies/service`, recording its source
 revision/content digest in the manifest. The runbook resolver resolves the original
 reference against that retained tree. Missing setup documents are refused before a
 proposal is accepted. Phase 3 and the existing dependency/fixture ledger keep their
 roles; updating the live dependency cannot change this target's approved procedures.
-This does not grant the dependent target's credentials or source checkouts.
+Retaining setup files does not expand a subsequent scan's credential or source scope.
 
 This pins target data and retained runbooks, not the engine release or all organization settings.
 Deployment changes and those broader runtime dependencies need their own coordination with live runs.
@@ -170,7 +171,7 @@ value. The shared account resolver uses this key for launch readiness and authen
 checks; it neither copies nor renames the stored record. The account's `tier` still
 selects its environment. Without this optional binding, existing `ref@environment`
 and target-scoped `ref` resolution remain in effect. Onboarding accepts explicit
-bindings only to credentials granted to that task and present in the external store.
+bindings only to credentials present in the external store.
 
 **A run does not edit it.** If a run hits a problem because the spec says something wrong, that is a
 finding to report, not a file to adjust — a run that can edit its own definition of what to test can
@@ -235,7 +236,8 @@ ownership postconditions, and cleanup. It does not execute that population merel
 to make the onboarding proposal appear ready. Unresolved account requirements are
 questions for the operator; planned fixture creation is work for scan Phase 3.
 
-An agent requests a typed operation with resource references and a versioned recipe.
+An agent researches through the host tools and can optionally request a typed operation
+with resource references and a versioned recipe.
 It does not implement locking, whole-store JSON edits, process supervision, publication
 or retry bookkeeping in its prompt. The engine returns observations and receipts;
 when interpretation or a changed recipe is needed, the agent reasons about those
@@ -243,17 +245,17 @@ results. The engine does not infer business roles or select adequate test covera
 from an HTTP status or a successful build exit. Formal validity and research quality
 are different requirements. `dast onboarding work` drives durable research turns,
 questions, typed preparation requests and validated proposals. Its lease covers the
-whole turn, including source extraction and engine execution. New operator input
+whole turn, including host research and optional preparation execution. New operator input
 invalidates the old turn's authority. The researcher receives the current scenario's
 schema from the same Pydantic model the engine validates, rather than a separately
 maintained schema file.
 
-The research transport shares `OneShotStream`, `parse_structured_result` and
+Research and scan sessions share process supervision, terminal receipts and exit
+accounting. The research transport also shares `OneShotStream`, `parse_structured_result` and
 `result_correction.correct_in_session` with the check runner. A schema or proposal
 refusal resumes the same Claude session with the existing `build_correction_input`:
 correct the refused output while retaining the investigation and its evidence.
-The shared helper was extracted from the check runner; it does not add a second
-retry policy. Onboarding validates the candidate bundle and credential bindings
+Onboarding validates the candidate bundle and credential bindings
 before accepting a proposal, and only then makes it available for operator approval.
 If the correction is also refused, the task reports failure through its existing
 retry action. Broken transport is not interpreted as an output-format correction.
@@ -282,26 +284,19 @@ refused. Later uploads append to that same conversation and resource store.
 Credential persistence already has one host operation, `dast credentials apply`:
 private stdin carries `updates` and optional `expected` mappings to the existing
 installation store. The engine locks and merges records, refuses stale replacement,
-and prints only a changed count. This is a trusted host interface, not a task access
-grant. The worker checks task grants before invoking it. `dast onboarding grant`
-accepts task-specific credential/profile reference grants from the trusted host
-operator. The same grant accepts `source_repositories`, mapping logical repository
-names to existing directories under `source-target`, exactly as a target's `repos`
-declaration does. For example, `{"source_repositories":{"application":"shared/application"}}`
-grants that checkout for a source-driven conversation. This command replaces the
-complete grant; include credential/profile references that must remain available.
-The worker resolves it through `layout.target_repo_dir` and uses the same
-`snapshot_sources` committed-tree exporter as ordinary run builds, including pinned
-submodules. Temporary research snapshots omit `.git` and dirty/untracked files;
-the checkout remains unchanged. Publication validates the referenced repositories
-against the task's grant and keeps ordinary `repos`/`sources` declarations. It does
-not copy sources into target bundles or create a second source store. A subsequent
-run still performs its ordinary synchronization and revision pinning.
+and prints only a changed count. Onboarding uses this same store and host interface.
+Research has the host runner's tools, inherited environment, home, project settings,
+MCP configuration, network access and existing credentials. No task-specific grant
+store or separate tool allowlist is involved. Git checkouts remain under the normal
+instance source root; research can inspect their metadata and working trees.
+Publication checks referenced repositories for readable commits and retains ordinary
+`repos`/`sources` declarations. Sources are not copied into target bundles. A subsequent
+scan performs its normal synchronization and revision pinning.
 
 For uploaded sources, a draft maps `sources[].artifact` to an active SOURCE
 attachment through `source_archives`. The engine assigns its typed `archive`
 identity (SHA-256 and provenance) and retains the verified bytes under the existing
-`source-target/.archives` root. No Git commit or repository grant is inferred.
+`source-target/.archives` root. No Git commit is inferred.
 Approved descriptions, snapshots and change intelligence carry that identity.
 Archive-only targets do not require a Git trigger or source-pin gate; the archive
 alone does not establish correspondence to a deployed build or Git change history.
@@ -310,25 +305,19 @@ existing source checkouts. Operators migrating an instance must preserve its
 source root; Git persistence of a target description does not persist its sources.
 
 Uploaded credential JSON is consumed into task-owned records in the same
-secret store; its temporary resource file is removed after the grant is durable,
-and its contents are never mounted into the research session. The worker also removes
+secret store; its temporary resource file is removed after the import is durable,
+and it is not included among the research attachments. The worker also removes
 cancelled or superseded credential uploads and retries interrupted post-import cleanup.
 Active unconsumed inputs remain available for their intended handoff. Long-lived
 host redactors notice credential-file changes and retain replaced values for late
-session output. Login/role verification remains a separate preparation result.
+session output. Saved credentials do not establish login or role verification;
+research must verify those through the application.
 
-Host grants and credential-import receipts live under `onboarding_host_dir`, in the
-runner's private operator workspace. The gateway sees a display projection in the
-conversation database; neither that projection nor a preparation receipt supplied
-through the shared database grants host access. Grant changes and their conversation
-updates commit together using SQLite attached databases with rollback journals.
-Their idempotency records stay private, so replaying an old grant after revocation
-does not restore it. Replacing an uploaded credential retires its old task references;
-it does not delete the installation's credential history or alter existing runs.
-These records contain references and permissions, not passwords or AWS keys. Secret
-values remain in the installation's external `creds_path` store. Container input and
-credential-output files are temporary transfers: after credential import and durable
-completion, the executor removes them. An interrupted operation retains uncommitted
+Credential-import references remain with the existing resource and preparation
+receipts. Replacing an attachment does not delete credentials from the installation
+store or alter existing runs. Secret values remain in the external `creds_path` store.
+Container input and credential-output files are temporary transfers: after credential
+import and durable completion, the executor removes them. An interrupted operation retains uncommitted
 output for recovery rather than losing access to an account it may already have created.
 After durable completion the executor also retires its stopped container and scratch
 directory. BuildKit history is labelled with the operation and intent identity, then
@@ -338,17 +327,30 @@ the same receipt without repeating the external operation.
 
 Research workspaces and preparation state are private to the host runner. Attachments
 are opened as regular files without following shared-directory or file symlinks,
-copied into the private workspace, and verified there before being mounted for research
-or execution. Credentials are imported from verified bytes and are not mounted for
-research. Preparation namespaces include both the integrator and conversation identity.
+copied into the private workspace, and verified there before research or recipe execution.
+Credential attachments are imported from verified bytes into the host store that research
+can access. Preparation namespaces include both the integrator and conversation identity.
 
-Research uses Claude Code's [restricted mode and file permissions](https://code.claude.com/docs/en/permissions)
-inside the filesystem namespace. It receives only explicit model-auth environment
-variables, or an operator-selected dedicated `auth_directory` in the shared
-[Claude backend configuration](../deployment/configuration.md#claude-backend).
-The latter is a persistent Claude configuration directory for the CLI's own login
-and refresh mechanism, excluded from research file reads. It must not be the
-operator's whole home. See [Claude Code authentication](https://code.claude.com/docs/en/authentication).
+Research uses the same CLI launch policy, backend configuration and process namespace
+as host scan sessions, without onboarding-specific filesystem masks. PID isolation
+and the shared stop supervisor terminate detached descendants when the session ends.
+Optional recipe profiles remain available for work that needs their toolchain.
+
+Nonfinal text and thinking events pass through the existing stream redactor into
+one bounded progress block per research turn in the conversation document. Progress
+updates do not change the action revision. The full redacted transport stream remains
+in the runner's private session log; AIST presents the excerpt inline in the chat.
+
+`DELETE /integrations/v2/onboarding/tasks/<task_id>` records an idempotent deletion
+request. The task stays `deleting` until the host has stopped research, settled any
+pending recipe, and removed its inputs, workspaces and DAST session logs. The existing
+task lock serializes research, publication and cleanup; interrupted cleanup retries
+in the worker. Already-started publication settles under that lock before cleanup.
+Published targets, bindings, shared source archives and external credentials remain.
+A minimal `deleted` identity and command digests prevent delayed retries from
+recreating the conversation; its stored task messages and inputs are erased. Native
+CLI session history remains under the CLI's configured retention policy and is not
+purged by task deletion.
 
 ### Execution environments
 
@@ -364,15 +366,14 @@ client or mobile package may have no URL. This describes request intake, not a
 claim that artifact-only scan launch or device readiness is implemented. Container
 recipe execution is available; those complete scan and device paths remain work in progress.
 
-AWS access is optional throughout onboarding. Without an authorized AWS reference,
-investigation makes no AWS calls. Missing or expired cloud access affects only the
-steps and checks that depend on it; independent source, HTTP, build and fixture work
+AWS access is optional throughout onboarding. Research can use the host's existing AWS CLI
+profiles and SSO session. Missing or expired cloud access affects only the steps and
+checks that depend on it; independent source, HTTP, build and fixture work
 continues. A proposal may be approved with explicit cloud-coverage limitations when
 its other prerequisites are satisfied. This does not remove an existing target's
 AWS binding or change an existing scan's session gate. A `discover-aws` research
-decision uses existing snapshot collectors with a granted host profile. It does not
-copy AWS credential files into the agent namespace. The publication boundary does
-not require a live AWS session.
+decision uses existing snapshot collectors with an existing host profile. Credentials remain
+in the normal host configuration. The publication boundary does not require a live AWS session.
 
 Preparation separates source acquisition, build, application launch, account
 provisioning and fixture population. An existing `build.setup` can prepare data
@@ -455,8 +456,8 @@ owned operations ledger. The host freezes the recipe, profile, admitted account
 keys and resource identities, then invokes the same `PreparationExecutor` as
 onboarding. Recovery adopts its receipt without minting another operation. The
 managed target is exposed as the `target` resource; previous operation outputs are
-addressable by operation identity. Private executor state stays outside agent and
-gateway mounts and runtime backups. Verified output artifacts enter the run tree.
+addressable by operation identity. Private executor state stays outside recipe-container
+and gateway mounts and runtime backups. Verified output artifacts enter the run tree.
 Close jobs retain this execution path during a stop request so owned-resource
 cleanup can finish. A receipt proves execution; the researcher still supplies
 fixture readiness and ownership through the existing typed runbook and validation

@@ -11,6 +11,7 @@ import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -33,26 +34,29 @@ THREAD_DRAIN_SECONDS = 5
 
 
 @dataclass(frozen=True)
-class OneShotRequest:
-    """Process and durable identity for one protocol turn."""
+class ProcessRequest:
+    """One protocol packet and the process controls shared by scan and research sessions."""
+
+    command: list[str]
+    project_root: str
+    instruction: str
+    attribution: session_registry.SessionAttribution
+    grace_seconds: float
+    poll_seconds: float
+    sentinel_path: str = ""
+    mirror_path: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class OneShotRequest(ProcessRequest):
+    """A shared process invocation with the scan's durable identity and activity context."""
 
     runs_root: str
-    project_root: str
     run_id: str
-    command: list[str]
-    instruction: str
     session_identity: str
-    job_id: str
-    attempt: int
-    phase: str
     scan_run_dir: str
-    spool_dir: str
-    grace_seconds: int
-    poll_seconds: int
     popen: Callable[..., Any]
     engine_run: Callable[..., Any]
-    mirror_stop: bool = True
-    watch_stop: bool = True
     connection: claude_backend.ClaudeConnection | None = None
 
 
@@ -66,12 +70,10 @@ class OneShotServices:
     #: `register`'s return type. What guards the facts crossing this seam is `SessionUpdate`'s
     #: `extra="forbid"`, not this annotation: `Callable[..., X]` declares no parameters.
     register_session: Callable[..., session_registry.SessionRecord | None]
-    session_usage_from_response: Callable[..., Any]
     watch_for_stop: Callable[..., None]
     thread: Callable[..., Any]
     open_session_log: Callable[..., Any]
     stream_appender: Callable[..., Any]
-    stop_sentinel_filename: str
 
 
 class OneShotStream:
@@ -166,7 +168,9 @@ class OneShotStream:
         """
         return bool(self.first_cause) and not self.protocol_events
 
-    def settle(self, status: int) -> tuple[dict | None, str]:
+    def settle(
+        self, status: int, *, exit_reason: session_registry.ProcessExitReason = session_registry.ProcessExitReason.EXIT,
+    ) -> tuple[dict | None, str]:
         """Return the structured result only when the stream honoured the protocol."""
         if self.launch_refused:
             # Quoted only here: with no protocol frame the session ran no tool, so whichever channel
@@ -199,20 +203,22 @@ class OneShotStream:
             return None, (
                 "terminal result event carried no structured_output for the required schema"
             )
-        if status != 0:
+        if not session_registry.completed_process_exit(
+            session_registry.process_exit_event(status, reason=exit_reason),
+        ):
             return None, f"session exited {status} after its terminal result event"
         return structured, ""
 
 
 def recovered_response(runs_dir, run_id, *, session_id, attempt):
-    """Replay transport validation only after a recorded clean namespace exit.
+    """Replay transport validation only after a recorded completed namespace exit.
 
     Use the last host invocation of this attempt (a correction is a different invocation).
     Conflicting notifications are retained for diagnosis and never selected by guesswork.
     """
     row = session_registry.lookup(runs_dir, run_id, session_id=session_id)
     if (row is None or row.process_state != session_registry.ProcessState.EXITED
-            or row.terminal_event != session_registry.CLEAN_PROCESS_EXIT):
+            or not session_registry.completed_process_exit(row.terminal_event)):
         return None
     receipts = [value for value in row.terminal_responses if value.attempt == attempt]
     if not receipts:
@@ -246,7 +252,7 @@ def launch_one_shot_job(
         logger.error(
             "run %s: job process %s could not start: %s",
             request.run_id,
-            request.job_id,
+            request.attribution.job_id,
             error,
         )
         return SessionOutcome(1, None, f"job process could not run: {error}")
@@ -278,157 +284,117 @@ def _run_connected_session(request, services, cleanup):
         ))
     except (ValueError, OSError) as error:
         return SessionOutcome(1, None, f"Claude backend could not be configured: {error}", process_started=False)
+    store = WorkflowStore(os.path.dirname(request.scan_run_dir))
+    attribution = request.attribution
+
+    def requested():
+        try:
+            job = next(row for row in store.ledger(request.run_id).jobs if row.job_id == attribution.job_id)
+            return bool(job.disposition) or job.attempt != attribution.attempt or job.status != JobStatus.RUNNING
+        except (OSError, ValueError, StopIteration):
+            return True
+
+    with services.open_session_log(request.run_id, request.session_identity) as log_file, services.stream_appender(
+        request.runs_root, request.run_id,
+    ) as mirror:
+        outcome = invoke_process(
+            request, connection, log_file,
+            register=partial(services.register_session, os.path.dirname(request.scan_run_dir), request.run_id,
+                             session_id=request.session_identity),
+            requested=requested, record=mirror, popen=request.popen, thread=services.thread,
+            watch_for_stop=services.watch_for_stop,
+        )
+    job = next((row for row in store.ledger(request.run_id).jobs if row.job_id == attribution.job_id), None)
+    if job is not None and job.disposition:
+        return SessionOutcome(outcome.exit_status, None, "operator disposition: namespace supervisor has exited")
+    return outcome
+
+
+def invoke_process(
+    request: ProcessRequest, connection, log_file, *, register, requested, record=None,
+    popen=subprocess.Popen, thread=threading.Thread, watch_for_stop=runner_host.watch_for_stop,
+) -> SessionOutcome:
+    """Own launch, live capture, terminal receipts and confirmed process exit for one turn."""
     invocation = uuid.uuid4().hex
+    attribution = session_registry.SessionUpdate(**request.attribution.model_dump())
 
     def retain_terminal(terminal):
-        # The same capture redactor protects this canonical transport receipt and the operator stream.
-        # Over the structure, not over its serialized text: the redactor matches a credential by exact
-        # value, and serializing first hides any credential holding a character JSON escapes.
         safe_frame = secret_scrub.redact_payload(terminal.payload, connection.redact)
-        services.register_session(
-            os.path.dirname(request.scan_run_dir), request.run_id, session_id=request.session_identity,
-            facts=session_registry.SessionUpdate(
-                job_id=request.job_id, attempt=request.attempt, phase=request.phase,
-            ),
-            terminal_response=message_blocks.TerminalEvent.from_frame(safe_frame),
-            response_invocation=invocation,
-        )
+        register(facts=attribution, terminal_response=message_blocks.TerminalEvent.from_frame(safe_frame),
+                 response_invocation=invocation)
 
     stream = OneShotStream(connection.redact, on_terminal=retain_terminal)
+    stop_signal = None
+
+    def stop_requested():
+        try:
+            if requested() or (request.sentinel_path and os.path.exists(request.sentinel_path)):
+                stream.note_stream_failure("session authority was lost; the session was stopped")
+        except Exception:  # noqa: BLE001 — an unreadable authority must stop its process
+            stream.note_stream_failure("session authority was lost; the session was stopped")
+        return bool(stream.blocked) or stream.terminal is not None
+
+    def stopped(sent):
+        nonlocal stop_signal
+        if stream.terminal is not None:
+            stop_signal = sent
+
+    def publish(line):
+        log_file.write(line + "\n")
+        log_file.flush()
+        if record is not None:
+            record(line)
+
     try:
-        process = request.popen(
+        process = popen(
             [*request.command, *connection.arguments], cwd=request.project_root,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            # A byte the session's process tree writes is evidence, not a decoding contract: strict
-            # decoding would raise on the reader rather than record what arrived, and a reader that
-            # stops reading lets the channel fill and the session block on its own write.
-            stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True,
-            env=connection.environment,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace", start_new_session=True, env=connection.environment,
         )
     except OSError as error:
-        return SessionOutcome(1, None, f"job process could not start: {error}", process_started=False)
+        return SessionOutcome(
+            1, None, connection.redact(f"job process could not start: {error}"), process_started=False,
+        )
+    writer = monitor = None
     try:
-        return _supervise_process(request, services, process, stream)
+        register(facts=attribution.model_copy(update={
+            "process_id": process.pid, "process_state": session_registry.ProcessState.RUNNING,
+        }))
+        monitor = thread(target=watch_for_stop, kwargs={
+            "process": process, "sentinel_path": request.sentinel_path, "mirror_path": request.mirror_path,
+            "grace_seconds": request.grace_seconds, "poll_seconds": request.poll_seconds, "requested": stop_requested,
+            "on_stopped": stopped,
+        }, daemon=True)
+        monitor.start()
+        writer = thread(target=feed_one_shot_packet, args=(process, request.instruction, stream),
+                        daemon=True, name=f"dast-stdin-{request.attribution.job_id}")
+        writer.start()
+        consume_process_output(process, stream, publish, thread=thread, identity=request.attribution.job_id)
+        status = int(process.wait())
     finally:
         if process.poll() is None:
             runner_host.stop_owned_process(process, grace_seconds=request.grace_seconds,
                                            poll_seconds=request.poll_seconds)
-
-
-def _supervise_process(request, services, process, stream):
-    _register_process(request, services, process, state=session_registry.ProcessState.RUNNING)
-    _start_stop_watch(request, services, process, stream)
-    writer = services.thread(
-        target=feed_one_shot_packet,
-        args=(process, request.instruction, stream),
-        daemon=True,
-        name=f"dast-job-stdin-{request.job_id}",
-    )
-    writer.start()
-    _consume_output(request, services, process, stream)
-    status = int(process.wait())
-    writer.join(timeout=THREAD_DRAIN_SECONDS)
-    terminal = stream.terminal or message_blocks.TerminalEvent()
-    usage = services.session_usage_from_response(terminal.usage, num_turns=terminal.num_turns)
-    _register_process(request, services, process, state=session_registry.ProcessState.EXITED,
-                      status=status, usage=usage)
-    store = WorkflowStore(os.path.dirname(request.scan_run_dir))
-    job = next((row for row in store.ledger(request.run_id).jobs if row.job_id == request.job_id), None)
-    if job is not None and job.disposition:
-        return SessionOutcome(status, None, "operator disposition: namespace supervisor has exited")
-    structured, detail = stream.settle(status)
-    return SessionOutcome(
-        status, structured, detail,
-        protocol_conflict=stream.conflicting_terminals,
-        launch_refused=stream.launch_refused,
-    )
-
-
-def _register_process(
-    request: OneShotRequest,
-    services: OneShotServices,
-    process: Any,
-    *,
-    state: str,
-    status: int | None = None,
-    usage: Any = None,
-) -> None:
-    services.register_session(
-        os.path.dirname(request.scan_run_dir),
-        request.run_id,
-        session_id=request.session_identity,
-        facts=session_registry.SessionUpdate(
-            job_id=request.job_id,
-            attempt=request.attempt,
-            phase=request.phase,
-            process_id=process.pid,
-            process_state=state,
-            **({"terminal_event": session_registry.process_exit_event(status)} if status is not None else {}),
-        ),
-        **({"usage": usage} if status is not None else {}),
-    )
-
-
-def _start_stop_watch(
-    request: OneShotRequest,
-    services: OneShotServices,
-    process: Any,
-    stream: OneShotStream,
-) -> None:
-    store = WorkflowStore(os.path.dirname(request.scan_run_dir))
-
-    def requested():
-        # A terminal transport receipt starts a bounded drain, not another model invocation.
-        # Never publish it until the namespace supervisor exits cleanly.
-        if stream.terminal is not None:
-            return True
-        try:
-            job = next(row for row in store.ledger(request.run_id).jobs if row.job_id == request.job_id)
-            return bool(job.disposition) or job.attempt != request.attempt or job.status != JobStatus.RUNNING
-        except (OSError, ValueError, StopIteration):
-            # If the ownership record became unreadable, fail closed by stopping the process.
-            return True
-    services.thread(
-        target=services.watch_for_stop,
-        kwargs={
-            "process": process,
-            "sentinel_path": (
-                os.path.join(request.spool_dir, services.stop_sentinel_filename) if request.watch_stop else ""
+        for helper in (writer, monitor):
+            if helper is not None:
+                helper.join(timeout=THREAD_DRAIN_SECONDS)
+        if stop_signal is not None:
+            stop_requested()
+        exit_reason = session_registry.ProcessExitReason.EXIT
+        if stream.settle(0)[0] is None:
+            exit_reason = session_registry.ProcessExitReason.RESULT_REJECTED
+        elif stop_signal is not None and process.poll() == -stop_signal:
+            exit_reason = session_registry.ProcessExitReason.RESULT_STOP
+        terminal = stream.terminal or message_blocks.TerminalEvent()
+        register(facts=attribution.model_copy(update={
+            "process_id": process.pid, "process_state": session_registry.ProcessState.EXITED,
+            "terminal_event": session_registry.process_exit_event(
+                process.poll(), reason=exit_reason,
             ),
-            "grace_seconds": request.grace_seconds,
-            "poll_seconds": request.poll_seconds,
-            "requested": requested,
-            "mirror_path": (
-                os.path.join(
-                    request.scan_run_dir, services.stop_sentinel_filename
-                )
-                if request.mirror_stop and request.watch_stop
-                else ""
-            ),
-        },
-        daemon=True,
-    ).start()
-
-
-def _consume_output(
-    request: OneShotRequest,
-    services: OneShotServices,
-    process: Any,
-    stream: OneShotStream,
-) -> None:
-    with services.open_session_log(
-        request.run_id, request.session_identity
-    ) as log_file, services.stream_appender(
-        request.runs_root, request.run_id
-    ) as mirror:
-        def record(line: str) -> None:
-            log_file.write(line + "\n")
-            log_file.flush()
-            if mirror is not None:
-                mirror(line)
-
-        consume_process_output(process, stream, record, thread=services.thread,
-                               identity=f"job {request.job_id}")
+        }), usage=session_registry.SessionUsage.from_platform_response(terminal.usage, num_turns=terminal.num_turns))
+    structured, detail = stream.settle(status, exit_reason=exit_reason)
+    return SessionOutcome(status, structured, connection.redact(detail), protocol_conflict=stream.conflicting_terminals,
+                          launch_refused=stream.launch_refused)
 
 
 def consume_process_output(process, stream: OneShotStream, record: Callable[[str], None], *,
@@ -457,7 +423,8 @@ def consume_process_output(process, stream: OneShotStream, record: Callable[[str
         # Detached descendants may retain stderr. Revoke the sink before the caller closes its log.
         diagnostics.join(timeout=THREAD_DRAIN_SECONDS)
         if diagnostics.is_alive():
-            abandoned = f"the session still holds its diagnostic channel; the rest of it is not recorded for {identity}"
+            abandoned = ("the session still holds its diagnostic channel; "
+                         f"the rest of it is not recorded for job {identity}")
             publish(abandoned)
             logger.error("%s", abandoned)
         with recording:

@@ -11,7 +11,8 @@ services:
       target: preparation
     user: "0:0"
     # The controller accesses its daemon and the shared test directories. Recipes receive neither.
-    cap_add: [DAC_OVERRIDE, CHOWN, SETUID, SETGID]
+    # FSETID retains the shared intake directory's setgid bit when the UID acceptance fixture creates it.
+    cap_add: [DAC_OVERRIDE, CHOWN, FSETID, SETUID, SETGID]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - type: bind

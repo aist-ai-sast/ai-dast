@@ -14,7 +14,8 @@ import time
 from typing import Protocol
 
 from dastlib import run_folder
-from dastlib.run import plan_state as plan_state_mod
+from dastlib.run import plan_state as plan_state_mod, session_registry
+from dastlib.scan_launch import AGENT_EXECUTION_PROMPT, job_session_id
 
 SESSION_STREAM_DIRNAME = "streams"
 logger = logging.getLogger("dast-runner")
@@ -71,6 +72,7 @@ def watch_for_stop(
     poll_seconds: int,
     mirror_path: str = "",
     requested=None,
+    on_stopped=None,
 ) -> None:
     """One watcher for run stop, queue cancellation and post-terminal drain deadlines."""
     stop_seen_at = None
@@ -86,22 +88,27 @@ def watch_for_stop(
             logger.info("Stop requested; allowing %ss for a cooperative exit", grace_seconds)
             stop_seen_at = time.monotonic()
         if stop_seen_at is not None and time.monotonic() - stop_seen_at >= grace_seconds:
-            stop_owned_process(process, grace_seconds=grace_seconds, poll_seconds=poll_seconds)
+            sent = stop_owned_process(process, grace_seconds=grace_seconds, poll_seconds=poll_seconds)
+            if sent is not None and on_stopped is not None:
+                on_stopped(sent)
             return
         time.sleep(max(poll_seconds, 0.01))
 
 
-def stop_owned_process(process: SessionProcess, *, grace_seconds: float, poll_seconds: float) -> None:
+def stop_owned_process(process: SessionProcess, *, grace_seconds: float, poll_seconds: float) -> signal.Signals | None:
     """Stop a proven owned namespace supervisor; never acknowledge an unconfirmed exit.
 
     Callers supply a just-launched process or a registry/argv-verified adopted process.
     The namespace kills detached descendants as well; process-group signalling alone cannot.
+    Return the signal actually sent, only after exit has been confirmed.
     """
+    sent = None
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if process.poll() is not None:
-            return
+            return sent
         try:
             os.killpg(os.getpgid(process.pid), sig)
+            sent = sig
         except ProcessLookupError:
             pass
         deadline = time.monotonic() + max(float(grace_seconds), 1.0)
@@ -109,6 +116,7 @@ def stop_owned_process(process: SessionProcess, *, grace_seconds: float, poll_se
             time.sleep(max(float(poll_seconds), 0.01))
     if process.poll() is None:
         raise RuntimeError(f"owned session {process.pid} did not exit; its claim must remain held")
+    return sent
 
 
 def process_argv(pid: int) -> tuple[str, ...]:
@@ -182,3 +190,88 @@ def record_execution_policy(scan_run_dir: str, capacity: int, *, context_filenam
     except (OSError, ValueError):
         logger.exception("could not persist operator execution policy for %s", scan_run_dir)
         raise
+
+
+def process_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by another user on this host
+    return True
+
+
+def process_is_the_session_for(pid: int, session_id: str, prompt_file: str = AGENT_EXECUTION_PROMPT) -> bool:
+    """Verify a pid before any watchdog may signal its process group.
+
+    Identity is an exact argv element derived from the durable job attempt. A resumed session must also
+    carry the runner's system prompt. Unreadable process metadata fails closed as "not this session".
+    """
+    argv = process_argv(pid)
+    # The flag AND its value, adjacent. The value alone is a bare UUID, and the same CLI takes one as the
+    # argument of `--resume` — which is what an operator inspecting a stuck run types, and whose process
+    # group this answer would then arm a signal at.
+    if any(argv[index] == "--session-id" and value == session_id for index, value in enumerate(argv[1:])):
+        return True
+    resumed = any(argv[index] == "--resume" and value == session_id for index, value in enumerate(argv[1:]))
+    return resumed and prompt_file in argv
+
+
+class AdoptedSession:
+    """Expose identity-checked liveness for a session this supervisor did not fork.
+
+    `poll()` returns only running/gone because an adopted process has no waitable child exit status.
+    """
+
+    def __init__(self, pid: int, session_id: str, prompt_file: str = AGENT_EXECUTION_PROMPT) -> None:
+        self.pid = pid
+        self._session_id = session_id
+        self._prompt_file = prompt_file
+
+    def poll(self) -> int | None:
+        if not process_is_alive(self.pid):
+            return 0
+        return None if process_is_the_session_for(self.pid, self._session_id, self._prompt_file) else 0
+
+
+def live_sessions_for_run(runs_dir: str, run_id: str, *, prompt_file: str = AGENT_EXECUTION_PROMPT):
+    """Every process the canonical per-run session registry proves is live."""
+    rows = session_registry.strict_records(runs_dir, run_id)
+    found = []
+    seen = set()
+    for row in rows:
+        pid = int(row.process_id or 0)
+        job_id = str(row.job_id or "")
+        attempt = int(row.attempt or 0)
+        # Session identity follows the opening attempt; legacy rows fall back to the serving attempt.
+        session_attempt = int(row.session_attempt or 0) or attempt
+        expected_session_id = job_session_id(run_id, job_id, session_attempt) if job_id else ""
+        if pid < 1 or pid in seen:
+            continue
+        if str(row.session_id or "") != expected_session_id:
+            continue
+        if process_is_alive(pid) and process_is_the_session_for(pid, expected_session_id, prompt_file):
+            found.append(row)
+            seen.add(pid)
+    return tuple(found)
+
+
+def stop_sessions(
+    sessions, *, grace_seconds: float, poll_seconds: float, prompt_file: str = AGENT_EXECUTION_PROMPT,
+) -> None:
+    """Stop every named session, then report the ones that would not exit.
+
+    Each session is independent, so one that survives SIGKILL must not leave the others running;
+    the sweep still fails afterwards, because an unconfirmed exit may not be reported as stopped.
+    """
+    survivors = []
+    for live in sessions:
+        session = AdoptedSession(live.process_id, live.session_id, prompt_file)
+        try:
+            stop_owned_process(session, grace_seconds=grace_seconds, poll_seconds=poll_seconds)
+        except RuntimeError as error:
+            logger.error("session %s could not be stopped: %s", live.session_id, error)
+            survivors.append(live.session_id)
+    if survivors:
+        raise RuntimeError("sessions did not exit; their claims must remain held: " + ", ".join(survivors))

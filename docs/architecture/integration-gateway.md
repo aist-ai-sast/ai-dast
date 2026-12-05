@@ -1,8 +1,8 @@
 # Integration gateway
 
 The gateway admits scan and target-onboarding requests and serves their progress. Host workers own
-execution: scan requests select registered targets, and onboarding recipes run inside execution
-profiles installed by the operator. The shared state and private host state have different authority.
+execution: scan requests select registered targets, while onboarding requests direct research with
+the host account's access. Optional preparation recipes use operator-installed execution profiles.
 
 ![How the integration gateway admits a run](../assets/integration-gateway.svg)
 
@@ -63,13 +63,14 @@ The honest boundary is narrower than "nothing worth stealing":
 | An attacker owning the gateway **cannot** | …but **can** |
 |---|---|
 | turn a scan spool entry into a caller-selected host command | read and alter stored evidence, command logs, rendered reports and the history index — the runtime tree is mounted writable |
-| install an onboarding execution profile or edit its host capabilities | change onboarding inputs and request research or recipes within the operator-installed profiles |
-| read the canonical host credential store, AWS cache or private task-grant database through its mounts | read explicitly uploaded credential values while they await host import, and alter the shared conversation projection |
+| directly edit host execution profiles through its mounts | change onboarding inputs and request research with the host runner's access, including optional profile-based recipes |
+| read the canonical host credential store or AWS cache through its mounts | read explicitly uploaded credential values while they await host import, and alter the shared conversation projection |
 | write target bundles through its read-only mounts | rewrite database backups taken before migration, so those are **not** an independent recovery source |
 
 That is what the read-only root, the dropped capabilities and the absent credentials buy: not
-immunity, but a container that cannot execute anything of its own choosing and holds no key to
-anywhere else.
+immunity. In particular, onboarding input can direct the privileged host researcher;
+the gateway container's own mount restrictions do not restrict that agent. See
+[onboarding research authority](../security/trust-boundaries.md#onboarding-research-and-preparation).
 
 ## What a caller can ask for
 

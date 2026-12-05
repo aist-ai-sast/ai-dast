@@ -1,13 +1,12 @@
 """Operator recovery commands over the same durable onboarding state as the gateway."""
 
 import json
-import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from dastlib.domain.onboarding_models import OnboardingState, TaskAccess
+from dastlib.domain.onboarding_models import OnboardingState
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceKind, ResourceUploadCommand
 from dastlib.gateway.integrators import check_onboarding_access
 from dastlib.onboarding.resources import ResourceStore
@@ -22,7 +21,6 @@ class OnboardingAction(StrEnum):
     PUBLISH_PENDING = "publish-pending"
     WORK = "work"
     ATTACH = "attach"
-    GRANT = "grant"
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,15 +70,6 @@ def _check_owner(args, runtime):
         check_onboarding_access(connection, integrator_id=int(args.owner), now=runtime.now())
 
 
-def _grant(args, runtime):
-    publisher = publisher_for_runtime(runtime)
-    _check_owner(args, runtime)
-    access = TaskAccess.model_validate_json(sys.stdin.read())
-    task = publisher.store.grant_access(
-        args.owner, args.task_id, args.request_id, expected_revision=args.expected_revision, access=access
-    )
-    print(json.dumps({"task_id": task.id, "revision": task.revision}))
-    return 0
 
 
 def _attach(args, runtime):
@@ -144,8 +133,5 @@ _SUBCOMMANDS = {
     OnboardingAction.WORK: _Subcommand("process research turns and approved publications", _work, _work_arguments),
     OnboardingAction.ATTACH: _Subcommand(
         "attach a host-provided file to an authorized conversation", _attach, _attach_arguments
-    ),
-    OnboardingAction.GRANT: _Subcommand(
-        "replace this task's host-authorized access with TaskAccess JSON from stdin", _grant, _task_arguments
     ),
 }

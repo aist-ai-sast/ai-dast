@@ -8,15 +8,13 @@ import zipfile
 import pytest
 from dastlib.domain.onboarding_models import OnboardingInput
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceKind, ResourceUploadCommand
-from dastlib.onboarding.access import HostAccess
 from dastlib.onboarding.resources import ResourceStore, extract_source
 from dastlib.onboarding.store import OnboardingConflict, OnboardingNotFound, OnboardingStore
 from dastlib.secret_scrub import ProjectRedactor
 
 
 def test_secret_intake_cleanup_preserves_live_inputs_and_recovers_after_cancellation(tmp_path, caplog):
-    store = OnboardingStore(tmp_path / "control.sqlite", redactor=ProjectRedactor([], []),
-                            host_access=HostAccess(tmp_path / "private/access.sqlite"))
+    store = OnboardingStore(tmp_path / "control.sqlite", redactor=ProjectRedactor([], []))
     resources = ResourceStore(store)
     task = store.create("owner", "create", OnboardingInput(prompt="Investigate the supplied accounts"))
 

@@ -27,7 +27,7 @@ def _seal(document: OnboardingDocument) -> OnboardingDocument:
 
 
 def _input_schema(model, *, resources=(), credential_refs=()):
-    """Offer only existing task resources and host-granted credential references."""
+    """Offer existing attachments and selected credential references."""
     schema = model.model_json_schema()
     schema.pop("title", None)
     choices = {
@@ -98,6 +98,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 "author": message.role.value,
                 "body": message.body,
                 "created_at": datetime.fromtimestamp(message.created_at, UTC).isoformat(),
+                **({"progress": message.progress.model_dump(mode="json")} if message.progress else {}),
             }
             for message in task.messages
         ],
@@ -173,7 +174,8 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
         )
         data["published_targets"] = [target.model_dump(mode="json") for target in task.published_targets]
     context = {"expected_revision": task.revision}
-    if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING}:
+    if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,
+                          OnboardingState.DELETING, OnboardingState.DELETED}:
         actions.append(
             DocumentAction(
                 id="message",
@@ -199,7 +201,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
             )
         )
         settings_schema = _input_schema(OnboardingInput, resources=resources,
-                                        credential_refs=task.access.credential_refs)
+                                        credential_refs=task.request.credential_refs)
         settings_schema["default"] = {
             key: value for key, value in task.request.model_dump(mode="json").items()
             if key in settings_schema["properties"]
@@ -251,7 +253,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
             data["checks"] = [
                 {**item.model_dump(mode="json"), "configuration": {
                     key: value for key, value in item.configuration.items()
-                    if key not in {"id", "skill", "scope"} or value != getattr(item, key)
+                    if key not in {"id", "skill", "scope"}
                 }}
                 for item in task.proposal.checks
             ]
@@ -299,7 +301,8 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 ),
             )
         )
-    if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING, OnboardingState.PUBLISHED}:
+    if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING, OnboardingState.PUBLISHED,
+                          OnboardingState.DELETING, OnboardingState.DELETED}:
         actions.append(
             DocumentAction(
                 id="cancel",
@@ -311,6 +314,15 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 confirmation="Stop this investigation. Previously published targets remain available.",
             )
         )
+    if task.state not in {OnboardingState.DELETING, OnboardingState.DELETED}:
+        actions.append(DocumentAction(
+            id="delete", label="Delete onboarding task", method="DELETE",
+            href=onboarding_href("delete", task_id=task.id), context=context, input_key="",
+            form_schema={"type": "object", "additionalProperties": False},
+            confirmation="This deletes the onboarding task, its chat and attached inputs. "
+                         "Any active investigation will be stopped. "
+                         "Published targets and bindings will remain available.",
+        ))
     return _seal(
         OnboardingDocument(
             title=(", ".join(target.target for target in task.proposal.targets) if task.proposal else
@@ -323,6 +335,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 OnboardingState.QUEUED,
                 OnboardingState.RESEARCHING,
                 OnboardingState.PUBLISHING,
+                OnboardingState.DELETING,
             }
             else None,
             required_renderers=tuple(dict.fromkeys(("form", "file", *(block.kind for block in blocks)))),

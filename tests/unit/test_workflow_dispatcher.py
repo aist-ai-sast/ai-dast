@@ -481,7 +481,9 @@ def test_every_applicable_stage_runs_in_phase_order_and_then_the_run_is_done(tmp
 #: Every product scenario, with the mode and scenario-owned stages its own declaration carries.
 PRODUCT_SCENARIOS = (
     ("source-driven", "unattended", ("phase-4-changeset",)),
+    ("source-driven", "attended", ("phase-4-changeset",)),
     ("network", "unattended", ()),
+    ("network", "attended", ()),
     ("blackbox", "attended", ()),
 )
 
@@ -597,15 +599,51 @@ def _scenario_lifecycle(tmp_path, scenario_type, mode, scenario_stage_ids):
 
 
 @pytest.mark.parametrize(("scenario_type", "mode", "scenario_stage_ids"), PRODUCT_SCENARIOS)
+@pytest.mark.parametrize("pause_each_phase", [False, True])
 def test_each_product_scenario_reaches_complete_through_one_phase_zero_to_nine_engine(
-    tmp_path, scenario_type, mode, scenario_stage_ids
+    tmp_path, scenario_type, mode, scenario_stage_ids, pause_each_phase
 ):
-    """Real scenario declarations compose into the real dispatcher for the whole lifecycle."""
+    """Complete each supported launch, including durable pause/resume at every phase boundary."""
     runs_dir, run_id, store, stages, spec = _scenario_lifecycle(tmp_path, scenario_type, mode, scenario_stage_ids)
     decisions = []
-    for _ in range(50):
+    paused_phases = []
+    hold_id = ""
+    announce = stages.callables[engine_mod.ANNOUNCE_PHASE]
+
+    def pause(phase):
+        nonlocal hold_id
+        receipt = store.control_queue(run_id, {
+            "action": "pause", "request_id": f"pause-{phase}",
+            "expected_revision": store.ledger(run_id).revision, "reason": "inspect this phase",
+        }, actor="operator")
+        hold_id = receipt.item_id
+
+    def announce_and_pause(phase):
+        status = announce(phase)
+        pause(phase)
+        return status
+
+    if pause_each_phase:
+        stages.callables[engine_mod.ANNOUNCE_PHASE] = announce_and_pause
+        pause(PHASES[0])
+    for _ in range(80):
         decision = _advance(store, run_id, stages, mode=mode, load_spec=lambda _name: spec)
         decisions.append(decision)
+        if decision.wait_reason == WaitReason.OPERATOR_HOLD:
+            paused_phases.append(decision.phase)
+            calls = list(stages.calls)
+            ledger = store.ledger(run_id)
+            store = _store(runs_dir, load_spec=lambda _name: spec)
+            waiting = _advance(store, run_id, stages, mode=mode, load_spec=lambda _name: spec)
+            assert waiting.kind == "WAIT_WORK" and waiting.wait_reason == WaitReason.OPERATOR_HOLD
+            assert waiting.phase == decision.phase
+            assert store.ledger(run_id) == ledger, "waiting after restart changed the queue"
+            assert stages.calls == calls, "a paused phase performed new work"
+            store.control_queue(run_id, {
+                "action": "resume", "item_id": hold_id, "request_id": f"resume-{decision.phase}",
+                "expected_revision": ledger.revision, "reason": "continue the same run",
+            }, actor="operator")
+            continue
         if decision.kind == "RUN_AGENT":
             _complete_declared_outputs(store, run_id, decision, runs_dir)
             if decision.work_order.plan_rows == ["FLOOR-1"]:
@@ -629,11 +667,12 @@ def test_each_product_scenario_reaches_complete_through_one_phase_zero_to_nine_e
             break
         raise AssertionError(f"scenario {scenario_type} stalled at {decision.wire_dump()}")
     else:
-        raise AssertionError(f"scenario {scenario_type} did not finish in 50 dispatches")
+        raise AssertionError(f"scenario {scenario_type} did not finish in 80 dispatches")
 
     assert decisions[-1].kind == "DONE"
     assert decisions[-1].complete is True
     assert stages.announced == list(PHASES[1:])
+    assert paused_phases == (list(PHASES) if pause_each_phase else [])
     if scenario_type in ("source-driven", "blackbox"):
         assert "scenario:collect-recon" in stages.calls
         assert any(row.job_id == f"step-{scenario_type}-recon" for row in store.ledger(run_id).jobs)
@@ -2801,6 +2840,19 @@ def test_a_run_that_was_never_armed_is_not_this_dispatcher_s_to_drive(tmp_path):
         _advance(store, run_id, stages)
 
     assert stages.calls == [], "nothing may be performed for a run that was never armed"
+
+
+@pytest.mark.parametrize(("phase", "prepared"), [("2", False), ("3", True)])
+def test_a_prepared_launch_cannot_skip_prior_work_or_replace_a_later_snapshot(tmp_path, phase, prepared):
+    runs_dir, run_id, store, stages, spec = _scenario_lifecycle(tmp_path, *PRODUCT_SCENARIOS[0])
+    if prepared:
+        _settled_stage(store, run_id, "phase-1-restore-prepare", phase="1")
+    _write_state(runs_dir, run_id, phase=phase)
+
+    with pytest.raises(engine_mod.RunNotDriven):
+        _advance(store, run_id, stages, load_spec=lambda _name: spec)
+
+    assert stages.calls == [], "a launch alone must not authorise an advanced run"
 
 
 def test_an_armed_spec_that_cannot_be_read_is_a_different_answer_from_an_unarmed_run(tmp_path):

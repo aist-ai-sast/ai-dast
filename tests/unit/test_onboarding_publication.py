@@ -1,13 +1,16 @@
 """Approved versions survive publication retries without crossing integration ownership."""
 
+import json
 import sqlite3
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
+from dastlib import kernel
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingProposal, OnboardingState, ProposedTarget
 from dastlib.gateway import integrators
+from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.git_descriptions import GitDescriptions
 from dastlib.onboarding.publication import OnboardingPublisher
 from dastlib.onboarding.store import OnboardingStore
@@ -66,6 +69,36 @@ def test_local_publication_activates_exact_version_and_grants_catalog_access(pub
     assert _access(database, owner) == ["example"]
     assert publisher.publish(task.owner, task.id) == published
     assert publisher.pending() == []
+
+
+@pytest.mark.parametrize(("category", "configuration"), [
+    ("floor", {"id": "AUTHN", "skill": "auth", "scope": "session identity", "repository": "api"}),
+    ("explore", {"skill": "auth", "scope": "account flows"}),
+])
+def test_saved_proposal_approval_survives_canonical_check_storage(publication, tmp_path, category, configuration):
+    publisher, owner, _database = publication
+    task = _approve(publisher, owner, tmp_path)
+    legacy = task.model_dump(mode="json")
+    legacy["proposal"]["checks"] = [{
+        "target": "example", "category": category,
+        "id": configuration.get("id", ""), "skill": configuration["skill"],
+        "scope": configuration.get("scope", ""), "configuration": configuration,
+    }]
+    approved = kernel.canonical_digest(legacy["proposal"])
+    legacy["proposal_digest"] = legacy["approved_digest"] = approved
+    with sqlite3.connect(publisher.store.database) as connection:
+        connection.execute("UPDATE onboarding_tasks SET document=? WHERE id=?", (json.dumps(legacy), task.id))
+    published = publisher.publish(task.owner, task.id)
+    assert published.state == OnboardingState.PUBLISHED
+    assert published.approved_digest == approved
+    row, = task_document(published).data["checks"]
+    assert row["id"] == configuration.get("id", "") and row["skill"] == configuration["skill"]
+    assert row["configuration"] == {key: value for key, value in configuration.items()
+                                     if key not in {"id", "skill", "scope"}}
+    with sqlite3.connect(publisher.store.database) as connection:
+        document, = connection.execute("SELECT document FROM onboarding_tasks WHERE id=?", (task.id,)).fetchone()
+    saved, = json.loads(document)["proposal"]["checks"]
+    assert saved == {"target": "example", "category": category, "configuration": configuration}
 
 
 def test_failed_git_save_preserves_previous_active_version_and_recovers(publication, tmp_path):

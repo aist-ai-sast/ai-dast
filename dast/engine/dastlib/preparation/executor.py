@@ -144,6 +144,19 @@ class PreparationExecutor:
                 detail="Input changed before the recipe started; no external operation was issued.",
             )
 
+    def discard(self, namespace, receipts):
+        """Remove settled operation containers and evidence when their owning task is deleted."""
+        for receipt in receipts:
+            self.containers.stop(receipt)
+            directory = operation_directory(self.root, namespace, receipt.key)
+            if (directory / "intent.json").exists():
+                self._retire_operation(directory, receipt)
+            else:
+                self.containers.retire(receipt)
+        directory = operation_directory(self.root, namespace, "").parent
+        if directory.exists():
+            shutil.rmtree(directory)
+
     def _save_receipt(self, directory, receipt):
         kernel.atomic_jdump(str(directory / "receipt.json"), receipt.model_dump(mode="json"), mode=0o600, durable=True)
         self._retire_completed(directory, receipt)
@@ -152,6 +165,9 @@ class PreparationExecutor:
         """Keep collected evidence and external credentials after durable completion, not scratch or raw logs."""
         if receipt.state not in {OperationState.COMPLETED, OperationState.FAILED}:
             return
+        self._retire_operation(directory, receipt)
+
+    def _retire_operation(self, directory, receipt):
         self.containers.retire(receipt)
         intent = PreparationIntent.model_validate(_regular_json(directory / "intent.json"))
         if intent.request.build:

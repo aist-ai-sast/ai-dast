@@ -72,6 +72,7 @@ ONBOARDING_ADDRESSES: dict[str, Address] = {
     "configure": Address("POST", "/onboarding/tasks/<task_id>/settings"),
     "approve": Address("POST", "/onboarding/tasks/<task_id>/approve"),
     "cancel": Address("POST", "/onboarding/tasks/<task_id>/cancel"),
+    "delete": Address("DELETE", "/onboarding/tasks/<task_id>"),
     "attach": Address("POST", "/onboarding/tasks/<task_id>/resources"),
 }
 for _name, _address in ONBOARDING_ADDRESSES.items():

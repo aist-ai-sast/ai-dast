@@ -3,6 +3,8 @@
 import io
 import json
 import os
+import threading
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -10,14 +12,18 @@ from pathlib import Path
 import pytest
 from dastlib.cli import registry as cli_registry
 from dastlib.credentials_store import load_credentials_store
-from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, TargetKind
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingMutation, OnboardingState, TargetKind
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
 from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.gateway import integrators, onboarding_service
+from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.resources import ResourceStore
+from dastlib.onboarding.store import task_storage_key
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.executor import PreparationExecutor, operation_directory
 from dastlib.preparation.models import PreparationRequest, PreparationSettings
 from dastlib.registry.target_catalog import build_target_catalog
+from dastlib.run import runner_host
 from dastlib.scenarios.registry import launch_requirements_for
 from dastlib.workflow import engine_jobs
 from dastlib.workflow.agent_input_context import _Projection
@@ -32,9 +38,32 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("archive_source", [False, True], ids=["blackbox", "source-archive"])
+def _delete_live_task(worker, task, *, active_thread=None):
+    resources = ResourceStore(worker.store)
+    files = [resources.root / resource.id for resource in resources.for_task(task)]
+    namespace = Path(worker.runtime.layout.onboarding_host_dir) / task_storage_key(task)
+    with worker.runtime.open_connection() as connection:
+        integrator = integrators.get_by_name(connection, "local-model-acceptance")
+    command = OnboardingMutation(request_id="delete", expected_revision=task.revision)
+    deleting = onboarding_service.delete(worker.runtime, integrator, task.id, command)
+    assert deleting["state"] == OnboardingState.DELETING
+    if active_thread is not None:
+        active_thread.join(timeout=30)
+        assert not active_thread.is_alive(), "deletion did not stop the real model session"
+    restarted = OnboardingWorker(worker.runtime)
+    restarted.run_once()
+    deleted = restarted.store.get(task.owner, task.id)
+    assert deleted.state == OnboardingState.DELETED
+    assert not deleted.messages and not resources.for_task(deleted)
+    assert not namespace.exists() and not any(path.exists() for path in files)
+    assert onboarding_service.delete(worker.runtime, integrator, task.id, command)["state"] == OnboardingState.DELETED
+
+
+@pytest.mark.parametrize(("archive_source", "delete_waiting"), [
+    (False, False), (True, False), (False, True),
+], ids=["blackbox", "source-archive", "delete-waiting"])
 def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_after_approval(
-    isolated_dast, archive_source,
+    isolated_dast, archive_source, delete_waiting,
 ):
     worker, owner = live_worker(isolated_dast)
     runtime = worker.runtime
@@ -89,6 +118,12 @@ def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_afte
         if current.state != OnboardingState.QUEUED:
             break
     assert current.state == OnboardingState.WAITING, current.model_dump_json()
+    progress = [message for message in task_document(current).data["messages"] if message.get("progress")]
+    assert progress and all(message["progress"]["completed_at"] for message in progress)
+    if delete_waiting:
+        _delete_live_task(worker, current)
+        assert runtime.load_spec(target_name) is None
+        return
 
     worker.store.add_message(
         task.owner, task.id, "deployment-address", expected_revision=current.revision,
@@ -134,6 +169,55 @@ def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_afte
     assert len(catalog) == 1
     assert not catalog[0].autonomous_ready
     assert published.published_bindings[0].binding.capability_revision == catalog[0].capability_revision
+    _delete_live_task(worker, published)
+    assert runtime.load_valid_spec(target_name).bundle.revision == spec.bundle.revision
+    with runtime.open_connection() as connection:
+        integrator = integrators.get_by_name(connection, "local-model-acceptance")
+        assert integrators.target_allowed(integrator, target_name)
+
+
+def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat_entry(isolated_dast):
+    worker, owner = live_worker(isolated_dast)
+    task = worker.store.create(owner, "create", OnboardingInput(
+        target_kind=TargetKind.BLACKBOX,
+        prompt="Onboard the API described in the attached document. Briefly explain your approach before "
+        "reading it, then investigate the documented public behavior. The deployment address is not known "
+        "yet: ask me for it before proposing a target. No authentication or source repository is involved.",
+    ))
+    _, task = ResourceStore(worker.store).attach(owner, task.id, ResourceUploadCommand(
+        request_id="api-document", expected_revision=task.revision,
+        values=ResourceInput(name="api.md", kind="document"),
+    ), io.BytesIO(b"# Public catalog API\nGET /products returns a public product list without authentication.\n"))
+    namespace = Path(worker.runtime.layout.onboarding_host_dir) / task_storage_key(task)
+    prompt = str(Path(worker.runtime.skills_dir) / "onboarding-research.md")
+    sessions = ()
+    results = []
+    thread = threading.Thread(target=lambda: results.append(worker.run_once()), daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 300
+        while thread.is_alive() and time.monotonic() < deadline:
+            current = worker.store.get(owner, task.id)
+            progress = [message for message in task_document(current).data["messages"] if message.get("progress")]
+            if (current.state == OnboardingState.RESEARCHING and progress
+                    and progress[0]["progress"]["text"] and progress[0]["progress"]["completed_at"] is None):
+                sessions = runner_host.live_sessions_for_run(
+                    str(namespace), f"onboarding-{task.id}", prompt_file=prompt,
+                )
+                if sessions:
+                    break
+            time.sleep(.1)
+        assert sessions and thread.is_alive(), [row.model_dump_json() for row in results]
+        assert len(progress) == 1 and progress[0]["progress"]["text"]
+        assert progress[0]["progress"]["completed_at"] is None
+        current = worker.store.get(owner, task.id)
+        assert current.state == OnboardingState.RESEARCHING
+        _delete_live_task(worker, current, active_thread=thread)
+        assert all(runner_host.AdoptedSession(row.process_id, row.session_id, prompt).poll() is not None
+                   for row in sessions), "a research session survived deletion"
+    finally:
+        worker.stopping.set()
+        thread.join(timeout=30)
 
 
 def test_live_agent_registers_and_publishes_fixture_contract_without_populating_target(

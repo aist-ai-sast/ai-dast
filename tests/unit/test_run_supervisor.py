@@ -27,6 +27,7 @@ from dastlib.gateway import (
     supervisor_stream as supervisor_stream_mod,
 )
 from dastlib.integration_contract import DastRunState
+from dastlib.observability import token_usage as token_usage_mod
 from dastlib.run import session_registry as session_registry_mod
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store import history_store
@@ -637,7 +638,7 @@ def test_a_failed_step_reads_its_reason_from_either_result_shape(isolated_dast):
 
 
 def _seed_transcript(runs_dir, run_id):
-    """One model call attributed to this run — the least that makes its spend collectable."""
+    """Publish one attributed model call through the host's usage writer for the gateway to read."""
     (runs_dir / run_id).mkdir(exist_ok=True)
     transcript = runs_dir / f"transcript-{run_id}.jsonl"
     transcript.write_text(
@@ -668,6 +669,8 @@ def _seed_transcript(runs_dir, run_id):
     (runs_dir / run_id / "activity.jsonl").write_text(
         json.dumps({"ts": "2026-08-12T00:00:01Z", "agent": "main"}) + "\n", encoding="utf-8"
     )
+    token_usage_mod.write(str(runs_dir), run_id)
+    transcript.unlink()  # The gateway receives published usage, without the host's private transcript.
     # The seed has to actually be collectable, asserted here rather than by each caller: one of them
     # asserts the spend line is ABSENT, so a seed that attributes nothing — a renamed pointer, a changed
     # usage key, an activity stamp read in a different timezone — would pass it while proving nothing.
@@ -1482,18 +1485,15 @@ def test_heartbeat_says_what_the_run_has_spent_while_it_is_still_spending(tmp_pa
             agent_type="dast-report-writer",
         ),
     )
+    token_usage_mod.write(str(tmp_path), run_id)
 
     line = stream_log_mod.heartbeat_line(stream_log_mod.StreamCounters(), str(tmp_path), run_id, 300)
 
     assert "spend 3 calls (in 12, out 9,389, cache-write 40,735, cache-read 32,504)" in line
 
 
-def test_the_heartbeats_spend_figure_is_recollected_on_an_interval_not_on_every_tick(tmp_path, monkeypatch):
-    """Collection walks every transcript a run registered, and it runs in the loop that publishes the
-    operator's stream. The registry's own mtime cannot bound it — the activity hook rewrites that file
-    on every Bash call an agent makes — so the bound is elapsed time, and this is what holds it.
-    """
-    from dastlib.observability import token_usage as token_usage_mod
+def test_the_heartbeat_refreshes_published_spend_on_an_interval_not_on_every_tick(tmp_path, monkeypatch):
+    """Host publication can change between ticks; the gateway refreshes its sample on its own interval."""
     from dastlib.run import session_registry as session_registry_mod
 
     run_id = "i" * 32
@@ -1505,23 +1505,27 @@ def test_the_heartbeats_spend_figure_is_recollected_on_an_interval_not_on_every_
         usage=session_registry_mod.SessionUsage(output=10, calls=1),
         facts=session_registry_mod.SessionUpdate(job_id="check-1", attempt=1, phase="6"),
     )
-    collections = []
-    real_collect = token_usage_mod.collect
+    token_usage_mod.write(str(tmp_path), run_id)
+    reads = []
+    real_read = token_usage_mod.read
     monkeypatch.setattr(
-        token_usage_mod, "collect", lambda runs_dir, rid: collections.append(rid) or real_collect(runs_dir, rid)
+        token_usage_mod, "read", lambda runs_dir, rid: reads.append(rid) or real_read(runs_dir, rid)
     )
 
     counter = stream_log_mod.StreamCounters()
-    stream_log_mod.heartbeat_line(counter, str(tmp_path), run_id, 300)
-    # The registry changes between ticks, as it does on any run doing work.
+    first = stream_log_mod.heartbeat_line(counter, str(tmp_path), run_id, 300)
+    assert "spend 1 calls (in 0, out 10," in first
     session_registry_mod.register(
-        str(tmp_path), run_id, session_id="job-session", usage=session_registry_mod.SessionUsage(output=20, calls=2)
+        str(tmp_path), run_id, session_id="job-session", usage=session_registry_mod.SessionUsage(output=10, calls=1)
     )
-    stream_log_mod.heartbeat_line(counter, str(tmp_path), run_id, 400)
-    assert len(collections) == 1, "the figure was recollected inside its own refresh interval"
+    token_usage_mod.write(str(tmp_path), run_id)
+    cached = stream_log_mod.heartbeat_line(counter, str(tmp_path), run_id, 400)
+    assert "spend 1 calls (in 0, out 10," in cached
+    assert len(reads) == 1, "the figure was reread inside its own refresh interval"
 
-    stream_log_mod.heartbeat_line(counter, str(tmp_path), run_id, 900)
-    assert len(collections) == 2, "the figure was never refreshed past the interval"
+    refreshed = stream_log_mod.heartbeat_line(counter, str(tmp_path), run_id, 900)
+    assert "spend 2 calls (in 0, out 20," in refreshed
+    assert len(reads) == 2, "the figure was never refreshed past the interval"
 
 
 def test_five_minute_heartbeat_is_not_suppressed_by_other_published_events(isolated_dast, monkeypatch, tmp_path):

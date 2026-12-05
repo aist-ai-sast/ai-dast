@@ -347,7 +347,8 @@ def _refuse_a_run_this_dispatcher_did_not_drive(store, run_id, phase, stages, *,
 
     Earlier dispatcher phases leave stage rows. Their absence on an advanced run identifies a different
     orchestration contract, which this dispatcher must not replay. A complete pre-armed launch is accepted
-    only through Phase 1; later phases require the immutable armed target snapshot.
+    through entry to Phase 2, whose first stage creates the snapshot. Resuming there still requires
+    earlier dispatcher work; phases after it require the immutable armed target snapshot.
     """
     armed = run_folder.armed_target_spec(store.runs_dir, run_id)
     if armed is None:
@@ -357,15 +358,20 @@ def _refuse_a_run_this_dispatcher_did_not_drive(store, run_id, phase, stages, *,
             f"run {run_id!r} has an armed target spec that cannot be read, so what it was armed with is unknown"
         )
     launch = kernel_mod.json_file_or_default(run_folder.workflow_launch_file(store.runs_dir, run_id), None)
-    if not armed and (closing or plan_models_mod.PHASES.index(phase) < plan_models_mod.PHASES.index(RunPhase.SNAPSHOT)):
+    prepared_launch = False
+    if not armed and (
+        closing or plan_models_mod.PHASES.index(phase) <= plan_models_mod.PHASES.index(RunPhase.SNAPSHOT)
+    ):
         try:
             targets_mod.launch_spec(store.runs_dir, run_id)
         except targets_mod.LaunchSpecUnavailable:
             pass
         else:
             if isinstance(launch, dict) and launch.get("phase_0_prepared"):
-                return
-    if not armed:
+                if closing or phase != RunPhase.SNAPSHOT:
+                    return
+                prepared_launch = True
+    if not armed and not prepared_launch:
         raise RunNotDriven(
             f"run {run_id!r} was never armed: it carries neither a complete pre-armed launch nor a "
             "Phase 2 target snapshot"

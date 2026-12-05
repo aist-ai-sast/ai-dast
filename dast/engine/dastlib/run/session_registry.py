@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 from enum import StrEnum
 from typing import Any
 
@@ -93,13 +94,26 @@ class ProcessState(StrEnum):
     EXITED = "exited"
 
 
-def process_exit_event(status) -> str:
-    """The terminal event a cleanly supervised process records, naming its exit status."""
-    return f"process-exit:{status}"
+class ProcessExitReason(StrEnum):
+    EXIT = "process-exit"
+    RESULT_STOP = "process-result-stop"
+    RESULT_REJECTED = "process-result-rejected"
+
+
+def process_exit_event(status, *, reason: ProcessExitReason = ProcessExitReason.EXIT) -> str:
+    """Preserve the actual status and whether the owner stopped a completed turn."""
+    return f"{reason}:{status}"
 
 
 #: The one terminal event that proves the namespace supervisor finished of its own accord.
 CLEAN_PROCESS_EXIT = process_exit_event(0)
+
+
+def completed_process_exit(event: str) -> bool:
+    """A natural clean exit or a confirmed owner signal after the terminal result."""
+    return event == CLEAN_PROCESS_EXIT or event in {
+        process_exit_event(-sig, reason=ProcessExitReason.RESULT_STOP) for sig in (signal.SIGTERM, signal.SIGKILL)
+    }
 
 #: Left unset when a row is opened, because a writer after this one fills them: spend arrives with a
 #: receipt, and the time of work belongs to the writer that did it.

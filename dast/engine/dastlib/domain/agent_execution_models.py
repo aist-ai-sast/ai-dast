@@ -312,14 +312,14 @@ class TrackerRecord(_ClosedModel):
 
 class CuratedReportPayload(_ClosedModel):
     kind: Literal[finding_models.ReportKind.CURATED]
-    finding: finding_models.CuratedFinding
+    finding: finding_models.AuthoredFinding[finding_models.CuratedFinding]
     decision: analysis_models.DecisionTrace | None = None
     tracker_record: TrackerRecord | None = None
 
 
 class InconclusiveReportPayload(_ClosedModel):
     kind: Literal[finding_models.ReportKind.INCONCLUSIVE]
-    finding: finding_models.InconclusiveFinding
+    finding: finding_models.AuthoredFinding[finding_models.InconclusiveFinding]
     decision: analysis_models.DecisionTrace | None = None
     tracker_record: TrackerRecord | None = None
 

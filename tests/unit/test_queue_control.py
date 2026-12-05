@@ -6,11 +6,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from dastlib.domain.plan_models import PHASES
 from dastlib.domain.queue_control_models import QueueAction
 from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, WorkflowJob
 from dastlib.integration_contract import DastRunState
 from dastlib.observability import token_usage
 from dastlib.run import check_backlog, session_registry
+from dastlib.scenarios.registry import SCENARIOS
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store.db_schema import apply_schema
 from dastlib.store.history_store import HistoryDatabase, insert_integration_run
@@ -20,7 +22,8 @@ from tests.conftest import TEST_SKILL_PROJECT, instance_layout, register_plan_ro
 
 
 @pytest.fixture
-def queue(tmp_path):
+def queue(tmp_path, request):
+    phase = getattr(request, "param", "6")
     runs = tmp_path / "runs"
     folder = runs / "queue-run"
     (folder / "work").mkdir(parents=True)
@@ -29,7 +32,7 @@ def queue(tmp_path):
     (folder / "work" / "target-spec.json").write_text(json.dumps({
         "name": "fixture", "scenario_type": "blackbox", "component_type": "web-application",
     }))
-    (folder / "run-state.json").write_text(json.dumps({"phase": "6"}))
+    (folder / "run-state.json").write_text(json.dumps({"phase": phase}))
     (folder / "plan").mkdir()
     write_check_plan(folder)
     store = WorkflowStore(str(runs), redactor=ProjectRedactor((), ()))
@@ -41,7 +44,7 @@ def queue(tmp_path):
             agent_contract="research",
             agent_execution_version=1,
             objective="Observe the fixture",
-            phase="6",
+            phase=phase,
         ),
     )
     return store, folder.name
@@ -404,11 +407,14 @@ def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_pa
         "the experiment runs with the mask its run's scenario declares, not one the packet names"
 
 
-def _freeze_handoff_authority(store, run_id, database, *, owner="one", tier="external", started_at=None):
+def _freeze_handoff_authority(
+    store, run_id, database, *, owner="one", tier="external", started_at=None, scenario_type="network",
+):
     folder = Path(store.runs_dir) / run_id
     (folder / "snapshot").mkdir(exist_ok=True)
     (folder / "snapshot/target-spec.armed.json").write_text(json.dumps({
-        "name": "probe-estate", "scenario_type": "network", "component_type": "network-perimeter",
+        "name": "probe-estate", "scenario_type": scenario_type,
+        "component_type": "network-perimeter" if scenario_type == "network" else "web-application",
     }))
     (folder / "snapshot/resolved-target.json").write_text(json.dumps({
         "target_name": "probe-estate", "stand": "shared", "tier": tier, "env_rules": "read-only",
@@ -431,7 +437,7 @@ def _freeze_handoff_authority(store, run_id, database, *, owner="one", tier="ext
         connection.close()
 
 
-def _next_run(store, name):
+def _next_run(store, name, *, phase="6"):
     folder = Path(store.runs_dir) / name
     (folder / "work").mkdir(parents=True)
     # The immutable spec every dispatched run has: the host resolves this run's read boundary from it
@@ -439,33 +445,48 @@ def _next_run(store, name):
     (folder / "work" / "target-spec.json").write_text(json.dumps({
         "name": "fixture", "scenario_type": "blackbox", "component_type": "web-application",
     }))
-    (folder / "run-state.json").write_text(json.dumps({"phase": "6"}))
+    (folder / "run-state.json").write_text(json.dumps({"phase": phase}))
     store.ensure_ledger(name)
 
 
-def test_delay_reserves_once_and_recovers_between_reservation_and_admission(queue, tmp_path, monkeypatch):
+@pytest.mark.parametrize("queue", PHASES, indirect=True)
+@pytest.mark.parametrize("scenario_type", SCENARIOS)
+@pytest.mark.parametrize("running", [False, True])
+def test_delay_reserves_once_and_recovers_between_reservation_and_admission(
+    queue, tmp_path, monkeypatch, scenario_type, running,
+):
     store, run_id = queue
+    phase = store.strict_state(run_id).phase
     database_path = tmp_path / "history.db"
     connection = sqlite3.connect(database_path)
     apply_schema(connection, project_root=str(Path(__file__).parents[2]))
     connection.close()
     database = HistoryDatabase(str(database_path), lambda: sqlite3.connect(database_path))
-    _freeze_handoff_authority(store, run_id, database)
+    _freeze_handoff_authority(store, run_id, database, scenario_type=scenario_type)
+    held = store.claim(run_id, "worker", job_id="research") if running else None
     store.control_queue(run_id, command(store, run_id, "delay", item_id="research"), actor="operator")
+    if held is not None:
+        check_backlog.offer_delayed(database, store, run_id)
+        assert check_backlog.handoffs_for_source(database, run_id) == []
+        with (pytest.raises(JobConflict, match="disposition"),
+              store.held_claim(run_id, held.job_id, held.claim_token, attempt=held.attempt)):
+            pytest.fail("delayed work must lose publication authority before it is transferred")
+        assert store.acknowledge_stopped(run_id, held.job_id, held.claim_token)
     check_backlog.offer_delayed(database, store, run_id)
     check_backlog.offer_delayed(database, store, run_id)
     assert len(check_backlog.handoffs_for_source(database, run_id)) == 1
     assert check_backlog.drain(database, "perimeter") == []  # the ordinary budget planner cannot steal it
-    _next_run(store, "already-running")
-    _freeze_handoff_authority(store, "already-running", database, started_at="2020-01-01T00:00:00Z")
+    _next_run(store, "already-running", phase=phase)
+    _freeze_handoff_authority(store, "already-running", database, started_at="2020-01-01T00:00:00Z",
+                              scenario_type=scenario_type)
     check_backlog.accept_delayed(database, store, "already-running")
     assert store.ledger("already-running").jobs == []
-    _next_run(store, "incompatible")
-    _freeze_handoff_authority(store, "incompatible", database, owner="another")
+    _next_run(store, "incompatible", phase=phase)
+    _freeze_handoff_authority(store, "incompatible", database, owner="another", scenario_type=scenario_type)
     check_backlog.accept_delayed(database, store, "incompatible")
     assert store.ledger("incompatible").jobs == []
-    _next_run(store, "next")
-    _freeze_handoff_authority(store, "next", database)
+    _next_run(store, "next", phase=phase)
+    _freeze_handoff_authority(store, "next", database, scenario_type=scenario_type)
     original = store.add_job
 
     def interrupted(*_args, **_kwargs):
@@ -475,8 +496,8 @@ def test_delay_reserves_once_and_recovers_between_reservation_and_admission(queu
     with pytest.raises(OSError, match="reservation"):
         check_backlog.accept_delayed(database, store, "next")
     assert check_backlog.handoffs_for_source(database, run_id)[0].state == "reserved"
-    _next_run(store, "later")
-    _freeze_handoff_authority(store, "later", database)
+    _next_run(store, "later", phase=phase)
+    _freeze_handoff_authority(store, "later", database, scenario_type=scenario_type)
     check_backlog.accept_delayed(database, store, "later")
     assert store.ledger("later").jobs == []
     monkeypatch.setattr(store, "add_job", original)
@@ -486,6 +507,7 @@ def test_delay_reserves_once_and_recovers_between_reservation_and_admission(queu
     assert len(jobs) == 1
     assert jobs[0].status == "pending"
     assert jobs[0].attempt == 0
+    assert jobs[0].phase == phase
     assert jobs[0].deferred_from_run == run_id
     assert jobs[0].deferred_from_job == "research"
     assert jobs[0].env_rules == "read-only"

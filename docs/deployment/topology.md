@@ -52,7 +52,7 @@ the gateway's reaches only what pins it.
 | Unit | Why it is outside a container |
 |---|---|
 | the scan runner | a scan needs a live cloud session, an authenticated agent CLI and real network tooling — none of which the locked-down gateway container has or should have. It runs as the operator's own account |
-| the onboarding worker, when enabled | researches target proposals with the same model backend and confined execution owners; performs approved preparation operations through the engine |
+| the onboarding worker, when enabled | researches target proposals with the same model backend and host access as pentest agents; uses the shared execution and process-stop owners |
 | a cloud-session timer | keeps that session from going cold |
 | the log shipper | reads the journal and pushes this deployment's records to the configured platform |
 

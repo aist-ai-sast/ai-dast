@@ -125,6 +125,8 @@ def test_target_onboarding_is_scoped_durable_and_does_not_launch_a_process(isola
         ("POST", "/integrations/v2/" + settings["href"], settings_payload),
         ("POST", f"/integrations/v2/onboarding/tasks/{task_id}/cancel",
          {"request_id": "cancel", "expected_revision": continuation.json["revision"]}),
+        ("DELETE", f"/integrations/v2/onboarding/tasks/{task_id}",
+         {"request_id": "delete", "expected_revision": continuation.json["revision"]}),
     ):
         response = client.open(path, method=method, headers=other_headers, json=payload)
         assert response.status_code == 404
@@ -134,6 +136,14 @@ def test_target_onboarding_is_scoped_durable_and_does_not_launch_a_process(isola
     assert invalid.status_code == 400
     retained = client.get(f"/integrations/v2/onboarding/tasks/{task_id}", headers=headers)
     assert retained.json == updated.json
+    deleting = client.delete(f"/integrations/v2/onboarding/tasks/{task_id}", headers=headers, json={
+        "request_id": "delete", "expected_revision": accepted.json["revision"],
+    })
+    assert deleting.status_code == 202
+    assert deleting.json["state"] == "deleting"
+    assert deleting.json["document"]["poll_after_seconds"] is not None
+    assert not deleting.json["document"]["actions"]
+    assert not onboarding_runtime.store_for_runtime(gateway.RUNTIME).claim(lease_seconds=30)
 
 def test_initial_files_are_admitted_together_once_before_worker_claim(isolated_dast, monkeypatch):
     gateway, client = _gateway(isolated_dast, monkeypatch)

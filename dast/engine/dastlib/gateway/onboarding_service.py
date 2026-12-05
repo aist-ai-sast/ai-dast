@@ -116,6 +116,13 @@ def cancel(runtime, integrator, task_id, command):
         )
 
 
+def delete(runtime, integrator, task_id, command):
+    with _store(runtime, integrator) as store:
+        return _view(store.request_delete(
+            str(integrator["id"]), task_id, command.request_id, expected_revision=command.expected_revision,
+        ), store)
+
+
 def attach(runtime, integrator, task_id, command_text, stream):
     with _store(runtime, integrator) as store:
         try:

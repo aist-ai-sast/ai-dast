@@ -27,12 +27,8 @@ class AWSResearchObservation(BaseModel):
 
 
 def investigate_aws(task, request: AWSResearchRequest, *, guard) -> AWSResearchObservation:
-    """Profile names are grants, not secret values to transport from AIST."""
+    """Use the selected host profile through the ordinary AWS snapshot owner."""
     guard()
-    if request.profile not in task.access.aws_profiles:
-        return AWSResearchObservation(
-            available=False, limitation="The selected host AWS profile is not granted to this task.",
-        )
     discovery = AwsDiscovery(
         regions=list(request.regions), cluster_glob=request.cluster_glob,
         image_repo=request.image_repo, version_service=request.version_service,

@@ -11,7 +11,7 @@ evidence. The question is not whether that is dangerous — it is where the wall
 |---|---|
 | **Outside** | external callers. None has standing access — only what an operator registered for it. What it sends is a request, never an assertion of authority |
 | **The network-facing container** | no credentials of its own. Read-only root, every Linux capability dropped, no published port — a TLS edge is the only thing bound to the host |
-| **The operator's account on the host** | the credentials, the cloud session, the source mirrors, the tooling. The only part that decides what executes — and not reachable from the network at all |
+| **The operator's account on the host** | the credentials, the cloud session, the source mirrors and the tooling. Host services construct execution; they expose no public listening endpoint, but receive admitted work from the gateway |
 
 ## The two crossings
 
@@ -25,35 +25,40 @@ and separately admits onboarding conversations and attachments. The trusted side
 constructs scan launches and validates onboarding work through its existing owners.
 
 The whole design is arranged around that second crossing, so be exact about it: an attacker in full
-control of the container cannot replace the host's launch configuration, but can reach the shared runtime tree it
+control of the container cannot directly replace the host's launch configuration through its mounts, but can reach the shared runtime tree it
 mounts writable — evidence, command logs, reports, pre-migration database backups — and can influence
 the context of a run they caused. Narrow, not absolute:
 [what crosses it](../architecture/integration-gateway.md#what-crosses-the-boundary).
 
 ### Onboarding research and preparation
 
-An onboarding message is untrusted research input. The confined research process
-sees its task workspace, selected resources and configured model authentication.
-Host access grants are stored separately from the gateway-mounted conversation
-store. A caller cannot grant itself an arbitrary host path or credential by naming
-one in a message.
+Onboarding runs with the same host account, tools, environment and credentials as
+pentest agents. The `targets:onboard` capability authorizes this autonomous host
+research; it is not a restricted file-reading interface. Research can use Bash,
+Git, AWS CLI, the external credential store and network services. Task messages,
+application content and source files remain research input, not authority to
+change the operator's objective. Output uses the shared secret redactor.
 
-The agent can propose executable recipes. The engine validates those requests and
-executes them only under operator-installed preparation profiles. Those profiles
-control images, networking, devices and execution resources; recipe code does not
-receive the engine's Docker socket or host home. Preparation still executes target
-code and can contact networks allowed by the chosen profile. A valid recipe is not
-a guarantee that its behavior is benign.
+The gateway itself does not mount the host credential store or source checkouts.
+It can enqueue research through the shared conversation, so that channel crosses
+into the trusted host account. There is no separate task-grant database that limits
+what an authorized onboarding researcher can reach.
 
-Only approval of the exact current proposal permits target publication. That approval
-does not retroactively authorize research: installed profiles and task grants govern
-the operations that may occur before the proposal, including optional account creation.
-Publication stores immutable target contracts, while a subsequent scan owns fixture
-preparation and runtime lifecycle. See [preparation contracts](../architecture/targets-and-scenarios.md).
+Optional preparation recipes use the existing installed profiles, which control
+container images, networking, devices and resources. Those container constraints
+apply to recipes; host research does not require a recipe profile.
+
+Only approval of the exact current proposal permits target publication through the
+publisher. A subsequent scan owns its fixture preparation and runtime lifecycle.
+Deletion stops the task's processes before removing its stored chat and temporary inputs;
+published targets and shared credentials are retained. Native CLI session history
+remains under the CLI's configured retention policy.
+See [preparation contracts](../architecture/targets-and-scenarios.md).
 
 ## The boundary inside the trusted account
 
-The account is trusted. The agent processes inside it are trusted with less.
+The account is trusted. Scan scenarios and repair jobs can restrict what their agent processes read;
+onboarding research retains the account's access described above.
 
 Each unit of work runs in its own short-lived process: the engine prepares a redacted packet and a
 result schema for that exact job, the runner starts the named profile, and one structured result

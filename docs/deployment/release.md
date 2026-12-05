@@ -74,3 +74,26 @@ from the backup taken before the migration — see
 The deployed code revision and an approved target bundle are separate identities. Releasing or
 rolling back the engine retains the runtime catalog, onboarding dialogue, grants and run data.
 Compatibility with those persisted contracts still needs checking when choosing an older engine.
+
+### Onboarding host research and chat progress
+
+Install an AIST admin UI that supports inline research progress and task deletion
+before enabling those features in the DAST worker. Remote task deletion appears only
+when DAST advertises that action. Progress is optional conversation-message metadata;
+deletion uses the existing document action contract.
+
+Restart the host worker with the selected engine so research processes from the prior
+deployment stop before another turn begins. Conversations with a retired task-access
+projection remain readable; existing credential records, source checkouts and published
+targets remain in their current owners. The obsolete
+access database is no longer consulted.
+
+Proposal checks persist their configuration once; their display columns are derived
+on read. Existing proposal digests and approvals remain valid.
+
+An engine without support for this proposal representation, persisted progress or
+`deleting`/`deleted` task states cannot read those records. Stop the worker and gateway before restoring a
+compatible pre-upgrade onboarding database backup; account for publications made
+after that backup separately. Do not start an older worker against newer task
+records or remove progress fields by hand. Rolling back AIST's UI alone does not
+change the DAST process or storage lifecycle.

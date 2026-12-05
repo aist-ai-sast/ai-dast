@@ -19,7 +19,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import pytest
-from dastlib import host_run_spool as spool, run_folder, scan_launch
+from dastlib import claude_backend, host_run_spool as spool, run_folder, scan_launch
 from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.plan_models import TerminalOutcome
 from dastlib.run import gateway_spool, plan_state, runner_one_shot, session_registry
@@ -915,8 +915,8 @@ def test_an_adopted_workflow_run_is_driven_on_rather_than_settled_at_the_job_it_
     recovery._hand_back(
         RUN_ID,
         (
-            runner._LiveSession(
-                pid=_dead_pid(),
+            session_registry.SessionRecord(
+                process_id=_dead_pid(),
                 session_id=scan_launch.job_session_id(RUN_ID, "phase-3-check", 1),
                 job_id="phase-3-check",
                 attempt=1,
@@ -1003,8 +1003,8 @@ def test_an_adopted_repair_session_cannot_publish_a_result_whose_stdout_pipe_was
     recovery._hand_back(
         RUN_ID,
         (
-            runner._LiveSession(
-                pid=_dead_pid(),
+            session_registry.SessionRecord(
+                process_id=_dead_pid(),
                 session_id=scan_launch.job_session_id(RUN_ID, job_id, 1),
                 job_id=job_id,
                 attempt=1,
@@ -1964,6 +1964,49 @@ def _redacting(runner, secret, named="creds.canary"):
     return lambda *_a, **_k: runner.secret_scrub_mod.ProjectRedactor([(secret, named)], frozenset())
 
 
+@pytest.mark.parametrize("ending", ["drain", "crash", "conflict", "cancel", "cancel-clean", "kill"])
+def test_supervised_terminal_result_survives_only_its_own_post_result_stop(tmp_path, ending):
+    """A real child, real signals and the durable registry agree on what can be applied."""
+    from functools import partial
+
+    result = {"outcome": "completed"}
+    sentinel = tmp_path / "stop"
+    child = (
+        "import os, signal, sys, time\n"
+        "sys.stdin.read()\n"
+        + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ending == "kill" else "")
+        + ("signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n" if ending == "cancel-clean" else "")
+        + f"print({terminal_event(result)!r}, flush=True)\n"
+        + {
+            "crash": "os.kill(os.getpid(), signal.SIGTERM)\n",
+            "conflict": f"print({terminal_event({'outcome': 'failed'})!r}, flush=True)\ntime.sleep(60)\n",
+            "cancel": f"open({str(sentinel)!r}, 'w').close()\ntime.sleep(60)\n",
+            "cancel-clean": f"open({str(sentinel)!r}, 'w').close()\ntime.sleep(60)\n",
+        }.get(ending, "print('{\"type\":\"user\",\"message\":\"background completed\"}', flush=True)\ntime.sleep(60)\n")
+    )
+    request = runner_one_shot.ProcessRequest(
+        command=[sys.executable, "-c", child], project_root=str(tmp_path), instruction="packet",
+        attribution=session_registry.SessionAttribution(job_id="job", attempt=1),
+        grace_seconds=0.1, poll_seconds=0.01, sentinel_path=str(sentinel),
+    )
+    with (tmp_path / "stream.jsonl").open("w") as log:
+        outcome = runner_one_shot.invoke_process(
+            request, claude_backend.ClaudeConnection(dict(os.environ), None, lambda value: value), log,
+            register=partial(session_registry.register, str(tmp_path), RUN_ID, session_id="session"),
+            requested=lambda: False,
+        )
+    accepted = ending in {"drain", "kill"}
+    assert outcome.structured_output == (result if accepted else None)
+    assert runner_one_shot.recovered_response(
+        str(tmp_path), RUN_ID, session_id="session", attempt=1,
+    ) == (result if accepted else None)
+    row = session_registry.lookup(str(tmp_path), RUN_ID, session_id="session")
+    assert row.process_state == session_registry.ProcessState.EXITED
+    assert outcome.exit_status == {"kill": -signal.SIGKILL, "cancel-clean": 0}.get(ending, -signal.SIGTERM)
+    with pytest.raises(ProcessLookupError):
+        os.kill(row.process_id, 0)
+
+
 def test_narration_reaches_the_operator_log_while_the_session_is_still_working(spool_root, tmp_path):
     """An operator watching a long check reads its narration during the job, not after it.
 
@@ -2080,6 +2123,8 @@ def test_a_real_child_writing_both_channels_settles_its_result_and_records_its_m
     the behaviour it buys are proved apart from each other everywhere else in this file.
     """
     runner = _runner()
+    _arm_the_run(tmp_path)
+    _store, claim, _decision = _real_claimed_check(runner, tmp_path)
     template = terminal_event({"outcome": "completed", "detail": "ECHOED"})
     frame = template.replace("ECHOED", "packet")
     child = (
@@ -2097,9 +2142,9 @@ def test_a_real_child_writing_both_channels_settles_its_result_and_records_its_m
         **_run_locations(spool_root, tmp_path),
         command=[sys.executable, "-c", child],
         instruction="packet",
-        session_identity=scan_launch.job_session_id(RUN_ID, "phase-3-check", 1),
-        job_id="phase-3-check",
-        attempt=1,
+        session_identity=scan_launch.job_session_id(RUN_ID, claim.job_id, claim.attempt),
+        job_id=claim.job_id,
+        attempt=claim.attempt,
         phase="6",
         grace_seconds=1,
         poll_seconds=1,
@@ -2398,8 +2443,8 @@ def test_recovered_one_shot_loss_settles_the_real_claim_by_its_side_effect_polic
         project_root=str(tmp_path),
         run_id=RUN_ID,
         sessions=(
-            runner._LiveSession(
-                pid=dead_pid,
+            session_registry.SessionRecord(
+                process_id=dead_pid,
                 session_id=session_id,
                 job_id=claim.job_id,
                 attempt=claim.attempt,
@@ -2476,7 +2521,9 @@ def test_orphan_supervision_fails_only_the_claims_of_the_sessions_it_stopped(spo
         runs_root=spool_root,
         project_root=str(tmp_path),
         run_id=RUN_ID,
-        sessions=(runner._LiveSession(pid=_dead_pid(), session_id=session_id, job_id=other, attempt=1),),
+        sessions=(session_registry.SessionRecord(
+            process_id=_dead_pid(), session_id=session_id, job_id=other, attempt=1,
+        ),),
         spool_dir=str(Path(spool_root, RUN_ID)),
         scan_run_dir=str(tmp_path / "dast" / "runtime" / "runs" / RUN_ID),
         grace_seconds=0,
