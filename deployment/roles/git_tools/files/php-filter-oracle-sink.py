@@ -2,8 +2,11 @@
 `file_get_contents($f)` in its own PHP process under a 2 MB limit and answers 500 when PHP dies, 200
 otherwise — the only signal the oracle reads. One process per request, because PHP 8.4 exceeding its
 hard memory limit kills the whole process, which would take `php -S` down with the first probe."""
-import subprocess, sys, urllib.parse
+import subprocess
+import sys
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
 
 class Sink(BaseHTTPRequestHandler):
     def do_POST(self):

@@ -33,6 +33,18 @@ replaces its link in `active`. Repeating an activation is idempotent; rollback a
 revision through the same operation. Updating a spec and its runbooks therefore does not require an
 engine release or a process restart.
 
+With `target_publication: {storage: git}` in `org.yaml`, activation writes the revision as an
+ordinary directory `<target>/` in the active catalog instead of a link, without the manifest and the
+bundle's snapshot directories. The result is a hand-written target in every respect: it reads shared
+runbooks and sibling targets live, and a run holds it through the live-spec drift checks rather than
+a bundle reference, so the next paragraph applies to linked bundles only. The onboarding worker then
+commits only that directory in the checkout that holds the catalog and pushes it to the checked-out
+branch's upstream with the host's own git identity and credentials. Uncommitted changes under that
+directory, unpushed commits of the operator's own, or an upstream that moved ahead refuse the
+publication; the integrator's grant follows the push, and a transport fault leaves the task
+publishing and retries. The default, `storage: local`, keeps the link and stores nothing outside the
+instance.
+
 At workflow launch the engine records the bundle reference beside the spec's authority seal. Later
 phases read that revision, including its repository mappings and runbooks, even if a new revision is
 activated. A missing or modified bundle is refused. Target-specific references in a managed bundle

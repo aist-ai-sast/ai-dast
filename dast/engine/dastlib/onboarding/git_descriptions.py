@@ -1,45 +1,21 @@
-"""Optional Git persistence; a successful push is required before runtime activation."""
+"""Published targets committed and pushed in the repository that holds the instance's targets."""
 
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-
-from dastlib.domain.git_ref import valid_git_ref
-from dastlib.domain.onboarding_models import OnboardingTask
-from dastlib.registry.target_bundles import TargetBundleStore, read_bundle
 
 
 @dataclass(frozen=True)
 class GitDescriptions:
-    """Administrator-configured remote; operator prompts cannot select its repository or branch."""
+    """The host's own git CLI: the checkout's branch, upstream, identity and credentials."""
 
-    remote: str
-    branch: str
-    author_name: str
-    author_email: str
-    workspace: Path
     timeout_seconds: float = 120
 
-    def __post_init__(self):
-        if not self.remote or self.remote.startswith("-") or not valid_git_ref(self.branch):
-            raise ValueError("description Git remote and branch must be configured")
-        if not self.author_name or not self.author_email or self.timeout_seconds <= 0:
-            raise ValueError("description Git identity and command timeout must be configured")
-
     def _git(self, directory, *arguments):
-        environment = {
-            **os.environ,
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_AUTHOR_NAME": self.author_name,
-            "GIT_AUTHOR_EMAIL": self.author_email,
-            "GIT_COMMITTER_NAME": self.author_name,
-            "GIT_COMMITTER_EMAIL": self.author_email,
-        }
+        environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         try:
             result = subprocess.run(
                 ["git", "-C", str(directory), "-c", "core.hooksPath=/dev/null", *arguments],
@@ -54,35 +30,47 @@ class GitDescriptions:
             raise OSError(f"description Git operation {arguments[0]!r} failed") from error
         return result.stdout.strip()
 
-    def save(self, task: OnboardingTask, bundles: TargetBundleStore) -> str:
-        self.workspace.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="publication-", dir=self.workspace) as temporary:
-            checkout = Path(temporary)
-            self._git(checkout, "init", "--initial-branch", self.branch)
-            self._git(checkout, "remote", "add", "origin", self.remote)
-            # Empty repositories have no branch yet. Any transport error still fails this operation.
-            heads = self._git(checkout, "ls-remote", "--heads", "origin", f"refs/heads/{self.branch}")
-            if heads:
-                self._git(checkout, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
-                self._git(checkout, "checkout", "-B", self.branch, "FETCH_HEAD")
-            for target in task.proposal.targets:
-                source = bundles.revisions / target.target / target.revision
-                manifest = read_bundle(source, expected_revision=target.revision)
-                destination = checkout / "target-revisions" / target.target / target.revision
-                # Never follow repository-controlled symlinks while copying publication data.
-                for component in (checkout / "target-revisions", destination.parent, destination):
-                    if component.is_symlink():
-                        raise ValueError("description Git repository contains a symlink in the publication path")
-                if destination.exists():
-                    if read_bundle(destination, expected_revision=target.revision) != manifest:
-                        raise ValueError("description Git revision differs from the approved bundle")
-                else:
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(source, destination, symlinks=True)
-                    read_bundle(destination, expected_revision=target.revision)
-            self._git(checkout, "add", "--", "target-revisions")
-            if self._git(checkout, "diff", "--cached", "--name-only"):
-                self._git(checkout, "commit", "-m", f"Save approved target descriptions {task.approved_digest}")
-            commit = self._git(checkout, "rev-parse", "HEAD")
-            self._git(checkout, "push", "origin", f"HEAD:refs/heads/{self.branch}")
-            return f"git:{commit}"
+    def _repository(self, directory: Path) -> tuple[Path, str]:
+        root = Path(self._git(directory.parent, "rev-parse", "--show-toplevel"))
+        return root, directory.absolute().relative_to(root).as_posix()
+
+    def admit(self, directory: Path, *, approved_in_place: bool) -> None:
+        """Refuse to publish over uncommitted changes that are not this publication's own."""
+        root, relative = self._repository(directory)
+        if self._git(root, "status", "--porcelain", "--untracked-files=all", "--", relative) and not approved_in_place:
+            raise ValueError(f"{relative} has uncommitted changes; commit or discard them before publishing")
+
+    def save(self, directory: Path, *, approval: str) -> str:
+        """Commit only `directory` and push it to the checked-out branch's upstream, carrying nothing else.
+
+        A state only the operator can settle — no upstream, the remote ahead, unpushed work of their own,
+        a commit their git configuration refuses — is a ValueError; a transport fault stays retryable.
+        """
+        root, relative = self._repository(directory)
+        try:
+            branch = self._git(root, "symbolic-ref", "--short", "HEAD")
+            remote = self._git(root, "config", f"branch.{branch}.remote")
+            merge = self._git(root, "config", f"branch.{branch}.merge")
+        except OSError as error:
+            raise ValueError("the targets checkout needs a branch with an upstream to publish") from error
+        self._git(root, "fetch", "--no-tags", remote, merge)
+        upstream = self._git(root, "rev-parse", "FETCH_HEAD")
+        if self._git(root, "rev-list", f"HEAD..{upstream}"):
+            raise ValueError(f"{branch} is behind its upstream; pull before publishing")
+        unpushed = f"{upstream}..HEAD"
+        catalog = Path(relative).parent.as_posix()
+        if self._git(root, "log", "--format=", "--name-only", unpushed, "--", ".", f":!{catalog}"):
+            raise ValueError(f"{branch} has unpushed commits of its own; push them before publishing")
+        # This path's own interrupted commit is pushed below; another target's waits for its own publication.
+        if self._git(root, "log", "--format=", "--name-only", unpushed, "--", catalog, f":!{relative}"):
+            raise OSError(f"{branch} holds another target's unpushed publication; retrying after it is pushed")
+        self._git(root, "add", "--all", "--", relative)
+        if self._git(root, "diff", "--cached", "--name-only", "--", relative):
+            try:
+                self._git(root, "commit", "--only", "-m", f"Publish target {directory.name} {approval}",
+                          "--", relative)
+            except OSError as error:
+                raise ValueError("git refused the publication commit; check its identity and signing") from error
+        commit = self._git(root, "rev-parse", "HEAD")
+        self._git(root, "push", remote, f"HEAD:{merge}")
+        return f"git:{commit}"

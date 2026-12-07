@@ -12,22 +12,28 @@ from typing import Protocol
 
 from dastlib import kernel
 from dastlib.domain.onboarding_models import OnboardingState, OnboardingTask, ProposedTarget, PublishedBinding
-from dastlib.gateway.integrators import check_publication_access, publication_access
+from dastlib.gateway.integrators import check_publication_access, grant_published_target
 from dastlib.host_run_spool import validate_target
 from dastlib.onboarding.store import OnboardingConflict, OnboardingStore
 from dastlib.registry.target_bundles import BundleManifest, TargetBundleStore, read_bundle
 
 
 class DescriptionPersistence(Protocol):
-    """Return a durable receipt only after all approved descriptions have been saved."""
+    """Keeps an activated target durable; a grant follows only its receipt."""
 
-    def save(self, task: OnboardingTask, bundles: TargetBundleStore) -> str: ...
+    def admit(self, directory: Path, *, approved_in_place: bool) -> None: ...
+
+    def save(self, directory: Path, *, approval: str) -> str: ...
 
 
 class LocalDescriptions:
-    def save(self, task: OnboardingTask, bundles: TargetBundleStore) -> str:
-        # Prepared bundles are already fsynced by their store; Git is not required for local instances.
-        return f"local:{task.approved_digest}"
+    """Prepared bundles are already fsynced by their store; nothing further is kept."""
+
+    def admit(self, directory: Path, *, approved_in_place: bool) -> None:
+        return None
+
+    def save(self, directory: Path, *, approval: str) -> str:
+        return f"local:{approval}"
 
 
 class OnboardingPublisher:
@@ -126,23 +132,24 @@ class OnboardingPublisher:
                         item.target for item in task.proposal.targets if (self.bundles.active / item.target).exists()
                     },
                 )
-                if not task.storage_receipt:
-                    task.storage_receipt = self.persistence.save(task, self.bundles)
-                    if not task.storage_receipt:
-                        raise OnboardingConflict("description storage did not return a receipt")
-                    self.store.save_publication(task)
                 for proposed, manifest in zip(task.proposal.targets, manifests, strict=True):
+                    directory = self.bundles.active / proposed.target
+                    self.persistence.admit(directory, approved_in_place=self.bundles.holds(
+                        manifest, expected_revision=proposed.replaces_revision,
+                    ))
+                    self.bundles.activate(manifest, expected_revision=proposed.replaces_revision)
+                    # Saved before the grant and outside its history.db transaction: a push may be slow.
+                    task.storage_receipt = self.persistence.save(directory, approval=task.approved_digest)
                     connection = self.access_connection()
                     try:
-                        with publication_access(
+                        grant_published_target(
                             connection,
                             integrator_id=int(owner),
                             target=proposed.target,
                             publication_id=f"{task.id}:{task.approved_digest}",
                             now=datetime.fromtimestamp(self.store.now(), UTC).isoformat(),
                             replacing=proposed.replaces_revision is not None,
-                        ):
-                            self.bundles.activate(manifest, expected_revision=proposed.replaces_revision)
+                        )
                     finally:
                         connection.close()
                     task.published_targets = [

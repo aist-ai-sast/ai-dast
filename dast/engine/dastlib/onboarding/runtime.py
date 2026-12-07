@@ -6,7 +6,7 @@ from typing import Literal
 
 import jsonschema
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict
 
 from dastlib.domain.onboarding_models import ProposedTarget
 from dastlib.onboarding.git_descriptions import GitDescriptions
@@ -19,20 +19,11 @@ from dastlib.scenarios.registry import launch_requirements_for
 from dastlib.secret_scrub import project_redactor
 
 
-class GitDescriptionSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    remote: str = Field(min_length=1)
-    branch: str = Field(min_length=1)
-    author_name: str = Field(min_length=1)
-    author_email: str = Field(min_length=1)
-    timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
-
-
 class PublicationStorage(StrEnum):
     """Where published target descriptions are kept."""
 
     LOCAL = "local"
+    #: An ordinary directory in the targets checkout, committed and pushed with the host's git.
     GIT = "git"
 
 
@@ -41,13 +32,6 @@ class TargetPublicationSettings(BaseModel):
 
     #: Members as a `Literal`, so the settings schema states the values inline.
     storage: Literal[PublicationStorage.LOCAL, PublicationStorage.GIT] = PublicationStorage.LOCAL
-    git: GitDescriptionSettings | None = None
-
-    @model_validator(mode="after")
-    def _git_matches_storage(self):
-        if (self.storage == PublicationStorage.GIT) != (self.git is not None):
-            raise ValueError("Git description settings are required exactly when target_publication.storage is git")
-        return self
 
 
 def capability_for_binding(spec: TargetSpec) -> DastTargetCapability:
@@ -106,13 +90,9 @@ def publisher_for_runtime(runtime) -> OnboardingPublisher:
         active=layout.target_specs_dir,
         validate=runtime.validate_spec_payload,
         shared_runbooks=Path(layout.project_root) / "dast" / "runbooks",
+        materialize=configuration.storage == PublicationStorage.GIT,
     )
-    persistence = None
-    if configuration.git is not None:
-        persistence = GitDescriptions(
-            **configuration.git.model_dump(),
-            workspace=Path(layout.onboarding_host_dir) / "git-work",
-        )
+    persistence = GitDescriptions() if configuration.storage == PublicationStorage.GIT else None
     return OnboardingPublisher(
         store,
         bundles,

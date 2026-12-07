@@ -121,9 +121,10 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     assert runtime.load_valid_spec("onboarded").bundle.revision == manifest.revision
 
 
-def test_invalid_git_configuration_never_silently_falls_back_to_local_storage():
+def test_invalid_publication_storage_never_silently_falls_back_to_local_storage():
     assert TargetPublicationSettings().storage == "local"
-    with pytest.raises(ValidationError):
-        TargetPublicationSettings.model_validate({"storage": "git"})
+    assert TargetPublicationSettings.model_validate({"storage": "git"}).storage == "git"
     with pytest.raises(ValidationError):
         TargetPublicationSettings.model_validate({"storage": "gitlab"})
+    with pytest.raises(ValidationError):
+        TargetPublicationSettings.model_validate({"storage": "git", "git": {"remote": "elsewhere"}})

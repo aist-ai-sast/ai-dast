@@ -372,11 +372,11 @@ def resolve_authorized_integrator(conn, *, public_id, secret, client_ip, target,
 
 @contextmanager
 def publication_access(conn, *, integrator_id, target, publication_id, now, replacing=False):
-    """Serialize activation and its grant against operator revocation.
+    """Serialize a publication's grant against operator revocation.
 
-    The caller establishes target ownership before entry and activates inside the context. A crash
-    after activation can retry the grant without activating different data. Existing targets require
-    effective access through the same predicate as scan admission.
+    The caller establishes target ownership before entry; a crash before the grant retries it without
+    activating different data. Existing targets require effective access through the same predicate
+    as scan admission.
     """
     validate_target(target)
     if not isinstance(publication_id, str) or not publication_id.strip():
@@ -419,10 +419,10 @@ def check_onboarding_access(conn, *, integrator_id, now):
     return integrator
 
 
-def grant_published_target(conn, *, integrator_id, target, publication_id, now):
+def grant_published_target(conn, *, integrator_id, target, publication_id, now, replacing=False):
     """Grant an owned publication; no external endpoint accepts caller-supplied target grants."""
     with publication_access(conn, integrator_id=integrator_id, target=target,
-                            publication_id=publication_id, now=now):
+                            publication_id=publication_id, now=now, replacing=replacing):
         pass
 
 

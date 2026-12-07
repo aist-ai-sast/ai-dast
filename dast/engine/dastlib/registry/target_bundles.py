@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import hashlib
 import os
@@ -19,6 +20,8 @@ from dastlib import kernel
 MANIFEST_FILE = "bundle.json"
 SHARED_RUNBOOKS_DIRECTORY = ".engine-runbooks"
 DEPENDENCIES_DIRECTORY = ".dependencies"
+#: Bundle-only entries a materialized target leaves out: it reads shared runbooks and siblings live.
+_SNAPSHOT_DIRECTORIES = (SHARED_RUNBOOKS_DIRECTORY, DEPENDENCIES_DIRECTORY)
 
 
 class BundleInvalid(ValueError):
@@ -114,6 +117,18 @@ def _dependency_runbooks(payload):
                  if isinstance(row, dict) and isinstance(row.get("setup"), str) and row["setup"].strip())
 
 
+_RENAME_EXCHANGE = 2
+_AT_FDCWD = -100
+
+
+def _exchange(first: Path, second: Path) -> None:
+    """Atomically swap two existing entries, so readers never see the target missing."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(_AT_FDCWD, os.fsencode(first), _AT_FDCWD, os.fsencode(second), _RENAME_EXCHANGE) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(first))
+
+
 def _sync(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY)
     try:
@@ -154,11 +169,18 @@ def read_bundle(directory: str | Path, *, expected_revision: str = "") -> Bundle
         raise BundleInvalid(str(error)) from error
 
 
+def _materialized_files(manifest: BundleManifest) -> dict[str, str]:
+    """The files a materialized revision holds: its own, without the manifest and bundle snapshots."""
+    return {name: digest for name, digest in manifest.files.items()
+            if PurePosixPath(name).parts[0] not in _SNAPSHOT_DIRECTORIES}
+
+
 class TargetBundleStore:
-    """One instance's target data. Only the activation link is mutable.
+    """One instance's target data. Only the active entry is mutable.
 
     `validate` is the engine's existing spec validator, including its instance policy and skills.
     Build and activation are separate so approval can name the exact content being activated.
+    `materialize` activates a revision as an ordinary target directory instead of a link into the store.
     """
 
     def __init__(
@@ -168,12 +190,14 @@ class TargetBundleStore:
         validate: Callable[[dict], list[str]],
         active: str | Path | None = None,
         shared_runbooks: str | Path | None = None,
+        materialize: bool = False,
     ):
         self.root = Path(root).absolute()
         self.active = Path(active).absolute() if active is not None else self.root / "active"
         self.revisions = self.root / "revisions"
         self.validate = validate
         self.shared_runbooks = Path(shared_runbooks) if shared_runbooks is not None else None
+        self.materialize = materialize
 
     def prepare(self, source: str | Path, *, dependencies: dict[str, Path] | None = None) -> BundleManifest:
         source = Path(source)
@@ -246,6 +270,45 @@ class TargetBundleStore:
             retained[name] = manifest.revision if manifest else kernel.canonical_digest(original)
         return retained
 
+    def _revision_manifest(self, name: str, revision: str | None) -> BundleManifest | None:
+        return read_bundle(self.revisions / name / revision, expected_revision=revision) if revision else None
+
+    def _current_revision(self, pointer: Path, candidates: tuple[BundleManifest | None, ...]) -> str | None:
+        """The revision `pointer` holds; a materialized directory is matched by content to a candidate."""
+        if not os.path.lexists(pointer):
+            return None
+        if os.path.lexists(pointer / MANIFEST_FILE):
+            return read_bundle(pointer).revision
+        try:
+            present = _files(pointer)
+        except (OSError, BundleInvalid):
+            present = None
+        for candidate in candidates:
+            if candidate is not None and present == _materialized_files(candidate):
+                return candidate.revision
+        return ""
+
+    def holds(self, manifest: BundleManifest, *, expected_revision: str | None) -> bool:
+        """Whether the active entry holds this revision or the one it replaces — what `activate` accepts."""
+        name = _plain_name(manifest.target)
+        replaced = self._revision_manifest(name, expected_revision)
+        current = self._current_revision(self.active / name, (manifest, replaced))
+        return current is not None and current in (manifest.revision, expected_revision)
+
+    def _stage(self, destination: Path, staging: Path, pointer: Path) -> None:
+        if not self.materialize:
+            staging.symlink_to(os.path.relpath(destination, pointer.parent), target_is_directory=True)
+            return
+        staging.mkdir()
+        staging.chmod(0o2750)
+        manifest = read_bundle(destination)
+        for name in sorted(_materialized_files(manifest)):
+            target = staging / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(destination / name, target)
+        if _files(staging) != _materialized_files(manifest):
+            raise BundleInvalid("target bundle changed while it was materialized")
+
     def activate(self, manifest: BundleManifest, *, expected_revision: str | None) -> Path:
         """Compare-and-swap the active revision. Repeating a completed publication is idempotent."""
         name = _plain_name(manifest.target)
@@ -255,14 +318,19 @@ class TargetBundleStore:
         with open(destination.parent / ".publish.lock", "a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             pointer = self.active / name
-            current = read_bundle(pointer).revision if pointer.exists() else None
-            if current == manifest.revision:
+            current = self._current_revision(pointer, (manifest, self._revision_manifest(name, expected_revision)))
+            in_form = os.path.islink(pointer) != self.materialize
+            if current == manifest.revision and in_form:
                 return destination
-            if current != expected_revision:
+            if current not in (manifest.revision, expected_revision):
                 raise ActivationConflict("active target changed since this proposal was prepared")
             with tempfile.TemporaryDirectory(prefix=".activate-", dir=self.active) as temporary:
                 pending = Path(temporary) / name
-                pending.symlink_to(os.path.relpath(destination, pointer.parent), target_is_directory=True)
-                os.replace(pending, pointer)
+                self._stage(destination, pending, pointer)
+                if os.path.lexists(pointer) and (self.materialize or not os.path.islink(pointer)):
+                    # A directory cannot be renamed over; the old entry leaves with the temporary directory.
+                    _exchange(pending, pointer)
+                else:
+                    os.replace(pending, pointer)
                 _sync(self.active)
             return destination
