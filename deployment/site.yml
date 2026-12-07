@@ -135,6 +135,7 @@
       vars:
         dast_backup_project_root: "{{ dast_gateway_app_root }}"
         dast_backup_org_config: "{{ dast_gateway_org_config }}"
+        dast_backup_engine_env: "{{ dast_gateway_engine_locations }}"
         dast_backup_owner: "{{ dast_runner_user }}"
         dast_backup_owner_home: "{{ dast_runner_home }}"
 
@@ -199,14 +200,7 @@
       ansible.builtin.command:
         argv: [/usr/local/bin/dast, selftest]
         chdir: "{{ dast_runner_project_root }}"
-      environment:
-        DAST_PROJ: "{{ dast_runner_project_root }}"
-        DAST_INSTANCE_ROOT: "{{ dast_runner_instance_root }}"
-        DAST_ORG_CONFIG: "{{ dast_gateway_org_config }}"
-        # Derived from `dast_gateway_runs_root` the way the runner derives it, rather than named again:
-        # the unit passes that variable as `--runs-root` and `dast_runner.py` sets `DAST_HIST` to its
-        # parent, so both sides read one value and repointing it cannot leave this verifying another tree.
-        DAST_HIST: "{{ dast_gateway_runs_root | dirname }}"
+      environment: "{{ dast_gateway_engine_locations }}"
       register: dast_gateway_engine_selftest
       changed_when: false
       when: dast_gateway_restic_present.rc == 0

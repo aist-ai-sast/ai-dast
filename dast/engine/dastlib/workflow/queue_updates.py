@@ -192,7 +192,16 @@ class QueueUpdater:
         """Unmaterialized derived obligations, using the same constructor as explicit admission."""
         results = self._results(run_id, results)
         planned = []
+        # A report is written from its verdict's settled verification, as phase order gives the normal path;
+        # a verdict that verification refutes then owes no report at all.
+        verifying = (
+            {results.identity_of(result_identity.job_result_address(job))
+             for job in ledger.jobs if job.queue_name == DerivedQueueName.VERIFY and job.handed_out_again}
+            if queue_name == DerivedQueueName.REPORT else set()
+        )
         for candidate in self.unmaterialized(run_id, ledger, queue_name, results=results):
+            if candidate.verdict_id in verifying:
+                continue
             job = self._new_job(run_id, queue_name, candidate.item, (), origin=JobOrigin.ENGINE,
                                 report_tracker_required=report_tracker_required,
                                 target=candidate.target, source_verdict_id=candidate.verdict_id)

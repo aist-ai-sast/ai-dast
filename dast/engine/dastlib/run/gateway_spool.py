@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import threading
 
-from dastlib import kernel as kernel_mod, message_blocks, run_folder
+from dastlib import kernel as kernel_mod, layout as layout_mod, message_blocks, run_folder
 
 SCAN_CONTEXT_FILENAME = "integration-context.json"
 SCAN_RESULT_FILENAME = run_folder.AIST_REPORT_FILENAME
@@ -25,8 +25,9 @@ logger = logging.getLogger("dast-runner")
 
 
 def scan_run_dir(project_root: str, run_id: str) -> str:
-    """Return the scan engine's run directory bridged to the gateway spool."""
-    return os.path.join(project_root, "dast", "runtime", "runs", run_id)
+    """Return the run directory in the layout's canonical run tree, which honours DAST_HIST and DAST_INSTANCE_ROOT."""
+    layout = layout_mod.resolve_project_layout({**os.environ, "DAST_PROJ": project_root})
+    return run_folder.run_dir(layout.runs_dir, run_id)
 
 
 def bridge_context_into_scan_tree(spool_dir: str, project_root: str, run_id: str) -> str:

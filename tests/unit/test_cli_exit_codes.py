@@ -151,6 +151,24 @@ def test_apply_skill_growth_refuses_a_torn_proposal_instead_of_raising_at_its_ca
     assert "skill growth could not be settled" in captured.err
 
 
+def test_apply_skill_growth_reports_a_git_fault_as_a_refusal_not_a_traceback(isolated_dast, capsys, monkeypatch):
+    """A git fault while landing is one of the faults `land` records, so the re-attempt answers it with 4."""
+    from dastlib.run import skill_updates
+    from git import InvalidGitRepositoryError
+
+    runtime = isolated_dast.load_runtime()
+    run_id = _run_awaiting_its_growth(isolated_dast, "2026-01-01_gitfault", published=True)
+
+    def no_repository(*_args):
+        raise InvalidGitRepositoryError("/corpus")
+
+    monkeypatch.setattr(skill_updates, "_land", no_repository)
+
+    assert isolated_dast.load_command("apply-skill-growth", runtime)(
+        Namespace(cmd="apply-skill-growth", run_id=run_id)) == 4
+    assert "InvalidGitRepositoryError" in capsys.readouterr().err
+
+
 def test_assert_synced_exits_non_zero_when_the_checkout_cannot_be_moved(isolated_dast, tmp_path, capsys):
     """A checkout that cannot be brought to the tip has to be a failed STEP, not a printed remark.
 

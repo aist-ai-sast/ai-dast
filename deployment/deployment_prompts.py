@@ -200,13 +200,20 @@ def role_default(name: str) -> Any:
     return values[name]
 
 
-def integration_ready_targets(repository_root: Path) -> dict[str, bool]:
-    """Map every known target spec to whether it opted into the integration contract."""
+def target_specs_dir(repository_root: Path, instance_root: str = "") -> Path:
+    """The layout's target-spec directory for this engine checkout and the instance the operator named."""
     from dastlib.layout import resolve_project_layout
 
-    layout = resolve_project_layout({**os.environ, "DAST_PROJ": str(repository_root)})
+    env = {**os.environ, "DAST_PROJ": str(repository_root)}
+    if instance_root:
+        env["DAST_INSTANCE_ROOT"] = instance_root
+    return Path(resolve_project_layout(env).target_specs_dir)
+
+
+def integration_ready_targets(specs_dir: Path) -> dict[str, bool]:
+    """Map every known target spec to whether it opted into the integration contract."""
     discovered: dict[str, bool] = {}
-    for spec_path in sorted(Path(layout.target_specs_dir).glob("*/target.yaml")):
+    for spec_path in sorted(specs_dir.glob("*/target.yaml")):
         try:
             spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError):
@@ -220,11 +227,8 @@ def integration_ready_targets(repository_root: Path) -> dict[str, bool]:
     return discovered
 
 
-def target_opt_in_help(repository_root: Path, name: str) -> str:
-    from dastlib.layout import resolve_project_layout
-
-    layout = resolve_project_layout({**os.environ, "DAST_PROJ": str(repository_root)})
-    spec_path = Path(layout.target_specs_dir) / name / "target.yaml"
+def target_opt_in_help(specs_dir: Path, name: str) -> str:
+    spec_path = specs_dir / name / "target.yaml"
     return (
         f"Target {name!r} has no enabled integration contract. Add an integration block to "
         f"{spec_path} with enabled: true, its repository_keys, parameters and autonomous policy, "
@@ -734,10 +738,11 @@ def run_interactive_session(
             "checked against the host. Values are validated for shape only.",
         )
 
-    known_targets = integration_ready_targets(repository_root)
     for question in QUESTIONS:
         if question.asked_when is not None and not question.asked_when(answers):
             continue
+        # Targets live in the instance, which is answered before the target questions.
+        specs_dir = target_specs_dir(repository_root, str(answers.get("dast_runner_instance_root") or ""))
         answers[question.name] = _ask_until_valid(
             question,
             ask=ask,
@@ -745,8 +750,8 @@ def run_interactive_session(
             facts=facts,
             answers=answers,
             previous=previous,
-            known_targets=known_targets,
-            repository_root=repository_root,
+            known_targets=integration_ready_targets(specs_dir),
+            specs_dir=specs_dir,
         )
 
     answers = {
@@ -804,7 +809,7 @@ def _ask_until_valid(
     answers: dict[str, Any],
     previous: Mapping[str, Any],
     known_targets: Mapping[str, bool],
-    repository_root: Path,
+    specs_dir: Path,
 ) -> Any:
     choices = tuple(question.choices(answers, facts)) if question.choices else ()
     default = previous.get(question.name)
@@ -833,7 +838,7 @@ def _ask_until_valid(
             value,
             facts=facts,
             known_targets=known_targets,
-            repository_root=repository_root,
+            specs_dir=specs_dir,
         )
         if problem:
             emit(f"  {problem}")
@@ -847,7 +852,7 @@ def _field_problem(
     *,
     facts: TargetFacts,
     known_targets: Mapping[str, bool],
-    repository_root: Path,
+    specs_dir: Path,
 ) -> str:
     """Field-local checks that produce a better message than the whole-config validator would."""
     # An empty list means the probe could not enumerate that kind of fact on this host, not
@@ -860,7 +865,7 @@ def _field_problem(
             return f"unknown target spec(s): {', '.join(unknown)}"
         not_opted_in = [item for item in value if not known_targets[item]]
         if not_opted_in:
-            return " ".join(target_opt_in_help(repository_root, item) for item in not_opted_in)
+            return " ".join(target_opt_in_help(specs_dir, item) for item in not_opted_in)
     if name == "dast_gateway_aws_sso_profiles" and facts.aws_profiles:
         unknown = [item for item in value if item not in facts.aws_profiles]
         if unknown:

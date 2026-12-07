@@ -98,13 +98,7 @@
       {{ ['python3', dast_runner_project_root ~ '/dast/engine/dast_engine.py',
           'model-check', '--scan-cli', dast_runner_scan_cli_path]
          + (['--onboarding'] if 'targets:onboard' in dast_gateway_capabilities else []) }}
-  environment:
-    HOME: "{{ dast_runner_home }}"
-    PATH: "{{ dast_runner_path }}"
-    DAST_ORG_CONFIG: "{{ dast_gateway_org_config }}"
-    DAST_PROJ: "{{ dast_runner_project_root }}"
-    DAST_INSTANCE_ROOT: "{{ dast_runner_instance_root }}"
-    DAST_HIST: "{{ dast_gateway_runtime_root }}"
+  environment: "{{ {'HOME': dast_runner_home, 'PATH': dast_runner_path} | combine(dast_gateway_engine_locations) }}"
   changed_when: false
 
 - name: Preflight — verify an sso-session block exists in the scan runner's AWS config

@@ -1537,8 +1537,8 @@ def test_a_job_session_sends_one_packet_on_a_pipe_and_records_registry_and_exit(
         launched["stdin"] = kwargs["stdin"]
         launched["stdout"] = kwargs["stdout"]
         launched["stderr"] = kwargs["stderr"]
-        _arm_the_run(tmp_path)
-        _complete_the_run(tmp_path)
+        _arm_the_run(instance)
+        _complete_the_run(instance)
         process = _FakeProcess(pid=9182, status=0)
         launched["process"] = process
         return process
@@ -1565,7 +1565,7 @@ def test_a_job_session_sends_one_packet_on_a_pipe_and_records_registry_and_exit(
     assert "AGENT_INPUT:" in launched["process"].instructions[0]
     assert launched["stderr"] is subprocess.PIPE, "the diagnostic channel is read apart from the protocol"
     assert len(applied) == 1
-    rows = runner.session_registry_mod.records(str(tmp_path / "dast" / "runtime" / "runs"), RUN_ID)
+    rows = runner.session_registry_mod.records(str(instance / "dast" / "runtime" / "runs"), RUN_ID)
     assert [(row.process_id, row.process_state) for row in rows] == [(9182, "exited")]
     assert spool.read_exit_status(spool_root, RUN_ID) == 0
 
@@ -1938,6 +1938,56 @@ def test_a_session_that_spoke_before_it_broke_does_not_spend_the_futile_bound(sp
     assert "not-json" not in Path(store.runs_dir, RUN_ID, failed.error_ref).read_text(encoding="utf-8")
 
 
+def test_a_runner_given_the_engine_checkout_settles_the_job_in_the_instance_run_tree(
+    spool_root, tmp_path, monkeypatch,
+):
+    """With the engine checked out apart from the instance, the job the engine claimed is the one settled."""
+    instance, engine = tmp_path / "instance", tmp_path / "engine"
+    engine.mkdir()
+    monkeypatch.setenv("DAST_INSTANCE_ROOT", str(instance))
+    monkeypatch.setenv("DAST_HIST", str(instance / "dast" / "runtime"))
+    runner = _runner()
+    _arm_the_run(instance)
+    store, claim, decision = _real_claimed_check(runner, instance)
+
+    _drive_job_session(
+        runner,
+        spool_root,
+        engine,
+        decision,
+        lambda *_args, **_kwargs: _FakeProcess(
+            lines=[json.dumps({"type": "system", "subtype": "init"}), "not-json"]),
+    )
+
+    settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert settled.status == "failed", "the claim stayed running, so the run waits on it forever"
+    assert settled.failed_attempts == 1
+
+
+def test_a_ledger_the_session_cannot_read_does_not_cost_its_valid_result(spool_root, tmp_path, monkeypatch):
+    """An unreadable ledger is not lost authority: the session's answer still settles its claim."""
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+
+    class _UnreadableLedger:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def ledger(self, _run_id):
+            raise OSError("ledger temporarily unreadable")
+
+    monkeypatch.setattr(runner_one_shot, "WorkflowStore", _UnreadableLedger)
+
+    _drive_job_session(
+        runner, spool_root, tmp_path, decision,
+        lambda *_args, **_kwargs: _FakeProcess(output=terminal_event(_check_result(claim))),
+    )
+
+    settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert settled.status == "completed", "a transient read failure discarded the session's valid result"
+
+
 def _one_shot(runner, spool_root, tmp_path, process, *, engine=None):
     return runner._launch_one_shot_job(
         **_run_locations(spool_root, tmp_path),
@@ -2005,6 +2055,48 @@ def test_supervised_terminal_result_survives_only_its_own_post_result_stop(tmp_p
     assert outcome.exit_status == {"kill": -signal.SIGKILL, "cancel-clean": 0}.get(ending, -signal.SIGTERM)
     with pytest.raises(ProcessLookupError):
         os.kill(row.process_id, 0)
+
+
+@pytest.mark.parametrize("cause", ["authority-lost", "guard-raises", "run-stop"])
+def test_only_lost_authority_forfeits_the_cooperative_grace(tmp_path, cause):
+    """A run stop leaves the session its grace to finish; a session whose claim is gone is stopped at once."""
+    from functools import partial
+
+    sentinel = tmp_path / "stop"
+    if cause == "run-stop":
+        sentinel.write_text("stop")
+
+    def requested():
+        if cause == "guard-raises":
+            raise RuntimeError("the task was deleted")
+        return cause == "authority-lost"
+
+    started = []
+
+    def popen(*args, **kwargs):
+        started.append(subprocess.Popen(*args, **kwargs))
+        return started[0]
+
+    request = runner_one_shot.ProcessRequest(
+        command=[sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(60)"],
+        project_root=str(tmp_path), instruction="packet",
+        attribution=session_registry.SessionAttribution(job_id="job", attempt=1),
+        grace_seconds=30, poll_seconds=0.01, sentinel_path=str(sentinel),
+    )
+    session = threading.Thread(target=lambda: runner_one_shot.invoke_process(
+        request, claude_backend.ClaudeConnection(dict(os.environ), None, lambda value: value),
+        (tmp_path / "stream.jsonl").open("w"),
+        register=partial(session_registry.register, str(tmp_path), RUN_ID, session_id="session"),
+        requested=requested, popen=popen,
+    ), daemon=True)
+    try:
+        session.start()
+        session.join(timeout=5)
+        assert session.is_alive() == (cause == "run-stop")
+    finally:
+        if started and started[0].poll() is None:
+            started[0].kill()
+        session.join(timeout=10)
 
 
 def test_narration_reaches_the_operator_log_while_the_session_is_still_working(spool_root, tmp_path):

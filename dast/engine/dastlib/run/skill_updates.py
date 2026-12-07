@@ -505,6 +505,13 @@ def _record(layout, run_id, result, event):
     return result
 
 
+def land_faults():
+    """Every fault `land` records and raises, so a caller reporting them catches exactly these."""
+    from git import GitError
+
+    return OSError, ValueError, RuntimeError, GitError
+
+
 def land(*, layout, run_id, event=None):
     """Apply what the audit accepted, preserve what it held, and record which happened.
 
@@ -517,11 +524,9 @@ def land(*, layout, run_id, event=None):
     folder, by an operator and by a later re-attempt, and a fault that wrote nothing there is the one
     outcome neither of them could see.
     """
-    from git import GitError
-
     try:
         return _land(layout, run_id, event)
-    except (OSError, ValueError, RuntimeError, GitError) as fault:
+    except land_faults() as fault:
         _record(layout, run_id,
                 SkillGrowthResult(run_id=run_id, fault=f"{type(fault).__name__}: {fault}"), event)
         raise

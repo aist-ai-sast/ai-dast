@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -33,6 +34,14 @@ from dastlib.scenarios.source_driven.spec_models import SourceDrivenTargetSpec
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import agent_input_context, agent_input_projection, facts
 from git import Actor, Repo
+
+
+@pytest.fixture
+def tmp_path():
+    """Outside /tmp: a research session gets a private /tmp, so what it must reach lives where host paths live."""
+    directory = Path(tempfile.mkdtemp(prefix="dast-onboarding-", dir="/var/tmp"))
+    yield directory
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 class Researcher:

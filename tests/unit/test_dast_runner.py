@@ -955,24 +955,49 @@ def test_the_release_guard_names_a_live_session_and_exits_non_zero(spool_root, t
     # adoption tests use. A hand-spelled identity is one the predicate refuses, so the guard would read
     # "nothing in flight" here while a real session was running.
     session = _job_session_sleeper()
+    # As deployed: the runner's runs root is its run tree, where its sessions are registered.
+    runs_root = str(tmp_path / "dast" / "runtime" / "runs")
     try:
-        _publish(spool_root)
-        runner._claim(spool.run_dir(spool_root, RUN_ID))
+        Path(runs_root, RUN_ID).mkdir(parents=True)
+        _publish(runs_root)
+        runner._claim(spool.run_dir(runs_root, RUN_ID))
         _register_live_session(runner, tmp_path, session.pid)
 
-        assert runner.runs_in_flight(spool_root, str(tmp_path)) == [RUN_ID]
+        assert runner.runs_in_flight(runs_root, str(tmp_path)) == [RUN_ID]
         assert (
             runner.main(
                 [
                     "check-in-flight",
                     "--runs-root",
-                    spool_root,
+                    runs_root,
                     "--project-root",
                     str(tmp_path),
                 ]
             )
             == 1
         )
+    finally:
+        session.kill()
+        session.wait()
+
+
+@pytest.mark.skipif(not PROC_CMDLINE_AVAILABLE, reason="session identity is a Linux /proc boundary")
+def test_the_release_guard_sees_a_live_session_with_the_engine_checked_out_apart_from_the_instance(tmp_path):
+    """The probe names the engine checkout; the session lives in the instance's run tree it serves."""
+    runner = _runner()
+    engine_checkout, instance = tmp_path / "engine", tmp_path / "instance"
+    engine_checkout.mkdir()
+    runs_root = str(instance / "dast" / "runtime" / "runs")
+    session = _job_session_sleeper()
+    try:
+        Path(runs_root, RUN_ID).mkdir(parents=True)
+        _publish(runs_root)
+        runner._claim(spool.run_dir(runs_root, RUN_ID))
+        _register_live_session(runner, instance, session.pid)
+
+        assert runner.main(
+            ["check-in-flight", "--runs-root", runs_root, "--project-root", str(engine_checkout)]
+        ) == 1
     finally:
         session.kill()
         session.wait()

@@ -33,6 +33,7 @@ from dastlib.workflow.agent_result_models import (
     PreparedCommonPublications,
     ResultApplicationContext,
 )
+from dastlib.workflow.agent_result_publication import prepared_close
 
 
 @dataclass(frozen=True)
@@ -146,8 +147,7 @@ class AgentResultApplication:
         return self._apply_failed_result(context, result, prepared_tool_growth)
 
     def _apply_failed_close(self, context, result, prepared_tool_growth, tool_estate):
-        teardown_mod.store_close_result(
-            context, teardown_mod.validate_close_result(context, result.payload))
+        teardown_mod.store_close_result(context, prepared_close(context, result.payload))
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)
         blockers = [
             row.detail or f"{row.resource}: {row.outcome}"

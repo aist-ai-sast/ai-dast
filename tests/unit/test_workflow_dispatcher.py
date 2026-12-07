@@ -2972,6 +2972,8 @@ def test_a_confirmed_finding_is_queued_for_challenge_then_for_a_report(tmp_path)
         return {name: sorted(items) for name, items in rows.items()}
 
     for phase in ("7", "7b", "8"):
+        if phase == "8":
+            _answer_the_challenges(store, run_id)
         _write_state(runs_dir, run_id, phase=phase, audit_done=True)
         engine_mod._mint_derived_queue_jobs(store, run_id, phase, StageFacts(), mode="unattended", load_spec=None)
 
@@ -3011,11 +3013,56 @@ def test_a_finding_recorded_after_its_phase_closed_still_owes_the_earlier_queues
 
     engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
 
+    # The challenge first: its report is written from the verification, so it waits for that answer.
+    assert sorted(job.queue_name for job in store.ledger(run_id).jobs if job.queue_name) == ["prodval", "verify"]
+
+    _answer_the_challenges(store, run_id)
+    engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+
     assert sorted(job.queue_name for job in store.ledger(run_id).jobs if job.queue_name) == [
         "prodval",
         "report",
         "verify",
     ]
+
+
+def test_a_finding_its_challenge_refutes_owes_no_report(tmp_path):
+    """A late finding verification refutes is no longer a finding, so no report is minted for it."""
+    runs_dir, run_id = _runs(tmp_path)
+    _write_state(runs_dir, run_id, phase="8", audit_done=True)
+    _write_plan(runs_dir, run_id, {"floor": []})
+    results = runs_dir / run_id / "check_results.json"
+    results.write_text(json.dumps(
+        [{"item": "found while writing up", "status": "vuln", "target": "h", "check_id": "AGENT-late"}]
+    ), encoding="utf-8")
+    store = _store(runs_dir)
+    engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+
+    refuted = json.loads(results.read_text(encoding="utf-8"))
+    refuted[0]["status"] = "safe"
+    results.write_text(json.dumps(refuted), encoding="utf-8")
+    _answer_the_challenges(store, run_id)
+    engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+
+    assert "report" not in {job.queue_name for job in store.ledger(run_id).jobs}
+
+
+def _answer_the_challenges(store, run_id):
+    """Answer every open verify job with the artifact its applicator writes, before findings are written up."""
+    from dastlib.domain.verify_artifact_models import VerificationArtifact
+
+    for job in store.ledger(run_id).jobs:
+        if job.queue_name == "verify" and job.status == "pending":
+            claim = store.claim(run_id, "runner", job_id=job.job_id)
+            kernel_mod.jdump(
+                pathlib.Path(run_folder.verify_dir(store.runs_dir, run_id), f"{job.job_id}.json"),
+                VerificationArtifact(
+                    source_verdict_id=job.source_verdict_id, item=job.queue_item,
+                    target=job.scope[0] if job.scope else "", verdict="CONFIRMED",
+                    decisive_evidence="the independent request reproduced it",
+                ).model_dump(mode="json"),
+            )
+            store.complete(run_id, job.job_id, claim.claim_token, {"outcome": "settled"})
 
 
 def test_a_prod_verdict_with_no_check_id_is_not_queued_as_a_finding(tmp_path):
@@ -6539,6 +6586,27 @@ def test_a_discovery_lead_whose_status_nothing_branches_on_is_refused_rather_tha
     assert store.ledger(decision.run_id).jobs == before
 
 
+def test_a_failed_close_with_a_defective_artifact_is_refused_for_correction_and_keeps_its_claim(tmp_path):
+    """A failed close is validated like a completed one, so its session is asked to correct the artifact."""
+    agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(tmp_path, "close", phase="9")
+    result = {
+        "run_id": decision.run_id,
+        "job_id": claim.job_id,
+        "attempt": claim.attempt,
+        "outcome": "failed",
+        "detail": "a removal did not take",
+        "payload": {
+            "cleanup": {"attempt": claim.attempt + 1, "resources": []},
+            "skill_growth": {"version": 1, "run_id": decision.run_id, "proposals": []},
+        },
+    }
+
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="cleanup identity"):
+        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+    held = next(row for row in store.ledger(decision.run_id).jobs if row.job_id == claim.job_id)
+    assert (held.status, held.failed_attempts) == ("running", 0)
+
+
 def _sealed_launch(layout, run_id, *, mode="attended"):
     """Arm the run's Phase-0 authority, which is the baseline a settle's child jobs are measured against."""
     write_sealed_launch(layout.runs_dir, run_id, target="qa-target", mode=mode,
@@ -7201,6 +7269,78 @@ def test_report_strategy_refuses_a_schema_valid_kind_for_the_wrong_source_status
     assert not pathlib.Path(layout.reports_dir).exists()
 
 
+def _one_recorded_source_verdict(layout, run_id):
+    """One planned row, its evidence and its recorded inconclusive verdict; returns the results file."""
+    _write_plan(
+        pathlib.Path(layout.runs_dir),
+        run_id,
+        {"floor": [{"id": "DISC-1", "item": "delegated object", "target": "qa-source", "skill": "authz"}]},
+    )
+    evidence = pathlib.Path(layout.runs_dir, run_id, "evidence", "auto")
+    evidence.mkdir(parents=True)
+    (evidence / "0001.txt").write_text("authorization response\n", encoding="utf-8")
+    pathlib.Path(run_folder.activity_log_file(layout.runs_dir, run_id)).write_text(
+        json.dumps({"seq": 1, "evidence_file": "evidence/auto/0001.txt"}) + "\n",
+        encoding="utf-8",
+    )
+    check_results = pathlib.Path(run_folder.check_results_file(layout.runs_dir, run_id))
+    check_results.write_text(
+        json.dumps(
+            [
+                {
+                    "target": "qa-source",
+                    "item": "delegated object",
+                    "status": "inconclusive",
+                    "hypothesis": "another tenant object may be readable",
+                    "reasoning": "the first response needs an independent challenge",
+                    "evidence_seqs": "1",
+                    "evidence_files": "evidence/auto/0001.txt",
+                    "check_id": "DISC-1",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return check_results
+
+
+def _assigned_the_recorded_source(decision, check_results):
+    """The verify decision whose packet names the recorded verdict as its candidate."""
+    from dastlib.domain.check_result_models import PublishedCheckResult
+    from dastlib.workflow.agent_input_models import PacketVerdict
+
+    packet = json.loads(decision.agent_input)
+    packet["prepared_context"]["candidate"] = PacketVerdict.of(
+        PublishedCheckResult.model_validate(json.loads(check_results.read_text())[0])
+    ).model_dump(mode="json")
+    return decision.model_copy(update={"agent_input": json.dumps(packet)})
+
+
+def test_a_confirmed_ruling_with_a_trace_the_audit_rejects_is_refused_for_correction(tmp_path):
+    """A CONFIRMED ruling replaces the verdict's trace, so its trace meets the audit's bar or is corrected."""
+    agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
+        tmp_path, "verify",
+        job_fields={"queue_name": "verify", "queue_item": "delegated object", "scope": ["qa-source"]},
+    )
+    decision = _assigned_the_recorded_source(decision, _one_recorded_source_verdict(layout, decision.run_id))
+    result = {
+        "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+        "payload": {
+            "verification": {
+                "item": "delegated object", "target": "qa-source", "verdict": "CONFIRMED",
+                "decisive_evidence": "the independent request returned the other tenant's object",
+            },
+            "ruling": "CONFIRMED",
+            "decision": {"verdict": "vuln", "flow": [{"seq": "1", "why": ""}], "conclusion": "vuln"},
+        },
+    }
+
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="decision trace the audit rejects"):
+        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+    held = next(row for row in store.ledger(decision.run_id).jobs if row.job_id == claim.job_id)
+    assert held.status == "running"
+
+
 @pytest.mark.parametrize(
     ("contract", "job_fields", "check_id", "verdict_target"),
     (
@@ -7230,54 +7370,9 @@ def test_verify_and_prodval_strategies_publish_consumer_visible_verdicts(
     agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
         tmp_path / contract, contract, job_fields=job_fields
     )
-    _write_plan(
-        pathlib.Path(layout.runs_dir),
-        decision.run_id,
-        {
-            "floor": [
-                {
-                    "id": "DISC-1",
-                    "item": "delegated object",
-                    "target": "qa-source",
-                    "skill": "authz",
-                }
-            ],
-        },
-    )
-    evidence = pathlib.Path(layout.runs_dir, decision.run_id, "evidence", "auto")
-    evidence.mkdir(parents=True)
-    (evidence / "0001.txt").write_text("authorization response\n", encoding="utf-8")
-    pathlib.Path(run_folder.activity_log_file(layout.runs_dir, decision.run_id)).write_text(
-        json.dumps({"seq": 1, "evidence_file": "evidence/auto/0001.txt"}) + "\n",
-        encoding="utf-8",
-    )
-    check_results = pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id))
-    check_results.write_text(
-        json.dumps(
-            [
-                {
-                    "target": "qa-source",
-                    "item": "delegated object",
-                    "status": "inconclusive",
-                    "hypothesis": "another tenant object may be readable",
-                    "reasoning": "the first response needs an independent challenge",
-                    "evidence_seqs": "1",
-                    "evidence_files": "evidence/auto/0001.txt",
-                    "check_id": "DISC-1",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    check_results = _one_recorded_source_verdict(layout, decision.run_id)
     if contract == "verify":
-        from dastlib.domain.check_result_models import PublishedCheckResult
-        from dastlib.workflow.agent_input_models import PacketVerdict
-
-        packet = json.loads(decision.agent_input)
-        packet["prepared_context"]["candidate"] = PacketVerdict.of(
-            PublishedCheckResult.model_validate(json.loads(check_results.read_text())[0])
-        ).model_dump(mode="json")
-        decision = decision.model_copy(update={"agent_input": json.dumps(packet)})
+        decision = _assigned_the_recorded_source(decision, check_results)
         payload = {
             "verification": {
                 "item": "delegated object",

@@ -57,9 +57,7 @@ def main(
     check_parser = commands.add_parser(RunnerCommand.CHECK_IN_FLIGHT, help="name active runs and start nothing")
     _add_locations(check_parser)
     args = parser.parse_args(argv)
-    if args.command == RunnerCommand.CHECK_IN_FLIGHT:
-        return _check_in_flight(args, services.runs_in_flight)
-
+    # Every subcommand's run tree comes from these, so the release probe reads the tree the runner serves.
     env = {
         **os.environ,
         "DAST_PROJ": args.project_root,
@@ -67,6 +65,9 @@ def main(
     }
     env.setdefault("DAST_LOG_TARGET", "stream")
     os.environ.update(env)
+    if args.command == RunnerCommand.CHECK_IN_FLIGHT:
+        return _check_in_flight(args, services.runs_in_flight)
+
     settings = services.resolve_settings(env)
     services.configure_observability(
         service="dast-runner",

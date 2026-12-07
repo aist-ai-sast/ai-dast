@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 from collections.abc import Callable
 
@@ -153,7 +152,7 @@ def run_apply_skill_growth(args, runtime):
     """
     try:
         result = skill_updates_mod.land(layout=runtime.layout, run_id=args.run_id)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as fault:
+    except skill_updates_mod.land_faults() as fault:
         print(f"skill growth could not be settled: {type(fault).__name__}: {fault}", file=sys.stderr)
         return 4
     print(json.dumps(result.to_dict(), sort_keys=True))

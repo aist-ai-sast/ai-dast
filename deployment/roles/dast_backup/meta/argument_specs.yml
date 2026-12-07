@@ -27,6 +27,10 @@ argument_specs:
         description: Path on the target to the engine config carrying the `backup:` block.
         type: path
         required: false
+      dast_backup_engine_env:
+        description: Engine location environment (`DAST_*`) verify and restore run under; defaults to the project tree.
+        type: dict
+        required: false
       dast_backup_password:
         description: Repository password supplied from an ansible-vault variable. Never logged.
         type: str

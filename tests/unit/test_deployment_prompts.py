@@ -211,6 +211,25 @@ def test_a_complete_session_writes_a_config_the_validator_accepts(tmp_path, repo
             module.GatewayDeploymentConfig.from_mapping({**written, flag: "false"})
 
 
+def test_targets_are_found_in_the_instance_the_operator_names_not_in_the_engine_checkout(tmp_path, repository_root):
+    """With the engine checked out apart from the instance, the instance's opted-in target is accepted."""
+    prompts = _prompts()
+    engine_checkout = tmp_path / "engine"
+    engine_checkout.mkdir()
+    answers = _complete_answers(OPTED_IN_TARGET)
+    answers[12] = str(repository_root)  # instance root
+    ask, remaining = _scripted_operator(answers)
+    messages = []
+
+    session = prompts.run_interactive_session(
+        ask=ask, emit=messages.append, facts=_healthy_facts(prompts), repository_root=engine_checkout,
+    )
+
+    assert remaining == []
+    assert session["dast_gateway_allowed_targets"] == [OPTED_IN_TARGET]
+    assert not any("unknown target spec" in message for message in messages)
+
+
 def test_an_interface_absent_from_the_host_is_rejected_and_re_asked(repository_root):
     """The most common hand-editing mistake: a plausible interface that this host does not have."""
     prompts = _prompts()

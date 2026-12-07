@@ -713,7 +713,6 @@ def _job_layout(project_root, scan_run_dir):
             **os.environ,
             "DAST_PROJ": os.path.abspath(project_root),
             "DAST_HIST": history_dir,
-            "DAST_REPORTS": os.path.join(history_dir, "reports"),
         },
         module_file=__file__,
     )
@@ -736,6 +735,7 @@ def _fail_claim(
         reports_dir=layout.reports_dir,
         project_root=layout.project_root,
         redactor=redactor,
+        layout=layout,
     )
     if execution_started and workflow_models_mod.may_have_external_side_effects(
         decision.agent_contract,
@@ -834,6 +834,7 @@ def _running_agent_claims(project_root: str, scan_run_dir: str, run_id: str):
             layout.runs_dir,
             reports_dir=layout.reports_dir,
             project_root=layout.project_root,
+            layout=layout,
         )
         ledger = store.ledger(run_id)
     except (

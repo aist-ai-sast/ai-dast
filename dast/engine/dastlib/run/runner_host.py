@@ -73,8 +73,12 @@ def watch_for_stop(
     mirror_path: str = "",
     requested=None,
     on_stopped=None,
+    abandoned=None,
 ) -> None:
-    """One watcher for run stop, queue cancellation and post-terminal drain deadlines."""
+    """One watcher for run stop, queue cancellation and post-terminal drain deadlines.
+
+    `abandoned` answers whether the session's result can no longer settle; then no grace is owed.
+    """
     stop_seen_at = None
     while process.poll() is None:
         run_stop = os.path.exists(sentinel_path)
@@ -87,7 +91,9 @@ def watch_for_stop(
                     logger.exception("Could not mirror the stop sentinel to %s", mirror_path)
             logger.info("Stop requested; allowing %ss for a cooperative exit", grace_seconds)
             stop_seen_at = time.monotonic()
-        if stop_seen_at is not None and time.monotonic() - stop_seen_at >= grace_seconds:
+        if stop_seen_at is not None and (
+            (abandoned is not None and abandoned()) or time.monotonic() - stop_seen_at >= grace_seconds
+        ):
             sent = stop_owned_process(process, grace_seconds=grace_seconds, poll_seconds=poll_seconds)
             if sent is not None and on_stopped is not None:
                 on_stopped(sent)

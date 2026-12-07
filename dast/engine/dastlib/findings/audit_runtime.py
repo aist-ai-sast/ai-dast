@@ -635,6 +635,7 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
     if not recorded_rows:
         print(f"AUDIT {run_id}: NO per-check records found — cannot attest any coverage. FAIL.")
         db_connection.close()
+        _record_audit_outcome(runs_dir, run_id, passed=False)
         sys.exit(2)
 
     # The armed run supplies the target; ``--target`` is an explicit override.

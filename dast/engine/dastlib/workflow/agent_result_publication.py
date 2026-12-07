@@ -496,7 +496,8 @@ def _apply_report_result(context, payload, _prepared):
     return AppliedContractResult()
 
 
-def _prepared_close(context, payload, _additional_scope):
+def prepared_close(context, payload, _additional_scope=()):
+    """A close result validated for either outcome; a defect is one the session is asked to correct."""
     try:
         return teardown_mod.validate_close_result(context, payload)
     except ValueError as error:
@@ -625,7 +626,7 @@ VERIFY_APPLICATOR = AgentResultApplicator(_prepared_verify, _apply_verify)
 #: `agent_contract`, read where it matters rather than carried alongside as a flag.
 PRODVAL_APPLICATOR = AgentResultApplicator(_prepared_check, _apply_check)
 REPORT_APPLICATOR = AgentResultApplicator(_prepared_report, _apply_report_result)
-CLOSE_APPLICATOR = AgentResultApplicator(_prepared_close, _apply_close)
+CLOSE_APPLICATOR = AgentResultApplicator(prepared_close, _apply_close)
 SKILL_AUDIT_APPLICATOR = AgentResultApplicator(_prepared_skill_audit, _apply_skill_audit)
 SKILL_REVISION_APPLICATOR = AgentResultApplicator(_prepared_skill_revision, _apply_skill_revision)
 REPAIR_APPLICATOR = AgentResultApplicator(_prepared_repair, _apply_repair)

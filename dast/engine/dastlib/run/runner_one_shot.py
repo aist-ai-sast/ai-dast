@@ -286,13 +286,23 @@ def _run_connected_session(request, services, cleanup):
         return SessionOutcome(1, None, f"Claude backend could not be configured: {error}", process_started=False)
     store = WorkflowStore(os.path.dirname(request.scan_run_dir))
     attribution = request.attribution
+    unreadable_told = False
 
     def requested():
+        """Lost authority, observed in a ledger read whole; an unreadable ledger is asked again next poll."""
+        nonlocal unreadable_told
         try:
-            job = next(row for row in store.ledger(request.run_id).jobs if row.job_id == attribution.job_id)
-            return bool(job.disposition) or job.attempt != attribution.attempt or job.status != JobStatus.RUNNING
-        except (OSError, ValueError, StopIteration):
-            return True
+            jobs = store.ledger(request.run_id).jobs
+        except (OSError, ValueError, LookupError) as error:
+            if not unreadable_told:
+                unreadable_told = True
+                logger.warning("run %s: job %s cannot read its ledger, asking again: %s",
+                               request.run_id, attribution.job_id, error)
+            return False
+        job = next((row for row in jobs if row.job_id == attribution.job_id), None)
+        if job is None:
+            return bool(jobs)
+        return bool(job.disposition) or job.attempt != attribution.attempt or job.status != JobStatus.RUNNING
 
     with services.open_session_log(request.run_id, request.session_identity) as log_file, services.stream_appender(
         request.runs_root, request.run_id,
@@ -304,7 +314,12 @@ def _run_connected_session(request, services, cleanup):
             requested=requested, record=mirror, popen=request.popen, thread=services.thread,
             watch_for_stop=services.watch_for_stop,
         )
-    job = next((row for row in store.ledger(request.run_id).jobs if row.job_id == attribution.job_id), None)
+    try:
+        job = next((row for row in store.ledger(request.run_id).jobs if row.job_id == attribution.job_id), None)
+    except (OSError, ValueError, LookupError):
+        # The claim settles through the store, which refuses a cancelled job; an unreadable ledger
+        # here must not replace the outcome the session already produced.
+        return outcome
     if job is not None and job.disposition:
         return SessionOutcome(outcome.exit_status, None, "operator disposition: namespace supervisor has exited")
     return outcome
@@ -325,13 +340,20 @@ def invoke_process(
 
     stream = OneShotStream(connection.redact, on_terminal=retain_terminal)
     stop_signal = None
+    authority_lost = False
 
     def stop_requested():
+        # Both refuse the result; only lost authority also forfeits the run stop's cooperative grace.
+        nonlocal authority_lost
         try:
-            if requested() or (request.sentinel_path and os.path.exists(request.sentinel_path)):
-                stream.note_stream_failure("session authority was lost; the session was stopped")
-        except Exception:  # noqa: BLE001 — an unreadable authority must stop its process
+            lost = requested()
+        except Exception:  # noqa: BLE001 — a guard that raises is how a caller says its authority is gone
+            lost = True
+        if lost:
+            authority_lost = True
             stream.note_stream_failure("session authority was lost; the session was stopped")
+        elif request.sentinel_path and os.path.exists(request.sentinel_path):
+            stream.note_stream_failure("the run was stopped; a result after the stop is not applied")
         return bool(stream.blocked) or stream.terminal is not None
 
     def stopped(sent):
@@ -363,7 +385,7 @@ def invoke_process(
         monitor = thread(target=watch_for_stop, kwargs={
             "process": process, "sentinel_path": request.sentinel_path, "mirror_path": request.mirror_path,
             "grace_seconds": request.grace_seconds, "poll_seconds": request.poll_seconds, "requested": stop_requested,
-            "on_stopped": stopped,
+            "on_stopped": stopped, "abandoned": lambda: authority_lost,
         }, daemon=True)
         monitor.start()
         writer = thread(target=feed_one_shot_packet, args=(process, request.instruction, stream),

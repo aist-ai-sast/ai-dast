@@ -164,6 +164,7 @@
     argv: [python3, "{{ dast_backup_project_root }}/dast/engine/dast_engine.py", verify-backup]
   become: true
   become_user: "{{ dast_backup_owner }}"
+  environment: "{{ dast_backup_engine_env }}"
   args:
     chdir: "{{ dast_backup_project_root }}"
   changed_when: false
@@ -177,6 +178,7 @@
     argv: [python3, "{{ dast_backup_project_root }}/dast/engine/dast_engine.py", restore]
   become: true
   become_user: "{{ dast_backup_owner }}"
+  environment: "{{ dast_backup_engine_env }}"
   args:
     chdir: "{{ dast_backup_project_root }}"
   register: dast_backup_restore

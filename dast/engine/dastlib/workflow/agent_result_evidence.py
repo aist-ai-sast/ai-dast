@@ -323,17 +323,21 @@ def apply_discovery(layout, run_id, prepared, redactor):
         check_backlog_mod.append(_history_db(layout), prepared.backlog)
 
 
-def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_input):
-    artifact = payload.verification
-    if artifact.item != job.queue_item or (job.scope and artifact.target != job.scope[0]):
-        raise AgentResultInvalid("verification identity differs from its exact source verdict")
-    rows = check_publication_mod.recorded_results(runs_dir, run_id)
+def _source_verdict(runs_dir, run_id, job):
+    """The one recorded verdict a verify or report job was assigned, or `None` when there is none."""
     try:
-        source = rows.select(
+        return check_publication_mod.recorded_results(runs_dir, run_id).select(
             verdict_id=job.source_verdict_id, item=job.queue_item, target=job.scope[0] if job.scope else "",
         )
     except ValueError as error:
         raise AgentResultInvalid(str(error)) from error
+
+
+def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_input):
+    artifact = payload.verification
+    if artifact.item != job.queue_item or (job.scope and artifact.target != job.scope[0]):
+        raise AgentResultInvalid("verification identity differs from its exact source verdict")
+    source = _source_verdict(runs_dir, run_id, job)
     if source is None or check_result_models.is_production_validation(source.check_id):
         raise AgentResultInvalid("verify needs one exact source verdict")
     packet = agent_execution_models.AgentExecutionInput.model_validate_json(prepared_input)
@@ -346,8 +350,8 @@ def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_inpu
     expected_revision = assigned.result_revision
     ruling = agent_execution_models.VerifyRuling(payload.ruling)
     updated = source.model_copy(update={"status": ruling.verdict_status})
-    if ruling is agent_execution_models.VerifyRuling.CONFIRMED and payload.decision is None:
-        raise AgentResultInvalid("CONFIRMED verification needs an authored decision")
+    # The trace replaces the verdict's own, so it is held to the bar the audit holds a vuln to.
+    _refuse_inadequate_decision_trace(updated, payload.decision)
     check_publication_mod.validate_check(runs_dir, run_id, updated, redactor=redactor)
     return PreparedVerification(
         artifact_path=os.path.join(run_folder.verify_dir(runs_dir, run_id), f"{job.job_id}.json"),
@@ -458,6 +462,11 @@ def validate_report(layout, run_id, job, payload, redactor, prepared_input):
     )
     if errors:
         raise AgentResultInvalid("invalid report finding: " + "; ".join(errors))
+    if payload.decision is not None:
+        # A supplied trace replaces the verdict's own, so it meets the same bar the check's had to.
+        source = _source_verdict(layout.runs_dir, run_id, job)
+        if source is not None:
+            _refuse_inadequate_decision_trace(source, payload.decision)
 
 
 def validate_research_evidence(runs_dir, run_id, payload):

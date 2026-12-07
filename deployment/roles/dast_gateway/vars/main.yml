@@ -78,3 +78,12 @@ dast_gateway_retired_app_trees:
 # absence the guard reads as "not this machine", letting every release through.
 dast_gateway_runs_root: "{{ dast_gateway_runtime_root }}/runs"
 dast_gateway_revision_marker: "{{ dast_gateway_app_root }}/.deployed-revision"
+
+# The engine locations every engine process on this host resolves from: the runner and onboarding units
+# (through `runner.env`) and each play task that runs the engine. `DAST_HIST` is the parent of the runs
+# root the unit passes as `--runs-root`, which is how `dast_runner.py` derives it for itself.
+dast_gateway_engine_locations:
+  DAST_PROJ: "{{ dast_runner_project_root }}"
+  DAST_INSTANCE_ROOT: "{{ dast_runner_instance_root }}"
+  DAST_HIST: "{{ dast_gateway_runs_root | dirname }}"
+  DAST_ORG_CONFIG: "{{ dast_gateway_org_config }}"

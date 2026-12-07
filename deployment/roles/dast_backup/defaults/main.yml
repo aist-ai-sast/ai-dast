@@ -12,6 +12,11 @@ dast_backup_pin_versions: true
 # Backup settings come from the same org.yaml read by the engine.
 dast_backup_org_config: "{{ dast_backup_project_root }}/dast/config/org.yaml"
 
+# The engine locations verify and restore run under; a caller that owns them passes its own.
+dast_backup_engine_env:
+  DAST_PROJ: "{{ dast_backup_project_root }}"
+  DAST_ORG_CONFIG: "{{ dast_backup_org_config }}"
+
 # The account that runs DAST and therefore owns the password file (the gateway passes its runner
 # user). No default: guessing an owner would silently create an unreadable credential.
 # dast_backup_owner: <required>

@@ -153,6 +153,19 @@ def no_callback_client(monkeypatch):
         Popen=refuse, TimeoutExpired=subprocess.TimeoutExpired, STDOUT=subprocess.STDOUT))
 
 
+@pytest.fixture(autouse=True)
+def no_engine_environment_crosses_a_test(monkeypatch):
+    """No test resolves an engine location from the box, and none leaves one for the next test.
+
+    The engine reads its locations from `DAST_*`, and the runner CLI writes its own into `os.environ`.
+    """
+    for name in [name for name in os.environ if name.startswith("DAST_")]:
+        monkeypatch.delenv(name)
+    yield
+    for name in [name for name in os.environ if name.startswith("DAST_")]:
+        del os.environ[name]
+
+
 @dataclass
 class CommandResult:
     args: list[str]

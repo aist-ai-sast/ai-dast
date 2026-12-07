@@ -1052,6 +1052,21 @@ def test_an_unreadable_armed_spec_fails_the_audit_instead_of_ending_it_in_a_trac
         "the run still reads as audited, so delivery hands it over on an earlier attempt's pass"
 
 
+def test_a_run_with_no_check_records_fails_the_audit_and_does_not_keep_an_earlier_pass(isolated_dast):
+    """No recorded check attests nothing, so a pass an earlier attempt wrote cannot hand the run over."""
+    isolated_dast.run("init")
+    run_id = "no-records-after-a-pass"
+    run_dir = _write_run_fixture(isolated_dast, run_id, check_results=[])
+    (run_dir / "run-state.json").write_text(json.dumps({"run_id": run_id, "audit_done": True}), encoding="utf-8")
+    isolated_dast.run("reindex")
+
+    result = isolated_dast.run("audit", run_id, check=False)
+
+    assert result.returncode == 2
+    assert "NO per-check records" in result.stdout
+    assert isolated_dast.read_json(run_dir / "run-state.json")["audit_done"] is False
+
+
 def test_prod_validation_gate_passes_with_not_tested_and_reason(isolated_dast):
     isolated_dast.run("init")
     run_id = "prodval-gate-na-reason"
