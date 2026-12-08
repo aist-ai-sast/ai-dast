@@ -33,6 +33,10 @@ class EventType(StrEnum):
     RESULT = "result"
     USER = "user"
     ASSISTANT = "assistant"
+    #: A transcript record rather than a stream frame: the client's running account of the session's spend,
+    #: per model and across resumes. It also counts calls that leave no assistant message — a page a fetch
+    #: summarised on a small model, a request a model's safeguards stopped before the client fell back.
+    CLIENT_ACCOUNT = "cost-state"
 
 
 class SystemSubtype(StrEnum):
@@ -42,6 +46,9 @@ class SystemSubtype(StrEnum):
     PERMISSION_DENIED = "permission_denied"
     TASK_STARTED = "task_started"
     TASK_NOTIFICATION = "task_notification"
+    #: Carries the whole set of background tasks the session still runs; the client stays alive while
+    #: any is listed and wakes the session when one ends.
+    BACKGROUND_TASKS_CHANGED = "background_tasks_changed"
 
 
 class ResultSubtype(StrEnum):

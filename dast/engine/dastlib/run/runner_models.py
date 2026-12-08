@@ -68,8 +68,9 @@ class SessionOutcome:
     exit_status: int
     structured_output: dict | None
     detail: str = ""
-    protocol_conflict: bool = False
     process_started: bool = True
+    #: The session's last word was a wait that ended unanswered; set from `OneShotStream.wait_unanswered`.
+    wait_unanswered: bool = False
 
     #: The session stated a cause and never spoke the protocol; set from `OneShotStream.launch_refused`.
     launch_refused: bool = False
@@ -85,7 +86,7 @@ class SessionOutcome:
         `WorkflowJob.futile_attempts` keeps an interruption out of the same-way bound, and a killed session
         leaves both channels empty whatever status its sandbox reports.
         """
-        return self.protocol_conflict or self.launch_refused
+        return self.launch_refused
 
 
 class PreparedJobDecision(RunnerProtocolModel):

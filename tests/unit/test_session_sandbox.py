@@ -4,7 +4,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from dastlib import model_acceptance
 from dastlib.claude_backend import prepare_connection
+from dastlib.domain.claude_models import ClaudeSettings
 from dastlib.run import repair, session_sandbox
 from dastlib.secret_scrub import ProjectRedactor
 
@@ -22,8 +24,14 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
     org = {"claude": {"backends": {"default": {
         "base_url": "http://localhost:11434", "model": "configured-model",
     }}}}
+    # A compatible backend serves sessions only once it has passed acceptance.
+    model_acceptance.write_record(tmp_path / "history", model_acceptance.AcceptanceRecord(
+        identity=model_acceptance.BackendIdentity.of(ClaudeSettings.model_validate(org["claude"]).backends["default"]),
+        probes=[model_acceptance.ProbeOutcome(probe=probe, passed=True) for probe in model_acceptance.ProbeName],
+    ))
     with prepare_connection(org, state_directory=tmp_path / "model-state", inherited=os.environ,
-                            confined=False, redactor=ProjectRedactor((), ())) as connection:
+                            confined=False, redactor=ProjectRedactor((), ()),
+                            acceptance_directory=tmp_path / "history") as connection:
         sandbox = repair.prepare(
             ["/usr/bin/python3", "-c", (
                 "import json, os, pathlib, sys\n"

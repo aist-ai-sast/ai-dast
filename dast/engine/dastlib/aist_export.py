@@ -342,7 +342,7 @@ def publishable_label(value):
     return isinstance(value, str) and bool(_SPEND_LABEL.fullmatch(value))
 
 
-def _published_token_usage(runs_dir, run_id):
+def published_token_usage(runs_dir, run_id):
     """Collect current spend and admit externally supplied labels by shape."""
     report = token_usage_mod.collect(runs_dir, run_id)
     if not report.total.calls:
@@ -361,6 +361,8 @@ def _published_token_usage(runs_dir, run_id):
             for agent_type, usage in report.by_agent_type.items()
             if publishable_label(agent_type)
         },
+        "by_job": {job_id: _published_job_spend(spend) for job_id, spend in report.by_job.items()
+                   if publishable_label(job_id)},
     }
     # Counted integers the engine authored, so no label admission applies. Which measures travel is
     # `PUBLISHED_MEASURES`; neither `by_*` breakdown is among them, and the run's own audit names those.
@@ -368,6 +370,15 @@ def _published_token_usage(runs_dir, run_id):
     if economy.measured():
         published["economy"] = {measure: getattr(economy, measure) for measure in spend_models_mod.PUBLISHED_MEASURES}
     return published
+
+
+def _published_job_spend(spend):
+    """One job's spend as it travels: counts as authored, and every text admitted by shape like any other key."""
+    published = spend.model_dump(mode="json")
+    return {
+        **{name: value for name, value in published.items() if not isinstance(value, str) or publishable_label(value)},
+        "checks": [check for check in spend.checks if publishable_label(check)],
+    }
 
 
 def compute_run_metadata(run_id, *, runs_dir, redactor=None):
@@ -394,7 +405,7 @@ def compute_run_metadata(run_id, *, runs_dir, redactor=None):
         scan_started=scan_started,
         scan_finished=scan_finished,
         coverage=_published_coverage(coverage, redactor),
-        token_usage=_published_token_usage(runs_dir, run_id),
+        token_usage=published_token_usage(runs_dir, run_id),
     )
 
 

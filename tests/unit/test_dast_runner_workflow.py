@@ -1735,6 +1735,96 @@ def test_real_one_shot_boundary_applies_the_result_and_settles_the_held_claim(sp
     assert settled.status == "completed" and settled.claim_token == ""
 
 
+def test_a_wait_that_ends_unanswered_is_settled_by_one_correction_turn_of_the_same_session(spool_root, tmp_path):
+    """The session's evidence is still in the session, so it is asked to settle from it rather than re-run."""
+    import datetime
+
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+    deadline = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=10)).isoformat()
+    waiting = {"run_id": RUN_ID, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "waiting",
+               "payload": {}, "operation": {"deadline": deadline, "description": "nuclei over the login host"}}
+    sessions = iter([
+        # Nothing of its own is running, so nothing will wake it: the wait cannot be answered.
+        _FakeProcess(lines=[json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
+                            terminal_event(waiting)]),
+        _FakeProcess(output=terminal_event(_check_result(claim))),
+    ])
+    launched = []
+
+    def popen(command, **_kwargs):
+        process = next(sessions)
+        launched.append((command, process))
+        return process
+
+    _drive_job_session(runner, spool_root, tmp_path, decision, popen)
+
+    assert len(launched) == 2
+    (first_command, _first), (resumed_command, correction) = launched
+    assert "--resume" in resumed_command and "--resume" not in first_command
+    assert "declared a wait for nuclei over the login host" in "".join(correction.instructions)
+    rows = json.loads(Path(run_folder.check_results_file(
+        str(tmp_path / "dast" / "runtime" / "runs"), RUN_ID)).read_text(encoding="utf-8"))
+    assert [(row["check_id"], row["status"]) for row in rows] == [("AUTH-1", "safe")]
+    settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert settled.status == "completed"
+
+
+def _own_work_wait(claim):
+    import datetime
+
+    deadline = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=10)).isoformat()
+    return {"run_id": RUN_ID, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "waiting",
+            "payload": {}, "operation": {"deadline": deadline, "description": "nuclei over the login host"}}
+
+
+def test_a_wait_on_the_sessions_own_work_is_refused_where_a_result_is_applied(spool_root, tmp_path):
+    """Only a spawned job session is kept for such a wait; a result that reaches the applicator is answered plainly."""
+    from dastlib.workflow.agent_result_models import AgentResultInvalid
+
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    _store, claim, decision = _real_claimed_check(runner, tmp_path)
+    prepared = runner.PreparedJobDecision.model_validate(decision, context={"expected_run_id": RUN_ID})
+
+    with pytest.raises(AgentResultInvalid, match="kept only inside a job session the runner spawned"):
+        runner.agent_result_mod.apply_agent_result(
+            layout=runner._job_layout(str(tmp_path), gateway_spool.scan_run_dir(str(tmp_path), RUN_ID)),
+            decision=prepared.result_decision(), raw_result=_own_work_wait(claim),
+        )
+
+
+def test_a_correction_turn_that_waits_again_is_ended_at_once_rather_than_kept_a_second_bound(spool_root, tmp_path):
+    """The attempt's one wait bound is spent when the correction is asked for; the correction may not renew it."""
+    import time
+
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+    running = json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t"}]})
+    waits_again = "\n".join([
+        "import sys, time", "sys.stdin.read()",
+        f"print({running!r}, flush=True)",
+        f"print({terminal_event(_own_work_wait(claim))!r}, flush=True)",
+        "time.sleep(300)",
+    ])
+    sessions = iter([
+        lambda: _FakeProcess(lines=[json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
+                                    terminal_event(_own_work_wait(claim))]),
+        lambda: subprocess.Popen([sys.executable, "-c", waits_again], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, start_new_session=True),
+    ])
+    started = time.monotonic()
+
+    _drive_job_session(runner, spool_root, tmp_path, decision, lambda *_a, **_k: next(sessions)(),
+                       grace_seconds=120, poll_seconds=0.05)
+
+    assert time.monotonic() - started < 15
+    failed = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert failed.status != "completed"
+
+
 def _check_result(claim, *, item="login", extra=None):
     return {
         "run_id": RUN_ID,
@@ -2014,7 +2104,7 @@ def _redacting(runner, secret, named="creds.canary"):
     return lambda *_a, **_k: runner.secret_scrub_mod.ProjectRedactor([(secret, named)], frozenset())
 
 
-@pytest.mark.parametrize("ending", ["drain", "crash", "conflict", "cancel", "cancel-clean", "kill"])
+@pytest.mark.parametrize("ending", ["drain", "crash", "late-answer", "cancel", "cancel-clean", "kill"])
 def test_supervised_terminal_result_survives_only_its_own_post_result_stop(tmp_path, ending):
     """A real child, real signals and the durable registry agree on what can be applied."""
     from functools import partial
@@ -2029,7 +2119,7 @@ def test_supervised_terminal_result_survives_only_its_own_post_result_stop(tmp_p
         + f"print({terminal_event(result)!r}, flush=True)\n"
         + {
             "crash": "os.kill(os.getpid(), signal.SIGTERM)\n",
-            "conflict": f"print({terminal_event({'outcome': 'failed'})!r}, flush=True)\ntime.sleep(60)\n",
+            "late-answer": f"print({terminal_event({'outcome': 'failed'})!r}, flush=True)\ntime.sleep(60)\n",
             "cancel": f"open({str(sentinel)!r}, 'w').close()\ntime.sleep(60)\n",
             "cancel-clean": f"open({str(sentinel)!r}, 'w').close()\ntime.sleep(60)\n",
         }.get(ending, "print('{\"type\":\"user\",\"message\":\"background completed\"}', flush=True)\ntime.sleep(60)\n")
@@ -2045,7 +2135,7 @@ def test_supervised_terminal_result_survives_only_its_own_post_result_stop(tmp_p
             register=partial(session_registry.register, str(tmp_path), RUN_ID, session_id="session"),
             requested=lambda: False,
         )
-    accepted = ending in {"drain", "kill"}
+    accepted = ending in {"drain", "kill", "late-answer"}
     assert outcome.structured_output == (result if accepted else None)
     assert runner_one_shot.recovered_response(
         str(tmp_path), RUN_ID, session_id="session", attempt=1,
@@ -2466,11 +2556,6 @@ def test_a_credential_that_json_escapes_is_redacted_from_the_stored_transport_re
 @pytest.mark.parametrize(
     ("lines", "status", "expected"),
     (
-        (
-            [terminal_event({"outcome": "completed"}), terminal_event({"outcome": "failed"})],
-            0,
-            "2 conflicting terminal result events",
-        ),
         (
             [terminal_event({"outcome": "completed"}, subtype="error_max_turns", is_error=True)],
             0,

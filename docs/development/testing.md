@@ -250,6 +250,13 @@ docker run --rm --init \
   --junitxml=/artifacts/results.xml -m live_model tests/integration
 ```
 
+A compatible backend serves no session until it has passed acceptance
+(`docs/deployment/configuration.md`, "Accepting a new model backend"), so run
+`dast model-check --acceptance` for the live backend first, in the same container and
+against the same endpoint, with `DAST_HIST` pointing at a writable directory. Pass that
+directory to the suite as `DAST_LIVE_ACCEPTANCE_DIR`; each live case copies the record
+into its own isolated history and skips with that instruction when it is missing.
+
 The security options let the non-root CLI enter its nested bubblewrap namespace;
 the source checkout remains read-only. On a Linux container host, supply a model
 endpoint reachable from that container. Do not disable the DAST namespace to make

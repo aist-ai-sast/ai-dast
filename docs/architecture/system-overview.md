@@ -59,8 +59,10 @@ Three properties worth stating plainly:
 
 - A malformed, mismatched or incomplete result **fails that exact claim** — it is never interpreted
   from prose. So does a session that ends with no structured result.
-- An identical terminal answer repeated changes nothing. A **conflicting** repeat keeps the first and
-  surfaces a conflict rather than silently replacing it.
+- The session's **first answer settles the claim**. The client stays alive while background work the
+  session started still runs and opens turns of its own as that work ends; their result frames are kept
+  as receipts and settle nothing. A session that has answered is owed a short drain, not the run-stop
+  grace.
 - Environment preparation goes the same route: its result updates the one runbook artifact later jobs
   read, instead of each job keeping its own copy.
 
@@ -76,6 +78,23 @@ deadline.
   failed is information for the investigator — never a security verdict invented by the host.
 - A lost executor is recorded as an outcome the host could not establish — a reader is told the result
   is unknown rather than given a verdict the host cannot support — and the job is handed out again.
+
+### A session waits for its own background work
+
+A session that started a long command in the background and must have its output returns the same
+typed waiting request without a command: a deadline and a description of what it waits for.
+
+- The session stays alive and the client wakes it when that work ends; it then answers, or waits again,
+  in the same session.
+- Every wait of one attempt shares one bound, counted from the first: the declared deadline, capped by the
+  operator's operation ceiling. The session keeps its model slot and the research reservation meanwhile.
+- At the bound, or when nothing of the session's own is running to wake it, the host stops the session
+  and its work and asks it once, in the same session, to settle from the evidence it holds. No correction
+  turn may wait, whatever it corrects, so a correction never opens a second bound.
+- Only a session the runner spawned for one job is kept this way. An attended session is not offered the
+  form, and a result carrying it is refused where results are applied.
+- A run stop during a wait stops the session at once: it takes no turn while it waits, so it cannot use
+  the cooperative grace.
 
 The runner confirms the owned process namespace has exited before another attempt may run. A final
 answer does not by itself prove the helper processes stopped. A stale terminal notification does not

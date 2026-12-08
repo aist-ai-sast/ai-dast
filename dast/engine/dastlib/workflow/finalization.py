@@ -576,6 +576,8 @@ class RunFinalizer:
             audit_state=state.audit_state,
             findings_complete=state.findings_complete,
             operator_summary=operator_summary,
+            # Every session has ended here, the closing phase's included, before the report is published.
+            token_usage=aist_export_mod.published_token_usage(self.runs_dir, self.run_id),
         )
         aist_export_mod.write_report(self.runs_dir, self.run_id, state.report)
 

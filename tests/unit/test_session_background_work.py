@@ -1,0 +1,165 @@
+"""A job session's own background work: what settles the job, and how long the session is kept.
+
+The client stays alive while background tasks the session started still run, and wakes the session for each
+one that ends. A session that answers is settled on that answer, whatever the client does afterwards, and is
+owed only a short drain. A session that must wait for its work declares an interim wait: it is kept until
+the work wakes it or its deadline passes, and is never kept past that.
+
+Each case drives a real child process through `invoke_process`, with real signals and the real session
+registry; the child speaks the client's stream protocol in the shape these cases state.
+"""
+
+import datetime
+import json
+import os
+import sys
+import time
+from functools import partial
+
+import pytest
+from dastlib import claude_backend
+from dastlib.run import runner_one_shot, session_registry
+
+RUN_ID = "run-session-background-work"
+#: The run-stop cooperative grace, far longer than anything a settled or expired session is owed.
+RUN_STOP_GRACE = 120
+#: Wall time inside which a session these cases expect stopped promptly must have returned.
+PROMPT = 15
+
+
+def _result(*, outcome="completed", detail="", operation=None, num_turns=3, structured=True):
+    event = {"type": "result", "subtype": "success", "is_error": False, "num_turns": num_turns,
+             "usage": {"input_tokens": 1, "output_tokens": 1}}
+    if structured:
+        event["structured_output"] = {
+            "run_id": RUN_ID, "job_id": "job", "attempt": 1, "outcome": outcome, "detail": detail,
+            "payload": {} if outcome == "waiting" else
+            {"results": [{"verdict": {"check_id": "C-1", "status": "safe", "evidence_seqs": "1"}}]},
+            **({"operation": operation} if operation is not None else {}),
+        }
+    return event
+
+
+def _tasks(*task_ids):
+    return {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": t} for t in task_ids]}
+
+
+def _waiting(seconds, description="nuclei over the assigned host"):
+    deadline = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=seconds)
+    return _result(outcome="waiting", operation={"deadline": deadline.isoformat(), "description": description})
+
+
+def _session(tmp_path, steps, *, wait_ceiling=600, sentinel=None):
+    """Run a child that prints each frame (a number is a pause in seconds), then idles as a client would."""
+    lines = ["import sys, time", "sys.stdin.read()"]
+    for step in steps:
+        if step == "import signal":
+            lines.append("import signal; signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))")
+        elif isinstance(step, int | float):
+            lines.append(f"time.sleep({step})")
+        elif step == "stop-run":
+            lines.append(f"open({str(sentinel)!r}, 'w').close()")
+        elif step == "exit":
+            lines.append("sys.exit(0)")
+        else:
+            lines.append(f"print({json.dumps(step)!r}, flush=True)")
+    lines.append("time.sleep(300)")
+    request = runner_one_shot.ProcessRequest(
+        command=[sys.executable, "-c", "\n".join(lines)], project_root=str(tmp_path), instruction="packet",
+        attribution=session_registry.SessionAttribution(job_id="job", attempt=1),
+        grace_seconds=RUN_STOP_GRACE, poll_seconds=0.05, wait_ceiling_seconds=wait_ceiling,
+        sentinel_path=str(sentinel or ""),
+    )
+    started = time.monotonic()
+    with (tmp_path / "stream.jsonl").open("w") as log:
+        outcome = runner_one_shot.invoke_process(
+            request, claude_backend.ClaudeConnection(dict(os.environ), None, lambda value: value), log,
+            register=partial(session_registry.register, str(tmp_path), RUN_ID, session_id="session"),
+            requested=lambda: False,
+        )
+    row = session_registry.lookup(str(tmp_path), RUN_ID, session_id="session")
+    return outcome, time.monotonic() - started, row
+
+
+@pytest.fixture
+def short_drain(monkeypatch):
+    monkeypatch.setattr(runner_one_shot, "RESULT_DRAIN_SECONDS", 1)
+
+
+def test_an_answer_settles_the_job_whatever_its_leftover_background_work_does_afterwards(tmp_path, short_drain):
+    first = _result(detail="scan complete, 0 matches")
+    outcome, elapsed, row = _session(tmp_path, [
+        _tasks("timer-1", "timer-2"), first,
+        # A leftover timer ends: the client opens a turn of its own, settles it empty, then the model rewords.
+        {"type": "system", "subtype": "task_notification", "task_id": "timer-1", "status": "completed"},
+        {"type": "system", "subtype": "init"}, _result(num_turns=0, structured=False),
+        {"type": "system", "subtype": "init"}, _result(detail="scan complete, 0 matches, timers done"),
+    ])
+
+    assert (outcome.detail, outcome.structured_output) == ("", first["structured_output"])
+    assert elapsed < PROMPT, f"an answered session was kept {elapsed:.0f}s"
+    assert session_registry.completed_process_exit(row.terminal_event)
+    assert runner_one_shot.recovered_response(
+        str(tmp_path), RUN_ID, session_id="session", attempt=1) == first["structured_output"]
+
+
+def test_an_answered_client_that_exits_on_its_own_terms_when_stopped_still_settles(tmp_path, short_drain):
+    """A client that handles the drain's SIGTERM itself exits `128 + SIGTERM`, not killed; that is the same stop."""
+    first = _result(detail="scan complete, 0 matches")
+    outcome, _elapsed, row = _session(tmp_path, [
+        "import signal", _tasks("timer-1"), first,
+    ])
+
+    assert (outcome.detail, outcome.structured_output) == ("", first["structured_output"])
+    assert session_registry.completed_process_exit(row.terminal_event)
+
+
+def test_a_declared_wait_keeps_the_session_until_its_work_wakes_it_and_the_answer_carries_the_result(tmp_path):
+    final = _result(detail="nuclei finished: 5902 templates, 0 matches")
+    outcome, _elapsed, row = _session(tmp_path, [
+        _tasks("nuclei"), _waiting(60),
+        3,  # longer than the watcher's poll: the waiting session must not be stopped meanwhile
+        {"type": "system", "subtype": "task_notification", "task_id": "nuclei", "status": "completed"},
+        _tasks(), {"type": "system", "subtype": "init"}, _result(num_turns=0, structured=False),
+        {"type": "system", "subtype": "init"}, final, "exit",
+    ])
+
+    assert (outcome.detail, outcome.structured_output) == ("", final["structured_output"])
+    assert row.terminal_event == session_registry.CLEAN_PROCESS_EXIT
+
+
+@pytest.mark.parametrize(("declared", "ceiling"), [(2, 600), (600, 2)], ids=["own-deadline", "operator-ceiling"])
+def test_a_wait_whose_work_never_ends_is_stopped_at_its_bound_and_left_for_correction(tmp_path, declared, ceiling):
+    outcome, elapsed, _row = _session(tmp_path, [_tasks("nuclei"), _waiting(declared)], wait_ceiling=ceiling)
+
+    assert outcome.structured_output is None
+    assert outcome.wait_unanswered
+    assert "reached its deadline" in outcome.detail
+    assert elapsed < PROMPT, f"an expired wait was kept {elapsed:.0f}s"
+
+
+def test_a_wait_with_nothing_running_is_ended_at_once_instead_of_hanging(tmp_path):
+    outcome, elapsed, _row = _session(tmp_path, [_tasks(), _waiting(600)])
+
+    assert outcome.structured_output is None
+    assert outcome.wait_unanswered
+    assert "none of its background tasks" in outcome.detail
+    assert elapsed < PROMPT
+
+
+def test_a_session_that_may_not_wait_is_ended_at_once(tmp_path):
+    outcome, elapsed, _row = _session(tmp_path, [_tasks("nuclei"), _waiting(600)], wait_ceiling=0)
+
+    assert outcome.wait_unanswered
+    assert "may not wait" in outcome.detail
+    assert elapsed < PROMPT
+
+
+def test_a_run_stop_during_a_wait_stops_the_idle_session_without_the_cooperative_grace(tmp_path):
+    sentinel = tmp_path / "stop"
+    outcome, elapsed, _row = _session(tmp_path, [_tasks("nuclei"), _waiting(600), "stop-run"], sentinel=sentinel)
+
+    assert outcome.structured_output is None
+    assert not outcome.wait_unanswered
+    assert outcome.detail == "the run was stopped while the session waited on its background work"
+    assert elapsed < PROMPT, f"a waiting session was given {elapsed:.0f}s of run-stop grace it cannot use"

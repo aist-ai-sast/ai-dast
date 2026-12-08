@@ -53,7 +53,7 @@ class ResearchSessionSettings(BaseModel):
 class ResearchSession:
     def __init__(
         self, settings: ResearchSessionSettings, *, corpus: Path, redactor: ProjectRedactor,
-        execution_profiles=None, org=None, skill_catalog=(), project_root=None,
+        execution_profiles=None, org=None, skill_catalog=(), project_root=None, history_dir,
     ):
         self.settings = settings
         self.corpus = corpus
@@ -62,6 +62,8 @@ class ResearchSession:
         self.execution_profiles = execution_profiles or {}
         self.org = org or {}
         self.skill_catalog = skill_catalog
+        #: Where the host keeps model acceptance records; research runs only on an accepted backend.
+        self.history_dir = Path(history_dir)
 
     def _launch(self, task: OnboardingTask, workspace: Path, resources: tuple[ResourceMount, ...], cleanup):
         settings = self.settings
@@ -77,7 +79,8 @@ class ResearchSession:
         for directory in dict.fromkeys((str(self.corpus), str(workspace), *(str(m.source.parent) for m in resources))):
             command.extend(("--add-dir", directory))
         connection = cleanup.enter_context(prepare_connection(
-            self.org, state_directory=workspace, inherited=os.environ, confined=False, redactor=self.redactor,
+            self.org, state_directory=workspace, acceptance_directory=self.history_dir,
+            inherited=os.environ, confined=False, redactor=self.redactor,
         ))
         writable = [str(workspace)]
         if connection.config_directory:

@@ -23,16 +23,23 @@ class OperationPolicy(BaseModel):
 LIVE_OPERATION_STATES = (OperationState.ISSUED, OperationState.RUNNING)
 
 
-class OperationRequest(ArtifactModel):
+class _BoundedWait(ArtifactModel):
+    """What every wait a job declares carries: until when, and what it waits for."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    argv: list[str] = Field(min_length=1, max_length=128)
     deadline: AwareDatetime
     description: str = Field(min_length=1, max_length=2000)
 
     @field_serializer("deadline")
     def _deadline_text(self, value):
         return value.isoformat()
+
+
+class OperationRequest(_BoundedWait):
+    """A command the host runs for the job while the job's session has ended."""
+
+    argv: list[str] = Field(min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def _valid_argv(self):
@@ -42,6 +49,15 @@ class OperationRequest(ArtifactModel):
 
 
 DelegatedOperationRequest = OperationRequest | PreparationRequest
+
+
+class SessionWait(_BoundedWait):
+    """A wait on background work the session itself already runs; the host owns only its deadline.
+
+    It carries no argv, which is what tells it from an `OperationRequest`: nothing is handed over. The
+    session stays alive, its client wakes it when that work ends, and it then answers in the same session.
+    Only a job session the runner spawned is kept this way, so nothing applies it as a result.
+    """
 
 
 class OperationExecution(BaseModel):

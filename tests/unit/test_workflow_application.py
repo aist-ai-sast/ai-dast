@@ -2554,6 +2554,45 @@ def test_terminal_handback_survives_operator_action_storage_failure(tmp_path, mo
     assert metadata["operator_actions_truncated"] is True
 
 
+def test_the_published_report_states_the_spend_of_the_closing_sessions_too(tmp_path):
+    """The envelope is assembled in Phase 8; the report finalization publishes states the whole run's spend."""
+    from dastlib.run import session_registry
+
+    runtime = _runtime(tmp_path)
+    run_id = _finalizable_run(runtime)
+    run_dir = Path(runtime.layout.runs_dir) / run_id
+    (run_dir / "run-state.json").write_text(json.dumps({
+        "version": 1, "run_id": run_id, "phase": "9", "target_name": "fixed", "audit_done": True,
+    }), encoding="utf-8")
+    (run_dir / application.aist_export_mod.REPORT_FILENAME).write_text(json.dumps({
+        "findings": [], "dast_run_metadata": {"run_id": run_id, "token_usage": {"total": {"output": 100}}},
+    }), encoding="utf-8")
+    (run_dir / "artifacts").mkdir(exist_ok=True)
+    (run_dir / "artifacts" / "teardown.json").write_text(json.dumps({"ok": True, "cleanup_verified": True}),
+                                                          encoding="utf-8")
+    for job_id, phase, output in (("floor-authn", "6", 100), ("phase-9-skill-growth", "9", 40)):
+        transcript = tmp_path / f"{job_id}.jsonl"
+        transcript.write_text(json.dumps({"type": "assistant", "timestamp": "2026-08-16T10:00:00Z", "message": {
+            "id": job_id, "usage": {"input_tokens": 1, "output_tokens": output}}}) + "\n", encoding="utf-8")
+        session_registry.register(
+            runtime.layout.runs_dir, run_id, session_id=job_id, facts=session_registry.SessionUpdate(
+                job_id=job_id, attempt=1, phase=phase, agent_type="dast-job", transcript=str(transcript)))
+    published = []
+
+    def publish():
+        report = json.loads((run_dir / application.aist_export_mod.REPORT_FILENAME).read_text(encoding="utf-8"))
+        published.append(report["dast_run_metadata"]["token_usage"])
+        return 0
+
+    application.finalize_run(runtime, run_id, callables=_stage_table(
+        record_coverage=lambda: 0, export_findings=lambda: 0, reindex_and_audit=lambda: 0, teardown=lambda: 0,
+        publish=publish,
+    ), facts=StageFacts())
+
+    assert published and published[0]["total"]["output"] == 140
+    assert published[0]["by_phase"]["9"]["output"] == 40
+
+
 def test_a_credential_the_run_depends_on_is_reported_before_the_run_depends_on_it(tmp_path, monkeypatch):
     """An access that has stopped working otherwise reaches the operator as a source that contributed
     nothing — a smaller estate rather than a broken credential. Each is stated at the start of the run

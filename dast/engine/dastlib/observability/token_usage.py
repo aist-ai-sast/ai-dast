@@ -1,7 +1,8 @@
-"""What a run spent at the model, per phase and per agent type.
+"""What a run spent at the model, per phase, per agent type and per job.
 
-Read per-call usage from registered transcripts and fall back to the one-shot terminal usage stored in the
-same session registry when no readable transcript exists. Attribution uses `work/sessions.json`,
+Read per-call usage from registered transcripts, completed by the client's own account in the same transcript
+for calls that leave no message there, and fall back to the one-shot terminal usage stored in the session
+registry when no readable transcript exists. Attribution uses `work/sessions.json`, `work/jobs.json`,
 `activity.jsonl` and `phase-timeline.jsonl`.
 """
 
@@ -9,6 +10,7 @@ import collections
 import dataclasses
 import datetime
 import functools
+import glob
 import json
 import os
 import shlex
@@ -16,7 +18,11 @@ import shlex
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dastlib import kernel as kernel_mod, message_blocks, run_folder
-from dastlib.domain import plan_models as plan_models_mod, spend_models as spend_models_mod
+from dastlib.domain import (
+    plan_models as plan_models_mod,
+    spend_models as spend_models_mod,
+    workflow_models as workflow_models_mod,
+)
 from dastlib.run import lifecycle as lifecycle_mod, session_registry as session_registry_mod
 
 #: The four figures the platform reports per call; priced separately, so kept separate.
@@ -56,25 +62,54 @@ class Call:
     usage: session_registry_mod.SessionUsage
 
 
+@dataclasses.dataclass(frozen=True)
+class TranscriptSpend:
+    """What one transcript says a session spent."""
+
+    calls: tuple[Call, ...]
+    agent_type: str
+    #: The session's spend up to its last client account, as that account states it, less its child agents' own
+    #: calls; None when the client wrote no account.
+    accounted: Call | None = None
+    #: Calls written after that account, which it does not yet include.
+    after_account: tuple[Call, ...] = ()
+
+    def spend(self, *, exclusive: bool) -> list[Call]:
+        """The calls a session is charged for. The account is authoritative where it can be used: per-call figures
+        in a transcript can be partial — a compatible server's streamed usage may record no output there — while
+        the account carries what the client was finally told, small-model and stopped requests included. It has no
+        time of its own, so a session that drove several runs keeps its timed per-call figures."""
+        if exclusive and self.accounted is not None:
+            return [self.accounted, *self.after_account]
+        return list(self.calls)
+
+
 def _calls(path):
-    """Reuse unchanged transcript reads; an append, replacement or rewrite invalidates the sample."""
+    """Reuse unchanged transcript reads; an append, replacement or rewrite of the transcript or of a child
+    agent's transcript invalidates the sample."""
+    files = (path, *child_transcripts(path))
     try:
-        stat = os.stat(path)
+        stats = tuple(os.stat(name) for name in files)
     except OSError:
-        return [], ""
-    return _read_calls(path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+        return TranscriptSpend((), "")
+    return _read_calls(path, tuple(
+        (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size) for stat in stats))
 
 
-@functools.lru_cache(maxsize=128)
-def _read_calls(path, signature):
-    """The model calls in one transcript and the agent type it ran as, one call per message id.
+def _message_calls(path):
+    """One transcript's model calls in first-seen order, its agent type, and its last client account.
 
     A streamed response occupies several records under one message id, each with the usage known so
-    far; the largest `output_tokens` among them is the final count.
+    far; the largest `output_tokens` among them is the final count. The account comes with how many calls
+    had been written when it was.
     """
     by_id = {}
     agent_type = ""
+    account, accounted = None, 0
     for record in _records(path):
+        if record.get("type") == message_blocks.EventType.CLIENT_ACCOUNT:
+            account, accounted = record.get("modelUsage"), len(by_id)
+            continue
         if record.get("type") != message_blocks.EventType.ASSISTANT:
             continue
         agent_type = agent_type or str(record.get("attributionAgent") or "")
@@ -92,7 +127,38 @@ def _read_calls(path, signature):
             at=_epoch(record.get("timestamp")) or (seen.at if seen else 0.0),
             usage=session_registry_mod.SessionUsage.from_platform_response(usage, num_turns=1),
         )
-    return list(by_id.values()), agent_type
+    return list(by_id.values()), agent_type, account, accounted
+
+
+def child_transcripts(path):
+    """The transcripts the platform wrote for this session's child agents, in sorted order."""
+    return sorted(glob.glob(os.path.join(run_folder.subagents_dir(path), run_folder.SUBAGENT_TRANSCRIPT_GLOB)))
+
+
+def _total(calls):
+    return functools.reduce(lambda total, call: total.plus(call.usage), calls, session_registry_mod.SessionUsage())
+
+
+@functools.lru_cache(maxsize=128)
+def _read_calls(path, signature):
+    """The model calls in one transcript, the agent type it ran as, and the client's account of the session.
+
+    The account counts its child agents' calls too, and those are read from their own transcripts as sessions of
+    their own; so their recorded calls are taken out of it. A child's call written after the account is taken out
+    too, which can only undercount.
+    """
+    del signature
+    calls, agent_type, account, accounted = _message_calls(path)
+    if account is None:
+        return TranscriptSpend(tuple(calls), agent_type)
+    children = functools.reduce(lambda total, child: total.plus(_total(_message_calls(child)[0])),
+                                child_transcripts(path), session_registry_mod.SessionUsage())
+    own = session_registry_mod.SessionUsage.from_model_usage(account).beyond(children)
+    before = calls[:accounted]
+    return TranscriptSpend(tuple(calls), agent_type, accounted=Call(
+        message_id="client-account", at=before[-1].at if before else 0.0,
+        usage=own.model_copy(update={"calls": len(before)}),
+    ), after_account=tuple(calls[accounted:]))
 
 
 def _agent_types(runs_dir, run_id):
@@ -167,6 +233,68 @@ class AgentSpend(BaseModel):
         }
 
 
+class JobSpend(BaseModel):
+    """One job's spend: the work it was, how many attempts it took, and what its settled and discarded ones cost.
+
+    An attempt is one session the job ran; a session continued after a delegated experiment or for a
+    correction is still that one attempt. `accepted` is the session the settled attempt ran in; `discarded`
+    is every other one. A job that has not completed has no accepted attempt.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    purpose: str = ""
+    contract: str = ""
+    phase: str = ""
+    status: str = ""
+    #: The check types its plan rows name, each once.
+    checks: list[str] = Field(default_factory=list)
+    attempts: int = 0
+    #: The ledger's number for the attempt the job settled on; 0 when it has not completed.
+    accepted_attempt: int = 0
+    discarded_attempts: int = 0
+    accepted: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
+    discarded: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
+
+
+def _job_spend(runs_dir, run_id, agents):
+    """`job id -> JobSpend` for every job a session spent on, joined with the job ledger and the plan."""
+    ledger = workflow_models_mod.JobLedger.model_validate(
+        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {}))
+    jobs = {job.job_id: job for job in ledger.jobs}
+    plan = plan_models_mod.CheckPlan.model_validate(
+        kernel_mod.json_file_or_default(run_folder.check_plan_file(runs_dir, run_id), {}))
+    skills = {row.id: row.skill for row in plan.all_rows() if row.skill}
+    # One attempt is one session: a child agent's row and every claim that continued the session belong to
+    # it, and the session served the latest attempt any of its rows records.
+    sessions = {}
+    for row in agents:
+        if row.job_id:
+            attempt, usage = sessions.get((row.job_id, row.session_id), (0, session_registry_mod.SessionUsage()))
+            sessions[(row.job_id, row.session_id)] = (max(attempt, row.attempt), usage.plus(row.usage))
+    spend = {}
+    for (job_id, _session), (attempt, usage) in sessions.items():
+        held = spend.get(job_id) or _unspent_job(jobs.get(job_id), skills)
+        settled = bool(held.accepted_attempt) and attempt == held.accepted_attempt
+        spend[job_id] = held.model_copy(update={"attempts": held.attempts + 1, **(
+            {"accepted": held.accepted.plus(usage)} if settled else
+            {"discarded": held.discarded.plus(usage), "discarded_attempts": held.discarded_attempts + 1}
+        )})
+    return spend
+
+
+def _unspent_job(job, skills):
+    """What the ledger says of one job, before any spend is added; a job the ledger lacks is described by none."""
+    if job is None:
+        return JobSpend()
+    completed = job.status == workflow_models_mod.JobStatus.COMPLETED
+    return JobSpend(
+        purpose=str(job.purpose), contract=job.agent_contract, phase=job.phase, status=str(job.status),
+        checks=list(dict.fromkeys(skills[plan_row] for plan_row in job.plan_rows if plan_row in skills)),
+        accepted_attempt=job.attempt if completed else 0,
+    )
+
+
 class TokenUsageReport(BaseModel):
     """`token-usage.json` as a reader asks it: what `collect` measured and `write` stored."""
 
@@ -180,6 +308,8 @@ class TokenUsageReport(BaseModel):
     #: Spend per kind of agent, in the order the kinds first spent.
     by_agent_type: dict[str, session_registry_mod.SessionUsage] = Field(default_factory=dict)
     agents: list[AgentSpend] = Field(default_factory=list)
+    #: Spend per job the run's sessions worked, in the order the jobs first spent.
+    by_job: dict[str, JobSpend] = Field(default_factory=dict)
     economy: spend_models_mod.RunEconomy = Field(default_factory=spend_models_mod.RunEconomy)
 
     @classmethod
@@ -211,6 +341,7 @@ class TokenUsageReport(BaseModel):
                 for agent_type, usage in self.by_agent_type.items()
             },
             "agents": [row.to_payload() for row in self.agents],
+            "by_job": {job_id: spend.model_dump(mode="json") for job_id, spend in self.by_job.items()},
             "economy": self.economy.model_dump(by_alias=True, exclude_unset=True),
         }
 
@@ -404,7 +535,8 @@ def collect(runs_dir, run_id, *, include_economy=True):
         agent_id = recorded_agent or f"session:{session_id}"
         exclusive = bool(source.job_id or recorded_agent)
         if path and os.path.isfile(path) and path not in seen_transcripts:
-            calls, stamped = _calls(path)
+            read = _calls(path)
+            calls, stamped = read.spend(exclusive=exclusive), read.agent_type
             seen_transcripts.add(path)
         else:
             calls, stamped = [], ""
@@ -444,6 +576,7 @@ def collect(runs_dir, run_id, *, include_economy=True):
                 "attempt": int(source.attempt or 0),
                 **spent.model_dump(),
             }))
+    by_job = _job_spend(runs_dir, run_id, agents)
     agents.sort(key=lambda row: -row.usage.cache_read)
     return TokenUsageReport(
         run_id=run_id,
@@ -452,6 +585,7 @@ def collect(runs_dir, run_id, *, include_economy=True):
         by_phase=by_phase,
         by_agent_type=by_agent_type,
         agents=agents,
+        by_job=by_job,
         economy=economy(runs_dir, run_id, total_tokens(total)) if include_economy else spend_models_mod.RunEconomy(),
     )
 

@@ -8,6 +8,7 @@ launch, while hooks learn the transcript and agent attribution later.
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -76,8 +77,26 @@ class SessionUsage(BaseModel):
             return usage.model_copy(update={"calls": 1})
         return usage
 
+    @classmethod
+    def from_model_usage(cls, value: Any):
+        """The spend a client's per-model account states, every model added together; it counts no calls."""
+        models = [usage for usage in (value.values() if isinstance(value, dict) else ()) if isinstance(usage, dict)]
+        # Each model through the counting validator, which reads an unusable count as zero.
+        return functools.reduce(cls.plus, (cls.model_validate({
+            "input": usage.get("inputTokens"), "output": usage.get("outputTokens"),
+            "cache_read": usage.get("cacheReadInputTokens"), "cache_creation": usage.get("cacheCreationInputTokens"),
+            "thinking": usage.get("thinkingTokens"),
+        }) for usage in models), cls())
+
     def observed(self):
         return any(self.model_dump().values())
+
+    def beyond(self, recorded):
+        """What this account holds that `recorded` does not, per counter and never negative; no calls."""
+        return SessionUsage(**{
+            field: max(getattr(self, field) - getattr(recorded, field), 0)
+            for field in type(self).model_fields if field != "calls"
+        })
 
     def plus(self, later):
         """This session's spend after one more turn of it. Every field, so a counter added to the shape
@@ -109,10 +128,17 @@ def process_exit_event(status, *, reason: ProcessExitReason = ProcessExitReason.
 CLEAN_PROCESS_EXIT = process_exit_event(0)
 
 
+def owner_signal_exit(status, sent) -> bool:
+    """Whether an exit status reports the signal its owner sent: killed by it, or exiting `128 + signal` as a
+    client that handles the signal itself does."""
+    return sent is not None and status in (-sent, 128 + sent)
+
+
 def completed_process_exit(event: str) -> bool:
     """A natural clean exit or a confirmed owner signal after the terminal result."""
     return event == CLEAN_PROCESS_EXIT or event in {
-        process_exit_event(-sig, reason=ProcessExitReason.RESULT_STOP) for sig in (signal.SIGTERM, signal.SIGKILL)
+        process_exit_event(status, reason=ProcessExitReason.RESULT_STOP)
+        for sig in (signal.SIGTERM, signal.SIGKILL) for status in (-sig, 128 + sig)
     }
 
 #: Left unset when a row is opened, because a writer after this one fills them: spend arrives with a

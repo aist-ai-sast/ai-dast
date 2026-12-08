@@ -687,6 +687,7 @@ def _corrected_in_session(
             mirror_stop=mirror_stop,
             watch_stop=prepared.watches_stop,
             connection=connection,
+            waits_allowed=False,
         )
 
     def accept(raw_result):
@@ -877,6 +878,7 @@ def _launch_one_shot_job(
     mirror_stop=True,
     watch_stop=True,
     connection=None,
+    waits_allowed=True,
 ):
     """Launch one job through the one-packet session protocol."""
     request = OneShotRequest(
@@ -895,6 +897,7 @@ def _launch_one_shot_job(
         popen=popen,
         engine_run=engine_run,
         connection=connection,
+        waits_allowed=waits_allowed,
     )
     services = OneShotServices(
         arm_activity=_arm_activity,

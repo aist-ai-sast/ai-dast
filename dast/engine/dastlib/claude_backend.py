@@ -7,12 +7,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from dastlib import kernel
+from dastlib import kernel, model_acceptance
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.claude_models import (
     AUTH_ENVIRONMENT,
     MODEL_ENVIRONMENT,
     PROVIDER_ENVIRONMENT,
+    ClaudeBackend,
     ClaudeSettings,
     ModelAlias,
 )
@@ -28,11 +29,27 @@ class ClaudeConnection:
     arguments: tuple[str, ...] = ()
 
 
+def selected_backend(org: Mapping, inherited: Mapping[str, str]) -> tuple[str, ClaudeBackend]:
+    """The backend this process selects — `DAST_CLAUDE_BACKEND`, else the configured one — and its name."""
+    settings = ClaudeSettings.model_validate(org.get("claude") or {})
+    selected = inherited.get("DAST_CLAUDE_BACKEND") or settings.backend
+    if selected not in settings.backends:
+        raise ValueError(f"Claude backend {selected!r} is not configured")
+    return selected, settings.backends[selected]
+
+
 @contextmanager
 def prepare_connection(
     org: Mapping, *, state_directory: Path, inherited: Mapping[str, str],
-    confined: bool, redactor: Callable[[str], str],
+    confined: bool, redactor: Callable[[str], str], acceptance_directory: Path | None,
 ) -> Iterator[ClaudeConnection]:
+    """Resolve the selected backend's connection for one session.
+
+    `acceptance_directory` holds the acceptance records; a compatible backend without a passing one is
+    refused. None skips the check, and only a measurement of the backend itself may pass it.
+    """
+    if acceptance_directory is not None:
+        model_acceptance.require_accepted(acceptance_directory, *selected_backend(org, inherited), inherited)
     connection = _resolve_connection(
         org, state_directory=state_directory, inherited=inherited, confined=confined, redactor=redactor,
     )
@@ -56,11 +73,7 @@ def prepare_connection(
 
 
 def _resolve_connection(org, *, state_directory, inherited, confined, redactor):
-    settings = ClaudeSettings.model_validate(org.get("claude") or {})
-    selected = inherited.get("DAST_CLAUDE_BACKEND") or settings.backend
-    if selected not in settings.backends:
-        raise ValueError(f"Claude backend {selected!r} is not configured")
-    backend = settings.backends[selected]
+    selected, backend = selected_backend(org, inherited)
     environment = (
         {name: inherited[name] for name in backend.environment_names if name in inherited}
         if confined else dict(inherited)

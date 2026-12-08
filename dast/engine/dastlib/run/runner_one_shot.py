@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import datetime
 import json
 import logging
 import os
@@ -16,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from dastlib import claude_backend, kernel as kernel_mod, message_blocks, org_config, secret_scrub
+from dastlib.domain.agent_execution_models import declared_session_wait
+from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import JobStatus
 from dastlib.run import runner_host, session_registry
 from dastlib.run.runner_models import SessionOutcome
@@ -32,6 +36,11 @@ PUBLISHED_DETAIL_CHARS = 300
 #: both waits the turn's outcome is already decided and the thread is only finishing.
 THREAD_DRAIN_SECONDS = 5
 
+#: How long a session that has answered is given to exit on its own. Its end hooks run within seconds;
+#: whatever still runs after this is work outside the answered turn, and the run-stop grace is not owed
+#: to it.
+RESULT_DRAIN_SECONDS = 30
+
 
 @dataclass(frozen=True)
 class ProcessRequest:
@@ -45,6 +54,19 @@ class ProcessRequest:
     poll_seconds: float
     sentinel_path: str = ""
     mirror_path: str = ""
+    #: How long, in all, the session may wait on its own background work before answering; 0 offers none.
+    wait_ceiling_seconds: float = 0
+
+
+@dataclass(frozen=True)
+class DeclaredWait:
+    """An interim wait the session declared, with the stream facts its supervisor judges it by."""
+
+    wait: SessionWait
+    #: Background tasks the client listed as running when the wait was declared; none means nothing wakes it.
+    running_tasks: int
+    #: When the session's first wait was declared: every later one is bounded from here, not renewed.
+    first_declared_at: datetime.datetime
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -58,6 +80,9 @@ class OneShotRequest(ProcessRequest):
     popen: Callable[..., Any]
     engine_run: Callable[..., Any]
     connection: claude_backend.ClaudeConnection | None = None
+    #: Whether this invocation may wait on its own background work. A correction turn never may, whatever it
+    #: corrects: it is told to settle from the evidence it holds, and a wait there would open a second bound.
+    waits_allowed: bool = True
 
 
 @dataclass(frozen=True)
@@ -77,11 +102,15 @@ class OneShotServices:
 
 
 class OneShotStream:
-    """Collect exactly one successful terminal event while publishing redacted logs.
+    """Settle on the session's answer — its first result that is not an interim wait — while publishing logs.
 
     The session writes on two channels and they are read as two: `consume` reads the protocol channel,
     where a line that is not a frame is corruption, and `note_diagnostic` reads the channel the CLI
     writes its own messages on, which carries no protocol and so settles nothing.
+
+    The client stays alive after the answer while background tasks the session started still run, and
+    wakes it for each one that ends; result frames from those turns are retained as receipts and settle
+    nothing. A session that must wait for such work declares an interim wait instead of answering.
     """
 
     def __init__(self, redactor: Callable[[str], str], *, on_terminal=None) -> None:
@@ -89,11 +118,14 @@ class OneShotStream:
         self._on_terminal = on_terminal
         self.terminal: message_blocks.TerminalEvent | None = None
         self.terminal_count = 0
+        self.results_after_answer = 0
         self.malformed = 0
         self.first_cause = ""
         self.protocol_events = 0
         self.blocked = ""
-        self.conflicting_terminals = False
+        self.background_tasks = 0
+        self.wait: DeclaredWait | None = None
+        self.wait_ended = ""
 
     def note_stream_failure(self, reason: str) -> bool:
         """Record that the session's stream broke, and answer whether this is the cause it kept.
@@ -105,6 +137,33 @@ class OneShotStream:
             return False
         self.blocked = reason
         return True
+
+    def note_wait_ended(self, reason: str) -> None:
+        """Record that the supervisor ended the declared wait before an answer; the first reason stands."""
+        if not self.wait_ended:
+            self.wait_ended = reason
+
+    @property
+    def waiting(self) -> bool:
+        """The session has declared a wait, has not answered, and its supervisor has not ended the wait."""
+        return self.terminal is None and self.wait is not None and not self.wait_ended
+
+    def wait_refusal(self, ceiling_seconds: float, now: datetime.datetime) -> str:
+        """Why the supervisor must end the declared wait now, or "" while it may continue."""
+        if not self.waiting:
+            return ""
+        declared = self.wait
+        subject = self._wait_subject()
+        if ceiling_seconds <= 0:
+            return f"this session may not wait on its own background work ({subject})"
+        if not declared.running_tasks:
+            return self._idle_wait()
+        bound = min(declared.wait.deadline,
+                    declared.first_declared_at + datetime.timedelta(seconds=ceiling_seconds))
+        if now >= bound:
+            return (f"the declared wait for {subject} reached its deadline {bound.isoformat()}; "
+                    "its background work was stopped")
+        return ""
 
     def note_diagnostic(self, raw_line: str, sink: Callable[[str], None]) -> None:
         """Record a line from the session's diagnostic channel, which is never protocol."""
@@ -139,24 +198,44 @@ class OneShotStream:
                 self._keep_cause(safe)
         else:
             self.protocol_events += 1
-            if event.get("type") == message_blocks.EventType.RESULT:
-                terminal = message_blocks.TerminalEvent.from_frame(event)
-                self.terminal_count += 1
-                if self._on_terminal is not None:
-                    self._on_terminal(terminal)
-                if self.terminal is None:
-                    self.terminal = terminal
-                elif self._answers_differently(terminal):
-                    self.conflicting_terminals = True
+            if (event.get("type") == message_blocks.EventType.SYSTEM
+                    and event.get("subtype") == message_blocks.SystemSubtype.BACKGROUND_TASKS_CHANGED):
+                self.background_tasks = len(event.get("tasks") or ())
+            elif event.get("type") == message_blocks.EventType.RESULT:
+                self._result(message_blocks.TerminalEvent.from_frame(event))
         sink(safe)
 
-    def _answers_differently(self, later: message_blocks.TerminalEvent) -> bool:
-        """Whether a second terminal frame settles the turn other than the retained one did."""
-        held = self.terminal
-        return held is not None and (
-            (held.structured_output, held.subtype, held.is_error)
-            != (later.structured_output, later.subtype, later.is_error)
-        )
+    def _result(self, terminal: message_blocks.TerminalEvent) -> None:
+        """Retain one result frame and decide whether it is the answer, an interim wait or neither."""
+        self.terminal_count += 1
+        if self._on_terminal is not None:
+            self._on_terminal(terminal)
+        if self.terminal is not None or self.wait_ended:
+            self.results_after_answer += 1
+            return
+        declared = declared_session_wait(terminal.structured_output)
+        if declared is not None:
+            first = self.wait.first_declared_at if self.wait else datetime.datetime.now(datetime.UTC)
+            self.wait = DeclaredWait(declared, self.background_tasks, first)
+        elif self.wait is not None and not terminal.num_turns:
+            # The client settled a task notification without a model turn; the session still waits.
+            return
+        else:
+            self.terminal = terminal
+
+    def _wait_subject(self) -> str:
+        return kernel_mod.one_line(self.wait.wait.description, PUBLISHED_DETAIL_CHARS)
+
+    def _idle_wait(self) -> str:
+        return f"the session declared a wait for {self._wait_subject()} while none of its background tasks was running"
+
+    @property
+    def wait_unanswered(self) -> bool:
+        """The session's last word was a wait that ended without an answer, on a stream that otherwise held.
+
+        Its evidence is still in the session, so the same session can be asked to settle from it.
+        """
+        return self.terminal is None and self.wait is not None and not (self.blocked or self.malformed)
 
     @property
     def launch_refused(self) -> bool:
@@ -172,6 +251,11 @@ class OneShotStream:
         self, status: int, *, exit_reason: session_registry.ProcessExitReason = session_registry.ProcessExitReason.EXIT,
     ) -> tuple[dict | None, str]:
         """Return the structured result only when the stream honoured the protocol."""
+        refusal = self._stream_refusal() or self._answer_refusal(status, exit_reason)
+        return (None, refusal) if refusal else (self.terminal.structured_output, "")
+
+    def _stream_refusal(self) -> str:
+        """Why the stream itself cannot settle — a refused launch, corruption, a stop, an unanswered wait — or ""."""
         if self.launch_refused:
             # Quoted only here: with no protocol frame the session ran no tool, so whichever channel
             # the line came from it is the CLI's own, and carries no credential out of a process tree
@@ -180,41 +264,39 @@ class OneShotStream:
             refusal = f"session produced no protocol event{quoted}"
             # A refused launch closes stdin as it exits, so a blocked stream is usually its
             # consequence rather than a second fact. Both are published, the cause first.
-            return None, f"{refusal}; {self.blocked}" if self.blocked else refusal
+            return f"{refusal}; {self.blocked}" if self.blocked else refusal
         if self.malformed:
-            return None, f"session produced {self.malformed} non-protocol lines"
+            return f"session produced {self.malformed} non-protocol lines"
         if self.blocked:
-            return None, self.blocked
-        if self.terminal_count == 0:
-            return None, f"session exited {status} without a terminal result event"
-        if self.conflicting_terminals:
-            return (
-                None,
-                f"session produced {self.terminal_count} conflicting terminal result events; first result retained",
-            )
-        terminal = self.terminal or message_blocks.TerminalEvent()
+            return self.blocked
+        if self.terminal is None and self.wait is not None:
+            # A client with nothing left to run exits at once, often before the supervisor's next poll.
+            unanswered = (self._idle_wait() if not self.wait.running_tasks else
+                          f"the session ended during its declared wait for {self._wait_subject()} without answering")
+            return self.wait_ended or unanswered
+        return ""
+
+    def _answer_refusal(self, status: int, exit_reason: session_registry.ProcessExitReason) -> str:
+        """Why the session's answer, or its absence, does not settle the job, or ""."""
+        if self.terminal is None:
+            return f"session exited {status} without a terminal result event"
+        terminal = self.terminal
         if terminal.is_error or terminal.subtype != message_blocks.ResultSubtype.SUCCESS:
-            return None, (
-                f"session terminated as {terminal.subtype or 'error'}: "
-                f"{kernel_mod.one_line(terminal.result, PUBLISHED_DETAIL_CHARS)}"
-            )
-        structured = terminal.structured_output
-        if not isinstance(structured, dict) or not structured:
-            return None, (
-                "terminal result event carried no structured_output for the required schema"
-            )
-        if not session_registry.completed_process_exit(
-            session_registry.process_exit_event(status, reason=exit_reason),
-        ):
-            return None, f"session exited {status} after its terminal result event"
-        return structured, ""
+            return (f"session terminated as {terminal.subtype or 'error'}: "
+                    f"{kernel_mod.one_line(terminal.result, PUBLISHED_DETAIL_CHARS)}")
+        if not isinstance(terminal.structured_output, dict) or not terminal.structured_output:
+            return "terminal result event carried no structured_output for the required schema"
+        if not session_registry.completed_process_exit(session_registry.process_exit_event(status, reason=exit_reason)):
+            return f"session exited {status} after its terminal result event"
+        return ""
 
 
 def recovered_response(runs_dir, run_id, *, session_id, attempt):
     """Replay transport validation only after a recorded completed namespace exit.
 
-    Use the last host invocation of this attempt (a correction is a different invocation).
-    Conflicting notifications are retained for diagnosis and never selected by guesswork.
+    Use the last host invocation of this attempt (a correction is a different invocation). Its receipts
+    are replayed through the same stream, so the answer recovered is the one that settled live: the first
+    result that is not an interim wait.
     """
     row = session_registry.lookup(runs_dir, run_id, session_id=session_id)
     if (row is None or row.process_state != session_registry.ProcessState.EXITED
@@ -276,9 +358,13 @@ def _run_armed_session(
 
 def _run_connected_session(request, services, cleanup):
     layout = services.job_layout(request.project_root, request.scan_run_dir)
+    org = org_config.load_org_config(layout.project_root)
+    # A job waits on its own background work under the same operator ceiling as a delegated experiment.
+    ceiling = org_config.operation_policy(org).maximum_seconds if request.waits_allowed else 0
+    request = dataclasses.replace(request, wait_ceiling_seconds=ceiling)
     try:
         connection = request.connection or cleanup.enter_context(claude_backend.prepare_connection(
-            org_config.load_org_config(layout.project_root), state_directory=Path(layout.history_dir),
+            org, state_directory=Path(layout.history_dir), acceptance_directory=Path(layout.history_dir),
             inherited=os.environ, confined=False,
             redactor=services.project_redactor(layout.project_root, layout.database_path),
         ))
@@ -325,6 +411,56 @@ def _run_connected_session(request, services, cleanup):
     return outcome
 
 
+class _StopPolicy:
+    """Why one session is stopped and how long it is owed first, judged at each poll of its watcher.
+
+    Lost authority and a run stop refuse the result. An answer is owed only the drain. A wait the policy
+    ends is owed nothing: the session takes no turn while it waits, and its evidence is settled by a
+    correction turn instead.
+    """
+
+    def __init__(self, request: ProcessRequest, stream: OneShotStream, guard: Callable[[], bool]) -> None:
+        self._request = request
+        self._stream = stream
+        self._guard = guard
+        self.authority_lost = False
+        self.stop_signal = None
+
+    def requested(self) -> bool:
+        stream = self._stream
+        try:
+            lost = self._guard()
+        except Exception:  # noqa: BLE001 — a guard that raises is how a caller says its authority is gone
+            lost = True
+        if lost:
+            self.authority_lost = True
+            stream.note_stream_failure("session authority was lost; the session was stopped")
+        elif self._request.sentinel_path and os.path.exists(self._request.sentinel_path):
+            stream.note_stream_failure("the run was stopped; a result after the stop is not applied")
+        else:
+            refusal = stream.wait_refusal(self._request.wait_ceiling_seconds, datetime.datetime.now(datetime.UTC))
+            if refusal:
+                stream.note_wait_ended(refusal)
+        return bool(stream.blocked) or stream.terminal is not None or bool(stream.wait_ended)
+
+    def owed_grace(self, run_stop: bool) -> float:
+        stream = self._stream
+        if stream.waiting and run_stop:
+            # The watcher stops asking `requested` once it sees the run stop, so the stop is judged here:
+            # a waiting session takes no turn and cannot settle cooperatively within the grace.
+            stream.note_stream_failure("the run was stopped while the session waited on its background work")
+        if self.authority_lost or stream.wait_ended or (stream.blocked and stream.waiting):
+            return 0
+        if stream.terminal is not None:
+            return min(self._request.grace_seconds, RESULT_DRAIN_SECONDS)
+        return self._request.grace_seconds
+
+    def stopped(self, sent) -> None:
+        """Keep the signal only when it stopped a session that had answered, which is a completed exit."""
+        if self._stream.terminal is not None:
+            self.stop_signal = sent
+
+
 def invoke_process(
     request: ProcessRequest, connection, log_file, *, register, requested, record=None,
     popen=subprocess.Popen, thread=threading.Thread, watch_for_stop=runner_host.watch_for_stop,
@@ -339,27 +475,7 @@ def invoke_process(
                  response_invocation=invocation)
 
     stream = OneShotStream(connection.redact, on_terminal=retain_terminal)
-    stop_signal = None
-    authority_lost = False
-
-    def stop_requested():
-        # Both refuse the result; only lost authority also forfeits the run stop's cooperative grace.
-        nonlocal authority_lost
-        try:
-            lost = requested()
-        except Exception:  # noqa: BLE001 — a guard that raises is how a caller says its authority is gone
-            lost = True
-        if lost:
-            authority_lost = True
-            stream.note_stream_failure("session authority was lost; the session was stopped")
-        elif request.sentinel_path and os.path.exists(request.sentinel_path):
-            stream.note_stream_failure("the run was stopped; a result after the stop is not applied")
-        return bool(stream.blocked) or stream.terminal is not None
-
-    def stopped(sent):
-        nonlocal stop_signal
-        if stream.terminal is not None:
-            stop_signal = sent
+    policy = _StopPolicy(request, stream, requested)
 
     def publish(line):
         log_file.write(line + "\n")
@@ -384,8 +500,8 @@ def invoke_process(
         }))
         monitor = thread(target=watch_for_stop, kwargs={
             "process": process, "sentinel_path": request.sentinel_path, "mirror_path": request.mirror_path,
-            "grace_seconds": request.grace_seconds, "poll_seconds": request.poll_seconds, "requested": stop_requested,
-            "on_stopped": stopped, "abandoned": lambda: authority_lost,
+            "grace_seconds": request.grace_seconds, "poll_seconds": request.poll_seconds, "requested": policy.requested,
+            "on_stopped": policy.stopped, "owed_grace": policy.owed_grace,
         }, daemon=True)
         monitor.start()
         writer = thread(target=feed_one_shot_packet, args=(process, request.instruction, stream),
@@ -400,23 +516,30 @@ def invoke_process(
         for helper in (writer, monitor):
             if helper is not None:
                 helper.join(timeout=THREAD_DRAIN_SECONDS)
-        if stop_signal is not None:
-            stop_requested()
-        exit_reason = session_registry.ProcessExitReason.EXIT
-        if stream.settle(0)[0] is None:
-            exit_reason = session_registry.ProcessExitReason.RESULT_REJECTED
-        elif stop_signal is not None and process.poll() == -stop_signal:
-            exit_reason = session_registry.ProcessExitReason.RESULT_STOP
-        terminal = stream.terminal or message_blocks.TerminalEvent()
-        register(facts=attribution.model_copy(update={
-            "process_id": process.pid, "process_state": session_registry.ProcessState.EXITED,
-            "terminal_event": session_registry.process_exit_event(
-                process.poll(), reason=exit_reason,
-            ),
-        }), usage=session_registry.SessionUsage.from_platform_response(terminal.usage, num_turns=terminal.num_turns))
+        exit_reason = _register_exit(process, stream, policy, register, attribution)
     structured, detail = stream.settle(status, exit_reason=exit_reason)
-    return SessionOutcome(status, structured, connection.redact(detail), protocol_conflict=stream.conflicting_terminals,
+    if stream.results_after_answer:
+        logger.warning("%s: %d result frames after the answer were retained and settle nothing",
+                       request.attribution.job_id, stream.results_after_answer)
+    return SessionOutcome(status, structured, connection.redact(detail), wait_unanswered=stream.wait_unanswered,
                           launch_refused=stream.launch_refused)
+
+
+def _register_exit(process, stream: OneShotStream, policy: _StopPolicy, register, attribution) -> str:
+    """Record the confirmed exit and why the owner ended it, and return that reason for settlement."""
+    if policy.stop_signal is not None:
+        policy.requested()
+    exit_reason = session_registry.ProcessExitReason.EXIT
+    if stream.settle(0)[0] is None:
+        exit_reason = session_registry.ProcessExitReason.RESULT_REJECTED
+    elif session_registry.owner_signal_exit(process.poll(), policy.stop_signal):
+        exit_reason = session_registry.ProcessExitReason.RESULT_STOP
+    terminal = stream.terminal or message_blocks.TerminalEvent()
+    register(facts=attribution.model_copy(update={
+        "process_id": process.pid, "process_state": session_registry.ProcessState.EXITED,
+        "terminal_event": session_registry.process_exit_event(process.poll(), reason=exit_reason),
+    }), usage=session_registry.SessionUsage.from_platform_response(terminal.usage, num_turns=terminal.num_turns))
+    return exit_reason
 
 
 def consume_process_output(process, stream: OneShotStream, record: Callable[[str], None], *,

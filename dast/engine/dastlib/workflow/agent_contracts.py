@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from dastlib.domain import agent_execution_models as execution_models
+from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import AgentContractName, LaunchMode
 from dastlib.workflow import (
     agent_input_models as input_models,
@@ -64,6 +65,11 @@ class AgentContract:
         del launch_mode
         return self.allow_operation
 
+    def waits_in_session(self, launch_mode) -> bool:
+        """Whether a job may wait on its own background work: only a session the runner spawned is kept
+        alive and supervised for it; an attended session's result is applied, never waited on."""
+        return self.delegates_operations(launch_mode) and launch_mode == LaunchMode.UNATTENDED
+
     def result_schema(self, launch_mode=LaunchMode.UNATTENDED):
         """The exact schema an agent under this contract is handed for a run launched this way.
 
@@ -77,6 +83,7 @@ class AgentContract:
             self.withheld_result_fields(launch_mode),
             self.withheld_payload_fields,
             outcomes=() if delegating else execution_models.SETTLING_OUTCOMES,
+            withhold_models=() if self.waits_in_session(launch_mode) else (SessionWait,),
         )
 
     def withheld_result_fields(self, launch_mode=LaunchMode.UNATTENDED) -> tuple[str, ...]:

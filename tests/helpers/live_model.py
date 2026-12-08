@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from dastlib import model_acceptance
 from dastlib.gateway import integrators
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.run import runner_operation
@@ -13,6 +14,23 @@ from dastlib.scenarios import registry as scenarios
 from dastlib.workflow import agent_input, engine, operations
 
 from deployment.gateway import dast_runner
+
+#: Read at import: the suite clears every `DAST_*` variable before each test runs.
+ACCEPTANCE_DIR = os.environ.get("DAST_LIVE_ACCEPTANCE_DIR", "")
+
+
+def _carry_acceptance(isolated_dast):
+    """Give the test's own history the acceptance the live backend earned through `dast model-check --acceptance`.
+
+    A compatible backend serves no session without it, and acceptance is the operator's onboarding step, so a
+    lane that has not run it skips rather than recording a passing result of its own.
+    """
+    source = Path(ACCEPTANCE_DIR) / model_acceptance.ACCEPTANCE_DIRNAME
+    if not ACCEPTANCE_DIR or not source.is_dir():
+        pytest.skip("run `dast model-check --acceptance` for the live backend and set DAST_LIVE_ACCEPTANCE_DIR "
+                    "to that history directory")
+    shutil.copytree(source, Path(isolated_dast.env["DAST_HIST"]) / model_acceptance.ACCEPTANCE_DIRNAME,
+                    dirs_exist_ok=True)
 
 
 def live_worker(isolated_dast, *, preparation=None):
@@ -37,6 +55,8 @@ def live_worker(isolated_dast, *, preparation=None):
         secrets.mkdir(mode=0o700, exist_ok=True)
         sections.update(preparation=preparation, creds_path=str(secrets / "credentials.json"))
     isolated_dast.overlay_org(**sections)
+    if os.environ.get("ANTHROPIC_BASE_URL"):
+        _carry_acceptance(isolated_dast)
     runtime = isolated_dast.load_runtime()
     with runtime.open_connection() as connection:
         owner, _token, _changed = integrators.ensure(

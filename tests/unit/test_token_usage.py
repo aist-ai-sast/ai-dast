@@ -6,7 +6,7 @@ import functools
 import json
 import pathlib
 
-from dastlib import aist_export as aist_export_mod, run_folder
+from dastlib import aist_export as aist_export_mod, message_blocks, run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import metrics as metrics_mod, token_usage as token_usage_mod
@@ -593,7 +593,7 @@ def test_an_agent_type_the_engine_did_not_author_does_not_reach_the_integrator(t
     }
     (tmp_path / "runs" / "run-key" / "token-usage.json").write_text(json.dumps(stored))
 
-    published = aist_export_mod._published_token_usage(runs_dir, "run-key")
+    published = aist_export_mod.published_token_usage(runs_dir, "run-key")
 
     assert list(published["by_agent_type"]) == ["orchestrator"]
 
@@ -866,3 +866,173 @@ def test_the_run_log_tells_the_operator_what_one_check_cost_and_what_inflated_it
     assert economy["checks"] == 2
     assert economy["tokens_per_check"] == round(economy_total(runs_dir, "run-econ") / 2)
     assert economy["waits"] == 1
+
+
+def _client_account(**models):
+    """The client's running account record, one `(input, output, cache_read)` triple per model it called."""
+    return {"type": message_blocks.EventType.CLIENT_ACCOUNT.value, "modelUsage": {
+        model: {"inputTokens": tokens[0], "outputTokens": tokens[1], "cacheReadInputTokens": tokens[2],
+                "cacheCreationInputTokens": 0}
+        for model, tokens in models.items()
+    }}
+
+
+def _job_session(runs_dir, run_id, session_id, transcript, *, job_id, attempt, phase="6"):
+    session_registry_mod.register(
+        str(runs_dir), run_id, session_id=session_id,
+        facts=session_registry_mod.SessionUpdate(
+            job_id=job_id, attempt=attempt, phase=phase, agent_type="dast-check-runner", transcript=str(transcript),
+        ),
+    )
+
+
+def test_calls_that_leave_no_message_are_counted_once_from_the_clients_account(tmp_path):
+    """A fetched page summarised on a small model is spend the transcript's messages never show.
+
+    The account is cumulative across a resumed session, so it is counted from its last record, not per record.
+    """
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-account").mkdir(parents=True)
+    transcript = tmp_path / "job.jsonl"
+    _transcript(transcript, [
+        _assistant("first", "2026-08-16T10:00:00Z", output=100, cache_read=5_000),
+        _client_account(main=(1, 100, 5_000), small=(700, 40, 0)),
+        # Resumed for a correction: one more message, and the account restated in full.
+        _assistant("second", "2026-08-16T10:05:00Z", output=50, cache_read=6_000),
+        _client_account(main=(2, 150, 11_000), small=(700, 40, 0)),
+    ])
+    _job_session(runs_dir, "run-account", "s1", transcript, job_id="floor-authn", attempt=1)
+
+    total = token_usage_mod.collect(str(runs_dir), "run-account").total
+
+    assert (total.input, total.output, total.cache_read, total.calls) == (702, 190, 11_000, 2)
+
+
+def test_each_job_reports_what_its_settled_and_discarded_attempts_cost_and_the_integrator_receives_it(tmp_path):
+    from dastlib.domain.workflow_models import JobLedger, JobStatus, WorkflowJob
+
+    from tests.conftest import register_plan_rows
+
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "run-jobs"
+    (run_dir / "work").mkdir(parents=True)
+    register_plan_rows(run_dir, "AUTH-1", item="login", target="https://qa.example.test", skill="authn")
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", inputs=["AUTH-1"], plan_rows=["AUTH-1"], scope=["https://qa.example.test"],
+                      status=JobStatus.COMPLETED, attempt=2)
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-jobs")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    refused, settled = tmp_path / "attempt-1.jsonl", tmp_path / "attempt-2.jsonl"
+    _transcript(refused, [_assistant("a1", "2026-08-16T10:00:00Z", output=300)])
+    _transcript(settled, [_assistant("a2", "2026-08-16T11:00:00Z", output=200)])
+    _job_session(runs_dir, "run-jobs", "s1", refused, job_id=job.job_id, attempt=1)
+    _job_session(runs_dir, "run-jobs", "s2", settled, job_id=job.job_id, attempt=2)
+
+    spend = token_usage_mod.collect(str(runs_dir), "run-jobs").by_job[job.job_id]
+    published = aist_export_mod.compute_run_metadata("run-jobs", runs_dir=str(runs_dir)).token_usage["by_job"]
+
+    assert (spend.checks, spend.attempts, spend.accepted_attempt, spend.discarded_attempts) == (["authn"], 2, 2, 1)
+    assert (spend.accepted.output, spend.discarded.output) == (200, 300)
+    assert published[job.job_id]["accepted"]["output"] == 200
+    assert published[job.job_id]["discarded"]["output"] == 300
+    assert published[job.job_id]["checks"] == ["authn"]
+
+
+def test_a_child_agents_spend_is_counted_once_although_the_parents_account_includes_it(tmp_path):
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-child").mkdir(parents=True)
+    parent = tmp_path / "parent.jsonl"
+    child = tmp_path / "parent" / "subagents" / "agent-abc.jsonl"
+    _transcript(child, [_assistant("child-call", "2026-08-16T10:01:00Z", output=600)])
+    _transcript(parent, [
+        _assistant("parent-call", "2026-08-16T10:00:00Z", output=100),
+        _client_account(main=(2, 700, 0)),
+    ])
+    _job_session(runs_dir, "run-child", "parent", parent, job_id="floor-authn", attempt=1)
+    session_registry_mod.register(
+        str(runs_dir), "run-child", session_id="parent", agent_id="abc",
+        facts=session_registry_mod.SessionUpdate(job_id="floor-authn", attempt=1, phase="6", transcript=str(child)),
+    )
+
+    assert token_usage_mod.collect(str(runs_dir), "run-child").total.output == 700
+
+
+def test_a_session_driving_several_runs_adds_no_account_it_cannot_place_in_this_runs_window(tmp_path):
+    runs_dir = _armed_run(
+        tmp_path, "run-window",
+        records=[_assistant("in-window", "2026-08-16T14:00:00Z", output=100),
+                 _client_account(main=(1, 100, 0), small=(5_000, 300, 0))],
+        activity=[{"ts": "2026-08-16T14:00:00", "agent": "main", "agent_type": ""}],
+    )
+
+    total = token_usage_mod.collect(runs_dir, "run-window").total
+
+    assert (total.input, total.output) == (1, 100)
+
+
+def test_a_session_continued_after_its_experiment_is_one_attempt_and_its_whole_spend_is_accepted(tmp_path):
+    from dastlib.domain.workflow_models import JobLedger, JobStatus, WorkflowJob
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-cont" / "work").mkdir(parents=True)
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", inputs=["AUTH-1"], scope=["https://qa.example.test"],
+                      status=JobStatus.COMPLETED, attempt=3)
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-cont")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    transcript = tmp_path / "session.jsonl"
+    _transcript(transcript, [_assistant("before", "2026-08-16T10:00:00Z", output=200),
+                             _assistant("after", "2026-08-16T11:00:00Z", output=50)])
+    # The one session was opened on attempt 1 and continued on each later claim; its row carries the latest.
+    for attempt in (1, 2, 3):
+        _job_session(runs_dir, "run-cont", "s1", transcript, job_id=job.job_id, attempt=attempt)
+
+    spend = token_usage_mod.collect(str(runs_dir), "run-cont").by_job[job.job_id]
+
+    assert (spend.attempts, spend.discarded_attempts, spend.accepted.output, spend.discarded.output) == (1, 0, 250, 0)
+
+
+
+def test_a_child_agent_of_a_continued_session_is_part_of_its_one_attempt(tmp_path):
+    from dastlib.domain.workflow_models import JobLedger, JobStatus, WorkflowJob
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-kid" / "work").mkdir(parents=True)
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", inputs=["AUTH-1"], scope=["https://qa.example.test"],
+                      status=JobStatus.COMPLETED, attempt=2)
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-kid")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    parent = tmp_path / "parent.jsonl"
+    child = tmp_path / "parent" / "subagents" / "agent-kid.jsonl"
+    _transcript(parent, [_assistant("parent-call", "2026-08-16T10:00:00Z", output=100)])
+    _transcript(child, [_assistant("child-call", "2026-08-16T10:01:00Z", output=600)])
+    # The child was ingested on the session's first claim; the session itself was continued on the second.
+    session_registry_mod.register(
+        str(runs_dir), "run-kid", session_id="s1", agent_id="kid",
+        facts=session_registry_mod.SessionUpdate(job_id=job.job_id, attempt=1, phase="6", transcript=str(child)),
+    )
+    for attempt in (1, 2):
+        _job_session(runs_dir, "run-kid", "s1", parent, job_id=job.job_id, attempt=attempt)
+
+    spend = token_usage_mod.collect(str(runs_dir), "run-kid").by_job[job.job_id]
+
+    assert (spend.attempts, spend.discarded_attempts, spend.accepted.output, spend.discarded.output) == (1, 0, 700, 0)
+
+
+def test_a_compatible_servers_partial_per_call_usage_gives_way_to_the_clients_account(tmp_path):
+    """Streamed through a compatible server, a transcript can record each call's whole prompt and no output; what
+    the client was finally told is in its account."""
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-partial").mkdir(parents=True)
+    transcript = tmp_path / "job.jsonl"
+    _transcript(transcript, [
+        _assistant("first", "2026-08-16T10:00:00Z", output=0),
+        _assistant("second", "2026-08-16T10:01:00Z", output=0),
+        _client_account(local=(300, 120, 9_000)),
+    ])
+    _job_session(runs_dir, "run-partial", "s1", transcript, job_id="floor-authn", attempt=1)
+
+    total = token_usage_mod.collect(str(runs_dir), "run-partial").total
+
+    assert (total.input, total.output, total.cache_read, total.calls) == (300, 120, 9_000, 2)

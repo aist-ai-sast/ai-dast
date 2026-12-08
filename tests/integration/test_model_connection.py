@@ -2,9 +2,11 @@
 
 import json
 import shutil
+from pathlib import Path
 
 import pytest
-from dastlib.domain.claude_models import MODEL_ENVIRONMENT, PROVIDER_ENVIRONMENT
+from dastlib import model_acceptance
+from dastlib.domain.claude_models import MODEL_ENVIRONMENT, PROVIDER_ENVIRONMENT, ClaudeSettings
 
 
 @pytest.mark.parametrize("mode", [(), ("--onboarding",)], ids=["scan", "onboarding"])
@@ -52,6 +54,16 @@ def test_model_check_requires_native_login_only_for_the_native_backend(isolated_
 
     isolated_dast.env["DAST_CLAUDE_BACKEND"] = "local"
     isolated_dast.env["INSTALLATION_MODEL_TOKEN"] = "private-connection-check-token"
+    unaccepted = isolated_dast.run("model-check", *mode, check=False)
+    assert unaccepted.returncode == 1
+    assert "dast model-check --acceptance" in unaccepted.stderr
+    backend = ClaudeSettings.model_validate({"backends": {"local": {
+        "base_url": "http://127.0.0.1:9", "model": "installation-model", "auth_token_env": "INSTALLATION_MODEL_TOKEN",
+    }}}).backends["local"]
+    model_acceptance.write_record(Path(isolated_dast.env["DAST_HIST"]), model_acceptance.AcceptanceRecord(
+        identity=model_acceptance.BackendIdentity.of(backend),
+        probes=[model_acceptance.ProbeOutcome(probe=probe, passed=True) for probe in model_acceptance.ProbeName],
+    ))
     compatible = isolated_dast.run("model-check", *mode)
     assert json.loads(compatible.stdout) == {"configuration_valid": True}
     assert "private-connection-check-token" not in compatible.stdout + compatible.stderr

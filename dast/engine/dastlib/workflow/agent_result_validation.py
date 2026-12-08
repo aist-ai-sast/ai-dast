@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from dastlib.domain import agent_execution_models, runbook_artifact_models, workflow_models
 from dastlib.domain.agent_execution_models import AgentOutcome, RequirementOutcome, is_package_name
+from dastlib.domain.operation_models import SessionWait
 from dastlib.workflow.agent_result_models import AgentResultInvalid, HeldAgentDecision
 
 
@@ -80,6 +81,10 @@ def validate_agent_result(decision, raw):
     if result.outcome is agent_execution_models.AgentOutcome.WAITING:
         if not contract.delegates_operations(decision.work_order.launch_mode):
             raise AgentResultInvalid("this job may not delegate a live operation")
+        if isinstance(result.operation, SessionWait):
+            raise AgentResultInvalid(
+                "a wait on the session's own background work is kept only inside a job session the runner "
+                "spawned; wait for that work to end, then return the result")
         return result
     _validate_assigned_requirements(decision, result)
     _validate_degradation_caveats(decision, result)

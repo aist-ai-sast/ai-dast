@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from dastlib import claude_backend, model_acceptance
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, OnboardingTask, TargetKind
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
@@ -205,7 +206,7 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
             "runtime_mounts": ["/obsolete/allowlist"],
         }),
         corpus=Path(worker.runtime.skills_dir), project_root=worker.runtime.layout.project_root,
-        redactor=worker.store.redactor,
+        history_dir=worker.runtime.layout.history_dir, redactor=worker.store.redactor,
     )
     results = []
     thread = threading.Thread(target=lambda: results.append(worker.run_once()))
@@ -702,7 +703,7 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
     executable.chmod(0o755)
     session = ResearchSession(ResearchSessionSettings(scan_cli=str(executable), stop_grace_seconds=0.05,
                                                      poll_seconds=0.01), corpus=corpus,
-                              redactor=ProjectRedactor([], []))
+                              redactor=ProjectRedactor([], []), history_dir=tmp_path / "history")
     task = OnboardingTask(id="correction", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"))
     accepted = []
 
@@ -773,11 +774,18 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
     )
     executable.chmod(0o755)
     (tmp_path / "private").write_text("foreign secret")
+    if compatible:
+        # A compatible backend researches only once it has passed acceptance.
+        model_acceptance.write_record(tmp_path / "history", model_acceptance.AcceptanceRecord(
+            identity=model_acceptance.BackendIdentity.of(claude_backend.selected_backend(org, {})[1]),
+            probes=[model_acceptance.ProbeOutcome(probe=probe, passed=True) for probe in model_acceptance.ProbeName],
+        ))
     session = ResearchSession(
         ResearchSessionSettings(scan_cli=str(executable)),
         corpus=corpus,
         redactor=ProjectRedactor([(secret, "model")], []),
         org=org,
+        history_dir=tmp_path / "history",
     )
     task = OnboardingTask(
         id="synthetic",

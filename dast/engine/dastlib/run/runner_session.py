@@ -91,7 +91,7 @@ def run_job_session(
         try:
             connection = cleanup.enter_context(claude_backend.prepare_connection(
                 org_config.load_org_config(layout.instance_root), state_directory=Path(layout.history_dir),
-                inherited=os.environ, confined=False,
+                acceptance_directory=Path(layout.history_dir), inherited=os.environ, confined=False,
                 redactor=secret_scrub.project_redactor(layout.instance_root, layout.database_path),
             ))
         except (ValueError, OSError) as error:
@@ -367,6 +367,10 @@ def _settle_session_result(
     outcome: SessionOutcome,
     services: JobSessionServices,
 ) -> None:
+    if outcome.structured_output is None and outcome.wait_unanswered:
+        # The evidence is in the session; it settles from it in one correction turn like a refused result.
+        _correct_refused_result(request, prepared, launch, outcome.detail, services)
+        return
     if outcome.structured_output is None:
         services.fail_prepared_job(
             request.scan_run_dir,

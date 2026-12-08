@@ -1,5 +1,5 @@
-"""A job session that answers again after its first terminal result keeps every answer, and only a clean exit
-with one answer is recoverable."""
+"""A job session that answers again after its first terminal result keeps every answer as a receipt, settles on
+the first, and is recoverable only after a completed exit."""
 
 import json
 
@@ -56,7 +56,7 @@ THREE_ANSWERS = [
     [(TWO_ANSWERS, 42, 10.5), (THREE_ANSWERS, 74, 11.75)],
     ids=["two-answers", "three-answers"],
 )
-def test_conflicting_late_answers_are_retained_before_eof(tmp_path, events, calls, cost):
+def test_late_answers_are_retained_and_the_first_answer_settles(tmp_path, events, calls, cost):
     job_id = events[0]["structured_output"]["job_id"]
 
     def retain(terminal):
@@ -76,8 +76,7 @@ def test_conflicting_late_answers_are_retained_before_eof(tmp_path, events, call
     for event in events[1:]:
         stream.consume(json.dumps(event), lambda _line: None)
     assert stream.terminal.payload == events[0]
-    assert stream.settle(0)[0] is None
-    assert "conflicting" in stream.settle(0)[1]
+    assert stream.settle(0) == (events[0]["structured_output"], "")
     row = session_registry.register(
         str(tmp_path),
         RUN_ID,
@@ -90,7 +89,8 @@ def test_conflicting_late_answers_are_retained_before_eof(tmp_path, events, call
     assert len(row.terminal_responses) == len(events)
     assert row.usage.calls == calls
     assert row.cost_usd == cost
-    assert recovered_response(str(tmp_path), RUN_ID, session_id="session", attempt=1) is None
+    assert recovered_response(
+        str(tmp_path), RUN_ID, session_id="session", attempt=1) == events[0]["structured_output"]
 
 
 def test_repeated_same_answer_is_idempotent_but_requires_clean_exit(tmp_path):

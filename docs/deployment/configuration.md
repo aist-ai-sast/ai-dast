@@ -150,8 +150,39 @@ account's ordinary home or a configured dedicated authentication directory.
 The deployment uses this same command: native profiles check authentication through
 `claude auth status`; compatible profiles resolve their configured credentials without
 requiring a Claude subscription login. Ollama profiles also perform the capacity
-discovery described below. This preflight does not send a research prompt or certify
-the model's tool use; the real model integration suite checks that behavior.
+discovery described below.
+
+### Accepting a new model backend
+
+A compatible backend serves no session — scan job, correction or onboarding research —
+until it has passed acceptance; the plain `model-check` above refuses it too. Onboard a
+model by running, as the runner account:
+
+```sh
+dast model-check --acceptance
+```
+
+Every backend reaches its model through the same Claude CLI, so tools, background work,
+structured output and spend accounting are the client's. What differs is whether a model
+on a given server hands the client structured tool calls, results in the required schema
+and usage figures. The command probes exactly that through the real CLI, the agent
+contract and the job session supervisor, and judges each probe by its effect:
+
+- a tool call made after a sentence to the operator really runs its command;
+- a command run in the background is waited for and the answer carries its output; the
+  record says whether the model declared a wait or waited without one;
+- a result satisfies the check contract's full schema;
+- a subagent started with the `Task` tool runs its command and leaves its transcript;
+- every probe session's input and output tokens are read back through the engine's own
+  accounting.
+
+The narrated tool call must pass three tries out of three, because it is the core of every
+job and the call a server's parser can lose intermittently; every other probe gets two
+tries and passes on either, and the record says how many tries each needed. The record is
+kept per provider, server URL and model under the history directory's
+`model-acceptance/`; changing any of them needs a new acceptance. The native Anthropic
+service is the reference and needs none. The command prints the record and exits non-zero
+when a probe failed.
 
 The adapter uses Claude Code's native `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` and
 model-alias environment variables; DAST implements no model protocol or proxy.

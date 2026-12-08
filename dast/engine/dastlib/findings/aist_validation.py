@@ -307,7 +307,10 @@ def validate_report(report, *, terminal_status="", source_verified=False):
     )
 
 
-def with_terminal_metadata(report, *, delivery_quality, audit_state, findings_complete, operator_summary):
+def with_terminal_metadata(report, *, delivery_quality, audit_state, findings_complete, operator_summary,
+                           token_usage=None):
+    """The report with its terminal metadata set; `token_usage`, when given, restates the run's spend, which
+    the envelope assembled before the run's last sessions spent."""
     if not isinstance(report, dict):
         raise ValueError("terminal report must be an object")
     existing = report.get("dast_run_metadata")
@@ -318,6 +321,8 @@ def with_terminal_metadata(report, *, delivery_quality, audit_state, findings_co
     metadata.delivery_quality = delivery_quality
     metadata.audit_state = audit_state
     metadata.findings_complete = bool(findings_complete)
+    if token_usage is not None:
+        metadata.token_usage = token_usage
     for key in (
         "operator_actions_persisted",
         "operator_actions",

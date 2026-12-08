@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
 from dastlib.domain import (
     analysis_models,
@@ -18,7 +18,7 @@ from dastlib.domain import (
     verify_artifact_models,
     workflow_models,
 )
-from dastlib.domain.operation_models import DelegatedOperationRequest, OwnedOperation
+from dastlib.domain.operation_models import DelegatedOperationRequest, OwnedOperation, SessionWait
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import AgentOutcome  # declared beside the job results that record it
 from dastlib.preparation.models import ExecutionProfile
@@ -428,7 +428,7 @@ class _AgentExecutionResult(_ClosedModel):
     job_id: str
     attempt: int = Field(ge=1)
     outcome: AgentOutcome
-    operation: DelegatedOperationRequest | None = None
+    operation: DelegatedOperationRequest | SessionWait | None = None
     detail: str = ""
     validation_requirements: list[ValidationOutcome] = Field(default_factory=list)
     host_packages: list[str] = Field(default_factory=list)
@@ -473,6 +473,21 @@ class _AgentExecutionResult(_ClosedModel):
         ):
             raise ValueError("a failed result cannot publish a domain payload")
         return self
+
+
+def declared_session_wait(structured: Any) -> SessionWait | None:
+    """The wait a structured result declares on its own session's background work, or None.
+
+    Read from the two envelope fields every contract's result shares, so a session supervisor can tell an
+    interim wait from an answer without knowing the contract: a waiting outcome whose operation is a
+    `SessionWait`. A waiting result that hands the host an operation is an answer to the session.
+    """
+    if not isinstance(structured, Mapping) or structured.get("outcome") != AgentOutcome.WAITING:
+        return None
+    try:
+        return SessionWait.model_validate(structured.get("operation"))
+    except ValidationError:
+        return None
 
 
 class ReconResult(_AgentExecutionResult):
@@ -587,7 +602,7 @@ class ResearchResult(_AgentExecutionResult):
 
 def closed_json_schema(
     model: type[BaseModel], withhold: Iterable[str] = (), withhold_payload: Iterable[str] = (),
-    *, outcomes: Iterable[str] = (),
+    *, outcomes: Iterable[str] = (), withhold_models: Iterable[type[BaseModel]] = (),
 ) -> dict[str, Any]:
     """Return the generation schema with every model-shaped object closed recursively.
 
@@ -597,23 +612,20 @@ def closed_json_schema(
 
     `withhold` drops top-level envelope fields the caller's contract refuses. `withhold_payload` drops
     them wherever they are declared below the envelope, for a payload model shared with a stored artifact
-    that legitimately still reads the field. `outcomes` narrows the outcomes the schema offers. Either
-    way a result the applicator would reject cannot be composed from the schema the agent is given.
+    that legitimately still reads the field. `outcomes` narrows the outcomes the schema offers.
+    `withhold_models` drops one alternative of a union wherever it is offered. Either way a result the
+    applicator would reject cannot be composed from the schema the agent is given.
     """
     schema = model.model_json_schema()
-    properties = schema.get("properties")
-    if isinstance(properties, dict):
-        for field in withhold:
-            properties.pop(field, None)
-        outcome = properties.get("outcome")
-        if outcomes and isinstance(outcome, dict):
-            outcome.pop("allOf", None)
-            outcome.pop("$ref", None)
-            outcome["enum"] = [str(value) for value in outcomes]
+    _withhold_envelope(schema, withhold, outcomes)
+    withheld_refs = {f"#/$defs/{withheld.__name__}" for withheld in withhold_models}
+    for withheld in withhold_models:
+        schema.get("$defs", {}).pop(withheld.__name__, None)
     payload_fields = tuple(withhold_payload)
 
     def close(value) -> None:
         if isinstance(value, Mapping):
+            _drop_alternatives(value, withheld_refs)
             if value.get("type") == "object" and isinstance(value.get("properties"), Mapping):
                 value["additionalProperties"] = False
                 for field in payload_fields:
@@ -629,3 +641,25 @@ def closed_json_schema(
 
     close(schema)
     return schema
+
+
+def _withhold_envelope(schema, withhold, outcomes) -> None:
+    """Drop the envelope fields a contract refuses and narrow the outcomes it offers, in place."""
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return
+    for field in withhold:
+        properties.pop(field, None)
+    outcome = properties.get("outcome")
+    if outcomes and isinstance(outcome, dict):
+        outcome.pop("allOf", None)
+        outcome.pop("$ref", None)
+        outcome["enum"] = [str(value) for value in outcomes]
+
+
+def _drop_alternatives(value, withheld_refs) -> None:
+    """Remove the withheld models from any union this schema node offers, in place."""
+    for union in ("anyOf", "oneOf"):
+        if isinstance(value.get(union), list):
+            value[union] = [option for option in value[union]
+                            if not (isinstance(option, Mapping) and option.get("$ref") in withheld_refs)]
