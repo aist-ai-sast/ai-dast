@@ -1793,6 +1793,64 @@ def test_a_skill_landing_fault_leaves_the_security_verdict_of_the_run_where_its_
         "the landing fault reached no operator log, so nothing says why the corpus did not grow")
 
 
+def test_filing_a_run_samples_its_tokens_again_as_a_run_that_is_over(tmp_path, monkeypatch):
+    """No dispatcher samples a run once it is filed, so the finalizer takes the last sample itself: an attempt
+    the run still held is then spend nothing will finish."""
+    from dastlib.observability import token_usage
+    from dastlib.run import session_registry
+
+    monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
+    runtime = _runtime(tmp_path)
+    run_id = _finalizable_run(runtime)
+    store = application._store(runtime, run_id, validate_authority=False)
+    store.add_job(run_id, WorkflowJob(job_id="held", agent_contract="research", agent_execution_version=1,
+                                      phase="8", objective="An investigation the run never finished"))
+    held = store.claim(run_id, "worker", job_id="held")
+    transcript = tmp_path / "held.jsonl"
+    transcript.write_text(json.dumps({"type": "assistant", "timestamp": "2026-01-01T12:00:00Z",
+                                      "message": {"id": "call", "usage": {"output_tokens": 90}}}) + "\n")
+    session_registry.register(runtime.layout.runs_dir, run_id, session_id="s1", facts=session_registry.SessionUpdate(
+        job_id=held.job_id, attempt=held.attempt, phase=held.phase, transcript=str(transcript)))
+    token_usage.write(runtime.layout.runs_dir, run_id, include_economy=False)
+    assert token_usage.read(runtime.layout.runs_dir, run_id).by_job["held"].running.output == 90
+    envelope, _errors = aist_export.assemble_curated_envelope(
+        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir, triage_host="triage.invalid")
+    aist_export.write_report(runtime.layout.runs_dir, run_id, envelope)
+
+    application.finalize_run(runtime, run_id, callables=_stage_table(), facts=StageFacts())
+
+    sampled = token_usage.read(runtime.layout.runs_dir, run_id).by_job["held"]
+    assert (sampled.running.output, sampled.discarded.output) == (0, 90)
+    exported = json.loads(Path(run_folder.aist_report_file(runtime.layout.runs_dir, run_id)).read_text())
+    spend = exported["dast_run_metadata"]["token_usage"]["by_job"]["held"]
+    assert (spend["running"]["output"], spend["discarded"]["output"]) == (0, 90), "the export says the same"
+
+
+@pytest.mark.parametrize("failing", ["published_token_usage", "write"])
+def test_spend_that_cannot_be_read_never_stops_a_run_being_filed(tmp_path, monkeypatch, capsys, failing):
+    """The export's spend and the last sample after filing are figures; the filing is the run's answer."""
+    from dastlib.observability import token_usage
+
+    def unreadable(*_args, **_kwargs):
+        raise AttributeError("'str' object has no attribute 'get'")
+
+    monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
+    runtime = _runtime(tmp_path)
+    run_id = _finalizable_run(runtime)
+    envelope, _errors = aist_export.assemble_curated_envelope(
+        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir, triage_host="triage.invalid")
+    aist_export.write_report(runtime.layout.runs_dir, run_id, envelope)
+    monkeypatch.setattr(aist_export if failing == "published_token_usage" else token_usage, failing, unreadable)
+
+    record = application.finalize_run(runtime, run_id, callables=_stage_table(), facts=StageFacts())
+
+    state = json.loads((Path(runtime.layout.runs_dir) / run_id / "run-state.json").read_text(encoding="utf-8"))
+    assert state["lifecycle"] == record["status"] and plan_models.DastRunState(state["lifecycle"]).terminal
+    store = application._store(runtime, run_id, validate_authority=False)
+    assert any(event.operation == "run-filed" for event in store.ledger(run_id).events)
+    assert "token usage not" in capsys.readouterr().err
+
+
 def test_a_run_that_recovered_after_being_finalized_is_refiled_as_what_it_became(
         tmp_path, monkeypatch):
     """A run finalized while its work was wedged, then recovered and completed, is re-derived rather than

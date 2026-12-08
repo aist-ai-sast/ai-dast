@@ -13,6 +13,7 @@ from typing import Any
 from dastlib import claude_backend, org_config, secret_scrub
 from dastlib.domain.workflow_models import OperatorClassification, OperatorImpact
 from dastlib.run import session_registry
+from dastlib.run.result_correction import CorrectionResult
 from dastlib.run.runner_models import PreparedJobDecision, SessionOutcome
 from dastlib.workflow import launch_authority
 
@@ -54,7 +55,7 @@ class JobSessionServices:
     launch_one_shot_job: Callable[..., SessionOutcome]
     apply_agent_result: Callable[..., Any]
     job_layout: Callable[..., Any]
-    correct_in_session: Callable[..., tuple[bool, str]]
+    correct_in_session: Callable[..., CorrectionResult]
     finalize_settled_repair: Callable[..., None]
     repair_sandbox_errors: tuple[type[BaseException], ...]
     session_sandbox_errors: tuple[type[BaseException], ...]
@@ -369,7 +370,7 @@ def _settle_session_result(
 ) -> None:
     if outcome.structured_output is None and outcome.wait_unanswered:
         # The evidence is in the session; it settles from it in one correction turn like a refused result.
-        _correct_refused_result(request, prepared, launch, outcome.detail, services)
+        _correct_refused_result(request, prepared, launch, outcome.detail, services, answered=False)
         return
     if outcome.structured_output is None:
         services.fail_prepared_job(
@@ -388,7 +389,7 @@ def _settle_session_result(
             raw_result=outcome.structured_output,
         )
     except services.invalid_agent_result as error:
-        _correct_refused_result(request, prepared, launch, str(error), services)
+        _correct_refused_result(request, prepared, launch, str(error), services, answered=True)
     except services.result_apply_errors as error:
         logger.error(
             "run %s: result for %s could not be applied: %s",
@@ -401,6 +402,7 @@ def _settle_session_result(
             request.project_root,
             prepared,
             f"agent result could not be applied: {error}",
+            answered=True,
         )
 
 
@@ -410,14 +412,21 @@ def _correct_refused_result(
     launch: _PreparedLaunch,
     refusal: str,
     services: JobSessionServices,
+    *,
+    answered: bool,
 ) -> None:
+    """Ask the session to correct its refused or missing answer, and fail the job if it cannot.
+
+    `answered` says whether the session returned a result in the first place, rather than only a wait; a
+    result the correction turn returns counts too.
+    """
     logger.error(
         "run %s: result for %s was refused: %s",
         request.run_id,
         prepared.job_id,
         refusal,
     )
-    applied, repair_refusal = services.correct_in_session(
+    corrected = services.correct_in_session(
         runs_root=request.runs_root,
         project_root=request.project_root,
         run_id=request.run_id,
@@ -436,13 +445,14 @@ def _correct_refused_result(
         mirror_stop=request.mirror_stop,
         connection=launch.connection,
     )
-    if applied:
+    if corrected.accepted:
         return
-    refusals = "; then after correction: ".join(part for part in (refusal, repair_refusal) if part)
+    refusals = "; then after correction: ".join(part for part in (refusal, corrected.refusal) if part)
     services.fail_prepared_job(
         request.scan_run_dir,
         request.project_root,
         prepared,
         f"agent result refused: {refusals}",
         repeat_is_futile=True,
+        answered=answered or corrected.answered,
     )

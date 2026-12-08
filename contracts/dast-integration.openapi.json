@@ -1243,6 +1243,13 @@
         "additionalProperties": false,
         "description": "Every closed vocabulary a queue row can show a value from.",
         "properties": {
+          "attempt_outcome": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
+            },
+            "title": "Attempt Outcome",
+            "type": "array"
+          },
           "contract": {
             "items": {
               "$ref": "#/components/schemas/QueueDescriptor.VocabularyEntry"
@@ -1308,7 +1315,8 @@
           "run_state",
           "subject_role",
           "verdict_status",
-          "contract"
+          "contract",
+          "attempt_outcome"
         ],
         "title": "QueueVocabulary",
         "type": "object"
@@ -2015,6 +2023,17 @@
             "title": "Metrics Help",
             "type": "string"
           },
+          "not_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "remaining": {
             "$ref": "#/components/schemas/QueuePage.QueueMeasure"
           },
@@ -2040,6 +2059,17 @@
             "default": "",
             "title": "Severity",
             "type": "string"
+          },
+          "spend": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.QueueSpend"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "total_label": {
             "title": "Total Label",
@@ -2117,6 +2147,17 @@
             },
             "title": "Phases",
             "type": "array"
+          },
+          "spend": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.QueueSpend"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "version": {
             "default": 1,
@@ -2217,6 +2258,11 @@
             "title": "Allowed Actions",
             "type": "array"
           },
+          "cost_usd": {
+            "default": 0.0,
+            "title": "Cost Usd",
+            "type": "number"
+          },
           "history": {
             "default": [],
             "items": {
@@ -2250,9 +2296,32 @@
             "title": "Revision",
             "type": "integer"
           },
+          "session_count": {
+            "default": 0,
+            "title": "Session Count",
+            "type": "integer"
+          },
+          "sessions": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueSession"
+            },
+            "title": "Sessions",
+            "type": "array"
+          },
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/QueuePage.QueueTokenSplit",
+            "default": {
+              "accepted": 0,
+              "discarded": 0,
+              "outside_jobs": 0,
+              "running": 0,
+              "total": 0
+            }
           },
           "type": {
             "$ref": "#/components/schemas/QueuePage.QueueRowKind"
@@ -2333,6 +2402,151 @@
         "title": "QueueSample",
         "type": "object"
       },
+      "QueuePage.QueueSession": {
+        "description": "One registered model session of a job: its process, its cumulative spend, and how the attempt it\nserved ended. Built from the session registry's row, so transcripts, terminal events and result\npayloads are absent by construction.",
+        "properties": {
+          "agent_id": {
+            "default": "",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "agent_type": {
+            "default": "",
+            "title": "Agent Type",
+            "type": "string"
+          },
+          "attempt": {
+            "default": 0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "cost_usd": {
+            "default": 0.0,
+            "title": "Cost Usd",
+            "type": "number"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcome"
+          },
+          "process_id": {
+            "default": 0,
+            "title": "Process Id",
+            "type": "integer"
+          },
+          "process_state": {
+            "default": "",
+            "title": "Process State",
+            "type": "string"
+          },
+          "registered_at": {
+            "default": "",
+            "title": "Registered At",
+            "type": "string"
+          },
+          "session_attempt": {
+            "default": 0,
+            "title": "Session Attempt",
+            "type": "integer"
+          },
+          "session_id": {
+            "default": "",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "default": "",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Usage"
+          }
+        },
+        "title": "QueueSession",
+        "type": "object"
+      },
+      "QueuePage.QueueSpend": {
+        "additionalProperties": false,
+        "description": "What a phase or the run spent, as the token collector attributes it, and the jobs worth a look.",
+        "properties": {
+          "accepted": {
+            "default": 0,
+            "title": "Accepted",
+            "type": "integer"
+          },
+          "discarded": {
+            "default": 0,
+            "title": "Discarded",
+            "type": "integer"
+          },
+          "measures": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.QueueMeasure"
+            },
+            "title": "Measures",
+            "type": "array"
+          },
+          "outside_jobs": {
+            "default": 0,
+            "title": "Outside Jobs",
+            "type": "integer"
+          },
+          "retried_jobs": {
+            "default": 0,
+            "title": "Retried Jobs",
+            "type": "integer"
+          },
+          "running": {
+            "default": 0,
+            "title": "Running",
+            "type": "integer"
+          },
+          "sampled_at": {
+            "default": "",
+            "title": "Sampled At",
+            "type": "string"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "unaccepted_jobs": {
+            "default": 0,
+            "title": "Unaccepted Jobs",
+            "type": "integer"
+          },
+          "unit": {
+            "default": "tokens",
+            "title": "Unit",
+            "type": "string"
+          }
+        },
+        "title": "QueueSpend",
+        "type": "object"
+      },
       "QueuePage.QueueState": {
         "description": "Whether the queue is issuing work.",
         "enum": [
@@ -2342,6 +2556,39 @@
         ],
         "title": "QueueState",
         "type": "string"
+      },
+      "QueuePage.QueueTokenSplit": {
+        "additionalProperties": false,
+        "description": "A row's, a phase's or the run's tokens as the queue publishes them: the collector's `TokenSplit`, held\nto the wire's strictness.",
+        "properties": {
+          "accepted": {
+            "default": 0,
+            "title": "Accepted",
+            "type": "integer"
+          },
+          "discarded": {
+            "default": 0,
+            "title": "Discarded",
+            "type": "integer"
+          },
+          "outside_jobs": {
+            "default": 0,
+            "title": "Outside Jobs",
+            "type": "integer"
+          },
+          "running": {
+            "default": 0,
+            "title": "Running",
+            "type": "integer"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "title": "QueueTokenSplit",
+        "type": "object"
       },
       "QueuePage.SubjectRole": {
         "description": "What one verdict is to the work that names it.",

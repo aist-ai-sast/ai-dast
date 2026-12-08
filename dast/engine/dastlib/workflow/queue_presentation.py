@@ -13,8 +13,10 @@ from dastlib.domain.queue_presentation_models import (
     QueuePresentation,
     QueueRowPresentation,
     QueueSample,
+    QueueSpend,
+    QueueTokenSplit,
 )
-from dastlib.domain.workflow_models import HELD_JOB_STATUSES, JobExecutor, JobStatus
+from dastlib.domain.workflow_models import HELD_JOB_STATUSES, AttemptOutcome, JobExecutor, JobStatus
 from dastlib.workflow import queue_descriptor
 
 
@@ -30,11 +32,71 @@ class Facet(StrEnum):
     STATUS = "status"
     RESULT = "result"
     CONTRACT = "contract"
+    #: `open`: the run will still do this work. Only on a live run.
     REMAINING = "remaining"
+    #: `run_ended`: the run is over and this work is unfinished. Only on a terminal run.
+    NOT_RUN = "not_run"
+    #: What the job ledger says of a job's attempts, for a job worth a look at its spend: `retried`,
+    #: `unaccepted`.
+    SPEND = "spend"
 
 
-def job_presentation(job, subjects, vocabulary):
-    """Classify actual work with its executor, retry policy and recorded outcomes."""
+RUN_ENDED = "run_ended"
+
+
+class SpendFlag(StrEnum):
+    RETRIED = "retried"
+    UNACCEPTED = "unaccepted"
+
+
+_SPEND_FLAGS = (
+    VocabularyEntry(id=SpendFlag.RETRIED, label="Retried jobs", icon="forward", severity=queue_descriptor.ATTENTION,
+                    help="Jobs that took more than one attempt."),
+    VocabularyEntry(id=SpendFlag.UNACCEPTED, label="Jobs without an accepted attempt", icon="x",
+                    severity=queue_descriptor.BAD,
+                    help="Jobs that spent tokens and have no accepted attempt, other than one still running."),
+)
+
+#: The wording of each `QueueTokenSplit` field as a measure; a field added without one raises on import.
+_SPEND_TOKENS = {
+    "total": VocabularyEntry(label="Tokens", icon="note",
+                             help="Input, output, cache read and cache write over every session, the "
+                                  "orchestrator's own turns included."),
+    "accepted": VocabularyEntry(label="Accepted", icon="check", severity="good",
+                                help="Spent by attempts the jobs completed on."),
+    "discarded": VocabularyEntry(label="Discarded", icon="x", severity=queue_descriptor.ATTENTION,
+                                 help="Spent by attempts that ended without an accepted result."),
+    "running": VocabularyEntry(label="Running", icon="play", severity="info",
+                               help="Spent so far by attempts the jobs still hold."),
+    "outside_jobs": VocabularyEntry(label="Outside jobs", icon="note",
+                                    help="Spent by sessions that serve no job: the orchestrator's own turns."),
+}
+if set(_SPEND_TOKENS) != set(QueueTokenSplit.model_fields):
+    raise RuntimeError(
+        f"token measures need wording for {sorted(set(QueueTokenSplit.model_fields) ^ set(_SPEND_TOKENS))}"
+    )
+
+
+def _spend_flags(job, spend, *, terminal):
+    """Flag a job the ledger handed out more than once, or one that spent and that the ledger shows with no
+    accepted attempt and none still running. Attempts are the ledger's; the collector's sample only says the
+    job spent, which stays true once it is."""
+    running = job.attempt_outcome(job.attempt, run_over=terminal) == AttemptOutcome.RUNNING
+    return [
+        *([SpendFlag.RETRIED] if job.attempt > 1 else []),
+        *([SpendFlag.UNACCEPTED] if spend is not None and not job.latest_accepted_attempt() and not running else []),
+    ]
+
+
+def job_presentation(job, subjects, vocabulary, *, terminal, spend=None):
+    """Classify actual work with its executor, retry policy and recorded outcomes.
+
+    `spend` is the token collector's `JobSpend` for this job, or None when it charged none.
+
+    `handed_out_again` alone decides whether the work is unfinished; `terminal`, the run's
+    `mutations_frozen` answer, decides whether unfinished work is still remaining or was left unfinished.
+    """
+    unfinished = job.handed_out_again
     outcomes = {subject.status for subject in subjects if subject.role == SubjectRole.OUTCOME and subject.status}
     return QueueRowPresentation(
         facets={
@@ -43,7 +105,9 @@ def job_presentation(job, subjects, vocabulary):
             Facet.STATUS: [job.status],
             Facet.CONTRACT: [job.agent_contract] if job.agent_contract else [],
             Facet.RESULT: sorted(outcomes),
-            Facet.REMAINING: [queue_descriptor.OPEN] if job.handed_out_again else [],
+            Facet.REMAINING: [queue_descriptor.OPEN] if unfinished and not terminal else [],
+            Facet.NOT_RUN: [RUN_ENDED] if unfinished and terminal else [],
+            Facet.SPEND: _spend_flags(job, spend, terminal=terminal),
         },
         results=[entry for entry in vocabulary.verdict_status if entry.id in outcomes],
     )
@@ -71,13 +135,40 @@ def _collections(rows):
     return [_measure(entry, counts[entry.id], Facet.COLLECTION) for entry in definitions]
 
 
-def _phase(entry, rows, current, vocabulary):
+def _flagged(rows, facet, value):
+    return sum(value in row.presentation.facets.get(facet, ()) for row in rows)
+
+
+def _spend(rows, tokens, sampled_at):
+    """What the collector attributes to these rows' phase, or the run, with the rows worth a look; None when
+    nothing was spent there."""
+    if tokens is None or not tokens.total:
+        return None
+    flagged = _counts(rows, _SPEND_FLAGS, Facet.SPEND)
+    flags = {measure.id: measure.value for measure in flagged}
+    return QueueSpend(
+        **tokens.model_dump(exclude={"total"}), sampled_at=sampled_at,
+        retried_jobs=flags.get(SpendFlag.RETRIED, 0), unaccepted_jobs=flags.get(SpendFlag.UNACCEPTED, 0),
+        measures=[*(QueueMeasure(**entry.model_dump(exclude={"id"}), id=field, value=getattr(tokens, field))
+                    for field, entry in _SPEND_TOKENS.items()),
+                  *flagged],
+    )
+
+
+def _phase(entry, rows, current, vocabulary, report):
     counts = _counts(rows, vocabulary.status, Facet.STATUS)
     remaining = QueueMeasure(
         id=queue_descriptor.OPEN, label="Remaining in phase", icon="clock",
         help="Unfinished work, including retries the dispatcher still owes. New work may be discovered.",
-        value=sum(queue_descriptor.OPEN in row.presentation.facets.get(Facet.REMAINING, ()) for row in rows),
+        value=_flagged(rows, Facet.REMAINING, queue_descriptor.OPEN),
         selection={Facet.REMAINING: queue_descriptor.OPEN},
+    )
+    not_run = QueueMeasure(
+        id=Facet.NOT_RUN, label="Unfinished — run ended", icon="ban", severity=queue_descriptor.ATTENTION,
+        help="The run is over and left this work unfinished: never started, owed a retry, or interrupted "
+             "while it ran.",
+        value=_flagged(rows, Facet.NOT_RUN, RUN_ENDED),
+        selection={Facet.NOT_RUN: RUN_ENDED},
     )
     completed = _measure(
         next(entry for entry in vocabulary.status if entry.id == JobStatus.COMPLETED),
@@ -90,18 +181,20 @@ def _phase(entry, rows, current, vocabulary):
         help="Counts cover all known jobs, including technical and planned work, before pagination. "
              "Cancelled and deferred work is not completed. Discovery can add work during the run.",
         active=entry.id == current,
-        indicators=[completed, remaining] if rows else [],
+        indicators=[completed, remaining, *([not_run] if not_run.value else [])] if rows else [],
         remaining=remaining,
+        not_run=not_run if not_run.value else None,
         total_label=f"{len(rows)} jobs · {technical} technical",
         counts=counts,
         results=_counts(rows, vocabulary.verdict_status, Facet.RESULT),
         default_collection_id=Collection.WORK,
         collections=collections,
         groups=_counts(rows, vocabulary.contract, Facet.CONTRACT),
+        spend=_spend(rows, report.by_phase_tokens.get(entry.id), report.sampled_at),
     )
 
 
-def build(rows, *, current, terminal, vocabulary):
+def build(rows, *, current, terminal, vocabulary, report):
     """The entire run, regardless of pagination or an individual-item read."""
     kind_entries = [
         VocabularyEntry(id=Collection.WORK, label="Jobs", icon="play",
@@ -115,7 +208,7 @@ def build(rows, *, current, terminal, vocabulary):
         if row.phase and row.phase not in known:
             phases.append(VocabularyEntry(id=row.phase, label=row.phase, icon="forward", help="Recorded phase"))
             known.add(row.phase)
-    return QueuePresentation(
+    return _with_usage(QueuePresentation(
         default_phase_id=current,
         default_collection_id=Collection.WORK,
         active_item_ids=[row.item_id for row in rows if row.status in HELD_JOB_STATUSES],
@@ -123,12 +216,13 @@ def build(rows, *, current, terminal, vocabulary):
         collections=_counts(rows, kind_entries, Facet.KIND),
         counts=_counts(rows, vocabulary.status, Facet.STATUS),
         groups=_counts(rows, vocabulary.contract, Facet.CONTRACT),
+        spend=_spend(rows, report.run_tokens(), report.sampled_at),
         phases=[_phase(entry, [row for row in rows if row.phase == entry.id],
-                       "" if terminal else current, vocabulary) for entry in phases],
-    )
+                       "" if terminal else current, vocabulary, report) for entry in phases],
+    ), report)
 
 
-def with_usage(presentation, report):
+def _with_usage(presentation, report):
     """Show the collector's current phase buckets without counting transcripts a second way."""
     phases = []
     for phase in presentation.phases:

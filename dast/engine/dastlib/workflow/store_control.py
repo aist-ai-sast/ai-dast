@@ -26,7 +26,9 @@ from dastlib.domain.queue_control_models import (
 )
 from dastlib.domain.queue_edit_fields import submittable_fields
 from dastlib.domain.workflow_models import (
+    HELD_JOB_STATUSES,
     OPERATOR_EDITABLE_CONTRACTS,
+    AttemptOutcome,
     EventLevel,
     JobExecutor,
     JobStatus,
@@ -158,7 +160,14 @@ class WorkflowControlMixin:
     }
 
     def _settle_disposition(self, ledger, job, action):
-        """Leave `job` in the status its disposition names, recorded under that disposition's operation."""
+        """Leave `job` in the status its disposition names, recorded under that disposition's operation.
+
+        A handout the disposition stops — one the job still holds — returned nothing the job completed on, so it
+        ends `failed`. Any other handout already ended, and its own record, or on an older ledger its absence,
+        stands.
+        """
+        if job.status in HELD_JOB_STATUSES:
+            job.end_attempt(AttemptOutcome.FAILED)
         job.status, operation = self._DISPOSITIONS[action]
         self._record_transition(ledger, operation, job)
 

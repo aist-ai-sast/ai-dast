@@ -6,6 +6,7 @@ import functools
 import json
 import pathlib
 
+import pytest
 from dastlib import aist_export as aist_export_mod, message_blocks, run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.gateway import stream_log as stream_log_mod
@@ -936,6 +937,108 @@ def test_each_job_reports_what_its_settled_and_discarded_attempts_cost_and_the_i
     assert published[job.job_id]["accepted"]["output"] == 200
     assert published[job.job_id]["discarded"]["output"] == 300
     assert published[job.job_id]["checks"] == ["authn"]
+
+
+def test_a_completed_attempt_later_reopened_stays_accepted_spend(tmp_path):
+    """The ledger answers both a reopened completed attempt and the one completed after it as accepted."""
+    from dastlib.domain.workflow_models import EndedAttempt, JobLedger, JobStatus, WorkflowJob
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-reopen" / "work").mkdir(parents=True)
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", status=JobStatus.COMPLETED, attempt=2,
+                      ended_attempts=[EndedAttempt(attempt=1, outcome="accepted")])
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-reopen")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    _transcript(first, [_assistant("a1", "2026-08-16T10:00:00Z", output=300)])
+    _transcript(second, [_assistant("a2", "2026-08-16T11:00:00Z", output=200)])
+    _job_session(runs_dir, "run-reopen", "s1", first, job_id=job.job_id, attempt=1)
+    _job_session(runs_dir, "run-reopen", "s2", second, job_id=job.job_id, attempt=2)
+
+    spend = token_usage_mod.collect(str(runs_dir), "run-reopen").by_job[job.job_id]
+
+    assert (spend.accepted_attempt, spend.discarded_attempts, spend.accepted.output) == (2, 0, 500)
+
+
+def test_a_session_the_job_still_holds_is_charged_as_running_not_discarded(tmp_path):
+    from dastlib.domain.workflow_models import JobLedger, JobStatus, WorkflowJob
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-live" / "work").mkdir(parents=True)
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", status=JobStatus.RUNNING, attempt=1)
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-live")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    transcript = tmp_path / "live.jsonl"
+    _transcript(transcript, [_assistant("live", "2026-08-16T10:00:00Z", output=120)])
+    _job_session(runs_dir, "run-live", "s1", transcript, job_id=job.job_id, attempt=1)
+
+    spend = token_usage_mod.collect(str(runs_dir), "run-live").by_job[job.job_id]
+
+    assert (spend.running.output, spend.discarded.output, spend.discarded_attempts) == (120, 0, 0)
+
+
+@pytest.mark.parametrize(("lifecycle", "bucket"), [("stopped", "discarded"), ("not-a-lifecycle", "running")])
+def test_a_held_sessions_bucket_follows_the_runs_lifecycle_and_an_unreadable_one_fails_nothing(
+    tmp_path, lifecycle, bucket,
+):
+    from dastlib.domain.workflow_models import JobLedger, JobStatus, WorkflowJob
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-over" / "work").mkdir(parents=True)
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", status=JobStatus.RUNNING, attempt=1)
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-over")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    pathlib.Path(run_folder.run_state_file(str(runs_dir), "run-over")).write_text(
+        json.dumps({"phase": "6", "lifecycle": lifecycle}), encoding="utf-8")
+    transcript = tmp_path / "held.jsonl"
+    _transcript(transcript, [_assistant("held", "2026-08-16T10:00:00Z", output=120)])
+    _job_session(runs_dir, "run-over", "s1", transcript, job_id=job.job_id, attempt=1)
+
+    spend = token_usage_mod.collect(str(runs_dir), "run-over").by_job[job.job_id]
+
+    assert getattr(spend, bucket).output == 120
+
+
+def test_an_export_told_the_run_is_over_charges_an_attempt_still_held_as_discarded(tmp_path):
+    """The one caller that knows the run is over before its lifecycle says so states it, and the export obeys."""
+    from dastlib.domain.workflow_models import JobLedger, JobStatus, WorkflowJob
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-filed" / "work").mkdir(parents=True)
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", status=JobStatus.RUNNING, attempt=1)
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-filed")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    transcript = tmp_path / "held.jsonl"
+    _transcript(transcript, [_assistant("held", "2026-08-16T10:00:00Z", output=120)])
+    _job_session(runs_dir, "run-filed", "s1", transcript, job_id=job.job_id, attempt=1)
+
+    exported = aist_export_mod.published_token_usage(str(runs_dir), "run-filed", run_over=True)["by_job"][job.job_id]
+
+    assert (exported["running"]["output"], exported["discarded"]["output"]) == (0, 120)
+
+
+def test_transcript_lines_of_the_wrong_shape_are_skipped_not_fatal(tmp_path):
+    """A transcript is the platform's; a line it wrote in another shape costs that line, never every reader of
+    the run's spend — the finalizer filing the run among them."""
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-odd").mkdir(parents=True)
+    transcript = tmp_path / "odd.jsonl"
+    transcript.write_text("\n".join(json.dumps(line) for line in (
+        {"type": "assistant", "message": "not a mapping"},
+        {"type": "assistant", "message": {"id": "a", "usage": "not a mapping"}},
+        {"type": "assistant", "message": {"id": {"nested": 1}, "usage": {"output_tokens": "12"}}},
+        ["a", "list"],
+        {"type": "assistant", "timestamp": "2026-08-16T10:00:00Z",
+         "message": {"id": "b", "usage": {"output_tokens": 30}}},
+    )) + "\n", encoding="utf-8")
+    _job_session(runs_dir, "run-odd", "s1", transcript, job_id="floor-authn", attempt=1)
+
+    total = token_usage_mod.collect(str(runs_dir), "run-odd").total
+    assert (total.output, total.calls) == (42, 2), "a line that describes no call is not one"
 
 
 def test_a_child_agents_spend_is_counted_once_although_the_parents_account_includes_it(tmp_path):

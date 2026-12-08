@@ -17,6 +17,7 @@ from dastlib.domain.agent_execution_models import AgentOutcome
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     AgentContractName,
+    AttemptOutcome,
     JobExecutor,
     JobFailure,
     JobOrigin,
@@ -581,6 +582,7 @@ class WorkflowTransitionsMixin:
                 publication_failures=job.publication_failures,
             ))
             job.claim_token = job.claimed_by = job.claimed_at = ""
+            job.end_attempt(AttemptOutcome.REJECTED)
             self._settle_at_bound(ledger, job, RetryBound.PUBLICATION)
             self._write_ledger(run_id, ledger)
         self._tell_person_at_bound(run_id, job, RetryBound.PUBLICATION, reason=str(error))
@@ -764,6 +766,7 @@ class WorkflowTransitionsMixin:
                         "execution_failure": True, "execution_started": cause.execution.started,
                     })
                 job.error_ref = self._write_result(run_id, job_id, failure)
+                job.end_attempt(AttemptOutcome.REJECTED if cause.answered else AttemptOutcome.FAILED)
                 if not cause.awaits_answer:
                     job.failed_attempts += 1
                 if cause.futile:
@@ -821,6 +824,7 @@ class WorkflowTransitionsMixin:
                     self._claimed(job, claim_token)
                     # The holder gives the handout back without a result; a failed one was counted by `fail`.
                     job.failed_attempts += 1
+                    job.end_attempt(AttemptOutcome.FAILED)
                     bound = self._settle_at_bound(ledger, job, job.exhausted_bound)
                 elif job.status != JobStatus.FAILED:
                     raise JobConflict(f"job {job_id!r} is neither failed nor held running work")
@@ -948,6 +952,7 @@ class WorkflowTransitionsMixin:
                 job = self._job(ledger, job_id)
                 if job.status != JobStatus.COMPLETED:
                     raise JobConflict(f"job {job_id!r} is not completed, so there is nothing to reopen")
+                job.end_attempt(AttemptOutcome.ACCEPTED)
                 job.status = JobStatus.PENDING
                 # Keep only a session the contract permits the next handout to continue.
                 if not continues_session:
@@ -987,6 +992,7 @@ class WorkflowTransitionsMixin:
                     if policy == RestartPolicy.KEEP_RUNNING:
                         continue
                     job.failed_attempts += 1
+                    job.end_attempt(AttemptOutcome.FAILED)
                     job.restart_blocked = policy == RestartPolicy.FAIL
                     job.status = JobStatus.PENDING if policy == RestartPolicy.REQUEUE else JobStatus.FAILED
                     # This is the lost-session path by definition — the claim was found stale — so the

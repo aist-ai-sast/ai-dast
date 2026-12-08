@@ -168,6 +168,8 @@ class QueueVocabulary(BaseModel):
     subject_role: list[VocabularyEntry]
     verdict_status: list[VocabularyEntry]
     contract: list[VocabularyEntry]
+    #: How the attempt each of a row's `sessions` served ended.
+    attempt_outcome: list[VocabularyEntry]
 
 
 class QueueDescriptor(BaseModel):

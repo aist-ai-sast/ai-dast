@@ -276,15 +276,11 @@ def strict_records(runs_dir, run_id):
 
 
 def execution_by_job(runs_dir, run_id):
-    """Bounded public process and cumulative-spend metadata, without transcripts or result payloads."""
+    """`job id -> its registered rows`, in registration order; a row naming no job is no job's."""
     grouped = {}
     for row in records(runs_dir, run_id):
-        if not row.job_id:
-            continue
-        grouped.setdefault(row.job_id, []).append(row.model_dump(include={
-            "session_id", "agent_id", "attempt", "session_attempt", "process_id", "process_state",
-            "registered_at", "updated_at", "usage", "cost_usd", "agent_type",
-        }))
+        if row.job_id:
+            grouped.setdefault(row.job_id, []).append(row)
     return grouped
 
 

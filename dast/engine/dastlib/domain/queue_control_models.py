@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import ArtifactModel, Count, Identifier, Text
 from dastlib.domain.queue_descriptor_models import Affordance
-from dastlib.domain.queue_presentation_models import QueuePresentation, QueueRowPresentation
+from dastlib.domain.queue_presentation_models import QueuePresentation, QueueRowPresentation, QueueTokenSplit
 from dastlib.integration_contract import DastRunState
 
 
@@ -297,6 +297,31 @@ class WorkSubject(BaseModel):
     conclusion: str = ""
 
 
+class QueueSession(BaseModel):
+    """One registered model session of a job: its process, its cumulative spend, and how the attempt it
+    served ended. Built from the session registry's row, so transcripts, terminal events and result
+    payloads are absent by construction."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    session_id: str = ""
+    agent_id: str = ""
+    attempt: int = 0
+    session_attempt: int = 0
+    process_id: int = 0
+    process_state: str = ""
+    registered_at: str = ""
+    updated_at: str = ""
+    #: What the run's token collector measured for this session identity; None until a sample measured it.
+    usage: dict[str, int] | None = None
+    cost_usd: float = 0.0
+    agent_type: str = ""
+    #: How the attempt this row's session served ended (`AttemptOutcome`, from the job ledger), rendered from
+    #: the descriptor's `vocabulary.attempt_outcome`. A session continued by a later claim serves that later
+    #: attempt, so it can be newer than `attempt`. None where the ledger does not record how it ended.
+    outcome: str | None = None
+
+
 class QueueRow(BaseModel):
     """One row of the queue, whatever kind it is.
 
@@ -330,6 +355,12 @@ class QueueRow(BaseModel):
     #: The verdicts this row is about: what it owes, what it answered, and what it was raised from.
     #: Empty for a row whose work names no verdict — recon, setup, a pause, a retained lead.
     work_subjects: list[WorkSubject] = []
+    #: A job's most recently registered session rows, one per session and child agent; `session_count`
+    #: counts them all and `cost_usd` and `tokens` add them all up. Empty for a row that is not a job.
+    sessions: list[QueueSession] = []
+    session_count: int = 0
+    cost_usd: float = 0.0
+    tokens: QueueTokenSplit = QueueTokenSplit()
 
 
 class QueueContinuation(BaseModel):

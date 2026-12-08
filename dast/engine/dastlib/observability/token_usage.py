@@ -15,11 +15,12 @@ import json
 import os
 import shlex
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from dastlib import kernel as kernel_mod, message_blocks, run_folder
 from dastlib.domain import (
     plan_models as plan_models_mod,
+    queue_control_models as queue_control_models_mod,
     spend_models as spend_models_mod,
     workflow_models as workflow_models_mod,
 )
@@ -107,25 +108,29 @@ def _message_calls(path):
     agent_type = ""
     account, accounted = None, 0
     for record in _records(path):
+        # A transcript is the platform's, and a line of the wrong shape is a call it does not describe: skipped,
+        # never a reason every reader of the run's spend — the finalizer filing it among them — fails.
+        if not isinstance(record, dict):
+            continue
         if record.get("type") == message_blocks.EventType.CLIENT_ACCOUNT:
             account, accounted = record.get("modelUsage"), len(by_id)
             continue
         if record.get("type") != message_blocks.EventType.ASSISTANT:
             continue
         agent_type = agent_type or str(record.get("attributionAgent") or "")
-        message = record.get("message") or {}
-        usage = message.get("usage") or {}
-        if not usage:
+        message = record.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(usage, dict) or not usage:
             continue
-        message_id = message.get("id") or ""
-        output = usage.get("output_tokens", 0)
+        message_id = str(message.get("id") or "")
+        counted = session_registry_mod.SessionUsage.from_platform_response(usage, num_turns=1)
         seen = by_id.get(message_id)
-        if seen is not None and output <= seen.usage.output:
+        if seen is not None and counted.output <= seen.usage.output:
             continue
         by_id[message_id] = Call(
             message_id=message_id,
             at=_epoch(record.get("timestamp")) or (seen.at if seen else 0.0),
-            usage=session_registry_mod.SessionUsage.from_platform_response(usage, num_turns=1),
+            usage=counted,
         )
     return list(by_id.values()), agent_type, account, accounted
 
@@ -203,6 +208,11 @@ def _timeline(runs_dir, run_id):
     return sorted(rows)
 
 
+def agent_label(session_id, agent_id):
+    """The `agents` row label of one registry identity: its child agent's id, or the session's own."""
+    return agent_id or f"session:{session_id}"
+
+
 class AgentSpend(BaseModel):
     """One session's row of `agents`: who spent, stored flat beside the usage counts it spent."""
 
@@ -237,8 +247,9 @@ class JobSpend(BaseModel):
     """One job's spend: the work it was, how many attempts it took, and what its settled and discarded ones cost.
 
     An attempt is one session the job ran; a session continued after a delegated experiment or for a
-    correction is still that one attempt. `accepted` is the session the settled attempt ran in; `discarded`
-    is every other one. A job that has not completed has no accepted attempt.
+    correction is still that one attempt. Each session is charged by how the job ledger answers the attempt
+    it served: `accepted` — the one the job settled on, and one it completed and later reopened; `running`
+    — the one the job still holds while the run is not over; `discarded` — every other one.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")
@@ -250,48 +261,112 @@ class JobSpend(BaseModel):
     #: The check types its plan rows name, each once.
     checks: list[str] = Field(default_factory=list)
     attempts: int = 0
-    #: The ledger's number for the attempt the job settled on; 0 when it has not completed.
+    #: The latest attempt the job ledger answers accepted; 0 when none is.
     accepted_attempt: int = 0
     discarded_attempts: int = 0
     accepted: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
     discarded: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
+    running: session_registry_mod.SessionUsage = session_registry_mod.SessionUsage()
+
+    def tokens(self):
+        """This job's spend per bucket as a `TokenSplit`; a job is never charged outside jobs."""
+        return spend_models_mod.TokenSplit(**{
+            bucket: total_tokens(getattr(self, bucket))
+            for bucket in spend_models_mod.SpendBucket if bucket != spend_models_mod.SpendBucket.OUTSIDE_JOBS
+        })
 
 
-def _job_spend(runs_dir, run_id, agents):
-    """`job id -> JobSpend` for every job a session spent on, joined with the job ledger and the plan."""
-    ledger = workflow_models_mod.JobLedger.model_validate(
-        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {}))
-    jobs = {job.job_id: job for job in ledger.jobs}
+def _served_attempts(rows):
+    """`(job id, session id) -> the attempt that session served`, over registry or spend rows.
+
+    One attempt is one session: a child agent's row and every claim that continued the session belong to
+    it, and the session served the latest attempt any of its rows records.
+    """
+    served = {}
+    for row in rows:
+        if row.job_id:
+            key = (row.job_id, row.session_id)
+            served[key] = max(served.get(key, 0), row.attempt)
+    return served
+
+
+def _outcomes(rows, jobs, run_over):
+    """`(job id, session id) -> the ledger's AttemptOutcome for the attempt that session served`, or None for a
+    job the ledger lacks — the one answer the queue's `sessions[].outcome` and the spend buckets both read."""
+    return {
+        (job_id, session_id): (jobs[job_id].attempt_outcome(attempt, run_over=run_over) if job_id in jobs else None)
+        for (job_id, session_id), attempt in _served_attempts(rows).items()
+    }
+
+
+def session_outcomes(job, rows, *, run_over=False):
+    """`session id -> AttemptOutcome` for one job's registered rows."""
+    return {session_id: outcome
+            for (_job_id, session_id), outcome in _outcomes(rows, {job.job_id: job}, run_over).items()}
+
+
+def _job_spend(runs_dir, run_id, agents, jobs, buckets):
+    """`job id -> JobSpend` for every job a session spent on, joined with the job ledger and the plan; each
+    session is charged to the bucket `_session_buckets` gave it."""
     plan = plan_models_mod.CheckPlan.model_validate(
         kernel_mod.json_file_or_default(run_folder.check_plan_file(runs_dir, run_id), {}))
     skills = {row.id: row.skill for row in plan.all_rows() if row.skill}
-    # One attempt is one session: a child agent's row and every claim that continued the session belong to
-    # it, and the session served the latest attempt any of its rows records.
-    sessions = {}
+    usage = collections.defaultdict(session_registry_mod.SessionUsage)
     for row in agents:
         if row.job_id:
-            attempt, usage = sessions.get((row.job_id, row.session_id), (0, session_registry_mod.SessionUsage()))
-            sessions[(row.job_id, row.session_id)] = (max(attempt, row.attempt), usage.plus(row.usage))
+            usage[(row.job_id, row.session_id)] = usage[(row.job_id, row.session_id)].plus(row.usage)
     spend = {}
-    for (job_id, _session), (attempt, usage) in sessions.items():
+    for job_id, session_id in usage:
         held = spend.get(job_id) or _unspent_job(jobs.get(job_id), skills)
-        settled = bool(held.accepted_attempt) and attempt == held.accepted_attempt
-        spend[job_id] = held.model_copy(update={"attempts": held.attempts + 1, **(
-            {"accepted": held.accepted.plus(usage)} if settled else
-            {"discarded": held.discarded.plus(usage), "discarded_attempts": held.discarded_attempts + 1}
-        )})
+        bucket = buckets.get((job_id, session_id), spend_models_mod.SpendBucket.DISCARDED)
+        spend[job_id] = held.model_copy(update={
+            "attempts": held.attempts + 1,
+            bucket: getattr(held, bucket).plus(usage[(job_id, session_id)]),
+            **({"discarded_attempts": held.discarded_attempts + 1}
+               if bucket == spend_models_mod.SpendBucket.DISCARDED else {}),
+        })
     return spend
+
+
+#: The bucket a job session's tokens are charged to, by the ledger's answer for its attempt; any other
+#: answer, or none, is discarded spend. All but `OUTSIDE_JOBS` are `JobSpend` fields.
+_SPEND_BUCKET = {
+    workflow_models_mod.AttemptOutcome.ACCEPTED: spend_models_mod.SpendBucket.ACCEPTED,
+    workflow_models_mod.AttemptOutcome.RUNNING: spend_models_mod.SpendBucket.RUNNING,
+}
+
+
+def _session_buckets(rows, jobs, run_over):
+    """`(job id, session id) -> SpendBucket` for every registered job session, from `_outcomes`, so a session is
+    charged alike wherever its tokens are counted."""
+    return {key: _SPEND_BUCKET.get(outcome, spend_models_mod.SpendBucket.DISCARDED)
+            for key, outcome in _outcomes(rows, jobs, run_over).items()}
+
+
+def _run_over(runs_dir, run_id):
+    """Whether the run's lifecycle is over, asked the way the queue asks it: then nothing finishes an attempt a
+    job still holds. Only the lifecycle is read, and an unreadable one reads as not over — this is an
+    observability read, and the cost of that answer is spend still shown as running."""
+    state = kernel_mod.json_file_or_default(run_folder.run_state_file(runs_dir, run_id), {})
+    try:
+        lifecycle = _LIFECYCLE.validate_python(state.get("lifecycle") if isinstance(state, dict) else None)
+        return queue_control_models_mod.mutations_frozen(lifecycle)
+    except (TypeError, ValueError):
+        return False
+
+
+#: The run-state lifecycle field's own type, so a blank reads as its default the way the run state reads it.
+_LIFECYCLE = TypeAdapter(plan_models_mod.Lifecycle)
 
 
 def _unspent_job(job, skills):
     """What the ledger says of one job, before any spend is added; a job the ledger lacks is described by none."""
     if job is None:
         return JobSpend()
-    completed = job.status == workflow_models_mod.JobStatus.COMPLETED
     return JobSpend(
         purpose=str(job.purpose), contract=job.agent_contract, phase=job.phase, status=str(job.status),
         checks=list(dict.fromkeys(skills[plan_row] for plan_row in job.plan_rows if plan_row in skills)),
-        accepted_attempt=job.attempt if completed else 0,
+        accepted_attempt=job.latest_accepted_attempt(),
     )
 
 
@@ -310,6 +385,9 @@ class TokenUsageReport(BaseModel):
     agents: list[AgentSpend] = Field(default_factory=list)
     #: Spend per job the run's sessions worked, in the order the jobs first spent.
     by_job: dict[str, JobSpend] = Field(default_factory=dict)
+    #: Each phase's tokens split by bucket, attributed call by call exactly as `by_phase` is, so a phase's split
+    #: adds up to its `by_phase` tokens; `run_tokens()` adds the phases up.
+    by_phase_tokens: dict[str, spend_models_mod.TokenSplit] = Field(default_factory=dict)
     economy: spend_models_mod.RunEconomy = Field(default_factory=spend_models_mod.RunEconomy)
 
     @classmethod
@@ -321,6 +399,16 @@ class TokenUsageReport(BaseModel):
     def phase_label(phase):
         """The name a `by_phase` key is published under."""
         return plan_models_mod.phase_name(phase) if phase != UNATTRIBUTED_PHASE else UNATTRIBUTED_PHASE
+
+    def run_tokens(self):
+        """The run's tokens split by bucket: every phase's split added up, `unattributed` included."""
+        return functools.reduce(spend_models_mod.TokenSplit.plus, self.by_phase_tokens.values(),
+                                spend_models_mod.TokenSplit())
+
+    def session_usage(self):
+        """`lookup(session_id, agent_id)`: what this sample charged one registry identity, or None if nothing."""
+        charged = {(row.session_id, row.agent): row.usage for row in self.agents}
+        return lambda session_id, agent_id: charged.get((session_id, agent_label(session_id, agent_id)))
 
     def agents_of_type(self, agent_type):
         """How many sessions of one agent type spent."""
@@ -342,6 +430,7 @@ class TokenUsageReport(BaseModel):
             },
             "agents": [row.to_payload() for row in self.agents],
             "by_job": {job_id: spend.model_dump(mode="json") for job_id, spend in self.by_job.items()},
+            "by_phase_tokens": {phase: split.model_dump(mode="json") for phase, split in self.by_phase_tokens.items()},
             "economy": self.economy.model_dump(by_alias=True, exclude_unset=True),
         }
 
@@ -502,11 +591,13 @@ def economy(runs_dir, run_id, spent):
     )
 
 
-def collect(runs_dir, run_id, *, include_economy=True):
+def collect(runs_dir, run_id, *, include_economy=True, run_over=None):
     """This run's spend as `total`, `by_phase`, `by_agent_type`, a per-agent list, and `economy`.
 
     A run with neither a readable transcript nor stored one-shot usage yields the same shape with zeros.
     `include_economy=False` skips tool-activity analysis for consumers asking only about model usage.
+    `run_over` is for the one caller that knows the run is over before its lifecycle says so — the
+    finalizer filing it; otherwise the lifecycle answers.
     """
     sampled_at = datetime.datetime.now(datetime.UTC).isoformat()
     nothing = session_registry_mod.SessionUsage()
@@ -523,6 +614,14 @@ def collect(runs_dir, run_id, *, include_economy=True):
             economy=economy(runs_dir, run_id, 0) if include_economy else spend_models_mod.RunEconomy(),
         )
 
+    ledger = workflow_models_mod.JobLedger.model_validate(
+        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {}))
+    jobs = {job.job_id: job for job in ledger.jobs}
+    buckets = _session_buckets(
+        session_registry_mod.records(runs_dir, run_id), jobs,
+        _run_over(runs_dir, run_id) if run_over is None else run_over,
+    )
+    by_phase_tokens = {}
     types, first, last = _agent_types(runs_dir, run_id)
     timeline = _timeline(runs_dir, run_id)
     window = (first - 900, last + 900) if first is not None and last is not None else None
@@ -532,7 +631,7 @@ def collect(runs_dir, run_id, *, include_economy=True):
         path = str(source.transcript or "")
         session_id = str(source.session_id or "")
         recorded_agent = str(source.agent_id or "")
-        agent_id = recorded_agent or f"session:{session_id}"
+        agent_id = agent_label(session_id, recorded_agent)
         exclusive = bool(source.job_id or recorded_agent)
         if path and os.path.isfile(path) and path not in seen_transcripts:
             read = _calls(path)
@@ -565,6 +664,10 @@ def collect(runs_dir, run_id, *, include_economy=True):
             total = total.plus(call.usage)
             phase = str(source.phase or "") or _phase_at(timeline, call.at) or UNATTRIBUTED_PHASE
             by_phase[phase] = by_phase.get(phase, nothing).plus(call.usage)
+            bucket = (buckets.get((str(source.job_id), session_id), spend_models_mod.SpendBucket.DISCARDED)
+                      if source.job_id else spend_models_mod.SpendBucket.OUTSIDE_JOBS)
+            by_phase_tokens[phase] = by_phase_tokens.get(phase, spend_models_mod.TokenSplit()).plus(
+                spend_models_mod.TokenSplit(**{bucket: total_tokens(call.usage)}))
             kind = agent_type or "unknown"
             by_agent_type[kind] = by_agent_type.get(kind, nothing).plus(call.usage)
         if spent.calls:
@@ -576,7 +679,7 @@ def collect(runs_dir, run_id, *, include_economy=True):
                 "attempt": int(source.attempt or 0),
                 **spent.model_dump(),
             }))
-    by_job = _job_spend(runs_dir, run_id, agents)
+    by_job = _job_spend(runs_dir, run_id, agents, jobs, buckets)
     agents.sort(key=lambda row: -row.usage.cache_read)
     return TokenUsageReport(
         run_id=run_id,
@@ -586,6 +689,7 @@ def collect(runs_dir, run_id, *, include_economy=True):
         by_agent_type=by_agent_type,
         agents=agents,
         by_job=by_job,
+        by_phase_tokens=by_phase_tokens,
         economy=economy(runs_dir, run_id, total_tokens(total)) if include_economy else spend_models_mod.RunEconomy(),
     )
 

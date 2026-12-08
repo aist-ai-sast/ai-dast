@@ -95,7 +95,7 @@ def run_workflow_apply(args, runtime, *, services):
                 row.job_id,
                 args.claim,
                 JobFailure(outcome=AgentOutcome.FAILED, detail=str(error)),
-                cause=FailureCause(futile=True),
+                cause=FailureCause(futile=True, answered=True),
             )
         except services.refusal_types as settle_error:
             return services.workflow_refusal("workflow-apply", args.run_id, settle_error)

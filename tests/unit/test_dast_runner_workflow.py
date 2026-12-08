@@ -1771,6 +1771,52 @@ def test_a_wait_that_ends_unanswered_is_settled_by_one_correction_turn_of_the_sa
     assert settled.status == "completed"
 
 
+@pytest.mark.parametrize(("correction", "outcome"), [
+    ("refused result", "rejected"),
+    ("nothing", "failed"),
+])
+def test_an_unanswered_wait_is_rejected_only_if_its_correction_returned_a_result(
+    spool_root, tmp_path, correction, outcome,
+):
+    """The first turn returned only a wait; whether the attempt answered is decided by its correction turn."""
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+    second = (_FakeProcess(output=terminal_event({**_check_result(claim), "payload": {}}))
+              if correction == "refused result" else _FakeProcess(status=1, lines=[], diagnostics=[]))
+    sessions = iter([
+        _FakeProcess(lines=[json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
+                            terminal_event(_own_work_wait(claim))]),
+        second,
+    ])
+
+    _drive_job_session(runner, spool_root, tmp_path, decision, lambda *_args, **_kwargs: next(sessions))
+
+    settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert settled.status == "failed"
+    assert settled.attempt_outcome(claim.attempt) == outcome
+
+
+def test_a_result_the_host_could_not_apply_is_recorded_as_an_answer_the_job_did_not_complete_on(
+    spool_root, tmp_path, monkeypatch,
+):
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+
+    def unwritable(**_kwargs):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(runner.agent_result_mod, "apply_agent_result", unwritable)
+
+    _drive_job_session(runner, spool_root, tmp_path, decision,
+                       lambda *_args, **_kwargs: _FakeProcess(output=terminal_event(_check_result(claim))))
+
+    settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert settled.status == "failed"
+    assert settled.attempt_outcome(claim.attempt) == "rejected"
+
+
 def _own_work_wait(claim):
     import datetime
 
@@ -1950,6 +1996,7 @@ def test_a_repair_job_whose_result_is_refused_releases_its_claim(spool_root, tmp
     settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
     assert settled.status == "failed", "the repair job kept its claim after a refused result"
     assert settled.claim_token == ""
+    assert settled.attempt_outcome(claim.attempt) == "rejected", "the session returned a result the run refused"
 
 
 def test_a_launch_the_cli_refused_fails_the_real_durable_claim_against_the_futile_bound(
@@ -1976,6 +2023,7 @@ def test_a_launch_the_cli_refused_fails_the_real_durable_claim_against_the_futil
     failed = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
     assert failed.status == "failed"
     assert failed.futile_attempts == 1
+    assert failed.attempt_outcome(claim.attempt) == "failed", "a refused launch returned no result"
     recorded = json.loads(Path(store.runs_dir, RUN_ID, failed.error_ref).read_text(encoding="utf-8"))
     assert refusal in recorded["detail"]
 
@@ -2004,6 +2052,7 @@ def test_a_session_killed_before_its_first_frame_keeps_its_whole_retry_budget(sp
     failed = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
     assert failed.status == "failed"
     assert failed.futile_attempts == 0
+    assert failed.attempt_outcome(claim.attempt) == "failed", "a stopped session returned no result"
 
 
 def test_a_session_that_spoke_before_it_broke_does_not_spend_the_futile_bound(spool_root, tmp_path):

@@ -342,9 +342,10 @@ def publishable_label(value):
     return isinstance(value, str) and bool(_SPEND_LABEL.fullmatch(value))
 
 
-def published_token_usage(runs_dir, run_id):
-    """Collect current spend and admit externally supplied labels by shape."""
-    report = token_usage_mod.collect(runs_dir, run_id)
+def published_token_usage(runs_dir, run_id, *, run_over=None):
+    """Collect current spend and admit externally supplied labels by shape. `run_over` is the finalizer's: it
+    files the run as over before the lifecycle says so."""
+    report = token_usage_mod.collect(runs_dir, run_id, run_over=run_over)
     if not report.total.calls:
         return {}
     published = {

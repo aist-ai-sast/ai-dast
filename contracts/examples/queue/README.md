@@ -73,7 +73,12 @@ row            descriptor                       renders as
 "wait_reason"  vocabulary.wait[id=…]            label, help, icon, severity
 "type": …      vocabulary.kind[id=…]            label, help, icon
 "agent_contract" vocabulary.contract[id=…]      label, help, icon
+sessions[].outcome vocabulary.attempt_outcome[id=…]  label, help, icon, severity (null: not recorded)
 ```
+
+Token totals need no rendering rule of their own: a row's `tokens` is numbers only, and a phase's or the
+run's `spend` adds a `unit`, a `sampled_at` stamp and `measures` that carry their own label, help and icon
+like every other measure.
 
 A subject on a row is rendered the same way: its `role` from `vocabulary.subject_role` and its
 `status` from `vocabulary.verdict_status`.

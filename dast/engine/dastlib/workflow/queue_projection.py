@@ -13,6 +13,7 @@ in this store reaches the others.
 from __future__ import annotations
 
 import collections
+import dataclasses
 
 from dastlib.domain import queue_edit_fields
 from dastlib.domain.queue_control_models import (
@@ -23,11 +24,13 @@ from dastlib.domain.queue_control_models import (
     QueueRow,
     QueueRowKind,
     QueueRowStatus,
+    QueueSession,
     QueueState,
     lifecycle_allows,
     mutations_frozen,
 )
 from dastlib.domain.queue_edit_fields import editable_fields
+from dastlib.domain.queue_presentation_models import QueueTokenSplit
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     UNCOVERED_JOB_STATUSES,
@@ -56,13 +59,51 @@ def _lead_depth(job, jobs_by_id):
     return len(seen)
 
 
-def _spend(sessions):
-    """What this job's sessions cost, with a bounded tail of them for the operator to read."""
-    return {
-        "sessions": sessions[-20:],
-        "session_count": len(sessions),
-        "cost_usd": sum(session["cost_usd"] for session in sessions),
-    }
+@dataclasses.dataclass(frozen=True)
+class _RowSpend:
+    """What a job row says its sessions cost: a bounded tail of them, and totals over all of them. Each field
+    is the `QueueRow` field of the same name, which the check below holds."""
+
+    sessions: list[QueueSession]
+    session_count: int
+    cost_usd: float
+    tokens: QueueTokenSplit
+
+    def fields(self):
+        return {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
+
+
+if not {field.name for field in dataclasses.fields(_RowSpend)} <= set(QueueRow.model_fields):
+    raise RuntimeError("every _RowSpend field must be a declared QueueRow field")
+
+
+def _spend(job, records, *, run_over, report, measured):
+    """What this job's sessions cost and how each one's attempt ended, with a bounded tail of them for the
+    operator to read.
+
+    Tokens are the token collector's — `report` is its sample, `measured` its per-session reading — so a
+    row states the figures every other surface of the run states, over all of the job's sessions.
+    """
+    outcomes = token_usage.session_outcomes(job, records, run_over=run_over)
+    spent = report.by_job.get(job.job_id)
+
+    def usage(row):
+        charged = measured(row.session_id, row.agent_id)
+        return charged.model_dump() if charged is not None else None
+
+    return _RowSpend(
+        sessions=[
+            QueueSession.model_validate({
+                **row.model_dump(exclude={"usage"}),
+                "usage": usage(row),
+                "outcome": outcomes[row.session_id],
+            })
+            for row in records[-20:]
+        ],
+        session_count=len(records),
+        cost_usd=sum(row.cost_usd for row in records),
+        tokens=QueueTokenSplit.model_validate(spent.tokens().model_dump()) if spent else QueueTokenSplit(),
+    )
 
 
 def _without_frozen_actions(row: QueueRow, *, frozen) -> QueueRow:
@@ -129,8 +170,6 @@ class WorkflowQueueProjectionMixin:
                 run_id, offset=offset, limit=limit, status=status, item_id=item_id,
                 include_planned=include_planned,
             )
-        usage = token_usage.read(self.runs_dir, run_id)
-        page = page.model_copy(update={"presentation": queue_presentation.with_usage(page.presentation, usage)})
         return QueuePage.model_validate(self._redacted(page.model_dump(mode="json")))
 
     #: What a queue row says about a job. Named here so the public surface is one declaration rather
@@ -163,8 +202,10 @@ class WorkflowQueueProjectionMixin:
         results = check_publication.projected_recorded_results(self.runs_dir, run_id)
         planned = self._planned_queue_jobs(run_id, ledger, results=results)
         subjects = queue_subjects.SubjectResolver(self.runs_dir, run_id, results=results)
+        # The token collector's published sample: the one source of every token figure on the page.
+        report = token_usage.read(self.runs_dir, run_id)
         entries = [
-            *self._job_rows(run_id, ledger, planned, subjects=subjects),
+            *self._job_rows(run_id, ledger, planned, subjects=subjects, terminal=frozen, report=report),
             *self._hold_rows(run_id, ledger),
             *self._proposal_rows(run_id, ledger, item_id),
         ]
@@ -198,7 +239,8 @@ class WorkflowQueueProjectionMixin:
             state=queue_state(ledger),
             run_state=run_state,
             mutations_frozen=frozen,
-            presentation=queue_presentation.build(entries, current=state.phase, terminal=frozen, vocabulary=vocabulary),
+            presentation=queue_presentation.build(entries, current=state.phase, terminal=frozen,
+                                                  vocabulary=vocabulary, report=report),
             items=selected[offset : offset + limit if limit is not None else None],
             total=len(selected),
             counts=_counts(selected),
@@ -213,8 +255,9 @@ class WorkflowQueueProjectionMixin:
         )
 
 
-    def _job_rows(self, run_id, ledger, planned, *, subjects):
+    def _job_rows(self, run_id, ledger, planned, *, subjects, terminal, report):
         execution = session_registry.execution_by_job(self.runs_dir, run_id)
+        measured = report.session_usage()
         jobs_by_id = {job.job_id: job for job in (*ledger.jobs, *planned)}
         blocked = self.queue_blocked(run_id, ledger=ledger)
         running = running_agent_jobs(ledger.jobs)
@@ -238,8 +281,11 @@ class WorkflowQueueProjectionMixin:
                 wait_reason=self._wait_reason(ledger, job, now=now, blocked=blocked,
                                               running=running, capacity=capacity),
                 work_subjects=work_subjects,
-                presentation=queue_presentation.job_presentation(job, work_subjects, vocabulary),
-                **_spend(execution.get(job.job_id, [])),
+                presentation=queue_presentation.job_presentation(
+                    job, work_subjects, vocabulary, terminal=terminal, spend=report.by_job.get(job.job_id),
+                ),
+                **_spend(job, execution.get(job.job_id, []), run_over=terminal, report=report,
+                         measured=measured).fields(),
             )
             rows.append(QueueRow.model_validate(row))
         return rows

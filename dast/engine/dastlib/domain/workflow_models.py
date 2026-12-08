@@ -62,6 +62,24 @@ UNCOVERED_JOB_STATUSES = (JobStatus.CANCELLED, JobStatus.DELAYED)
 #: Statuses in which one claim token still holds the job; only its holder may settle it.
 HELD_JOB_STATUSES = (JobStatus.RUNNING, JobStatus.WAITING, JobStatus.PUBLICATION_PENDING)
 REPAIR_SCOPE = "derived-artifacts"
+
+
+class AttemptOutcome(StrEnum):
+    """How one handout of a job ended, as `WorkflowJob.attempt_outcome` answers it."""
+
+    ACCEPTED = "accepted"
+    #: The handout returned a result and the job did not complete on it.
+    REJECTED = "rejected"
+    #: The handout ended without returning a result: stopped, interrupted, timed out or crashed.
+    FAILED = "failed"
+    RUNNING = "running"
+
+
+class EndedAttempt(ArtifactModel):
+    """How one handout ended, recorded by the store transition that made it no longer the job's current state."""
+
+    attempt: Count = 0
+    outcome: Identifier[Text] = AttemptOutcome.FAILED
 class RestartPolicy(StrEnum):
     """What a restart does to a job interrupted mid-flight."""
 
@@ -362,6 +380,7 @@ LIFECYCLE_FIELDS = (
     "attempt",
     "failed_attempts",
     "futile_attempts",
+    "ended_attempts",
     "not_before",
     "publication_failures",
     "operations",
@@ -957,6 +976,37 @@ class WorkflowJob(ArtifactModel):
         """
         return self.status == JobStatus.FAILED and self.required and self.retry.on_restart == RestartPolicy.REQUEUE
 
+    def end_attempt(self, outcome: AttemptOutcome) -> None:
+        """Record how the current handout ended. A handout ends once, so the first record stands."""
+        if self.attempt and all(row.attempt != self.attempt for row in self.ended_attempts):
+            self.ended_attempts = [*self.ended_attempts, EndedAttempt(attempt=self.attempt, outcome=outcome)]
+
+    def attempt_outcome(self, attempt, *, run_over=False) -> AttemptOutcome | None:
+        """How handout `attempt` ended, or None when this ledger does not record it.
+
+        A handout that ended is answered by its record. The handout the job still stands on is answered by
+        the job's status: accepted when the job completed on it, and running while the job holds it or writes
+        its accepted result down — unless the run is over, when nothing will finish it: an answer never
+        written down is then rejected, like one whose publication was exhausted, and any other is failed.
+        """
+        recorded = {row.attempt: row.outcome for row in self.ended_attempts}.get(attempt)
+        if recorded in set(AttemptOutcome):
+            return AttemptOutcome(recorded)
+        if not attempt or attempt != self.attempt:
+            return None
+        if self.status == JobStatus.COMPLETED:
+            return AttemptOutcome.ACCEPTED
+        if self.status == JobStatus.PUBLICATION_PENDING:
+            return AttemptOutcome.REJECTED if run_over else AttemptOutcome.RUNNING
+        if self.status in HELD_JOB_STATUSES:
+            return AttemptOutcome.FAILED if run_over else AttemptOutcome.RUNNING
+        return None
+
+    def latest_accepted_attempt(self) -> int:
+        """The latest handout `attempt_outcome` answers accepted; 0 when none is."""
+        return max((attempt for attempt in range(1, self.attempt + 1)
+                    if self.attempt_outcome(attempt) == AttemptOutcome.ACCEPTED), default=0)
+
     @property
     def handed_out_again(self) -> bool:
         """Whether the dispatcher will hand this job out again without a person acting on it."""
@@ -990,6 +1040,9 @@ class WorkflowJob(ArtifactModel):
     #: Failed handouts whose outcome another attempt would reproduce, a subset of `failed_attempts`. An
     #: interruption is never one, so it spends only the wider bound.
     futile_attempts: Count = 0
+    #: How each handout that is no longer the job's current state ended, written only by the store transition
+    #: that ended it. Read through `attempt_outcome`. A ledger written before these were recorded has none.
+    ended_attempts: Rows[EndedAttempt] = []
     #: Phase-6 dispatch wave assigned atomically with the first claim. Zero means not handed out yet.
     #: It is lifecycle bookkeeping, not an instruction the agent may choose or change.
     wave: Count = 0
@@ -1058,6 +1111,7 @@ class FailureCause(BaseModel):
     `execution`: set when the session or process failed rather than the work.
     `awaits_answer`: the handout stopped to ask a person a question — a gate — rather than failing, so it
     spends no attempt against the retry bound and the next one does not wait out the backoff.
+    `answered`: the handout returned a result and the run did not accept it, as against returning none.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -1066,6 +1120,7 @@ class FailureCause(BaseModel):
     terminal: bool = False
     execution: ExecutionFailure | None = None
     awaits_answer: bool = False
+    answered: bool = False
 
 
 class JobRefusal(ArtifactModel):

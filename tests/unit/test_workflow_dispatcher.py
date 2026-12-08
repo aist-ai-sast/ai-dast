@@ -8782,8 +8782,21 @@ def test_a_deterministic_identity_rejection_counts_against_the_retry_cap(tmp_pat
     settled = next(row for row in store.ledger(decision.run_id).jobs if row.job_id == claim.job_id)
     assert settled.status == "failed"
     assert settled.futile_attempts == 1
+    assert settled.attempt_outcome(claim.attempt) == "rejected", "the session returned a result the run refused"
     if rejection == "ownership":
         assert json.loads(path.read_text(encoding="utf-8")) == [previous]
+
+
+def test_a_session_that_answered_with_a_failure_has_its_attempt_recorded_rejected(tmp_path):
+    """The session returned a result — its own report that the work failed — which the run did not accept."""
+    agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
+    result = {**_grouped_result(claim), "run_id": decision.run_id, "outcome": "failed",
+              "detail": "the stand refused every login", "payload": {}}
+
+    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "failed"
+
+    settled = next(row for row in store.ledger(decision.run_id).jobs if row.job_id == claim.job_id)
+    assert settled.attempt_outcome(claim.attempt) == "rejected"
 
 
 def test_a_built_check_packet_reserves_the_exact_result_slot(tmp_path):

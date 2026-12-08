@@ -2,7 +2,50 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, model_validator
+
 from dastlib.domain.domain_base import ArtifactModel, Count, Rows, Text
+
+
+class SpendBucket(StrEnum):
+    """Where the token collector charges a model call: by how the job ledger answers the attempt its session
+    served, or outside any job. Each member is a `TokenSplit` part."""
+
+    ACCEPTED = "accepted"
+    DISCARDED = "discarded"
+    RUNNING = "running"
+    OUTSIDE_JOBS = "outside_jobs"
+
+
+class TokenSplit(BaseModel):
+    """Tokens — input, output, cache read and cache write — split by `SpendBucket`, as the token collector
+    stores them. Tolerant of keys it does not know, like the rest of the collector's report, so a stored sample
+    stays readable; `total` is the sum of the parts by construction."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    total: int = 0
+    accepted: int = 0
+    discarded: int = 0
+    running: int = 0
+    outside_jobs: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _total_is_the_sum(cls, value):
+        """Whatever `total` a caller or a stored sample states, it is the sum of the parts."""
+        if not isinstance(value, dict):
+            return value
+        return {**value, "total": sum(int(value.get(bucket) or 0) for bucket in SpendBucket)}
+
+    def plus(self, other: TokenSplit) -> TokenSplit:
+        return TokenSplit(**{bucket: getattr(self, bucket) + getattr(other, bucket) for bucket in SpendBucket})
+
+
+if set(TokenSplit.model_fields) != {"total", *SpendBucket}:
+    raise RuntimeError("every SpendBucket is one TokenSplit part, and every part but `total` is a SpendBucket")
 
 
 class ArtifactRead(ArtifactModel):

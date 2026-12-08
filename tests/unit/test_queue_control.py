@@ -281,6 +281,7 @@ def test_a_running_cancellation_fences_publication_and_leaves_the_rest_of_the_qu
         pytest.fail("a cancellation must fence new publication")
     assert store.acknowledge_stopped(run_id, held.job_id, held.claim_token)
     assert store.ledger(run_id).jobs[0].status == "cancelled"
+    assert store.ledger(run_id).jobs[0].attempt_outcome(held.attempt) == "failed", "a stopped handout returned nothing"
 
     # Cancelling one job is that job's end, not the run's: the rest of the queue keeps moving.
     store.add_job(run_id, WorkflowJob(
@@ -357,6 +358,7 @@ def test_an_answer_that_cannot_be_written_ends_its_job_and_leaves_the_run_runnin
     settled = store.ledger(run_id).jobs[0]
     assert settled.status == "failed", "spent retries settle the job rather than holding the run"
     assert settled.retry.on_restart == "fail", "the job at its bound is handed out again"
+    assert settled.attempt_outcome(held.attempt) == "rejected", "an answer existed and the job did not complete on it"
     told = operator_actions_mod.records(store.runs_dir, run_id)
     assert [(row["job_id"], row["error"]) for row in told] == [(held.job_id, "read-only file system")]
     assert store.accepted_agent_result(run_id, held.job_id) is not None, "the answer itself is kept"
@@ -1439,6 +1441,437 @@ def test_queue_summary_covers_omitted_pages_and_keeps_retries_in_remaining(queue
     store.control_queue(run_id, command(store, run_id, "cancel", item_id="research"), actor="operator")
     item = store.queue_snapshot(run_id, item_id="research").items[0]
     assert item.history[-1].action == "cancel" and item.history_total == 1
+
+
+def _selected(page, phase, measure):
+    """The phase's rows a measure's selection names, matched the way a consumer filters: by literal facet values."""
+    return {row.item_id for row in page.items if row.phase == phase.id
+            and all(value in row.presentation.facets.get(facet, ()) for facet, value in measure.selection.items())}
+
+
+def _unfinished_work(store, run_id):
+    """Phase 6 holding work the dispatcher still owes: a failed job whose retry is owed, a pending one and planned
+    discovery."""
+    store.add_job(run_id, WorkflowJob(
+        job_id="retry", agent_contract="research", agent_execution_version=1, phase="6",
+        objective="Retry an interrupted investigation",
+    ))
+    retry = store.claim(run_id, "worker", job_id="retry")
+    store.fail(run_id, retry.job_id, retry.claim_token, {"detail": "interrupted"})
+    assert store.ledger(run_id).jobs[-1].awaits_retry, "the fixture's failed job is one the dispatcher retries"
+    return {"retry", "research", "phase-6-discovery"}
+
+
+def test_a_finished_run_owes_no_remaining_work_and_names_what_it_never_ran(queue):
+    store, run_id = queue
+    unfinished = _unfinished_work(store, run_id)
+    _lifecycle(store, run_id, str(DastRunState.FAILED_WITH_PARTIAL_RESULTS))
+
+    page = store.queue_snapshot(run_id, limit=500)
+    phase = next(row for row in page.presentation.phases if row.id == "6")
+
+    assert phase.remaining.value == 0, "nothing hands work out on a finished run"
+    assert not _selected(page, phase, phase.remaining), "no row is still offered as remaining"
+    assert phase.not_run.value == 3
+    assert _selected(page, phase, phase.not_run) == unfinished
+    assert phase.not_run in phase.indicators
+    assert all(other.not_run is None or other.not_run.value for other in page.presentation.phases)
+
+
+def test_a_live_run_counts_the_same_work_as_remaining_and_nothing_as_not_run(queue):
+    store, run_id = queue
+    unfinished = _unfinished_work(store, run_id)
+
+    page = store.queue_snapshot(run_id, limit=500)
+    phase = next(row for row in page.presentation.phases if row.id == "6")
+
+    assert phase.remaining.value == 3
+    assert _selected(page, phase, phase.remaining) == unfinished
+    assert phase.not_run is None
+    assert [indicator.id for indicator in phase.indicators] == ["completed", "open"]
+
+
+def test_a_finished_run_whose_phase_settled_everything_reports_neither_remaining_nor_not_run(queue):
+    store, run_id = queue
+    for job_id in ("done", "withdrawn"):
+        store.add_job(run_id, WorkflowJob(job_id=job_id, agent_contract="research", agent_execution_version=1,
+                                          phase="7", objective="Settled investigation"))
+    held = store.claim(run_id, "worker", job_id="done")
+    store.complete(run_id, held.job_id, held.claim_token, {"outcome": "completed"})
+    store.control_queue(run_id, command(store, run_id, "cancel", item_id="withdrawn"), actor="operator")
+    _lifecycle(store, run_id, str(DastRunState.SUCCEEDED))
+
+    phase = next(row for row in store.queue_snapshot(run_id).presentation.phases if row.id == "7")
+
+    assert {count.id: count.value for count in phase.counts} == {"completed": 1, "cancelled": 1}
+    assert phase.remaining.value == 0
+    assert phase.not_run is None
+
+
+def _handout(store, run_id, *, session, job_id="research", process_state="running"):
+    """Hand the job out once, to `session`, as the runner registers the session it launches."""
+    held = store.claim(run_id, "worker", job_id=job_id)
+    session_registry.register(store.runs_dir, run_id, session_id=session, facts=session_registry.SessionUpdate(
+        job_id=held.job_id, attempt=held.attempt, phase=held.phase, process_state=process_state,
+    ))
+    return held
+
+
+def _failed(store, run_id, held, *, answered=False, retry=True):
+    """End the handout without an accepted result; `answered` says the session returned a refused one."""
+    from dastlib.domain.workflow_models import FailureCause
+
+    store.fail(run_id, held.job_id, held.claim_token, {"detail": "no accepted result"},
+               cause=FailureCause(answered=answered))
+    if retry:
+        store.requeue(run_id, held.job_id)
+
+
+def _completed(store, run_id, held):
+    store.complete(run_id, held.job_id, held.claim_token, {"outcome": "completed"})
+
+
+def _session_outcomes(store, run_id, job_id="research"):
+    from dastlib.workflow import queue_descriptor
+
+    row = store.queue_snapshot(run_id, item_id=job_id).items[0]
+    rendered = {entry.id for entry in queue_descriptor.vocabulary().attempt_outcome}
+    assert {session.outcome for session in row.sessions if session.outcome} <= rendered, (
+        "every recorded outcome renders from the descriptor"
+    )
+    assert row.session_count == len(row.sessions)
+    return [(session.session_id, session.attempt, session.outcome) for session in row.sessions]
+
+
+def test_each_session_of_a_row_says_whether_its_attempt_was_rejected_or_accepted(queue):
+    store, run_id = queue
+    for session in ("s1", "s2"):
+        _failed(store, run_id, _handout(store, run_id, session=session), answered=True)
+    _completed(store, run_id, _handout(store, run_id, session="s3"))
+
+    assert _session_outcomes(store, run_id) == [
+        ("s1", 1, "rejected"), ("s2", 2, "rejected"), ("s3", 3, "accepted"),
+    ]
+
+
+def test_a_session_continued_by_the_next_attempt_is_one_accepted_session(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"), answered=True)
+    _completed(store, run_id, _handout(store, run_id, session="s1"))
+
+    assert _session_outcomes(store, run_id) == [("s1", 2, "accepted")]
+
+
+def test_a_child_agent_ingested_on_an_earlier_claim_shares_its_sessions_accepted_outcome(queue):
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    session_registry.register(store.runs_dir, run_id, session_id="s1", agent_id="kid",
+                              facts=session_registry.SessionUpdate(job_id=held.job_id, attempt=1, phase=held.phase))
+    _failed(store, run_id, held, answered=True)
+    _completed(store, run_id, _handout(store, run_id, session="s1"))
+
+    assert [outcome for _session, _attempt, outcome in _session_outcomes(store, run_id)] == ["accepted", "accepted"]
+
+
+def test_every_session_of_a_job_whose_handouts_returned_nothing_failed(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"))
+    held = _handout(store, run_id, session="s2")
+    store.requeue(run_id, held.job_id, claim_token=held.claim_token)
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, "failed"), ("s2", 2, "failed")]
+
+
+def test_the_session_serving_the_attempt_a_job_holds_is_running_whatever_its_process_reported(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"), answered=True)
+    _handout(store, run_id, session="s2", process_state="exited")
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, "rejected"), ("s2", 2, "running")]
+
+
+def test_a_finished_run_that_still_holds_a_job_reports_its_attempt_failed_and_the_work_unfinished(queue):
+    store, run_id = queue
+    _handout(store, run_id, session="s1")
+    _lifecycle(store, run_id, str(DastRunState.STOPPED))
+
+    row = store.queue_snapshot(run_id, item_id="research").items[0]
+
+    assert [(session.session_id, session.outcome) for session in row.sessions] == [("s1", "failed")]
+    assert row.presentation.facets["not_run"] == ["run_ended"] and row.presentation.facets["remaining"] == []
+
+
+def test_a_reopened_job_keeps_its_accepted_attempt_accepted(queue):
+    store, run_id = queue
+    _completed(store, run_id, _handout(store, run_id, session="s1"))
+    store.reopen(run_id, "research", continues_session=False)
+    _handout(store, run_id, session="s2")
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, "accepted"), ("s2", 2, "running")]
+
+
+def test_cancelling_failed_work_keeps_how_its_attempt_ended(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"), answered=True)
+    store.control_queue(run_id, command(store, run_id, "cancel", item_id="research"), actor="operator")
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, "rejected")]
+
+
+def test_work_whose_handout_failed_is_the_same_work_when_it_is_proposed_again(queue):
+    """A parent re-proposing a child it already declared must not be refused as different work because the
+    child has since been handed out and failed."""
+    store, run_id = queue
+    declared = next(job for job in store.ledger(run_id).jobs if job.job_id == "research")
+    _failed(store, run_id, _handout(store, run_id, session="s1"), answered=True)
+
+    store.add_job(run_id, WorkflowJob.model_validate(declared.model_dump()))
+
+    assert [job.job_id for job in store.ledger(run_id).jobs].count("research") == 1
+
+
+def test_an_unknown_recorded_outcome_reads_as_unrecorded_rather_than_failing_the_page(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"))
+    _rewrite_ended_attempts(store, run_id, lambda rows: [{**row, "outcome": "superseded"} for row in rows])
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, None)]
+
+
+def _rewrite_ended_attempts(store, run_id, change):
+    """Rewrite the stored attempt records as another writer of the ledger would have left them."""
+    from dastlib import run_folder
+
+    ledger_file = Path(run_folder.workflow_jobs_file(store.runs_dir, run_id))
+    ledger = json.loads(ledger_file.read_text())
+    for job in ledger["jobs"]:
+        job["ended_attempts"] = change(job.get("ended_attempts", []))
+    ledger_file.write_text(json.dumps(ledger))
+
+
+def test_cancelling_a_failed_job_from_an_older_ledger_does_not_invent_how_its_attempt_ended(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"), retry=False)
+    _rewrite_ended_attempts(store, run_id, lambda _rows: [])
+    store.control_queue(run_id, command(store, run_id, "cancel", item_id="research"), actor="operator")
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, None)]
+
+
+def test_cancelling_requeued_work_from_an_older_ledger_does_not_invent_how_its_attempt_ended(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"))
+    _rewrite_ended_attempts(store, run_id, lambda _rows: [])
+    store.control_queue(run_id, command(store, run_id, "cancel", item_id="research"), actor="operator")
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, None)]
+
+
+def test_an_attempt_the_ledger_never_recorded_has_no_outcome(queue):
+    """A ledger written before attempts were recorded says nothing of how a failed one ended."""
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"))
+    _rewrite_ended_attempts(store, run_id, lambda _rows: [])
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, None)]
+
+
+def _spent(store, run_id, held, *, session, output, agent_id="", phase=""):
+    """Register one session identity of `held` with a transcript holding one call of `output` tokens."""
+    transcript = Path(store.runs_dir).parent / "transcripts" / f"{session}-{agent_id or 'main'}.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text(json.dumps({
+        "type": "assistant", "timestamp": "2026-01-01T12:00:00Z",
+        "message": {"id": f"call-{session}-{agent_id}", "usage": {"output_tokens": output}},
+    }) + "\n")
+    session_registry.register(store.runs_dir, run_id, session_id=session, agent_id=agent_id,
+                              facts=session_registry.SessionUpdate(job_id=held.job_id, attempt=held.attempt,
+                                                                   phase=phase or held.phase,
+                                                                   transcript=str(transcript)))
+
+
+def _sampled_page(store, run_id):
+    """The queue after the host published a usage sample, as the dispatcher does while a run works."""
+    token_usage.write(store.runs_dir, run_id, include_economy=False)
+    return store.queue_snapshot(run_id, limit=500)
+
+
+def _row(page, item_id):
+    return next(row for row in page.items if row.item_id == item_id)
+
+
+def test_a_rows_tokens_split_accepted_from_discarded_attempts_and_add_up(queue):
+    store, run_id = queue
+    for session, output in (("s1", 100), ("s2", 200)):
+        held = _handout(store, run_id, session=session)
+        _spent(store, run_id, held, session=session, output=output)
+        _failed(store, run_id, held, answered=True)
+    held = _handout(store, run_id, session="s3")
+    _spent(store, run_id, held, session="s3", output=40)
+    _completed(store, run_id, held)
+
+    tokens = _row(_sampled_page(store, run_id), "research").tokens
+
+    assert (tokens.accepted, tokens.discarded, tokens.running, tokens.total) == (40, 300, 0, 340)
+
+
+def test_a_rows_tokens_cover_every_session_not_only_the_listed_tail(queue):
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=10)
+    for child in range(24):
+        _spent(store, run_id, held, session="s1", agent_id=f"kid-{child}", output=10)
+    _completed(store, run_id, held)
+
+    row = _row(_sampled_page(store, run_id), "research")
+
+    assert (len(row.sessions), row.session_count) == (20, 25)
+    assert row.tokens.total == row.tokens.accepted == 250
+
+
+def test_a_running_jobs_tokens_are_running_not_discarded(queue):
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=70)
+
+    row = _row(_sampled_page(store, run_id), "research")
+
+    assert (row.tokens.running, row.tokens.discarded, row.tokens.accepted) == (70, 0, 0)
+    assert row.presentation.facets["spend"] == [], "an attempt still running is not one without acceptance"
+
+
+def test_a_sessions_usage_is_what_the_token_collector_measured(queue):
+    """The registry's own figure counts only what the CLI's result reported; the collector reads the session."""
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=70)
+    session_registry.register(store.runs_dir, run_id, session_id="s1",
+                              usage=session_registry.SessionUsage(output=5))
+
+    session = _row(_sampled_page(store, run_id), "research").sessions[0]
+
+    assert session.usage["output"] == 70
+
+
+def test_a_phase_spend_sums_its_rows_and_selects_the_jobs_worth_a_look(queue):
+    store, run_id = queue
+    store.add_job(run_id, WorkflowJob(job_id="other", agent_contract="research", agent_execution_version=1,
+                                      phase="6", objective="Another investigation"))
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=100)
+    _failed(store, run_id, held, answered=True)
+    held = _handout(store, run_id, session="s2")
+    _spent(store, run_id, held, session="s2", output=30)
+    _completed(store, run_id, held)
+    held = _handout(store, run_id, session="s3", job_id="other")
+    _spent(store, run_id, held, session="s3", output=50)
+    _failed(store, run_id, held, retry=False)
+
+    page = _sampled_page(store, run_id)
+    phase = next(row for row in page.presentation.phases if row.id == "6")
+    rows = [row for row in page.items if row.phase == "6"]
+
+    assert (phase.spend.retried_jobs, phase.spend.unaccepted_jobs) == (1, 1)
+    assert (phase.spend.total, phase.spend.accepted, phase.spend.discarded) == (
+        sum(row.tokens.total for row in rows), 30, 150,
+    )
+    assert page.presentation.spend.total == phase.spend.total
+    measures = {measure.id: measure for measure in phase.spend.measures}
+    assert _selected(page, phase, measures["retried"]) == {"research"}
+    assert _selected(page, phase, measures["unaccepted"]) == {"other"}
+
+
+def test_a_finished_run_charges_an_attempt_it_still_held_as_discarded_and_flags_its_job(queue):
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=70)
+    _lifecycle(store, run_id, str(DastRunState.STOPPED))
+
+    row = _row(_sampled_page(store, run_id), "research")
+
+    assert (row.tokens.running, row.tokens.discarded) == (0, 70), "nothing will finish it"
+    assert row.sessions[0].outcome == "failed"
+    assert row.presentation.facets["spend"] == ["unaccepted"]
+
+
+def test_a_jobs_flags_come_from_the_same_sample_as_its_tokens(queue):
+    """Completed after the sample, the job keeps the sample's word until the next one: running, not unaccepted."""
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=70)
+    token_usage.write(store.runs_dir, run_id, include_economy=False)
+    _completed(store, run_id, held)
+
+    row = _row(store.queue_snapshot(run_id, limit=500), "research")
+
+    assert row.tokens.running == 70
+    assert row.presentation.facets["spend"] == []
+
+
+def test_phase_and_run_spend_add_up_to_the_collectors_own_phase_and_run_totals(queue):
+    """One attribution: a phase's spend is what its metrics count, and the run's is the collector's total, the
+    orchestrator's own turns included as spend outside jobs."""
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=70)
+    orchestrator = Path(store.runs_dir).parent / "transcripts" / "orchestrator.jsonl"
+    orchestrator.write_text(json.dumps({
+        "type": "assistant", "timestamp": "2026-01-01T12:00:00Z",
+        "message": {"id": "call-orchestrator", "usage": {"output_tokens": 30}},
+    }) + "\n")
+    session_registry.register(store.runs_dir, run_id, session_id="orchestrator", agent_id="main",
+                              facts=session_registry.SessionUpdate(phase="6", transcript=str(orchestrator)))
+
+    page = _sampled_page(store, run_id)
+    phase = next(row for row in page.presentation.phases if row.id == "6")
+    metrics = {value.id: value.value for metric in phase.metrics for value in metric.values}
+
+    assert (phase.spend.running, phase.spend.outside_jobs, phase.spend.total) == (70, 30, 100)
+    assert phase.spend.total == sum(metrics.values())
+    assert page.presentation.spend.total == token_usage.total_tokens(token_usage.read(store.runs_dir, run_id).total)
+
+
+def test_a_job_handed_out_twice_is_retried_even_if_its_first_attempt_never_spent(queue):
+    store, run_id = queue
+    _failed(store, run_id, _handout(store, run_id, session="s1"))
+    held = _handout(store, run_id, session="s2")
+    _spent(store, run_id, held, session="s2", output=40)
+    _completed(store, run_id, held)
+
+    row = _row(_sampled_page(store, run_id), "research")
+
+    assert row.presentation.facets["spend"] == ["retried"]
+
+
+def test_a_retry_that_has_not_spent_yet_is_not_without_an_accepted_attempt(queue):
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=40)
+    _failed(store, run_id, held)
+    _handout(store, run_id, session="s2")
+
+    row = _row(_sampled_page(store, run_id), "research")
+
+    assert row.presentation.facets["spend"] == ["retried"], "the second attempt is still running"
+
+
+def test_an_accepted_answer_never_written_down_on_a_finished_run_is_rejected(queue):
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    store.begin_agent_publication(run_id, held.job_id, held.claim_token,
+                                  result={"outcome": "completed", "payload": {}}, input_digest="d1")
+    _lifecycle(store, run_id, str(DastRunState.STOPPED))
+
+    assert _session_outcomes(store, run_id) == [("s1", 1, "rejected")]
+
+
+def test_a_run_nothing_has_spent_on_reports_no_spend(queue):
+    store, run_id = queue
+
+    page = _sampled_page(store, run_id)
+
+    assert page.presentation.spend is None
+    assert all(phase.spend is None for phase in page.presentation.phases)
 
 
 def test_queue_tokens_update_during_a_claim_without_changing_command_revision(queue, tmp_path):

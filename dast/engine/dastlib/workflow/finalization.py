@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import os
+import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from typing import Any
 from dastlib import aist_export as aist_export_mod, kernel as kernel_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.queue_control_models import mutations_frozen
 from dastlib.domain.workflow_models import (
     EventLevel,
     FinalizationRecord,
@@ -26,6 +28,7 @@ from dastlib.domain.workflow_models import (
     UnrecoverablePolicy,
     WorkflowOperation,
 )
+from dastlib.observability import token_usage as token_usage_mod
 from dastlib.run import operator_actions as operator_actions_mod, plan_state as plan_state_mod, teardown as teardown_mod
 from dastlib.store import sync_runtime as sync_runtime_mod
 from dastlib.workflow import (
@@ -568,6 +571,16 @@ class RunFinalizer:
     def _write_terminal_metadata(self, state, status, operator_summary):
         if state.report is None:
             return
+        # Every session has ended here, the closing phase's included, before the report is published; the run
+        # is over by the status being filed, before the lifecycle records it. Spend that cannot be read is
+        # published as none rather than failing the filing.
+        try:
+            token_usage = aist_export_mod.published_token_usage(
+                self.runs_dir, self.run_id, run_over=mutations_frozen(status),
+            )
+        except Exception as error:
+            print(f"workflow-finalize: token usage not published: {type(error).__name__}: {error}", file=sys.stderr)
+            token_usage = {}
         state.report = aist_export_mod.with_terminal_metadata(
             state.report,
             delivery_quality=self._quality(
@@ -576,8 +589,7 @@ class RunFinalizer:
             audit_state=state.audit_state,
             findings_complete=state.findings_complete,
             operator_summary=operator_summary,
-            # Every session has ended here, the closing phase's included, before the report is published.
-            token_usage=aist_export_mod.published_token_usage(self.runs_dir, self.run_id),
+            token_usage=token_usage,
         )
         aist_export_mod.write_report(self.runs_dir, self.run_id, state.report)
 
@@ -635,6 +647,13 @@ class RunFinalizer:
         self.store.record_event(
             self.run_id, WorkflowOperation.RUN_FILED, f"run filed as {status}", phase=RunPhase.TEARDOWN,
         )
+        # Once the run is filed, nothing samples it again, so the queue's token figures are taken once more, as
+        # of a run that is over. A failed sample costs those figures, never the filing; it is reported on
+        # stderr, because stdout carries this command's record.
+        try:
+            token_usage_mod.write(self.runs_dir, self.run_id)
+        except Exception as error:
+            print(f"workflow-finalize: token usage not refreshed: {type(error).__name__}: {error}", file=sys.stderr)
         return self._record(
             status,
             terminal,

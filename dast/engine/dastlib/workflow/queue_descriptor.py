@@ -42,6 +42,7 @@ from dastlib.domain.workflow_models import (
     NON_INVESTIGATING_CONTRACTS,
     OPEN_JOB_STATUSES,
     AgentContractName,
+    AttemptOutcome,
     JobStatus,
 )
 from dastlib.integration_contract import (
@@ -343,6 +344,28 @@ _CONTRACT = {
     ),
 }
 
+#: How the attempt one of a row's `sessions` served ended, as the job ledger records it, so a consumer
+#: sets accepted spend against discarded spend without deciding which attempt settled the job.
+_ATTEMPT_OUTCOME = {
+    AttemptOutcome.ACCEPTED: VocabularyEntry(
+        label="Accepted", icon="check", severity="good",
+        help="The job completed on the attempt this session served.",
+    ),
+    AttemptOutcome.REJECTED: VocabularyEntry(
+        label="Rejected", icon="x", severity=BAD,
+        help="The session returned a result and the job did not complete on it: the run refused it, it "
+             "reported that the work failed, or it could not be written down.",
+    ),
+    AttemptOutcome.FAILED: VocabularyEntry(
+        label="Failed", icon="alert", severity=ATTENTION,
+        help="The attempt ended without returning a result: stopped, interrupted, timed out or crashed.",
+    ),
+    AttemptOutcome.RUNNING: VocabularyEntry(
+        label="Running", icon="play", severity="info",
+        help="The job still holds the attempt this session serves.",
+    ),
+}
+
 #: Phases are a sequence a reader follows rather than states to tell apart at a glance, so they
 #: share one mark. The label is the run's own heading for the phase.
 _PHASE_ICON = "forward"
@@ -458,6 +481,7 @@ def vocabulary() -> QueueVocabulary:
         subject_role=_entries(SubjectRole, _SUBJECT_ROLE),
         verdict_status=_entries(VerdictStatus, _VERDICT_STATUS),
         contract=_entries(AgentContractName, _CONTRACT),
+        attempt_outcome=_entries(AttemptOutcome, _ATTEMPT_OUTCOME),
     )
 
 

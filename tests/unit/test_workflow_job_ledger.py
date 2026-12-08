@@ -1618,6 +1618,8 @@ def test_recovery_narrowed_to_one_job_leaves_another_holder_s_claim_alone(tmp_pa
     assert statuses == {"mine": "pending", "in-flight": "running"}
     still_held = next(job for job in store.ledger(run_id).jobs if job.job_id == "in-flight")
     assert still_held.claim_token == handed_out.claim_token
+    recovered = next(job for job in store.ledger(run_id).jobs if job.job_id == "mine")
+    assert recovered.attempt_outcome(1) == "failed", "an interrupted handout returned nothing"
 
 
 def test_a_child_job_takes_its_parent_s_phase(tmp_path):

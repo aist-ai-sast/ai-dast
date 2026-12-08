@@ -14,6 +14,8 @@ class CorrectionResult(Generic[Accepted]):
     accepted: bool
     value: Accepted | None = None
     refusal: str = ""
+    #: The correction turn returned a structured result, whether or not it was accepted.
+    answered: bool = False
 
 
 def correct_in_session(*, command, refusal, launch: Callable, accept: Callable, invalid_result) -> CorrectionResult:
@@ -29,5 +31,5 @@ def correct_in_session(*, command, refusal, launch: Callable, accept: Callable, 
     try:
         value = accept(outcome.structured_output)
     except invalid_result as error:
-        return CorrectionResult(False, refusal=str(error))
-    return CorrectionResult(True, value=value)
+        return CorrectionResult(False, refusal=str(error), answered=True)
+    return CorrectionResult(True, value=value, answered=True)

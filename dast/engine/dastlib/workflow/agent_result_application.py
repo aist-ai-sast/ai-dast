@@ -273,4 +273,5 @@ class AgentResultApplication:
             futile=not result.host_packages,
             terminal=tool_gap,
             execution=workflow_models.ExecutionFailure() if tool_gap else None,
+            answered=True,
         )

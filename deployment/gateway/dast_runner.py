@@ -663,7 +663,7 @@ def _corrected_in_session(
 ):
     """Give the same session one correction turn for a refused structured result.
 
-    Returns `(applied, refusal)` and keeps both turns' usage on the same durable attempt.
+    Returns the turn's `CorrectionResult` and keeps both turns' usage on the same durable attempt.
     """
     logger.info("run %s: asking %s to repair its refused result in the same session", run_id, job_id)
 
@@ -703,7 +703,7 @@ def _corrected_in_session(
     )
     if not corrected.accepted:
         logger.error("run %s: corrected result for %s was refused too: %s", run_id, job_id, corrected.refusal)
-    return corrected.accepted, corrected.refusal
+    return corrected
 
 
 def _job_layout(project_root, scan_run_dir):
@@ -727,6 +727,7 @@ def _fail_claim(
     *,
     repeat_is_futile=False,
     execution_started=True,
+    answered=False,
     log_message,
 ):
     layout = _job_layout(project_root, scan_run_dir)
@@ -747,6 +748,7 @@ def _fail_claim(
     cause = workflow_models_mod.FailureCause(
         futile=repeat_is_futile,
         execution=workflow_models_mod.ExecutionFailure(started=execution_started),
+        answered=answered,
     )
     try:
         if store.accepted_agent_result(decision.run_id, decision.job_id) is not None:
@@ -779,12 +781,13 @@ def _fail_prepared_job(
     *,
     repeat_is_futile=False,
     execution_started=True,
+    answered=False,
 ):
     """Fail the still-held claim without asking a model or parsing prose.
 
     `repeat_is_futile` is judged by the caller against the rule `domain.workflow_models.RetryPolicy`
-    states, and is not restated here. The result stored is the host's own sentence either way, which is
-    what `execution_failure` marks.
+    states, and is not restated here; `answered` says the session returned a result the job did not complete on.
+    The result stored is the host's own sentence either way, which is what `execution_failure` marks.
     """
     _fail_claim(
         project_root,
@@ -793,6 +796,7 @@ def _fail_prepared_job(
         detail,
         repeat_is_futile=repeat_is_futile,
         execution_started=execution_started,
+        answered=answered,
         log_message="could not fail refused agent result for %s",
     )
 

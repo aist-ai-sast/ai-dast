@@ -72,7 +72,19 @@ or logs. Each selection names literal memberships in a row's `presentation.facet
 
 Jobs can be discovered throughout the run. Phase totals and remaining counts are observations of
 currently known work, not a fixed denominator or a completion estimate. Remaining work includes
-retries the dispatcher still owes. Cancelled and deferred jobs are not completed. Engine-executed
+retries the dispatcher still owes. Cancelled and deferred jobs are not completed.
+
+A row carries one of two facets for unfinished work — pending or planned work, work that is
+running, and failed work whose retry is still owed — and never both:
+
+```
+remaining: open       the run will still do this work            live run only
+not_run: run_ended    the run is over and left this unfinished   terminal run only
+```
+
+So a terminal run's phases report `remaining` 0, and the phase's `not_run` measure ("Unfinished —
+run ended") counts and selects the work the run left unfinished. `not_run` is null on a live run and on a
+phase that left nothing undone; when present it is also one of the phase's `indicators`. Engine-executed
 work is available in its own collection and included in phase counts; active jobs remain visible
 independently of filters. Outcome badges describe this job's recorded results, not a source verdict
 that another job supplied. A job answering several result slots can carry several outcome badges.
@@ -132,6 +144,55 @@ evidence and the report are not here — this page is for steering, and a full a
 where it can be acted on.
 
 Work that names no verdict — reconnaissance, setup, a pause, a retained lead — carries none.
+
+A job row also carries `sessions`: its last 20 registered session rows — one per session, and one
+per child agent a session ran — with `session_count` and `cost_usd` over all of them. A session
+resumed, to correct its answer or to continue after a delegated experiment, keeps its one row; a new
+attempt after a failure opens a new session.
+
+Each entry's `outcome` is how the attempt that session served ended — the latest attempt any of its
+rows records — read from the job ledger and rendered from the descriptor's
+`vocabulary.attempt_outcome`. The ledger is the one record of it:
+
+- the attempt a job still stands on is answered by the job's status: `accepted` when the job
+  completed on it, `running` while the job holds it or writes its accepted result down. On a
+  terminal run nothing will finish it: an accepted result never written down is `rejected`, and any
+  other attempt still held is `failed`;
+- every other attempt is answered by the record the store wrote when it ended it: `accepted` for a
+  completed attempt that was reopened, `rejected` when the session returned a result the job did not
+  complete on — refused, its own report of failure, or an answer that could not be written down —
+  and `failed` when it returned none: stopped, interrupted, timed out or crashed.
+
+`outcome` is null where the ledger has no answer: an attempt that ended before attempts were recorded,
+and an attempt handed back to continue in its session, until a later claim continues it.
+
+### Tokens
+
+Every token figure on the page comes from the run's token collector — the canonical report the phase
+metrics also read — and the collector attributes each model call once: to a phase, as the phase metrics
+count it, and to a bucket by how the job ledger answers the attempt its session served. The integrator
+export and `dast audit` run the same collector, at the moment they are produced. A token is input, output,
+cache read and cache write together.
+
+- A session entry's `usage` is what the collector charged that session identity, small-model calls
+  included; null where the sample charged it nothing — not measured yet, no calls, or its transcript
+  already counted under another identity.
+- A job row's `tokens` is `{total, accepted, discarded, running, outside_jobs}` over **all** of the job's
+  sessions, not only the 20 listed: `accepted` and `running` by the ledger's answer, `discarded` for every
+  other answer or none, `outside_jobs` always zero. `total` is always the sum of the parts. A row that is
+  not a job, or a job nothing was spent on, carries zeros.
+- A phase's and the run's `spend` is the collector's own split for that phase and for the run, so its
+  `total` equals the phase metrics' tokens and the run's collected total; `outside_jobs` is what sessions
+  that serve no job spent — the orchestrator's own turns. It also carries `retried_jobs` (jobs the ledger
+  handed out more than once), `unaccepted_jobs` (jobs that spent and that the ledger shows with no accepted
+  attempt and none still running), `sampled_at` and `measures` to render them; the two job measures select
+  their rows through the facet `spend: retried` and `spend: unaccepted`. `spend` is null where nothing was
+  spent, and where the stored sample predates this split — the phase metrics then still show its tokens.
+
+The collector's report is a sample: the host refreshes it while the run works, so token figures can trail
+the row's live `status` and `outcome` until the next sample, and the finalizer takes the last one once it
+has filed the run, when an attempt the run still held becomes discarded spend. `sampled_at` says when the
+figures were taken.
 
 `role`, the verdict's `status` and the row's `agent_contract` each render from the descriptor's
 vocabulary, so the sentence a consumer shows — "Verification · Working from · Cross-tenant read of
