@@ -435,8 +435,22 @@
     recursive: true
     rsync_opts:
       - "--exclude=__pycache__"
+      # The check corpus is its own Git checkout under .claude; its repository metadata is not application
+      # code, and any git command in the source (even a status refreshing the index) would re-sync it.
+      - "--exclude=.git"
       - "--chown=root:root"
+      # Directories as the task above creates them. Copied with the source's own mode (0775 in a
+      # group-writable checkout), the two tasks set each other back on every provision.
+      - "--chmod=D0755"
   loop: "{{ dast_gateway_app_trees }}"
+  register: dast_gateway_app_sync
+
+# An excluded path is never deleted by the sync, so a corpus `.git` an earlier deployment copied in stays
+# until it is removed here.
+- name: Remove the check corpus repository metadata an earlier deployment copied into the application tree
+  ansible.builtin.file:
+    path: "{{ dast_gateway_app_root }}/.claude/commands/checks/.git"
+    state: absent
 
 # The removal below is a root-owned recursive delete composed from a list value. An empty, absolute or
 # `..`-bearing entry resolves to the application root itself or above it, and an entry that collides with
@@ -468,6 +482,7 @@
     path: "{{ dast_gateway_app_root }}/{{ item }}"
     state: absent
   loop: "{{ dast_gateway_retired_app_trees }}"
+  register: dast_gateway_app_retired
 
 - name: Apply the project-owned supplemental target-schema lifecycle
   ansible.builtin.include_tasks: supplemental_schema.yml
@@ -621,6 +636,7 @@
     group: root
     mode: "0644"
   loop: [requirements.txt, model-requirements.txt]
+  register: dast_gateway_requirement_files
 
 - name: Write the validated autonomous policy
   ansible.builtin.copy:
@@ -629,6 +645,7 @@
     owner: root
     group: "{{ dast_gateway_service_uid }}"
     mode: "0640"
+  register: dast_gateway_policy_written
 
 - name: Install provided TLS material for validation and the edge
   ansible.builtin.copy:
@@ -866,8 +883,9 @@
 # The reviewed application code is bind-mounted read-only into the gateway (app_root ->
 # the container's app root), not baked into a fresh image per release, so `up` does not recreate the
 # container when only the code changed and the long-lived gunicorn master keeps the previously
-# imported modules. Restart it on every bootstrap so a re-run always serves the reviewed code
-# it just installed (a bootstrap is not a hot path; one restart is cheap and guarantees this).
+# imported modules. Restart it whenever something it reads at start changed in this run: the code tree,
+# the requirement files, the autonomous policy, or the database schema. A run that changed none of those
+# leaves the running gateway alone.
 - name: Reload the gateway so the freshly installed reviewed code takes effect
   community.docker.docker_compose_v2:
     project_src: "{{ dast_gateway_deployment_root }}"
@@ -876,6 +894,10 @@
     state: restarted
     wait: true
     wait_timeout: 120
+  when: >-
+    dast_gateway_app_sync is changed or dast_gateway_app_retired is changed
+    or dast_gateway_requirement_files is changed or dast_gateway_policy_written is changed
+    or dast_gateway_migration is changed
 
 - name: Check for a newly issued credential
   ansible.builtin.stat:
@@ -982,11 +1004,17 @@
 
 - name: Remove one-time deployment artifacts
   ansible.builtin.file:
-    path: "{{ item }}"
+    path: "{{ dast_gateway_credential_result }}"
     state: absent
-  loop:
-    - "{{ dast_gateway_credential_result }}"
-    - "{{ dast_gateway_probe_result }}"
+  no_log: true
+
+# The probe above writes this file on every run and only this task reads it, so removing it returns the
+# host to the state it had before the run: not a change.
+- name: Remove this run's probe result
+  ansible.builtin.file:
+    path: "{{ dast_gateway_probe_result }}"
+    state: absent
+  changed_when: false
   no_log: true
 
 # systemd resolves no PATH, and this CLI's install method decides where it lands: a per-user install
@@ -1091,6 +1119,7 @@
     owner: root
     group: root
     mode: "0644"
+  register: dast_gateway_runner_env
 
 - name: Render the host-side onboarding worker unit
   ansible.builtin.template:
@@ -1099,13 +1128,7 @@
     owner: root
     group: root
     mode: "0644"
-
-- name: Apply the onboarding worker's configured capability
-  ansible.builtin.systemd_service:
-    name: dast-onboarding.service
-    enabled: "{{ 'targets:onboard' in dast_gateway_capabilities }}"
-    state: "{{ 'restarted' if 'targets:onboard' in dast_gateway_capabilities else 'stopped' }}"
-    daemon_reload: true
+  register: dast_gateway_onboarding_unit
 
 - name: Render the host-side scan runner unit
   ansible.builtin.template:
@@ -1114,13 +1137,75 @@
     owner: root
     group: root
     mode: "0644"
+  register: dast_gateway_runner_unit
+
+# The two host services are restarted when something they run with changed, and left running otherwise.
+# What they run with: their unit and environment (above); the runner's code in the application tree
+# (synced above); the engine code the onboarding worker imports from the project root, compared through a
+# content fingerprint recorded at the last restart (the tree may change without a new revision); and the
+# account's groups, which a running process keeps from its start (group changes in other roles included).
+- name: Fingerprint the engine code the host services import
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd "{{ dast_runner_project_root }}/dast/engine"
+    find . -type f -name '*.py' -not -path '*/__pycache__/*' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+  args:
+    executable: /bin/bash
+  register: dast_gateway_engine_fingerprint
+  changed_when: false
+
+- name: Read the engine fingerprint the host services were last started with
+  ansible.builtin.slurp:
+    src: "{{ dast_gateway_deployment_root }}/host-services.fingerprint"
+  register: dast_gateway_services_fingerprint
+  failed_when: false
+
+- name: Read whether the running scan runner lacks a group its account now has
+  ansible.builtin.shell: |
+    set -o pipefail
+    pid=$(systemctl show -p MainPID --value dast-runner.service 2>/dev/null || echo 0)
+    [ "${pid:-0}" -gt 0 ] || { echo stale; exit 0; }
+    have=" $(awk '/^Groups:/ {$1=""; print}' "/proc/$pid/status") $(awk '/^Gid:/ {print $2}' "/proc/$pid/status") "
+    for gid in $(id -G "{{ dast_runner_user }}"); do
+      case "$have" in *" $gid "*) ;; *) echo stale; exit 0 ;; esac
+    done
+    echo current
+  args:
+    executable: /bin/bash
+  register: dast_gateway_runner_groups
+  changed_when: false
+
+- name: Decide whether the host services must restart
+  ansible.builtin.set_fact:
+    dast_gateway_services_restart: >-
+      {{ dast_gateway_app_sync is changed or dast_gateway_runner_env is changed
+         or (dast_gateway_services_fingerprint.content | default('') | b64decode | trim)
+            != (dast_gateway_engine_fingerprint.stdout | trim)
+         or (dast_gateway_runner_groups.stdout | trim) != 'current' }}
+
+- name: Apply the onboarding worker's configured capability
+  ansible.builtin.systemd_service:
+    name: dast-onboarding.service
+    enabled: "{{ 'targets:onboard' in dast_gateway_capabilities }}"
+    state: >-
+      {{ ('restarted' if (dast_gateway_services_restart | bool or dast_gateway_onboarding_unit is changed) else 'started')
+         if 'targets:onboard' in dast_gateway_capabilities else 'stopped' }}
+    daemon_reload: true
 
 - name: Enable and start the host-side scan runner
   ansible.builtin.systemd_service:
     name: dast-runner.service
     enabled: true
-    state: restarted
+    state: "{{ 'restarted' if (dast_gateway_services_restart | bool or dast_gateway_runner_unit is changed) else 'started' }}"
     daemon_reload: true
+
+- name: Record the engine fingerprint the host services now run
+  ansible.builtin.copy:
+    content: "{{ dast_gateway_engine_fingerprint.stdout | trim }}\n"
+    dest: "{{ dast_gateway_deployment_root }}/host-services.fingerprint"
+    owner: root
+    group: root
+    mode: "0644"
 
 - name: Verify the organisation's OOB callback channel
   ansible.builtin.include_tasks: oob_channel.yml

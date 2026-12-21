@@ -41,10 +41,14 @@ The latter is a `.crt` filename inside the system CA directory, without a direct
 component. Keep `dast_triage_initialise_new_ca: false` and retain the existing CA data.
 Generic role defaults are intended for a new installation.
 
-Two settings deserve to be read twice:
+Three settings deserve to be read twice:
 
 - **Where the shared store lives.** Point it at the tree the scans actually use. That single choice
   is what makes an unattended run and an operator's run share one history.
+- **Where the toolchain lives.** `dast_data_root` names the data disk's mount point. With it, `/opt`
+  and the runner home are bind-mounted from that disk and every provision checks that they are on it.
+  Without it, both stay on whatever disk holds them, and on a small system disk the toolchain fills it.
+  [Install](install.md#before-you-start) has the one-time step for a host that already has data there.
 - **Which account runs scans.** It has to be a real operator account, distinct from the gateway's own
   service identity, already logged in once as itself. The path that account's tools are found on is
   configured too: a scan resolves its tools at run time, so an account keeping tools in its own

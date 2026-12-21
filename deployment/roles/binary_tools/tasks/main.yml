@@ -5,38 +5,103 @@
 # oversight per URL: the scanning host is amd64, and `apt_tools/vars/main.yml` pins Kali builds by their
 # amd64 revisions, so an arm64 host is not a deployment target for this role. Stated once here so a
 # reader meets the assumption before the URLs rather than re-deriving it from each of them.
-# trufflehog: version-pinned static ELF installed to /usr/local/bin via the vendor install.sh.
+# trufflehog: the pinned release tarball, digest-verified, unpacked under /opt and run through a PATH
+# wrapper that turns its self-updater off.
 # awscli uses AWS's own official installer/updater rather than the Kali apt package,
 # since that's what `aws configure`/`aws sso login` workflows expect. No
 # version pin — `--update` always tracks AWS's current v2 release.
 
-- name: Check installed trufflehog version
-  ansible.builtin.command: /usr/local/bin/trufflehog --version
-  register: binary_tools_th_ver
-  changed_when: false
-  failed_when: false
+# Under /opt (the data disk) and versioned, the ppfuzz shape; the release's own checksums file is the digest.
+- name: Create the versioned trufflehog directory
+  ansible.builtin.file:
+    path: "/opt/trufflehog-{{ trufflehog_version }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
 
-- name: Install pinned trufflehog
-  # The install is the change, and the version guard above decides whether this runs at all.
-  changed_when: true
-  ansible.builtin.shell:
-    cmd: >
-      set -o pipefail;
-      curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh
-      | sh -s -- -b /usr/local/bin v{{ trufflehog_version }}
+- name: Download the pinned trufflehog release tarball
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/trufflesecurity/trufflehog/releases/download/v{{ trufflehog_version }}/trufflehog_{{ trufflehog_version }}_linux_amd64.tar.gz
+    dest: "/opt/trufflehog-{{ trufflehog_version }}/trufflehog.tar.gz"
+    checksum: "sha256:{{ trufflehog_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: Unpack trufflehog
+  ansible.builtin.unarchive:
+    src: "/opt/trufflehog-{{ trufflehog_version }}/trufflehog.tar.gz"
+    dest: "/opt/trufflehog-{{ trufflehog_version }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "/opt/trufflehog-{{ trufflehog_version }}/trufflehog"
+  become: true
+
+# Without `--no-update`, trufflehog starts under its self-updater, which tries to replace its own
+# root-owned binary when run as the tools user, fails, and exits 1 with no output — a secrets check then
+# reads "nothing found" from a scan that never ran. There is no environment variable for it, so the
+# wrapper adds the flag. Only when absent: kingpin rejects a repeated boolean flag, and checks pass it too.
+- name: Expose trufflehog on PATH with its self-updater off
+  ansible.builtin.copy:
+    dest: /usr/local/bin/trufflehog
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      for arg in "$@"; do
+        [ "$arg" = "--no-update" ] && exec /opt/trufflehog-{{ trufflehog_version }}/trufflehog "$@"
+      done
+      exec /opt/trufflehog-{{ trufflehog_version }}/trufflehog --no-update "$@"
+  become: true
+
+# Every self-test in this role runs as the tools user in a fresh scratch directory removed afterwards, so
+# nothing a tool writes into its working directory lands in that user's home, root-owned or otherwise.
+- name: Verify trufflehog version
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    /usr/local/bin/trufflehog --version
   args:
     executable: /bin/bash
-  when: "trufflehog_version not in (binary_tools_th_ver.stdout | default(''))"
-
-- name: Verify trufflehog version
-  ansible.builtin.command: /usr/local/bin/trufflehog --version
   register: binary_tools_th_ver_after
   changed_when: false
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
 
 - name: Assert trufflehog pinned version
   ansible.builtin.assert:
-    that: "trufflehog_version in binary_tools_th_ver_after.stdout"
+    that: "trufflehog_version in (binary_tools_th_ver_after.stdout ~ binary_tools_th_ver_after.stderr)"
     fail_msg: "trufflehog is '{{ binary_tools_th_ver_after.stdout }}', expected {{ trufflehog_version }}"
+
+# A scan as the account that runs checks, the way they call it (no `--no-update`): it has to exit 0 and
+# report the planted key. The key is random per run, so no credential-shaped literal sits in this file.
+- name: Verify trufflehog scans as the tools user and reports a planted key
+  ansible.builtin.shell: |
+    set -eu
+    d=$(mktemp -d)
+    trap 'cd / && rm -rf "$d"' EXIT
+    cd "$d"
+    rand() { python3 -I -c 'import secrets, sys; print("".join(secrets.choice(sys.argv[1]) for _ in range(int(sys.argv[2]))))' "$1" "$2"; }
+    id="AKIA$(rand ABCDEFGHIJKLMNOPQRSTUVWXYZ234567 16)"
+    key="$(rand ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 40)"
+    printf 'aws_access_key_id = %s\naws_secret_access_key = %s\n' "$id" "$key" > "$d/credentials"
+    out=$(/usr/local/bin/trufflehog filesystem "$d" --no-verification --json 2>/dev/null)
+    grep -q '"DetectorName":"AWS"' <<< "$out" || { echo "trufflehog reported no AWS key: $out"; exit 1; }
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
 
 - name: Check for existing AWS CLI v2 install
   ansible.builtin.stat:
@@ -116,7 +181,7 @@
   tags: ["gateway"]
   when: inventory_hostname in groups['dast_gateway']
 
-# Two single-file release binaries whose tools no apt/go/pipx channel on this host provides. Fetched to a
+# Single-file release binaries whose tools no apt/go/pipx channel on this host provides. Fetched to a
 # VERSIONED path and linked from PATH, because `get_url` does not re-transfer over an existing `dest`:
 # with an unversioned destination, bumping the pin is a silent no-op on a provisioned host. Same shape
 # as mongosh below. The assertions run them, because a downloaded file that cannot execute is the
@@ -125,11 +190,21 @@
   ansible.builtin.get_url:
     url: "{{ item.url }}"
     dest: "/opt/{{ item.name }}-{{ item.version }}"
+    # Only the releases that publish a digest carry one; the other two are pinned by version alone.
+    checksum: "{{ ('sha256:' ~ item.sha256) if item.sha256 is defined else omit }}"
     mode: "0755"
     owner: root
     group: root
   become: true
   loop:
+    - name: snyk
+      version: "{{ snyk_version }}"
+      sha256: "{{ snyk_sha256 }}"
+      url: "https://downloads.snyk.io/cli/v{{ snyk_version }}/snyk-linux"
+    - name: octoscan
+      version: "{{ octoscan_version }}"
+      sha256: "{{ octoscan_sha256 }}"
+      url: "https://github.com/synacktiv/octoscan/releases/download/{{ octoscan_version }}/octoscan"
     - name: kubeletctl
       version: "{{ kubeletctl_version }}"
       url: >-
@@ -151,16 +226,30 @@
   loop:
     - { name: kubeletctl, version: "{{ kubeletctl_version }}" }
     - { name: websocat, version: "{{ websocat_version }}" }
+    - { name: snyk, version: "{{ snyk_version }}" }
+    - { name: octoscan, version: "{{ octoscan_version }}" }
   loop_control:
     label: "{{ item.name }}"
 
 - name: Read back what the release binaries report
-  ansible.builtin.command: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  the shell only provides the scratch directory around the argv.
+  args:
+    executable: /bin/bash
   changed_when: false
   register: binary_tools_release_versions
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   loop:
     - /usr/local/bin/kubeletctl version
     - /usr/local/bin/websocat --version
+    - /usr/local/bin/snyk --version
 
 - name: Assert websocat is the pinned version
   # kubeletctl prints a banner rather than a parseable version, so only the one that states its version
@@ -170,6 +259,14 @@
     fail_msg: >-
       websocat reports '{{ binary_tools_release_versions.results[1].stdout }}',
       expected {{ websocat_version }}
+
+# `snyk test` needs an operator `SNYK_TOKEN`; without one it exits "not authenticated", which the check
+# has to read as untested. The version is what this deployment can assert.
+- name: Assert snyk is the pinned version
+  ansible.builtin.assert:
+    that: "binary_tools_release_versions.results[2].stdout is search('^' ~ (snyk_version | regex_escape))"
+    fail_msg: >-
+      snyk reports '{{ binary_tools_release_versions.results[2].stdout }}', expected {{ snyk_version }}
 
 # ---------------- codeql ----------------
 # Versioned path and a PATH symlink, like the release binaries above. The checksum is verified by
@@ -561,9 +658,20 @@
   loop: [gcloud, gsutil, bq]
 
 - name: Verify the Cloud SDK commands run
-  ansible.builtin.command: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  the shell only provides the scratch directory around the argv.
+  args:
+    executable: /bin/bash
   changed_when: false
   register: binary_tools_sdk_versions
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   loop:
     - /usr/local/bin/gcloud --version
     - /usr/local/bin/gsutil version
@@ -612,6 +720,9 @@
 - name: Assert the .DS_Store parser runs and reports its usage
   ansible.builtin.shell: |
     set -o pipefail
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
     out="$(ds-store-list 2>&1 || true)"
     printf '%s' "$out" | grep -q 'usage: ds-store-list'
   # noqa: command-instead-of-shell  the grep is the assertion. The tool exits non-zero on its usage
@@ -619,9 +730,12 @@
   # the pipeline, so `pipefail` can be set (ansible-lint requires it) without failing the task exactly
   # when the tool works.
   args:
-    chdir: /
     executable: /bin/bash
   changed_when: false
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
 
 # ---------------- Java deserialization / RMI-JMX jars ----------------
 # Versioned destination and a PATH wrapper, the same shape as the single-file binaries above — except
@@ -718,13 +832,21 @@
   # The CORBA warning is noise on a working tool (documented above). rmiscout must parse args and reach
   # "Attempting operation" with the deployed `-i` list — a broken jar fails here. The connection to the
   # local registry is expected to be refused; the assertion is only that rmiscout got that far.
-  ansible.builtin.shell: >
-    rmiscout wordlist -i /opt/rmiscout/wordlists/prototypes.txt -n jmxrmi 127.0.0.1 1099 2>&1
-    | grep -q 'Attempting operation'
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    rmiscout wordlist -i /opt/rmiscout/wordlists/prototypes.txt -n jmxrmi 127.0.0.1 1099 2>&1 \
+      | grep -q 'Attempting operation'
   # noqa: risky-shell-pipe  rmiscout exits non-zero on the (expected) refused connection; pipefail would
   # fail the task on that success path — the `grep -q` is the assertion.
+  args:
+    executable: /bin/bash
   changed_when: false
+  environment:
+    HOME: "{{ tools_home }}"
   become: true
+  become_user: "{{ tools_user }}"
 
 # ---------------- csp_evaluator (npm library + CLI wrapper) ----------------
 # The npm package ships NO executable (it is a library), so `csp-bypass` cannot call `csp_evaluator`
@@ -761,9 +883,15 @@
   become: true
 
 - name: Verify csp_evaluator wrapper parses a policy and prints findings
-  ansible.builtin.command:
-    cmd: /usr/local/bin/csp_evaluator "script-src 'unsafe-inline'"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    /usr/local/bin/csp_evaluator "script-src 'unsafe-inline'"
+  args:
+    executable: /bin/bash
   environment:
+    HOME: "{{ tools_home }}"
     PATH: "{{ tools_home }}/.config/nvm/versions/node/{{ node_version }}/bin:/usr/local/bin:/usr/bin:/bin"
   become: true
   become_user: "{{ tools_user }}"
@@ -814,13 +942,21 @@
 # `jndi-log4shell` uses. Called with no arguments it prints its usage and exits non-zero, which is the
 # success case here, exactly as for the downloaded jars below.
 - name: Read back what marshalsec reports
-  ansible.builtin.shell: >-
-    java -cp /opt/marshalsec-{{ marshalsec_version }}.jar
-    marshalsec.jndi.LDAPRefServer 2>&1 | head -5 || true
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    java -cp /opt/marshalsec-{{ marshalsec_version }}.jar marshalsec.jndi.LDAPRefServer 2>&1 | head -5 || true
   # noqa: command-instead-of-shell risky-shell-pipe  the pipe and the discarded exit status are the point;
   # `head` closing early SIGPIPEs java, so pipefail would fail this on the success path.
+  args:
+    executable: /bin/bash
   changed_when: false
   register: binary_tools_marshalsec
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
 
 - name: Assert marshalsec runs and identifies its referral server
   ansible.builtin.assert:
@@ -836,11 +972,21 @@
 # exception: a bare invocation opens an interactive console and BLOCKS on stdin, so it is run with `-h`,
 # which prints its usage and exits.
 - name: Read back what each Java security tool reports
-  ansible.builtin.shell: "{{ item }} 2>&1 | head -20 || true"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} ) 2>&1 | head -20 || true
   # noqa: command-instead-of-shell risky-shell-pipe  the pipe and the discarded exit status are the point:
   # these tools exit non-zero on their own usage text (and `head` SIGPIPEs them), which is the success case.
+  args:
+    executable: /bin/bash
   changed_when: false
   register: binary_tools_java_sec
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   loop:
     - /usr/local/bin/ysoserial
     - /usr/local/bin/rmg
@@ -876,3 +1022,531 @@
     fail_msg: >-
       gcloud reports '{{ binary_tools_sdk_versions.results[0].stdout_lines | first | default('') }}',
       expected {{ gcloud_sdk_version }}
+
+# ---------------- release tarballs: kr, augustus, sj, dive, surf ----------------
+# Each into its own versioned directory under /opt (the data disk), digest-verified by `get_url` before
+# it is unpacked, then its one binary linked onto PATH — the ppfuzz shape. The versioned directory is what
+# makes a bumped pin install instead of finding the old tree present.
+- name: Create the versioned release directories
+  ansible.builtin.file:
+    path: "/opt/{{ item.name }}-{{ item.version }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  loop: "{{ binary_tools_release_tarballs }}"
+  loop_control:
+    label: "{{ item.name }} {{ item.version }}"
+
+- name: Download the pinned release tarballs
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "/opt/{{ item.name }}-{{ item.version }}/release.tar.gz"
+    checksum: "sha256:{{ item.sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  loop: "{{ binary_tools_release_tarballs }}"
+  loop_control:
+    label: "{{ item.name }} {{ item.version }}"
+
+- name: Unpack the release tarballs
+  ansible.builtin.unarchive:
+    src: "/opt/{{ item.name }}-{{ item.version }}/release.tar.gz"
+    dest: "/opt/{{ item.name }}-{{ item.version }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "/opt/{{ item.name }}-{{ item.version }}/{{ item.bin }}"
+  become: true
+  loop: "{{ binary_tools_release_tarballs }}"
+  loop_control:
+    label: "{{ item.name }} {{ item.version }}"
+
+- name: Expose the release tarball binaries on PATH
+  ansible.builtin.file:
+    src: "/opt/{{ item.name }}-{{ item.version }}/{{ item.bin }}"
+    dest: "/usr/local/bin/{{ item.bin }}"
+    state: link
+    force: true
+  become: true
+  loop: "{{ binary_tools_release_tarballs }}"
+  loop_control:
+    label: "{{ item.bin }}"
+
+# Run each as the tools user. Each greps a version, a subcommand or a usage header only a real start prints.
+- name: Verify the release binaries run
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  loop:
+    - "/usr/local/bin/kr version 2>&1 | grep -qF '{{ kiterunner_version }}'"
+    # augustus reports its version through the `version` subcommand; `--version` only prints usage.
+    - "/usr/local/bin/augustus version 2>&1 | grep -qF '{{ augustus_version }}'"
+    - "/usr/local/bin/sj --help 2>&1 | grep -q 'endpoints'"
+    - "/usr/local/bin/dive --version 2>&1 | grep -qF '{{ dive_version }}'"
+    - "/usr/local/bin/surf -h 2>&1 | grep -qi 'hosts'"
+    - "/usr/local/bin/octoscan --help 2>&1 | grep -q 'Usage:'"
+
+# ---------------- kiterunner route corpora ----------------
+# `kr scan -w` reads a compiled `.kite` file by path; a bare name resolves against the caller's working
+# directory, so the checks name `/opt/kiterunner/wordlists/<name>.kite`, which the link below keeps
+# version-free. Both archives are digest-pinned (self-computed, see all.yml).
+- name: Create the kiterunner wordlist directory
+  ansible.builtin.file:
+    path: "/opt/kiterunner-{{ kiterunner_version }}/wordlists"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Download the kiterunner route corpora
+  ansible.builtin.get_url:
+    url: "https://wordlists-cdn.assetnote.io/data/kiterunner/{{ item.name }}.kite.tar.gz"
+    dest: "/opt/kiterunner-{{ kiterunner_version }}/wordlists/{{ item.name }}.kite.tar.gz"
+    checksum: "sha256:{{ item.sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  loop:
+    - { name: routes-large, sha256: "{{ kiterunner_routes_large_sha256 }}" }
+    - { name: routes-small, sha256: "{{ kiterunner_routes_small_sha256 }}" }
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Unpack the kiterunner route corpora
+  ansible.builtin.unarchive:
+    src: "/opt/kiterunner-{{ kiterunner_version }}/wordlists/{{ item }}.kite.tar.gz"
+    dest: "/opt/kiterunner-{{ kiterunner_version }}/wordlists"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "/opt/kiterunner-{{ kiterunner_version }}/wordlists/{{ item }}.kite"
+  become: true
+  loop: [routes-large, routes-small]
+
+# The archives are kept: `get_url` compares an existing download against the pinned digest instead of
+# fetching again, so deleting them would make every provision re-download the large corpus.
+- name: Give the kiterunner tree a version-free name for the checks
+  ansible.builtin.file:
+    src: "/opt/kiterunner-{{ kiterunner_version }}"
+    dest: /opt/kiterunner
+    state: link
+    force: true
+  become: true
+
+# `kr scan -A=<name>` downloads an Assetnote list at run time unless it is in ~/.cache/kiterunner. Saved
+# here as the tools user so a run does not depend on that CDN. TLS-only: the CDN publishes no digest.
+# kr stores it under the list's full filename, not the alias the checks pass, so its own log line is
+# what says whether this run downloaded it ("caching locally") or found it ("already cached").
+- name: Cache the Assetnote route list the checks name
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    /usr/local/bin/kr wordlist save {{ kiterunner_assetnote_wordlist }}
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  register: binary_tools_kr_save
+  changed_when: "'caching locally' in (binary_tools_kr_save.stdout ~ binary_tools_kr_save.stderr)"
+
+# A second save has to find the list already cached, which it reports without touching the network.
+- name: Assert the Assetnote route list is cached
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    # Assert the cached file, not the wording of kr: a re-save prints already-cached in some releases
+    # and completed-caching files=0 in 1.0.2. The list row names the file the wordlist resolves to.
+    set -o pipefail
+    row=$(/usr/local/bin/kr wordlist list 2>/dev/null | grep -m1 -F "| {{ kiterunner_assetnote_wordlist }} ")
+    file=$(printf '%s' "$row" | cut -d'|' -f3 | tr -d ' ')
+    test -n "$file" && test -s "{{ tools_home }}/.cache/kiterunner/wordlists/$file"
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# The corpus has to parse and drive requests: kr scans a local server with the small corpus, and the
+# server's own request log has to show route requests arriving. kr's output format is not asserted, the
+# requests it caused are.
+- name: Verify kr loads a route corpus and sends its routes
+  ansible.builtin.shell: |
+    set -eu
+    server=""
+    d=$(mktemp -d)
+    trap 'kill "$server" 2>/dev/null; cd / && rm -rf "$d"' EXIT
+    cd "$d"
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    python3 -m http.server "$port" --bind 127.0.0.1 --directory "$d" 2> "$d/access.log" >/dev/null &
+    server=$!
+    sleep 1
+    # kr ignores SIGTERM, so the timeout must escalate to KILL; 60 s sends far more than the 20 asserted.
+    timeout -k 5 60 /usr/local/bin/kr scan "http://127.0.0.1:$port" -w /opt/kiterunner/wordlists/routes-small.kite -x 2 \
+      > "$d/kr.out" 2>&1 || true
+    n=$(grep -c '"GET /' "$d/access.log" || true)
+    [ "$n" -ge 20 ] || { echo "kr sent $n requests"; tail -20 "$d/kr.out"; exit 1; }
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# ---------------- Java tools with a digest: JNDI-Injection-Exploit, GadgetProbe, WildFly CLI ----------------
+# The jar shape above (versioned path, `java -jar` wrapper), plus a pinned digest: these three publish
+# none or only a SHA-1, so all.yml carries a self-computed sha256 for each.
+- name: Install the digest-pinned Java jars
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "/opt/{{ item.jar }}"
+    checksum: "sha256:{{ item.sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  loop: "{{ binary_tools_pinned_jars }}"
+  loop_control:
+    label: "{{ item.jar }}"
+
+# `deserialization` looks for the standalone jar under this exact path; the release asset carries another
+# name, so the path the check names is a link to the pinned jar.
+- name: Create the GadgetProbe directory the check looks in
+  ansible.builtin.file:
+    path: /opt/GadgetProbe
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Give the GadgetProbe jar the path the check names
+  ansible.builtin.file:
+    src: "/opt/GadgetProbe-{{ gadgetprobe_version }}.jar"
+    dest: /opt/GadgetProbe/GadgetProbeStandalone.jar
+    state: link
+    force: true
+  become: true
+
+- name: Expose the digest-pinned jars on PATH
+  ansible.builtin.copy:
+    dest: "/usr/local/bin/{{ item.command }}"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec java -jar /opt/{{ item.jar }} "$@"
+  become: true
+  loop: "{{ binary_tools_pinned_jars }}"
+  loop_control:
+    label: "{{ item.command }}"
+
+# JNDI-Injection-Exploit has no help option: an unknown one makes it print "Cmdlines parse failed." and
+# exit, which proves its main class and commons-cli loaded. Run bare, it would start three listeners
+# and block, so the run is bounded. GadgetProbe is a library first: the class the checks drive must be in
+# the jar. jboss-cli.sh prints its option list on --help.
+- name: Verify the digest-pinned jars run
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  loop:
+    - "timeout 30 /usr/local/bin/jndi-injection-exploit -h 2>&1 | grep -q 'Cmdlines parse failed'"
+    - "unzip -l /opt/GadgetProbe/GadgetProbeStandalone.jar | grep -q 'com/bishopfox/gadgetprobe/GadgetProbe.class'"
+    - "timeout 60 /usr/local/bin/jboss-cli.sh --help 2>&1 | grep -q -- '--controller'"
+
+# ---------------- .NET SDK (dotnet pack / dotnet nuget push) ----------------
+# Microsoft's tarball with its published sha512, unpacked under /opt; all.yml says why not the apt repo.
+# The `dotnet` muxer resolves its SDKs from its real path, so a symlink on PATH is enough.
+- name: Create the versioned .NET SDK directory
+  ansible.builtin.file:
+    path: "/opt/dotnet-{{ dotnet_sdk_version }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+# The archive is deleted once unpacked, so `get_url` would fetch it again on every provision; the unpacked
+# SDK is what says the pinned version is present.
+- name: Check for the unpacked pinned .NET SDK
+  ansible.builtin.stat:
+    path: "/opt/dotnet-{{ dotnet_sdk_version }}/dotnet"
+  register: binary_tools_dotnet
+
+- name: Download the pinned .NET SDK
+  when: not binary_tools_dotnet.stat.exists
+  ansible.builtin.get_url:
+    url: >-
+      https://builds.dotnet.microsoft.com/dotnet/Sdk/{{ dotnet_sdk_version }}/dotnet-sdk-{{ dotnet_sdk_version }}-linux-x64.tar.gz
+    dest: "/opt/dotnet-{{ dotnet_sdk_version }}.tar.gz"
+    checksum: "sha512:{{ dotnet_sdk_sha512 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: Unpack the .NET SDK
+  when: not binary_tools_dotnet.stat.exists
+  ansible.builtin.unarchive:
+    src: "/opt/dotnet-{{ dotnet_sdk_version }}.tar.gz"
+    dest: "/opt/dotnet-{{ dotnet_sdk_version }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "/opt/dotnet-{{ dotnet_sdk_version }}/dotnet"
+  become: true
+
+# Removed once unpacked: the SDK is large, and `creates:` above is what keeps a re-run from unpacking again.
+- name: Remove the .NET SDK download
+  ansible.builtin.file:
+    path: "/opt/dotnet-{{ dotnet_sdk_version }}.tar.gz"
+    state: absent
+  become: true
+
+- name: Expose dotnet on PATH
+  ansible.builtin.file:
+    src: "/opt/dotnet-{{ dotnet_sdk_version }}/dotnet"
+    dest: /usr/local/bin/dotnet
+    state: link
+    force: true
+  become: true
+
+# Pack a throwaway package the way `dependency-confusion` packs its claim package, with no network and
+# no push: the SDK resolves, MSBuild runs, and the nuspec lands in the .nupkg. `nuget push` is only asked
+# for its help. Telemetry and the first-run banner are off for the run.
+- name: Verify dotnet packs a nuspec package and offers nuget push
+  ansible.builtin.shell: |
+    set -eu
+    d=$(mktemp -d)
+    trap 'cd / && rm -rf "$d"' EXIT
+    cd "$d"
+    sdks=$(/usr/local/bin/dotnet --list-sdks)
+    grep -q '^{{ dotnet_sdk_version | regex_escape }} ' <<< "$sdks" || { echo "SDK {{ dotnet_sdk_version }} not listed: $sdks"; exit 1; }
+    cat > "$d/selftest.nuspec" <<'NUSPEC'
+    <?xml version="1.0"?>
+    <package><metadata><id>Dast.SelfTest</id><version>0.0.1</version><authors>dast</authors><description>self-test</description></metadata></package>
+    NUSPEC
+    cat > "$d/selftest.csproj" <<'CSPROJ'
+    <Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <IncludeBuildOutput>false</IncludeBuildOutput>
+        <NuspecFile>selftest.nuspec</NuspecFile>
+      </PropertyGroup>
+    </Project>
+    CSPROJ
+    cd "$d"
+    /usr/local/bin/dotnet pack selftest.csproj -o out > pack.log 2>&1 || { tail -20 pack.log; exit 1; }
+    listing=$(unzip -l out/Dast.SelfTest.0.0.1.nupkg)
+    grep -q 'Dast.SelfTest.nuspec' <<< "$listing" || { echo "no nuspec in the package"; exit 1; }
+    push_help=$(/usr/local/bin/dotnet nuget push --help)
+    grep -q -- '--api-key' <<< "$push_help"
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+    DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    DOTNET_NOLOGO: "1"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# ---------------- Eclipse Memory Analyzer (headless heap-dump triage) ----------------
+- name: Create the versioned Eclipse MAT directory
+  ansible.builtin.file:
+    path: "/opt/eclipse-mat-{{ eclipse_mat_build }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+# Same reason as the .NET SDK: the archive is removed after unpacking.
+- name: Check for the unpacked pinned Eclipse MAT
+  ansible.builtin.stat:
+    path: "/opt/eclipse-mat-{{ eclipse_mat_build }}/mat/ParseHeapDump.sh"
+  register: binary_tools_mat
+
+- name: Download the pinned Eclipse MAT build
+  when: not binary_tools_mat.stat.exists
+  ansible.builtin.get_url:
+    url: >-
+      https://download.eclipse.org/mat/{{ eclipse_mat_release }}/rcp/MemoryAnalyzer-{{ eclipse_mat_build }}-linux.gtk.x86_64.zip
+    dest: "/opt/eclipse-mat-{{ eclipse_mat_build }}.zip"
+    checksum: "sha512:{{ eclipse_mat_sha512 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: Unpack Eclipse MAT
+  when: not binary_tools_mat.stat.exists
+  ansible.builtin.unarchive:
+    src: "/opt/eclipse-mat-{{ eclipse_mat_build }}.zip"
+    dest: "/opt/eclipse-mat-{{ eclipse_mat_build }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "/opt/eclipse-mat-{{ eclipse_mat_build }}/mat/ParseHeapDump.sh"
+  become: true
+
+- name: Remove the Eclipse MAT download
+  ansible.builtin.file:
+    path: "/opt/eclipse-mat-{{ eclipse_mat_build }}.zip"
+    state: absent
+  become: true
+
+# A wrapper, not a link: ParseHeapDump.sh finds the MemoryAnalyzer launcher next to its own path. The
+# install tree is read-only, so Eclipse keeps its configuration area under the caller's ~/.eclipse.
+- name: Expose MAT's headless parser on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/mat-parse-heap
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/eclipse-mat-{{ eclipse_mat_build }}/mat/ParseHeapDump.sh "$@"
+  become: true
+
+# The headless parse the checks run, on a real dump: a tiny JVM runs out of heap and dumps it, and MAT
+# has to write its Leak Suspects report for that dump.
+- name: Verify MAT parses a heap dump headless
+  ansible.builtin.shell: |
+    set -eu
+    d=$(mktemp -d)
+    trap 'cd / && rm -rf "$d"' EXIT
+    cd "$d"
+    printf '%s\n' 'public class Oom { public static void main(String[] a) {' \
+      'java.util.List<long[]> l = new java.util.ArrayList<>(); while (true) l.add(new long[1 << 16]); } }' > "$d/Oom.java"
+    "{{ selftest_jdk_home }}/bin/java" -Xmx16m -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath="$d/h.hprof" \
+      "$d/Oom.java" >/dev/null 2>&1 || true
+    test -s "$d/h.hprof" || { echo "no heap dump to parse"; exit 1; }
+    timeout 600 /usr/local/bin/mat-parse-heap "$d/h.hprof" org.eclipse.mat.api:suspects > "$d/mat.log" 2>&1 \
+      || { tail -20 "$d/mat.log"; exit 1; }
+    ls "$d"/h_Leak_Suspects.zip >/dev/null || { echo "MAT wrote no report"; tail -20 "$d/mat.log"; exit 1; }
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# ---------------- Adversarial Robustness Toolbox (library venv) ----------------
+# The ds-store shape: its own venv, a command that runs that venv's interpreter, and an import proof. The
+# venv is built on the uv-managed interpreter `art_python` names (all.yml says why), and its path names
+# that version, so a venv built on another interpreter is never reused.
+- name: Remove an ART venv built on the system python
+  ansible.builtin.file:
+    path: /opt/art-venv
+    state: absent
+  become: true
+
+- name: Install the pinned Adversarial Robustness Toolbox into its own venv
+  ansible.builtin.pip:
+    name:
+      - "adversarial-robustness-toolbox=={{ art_version }}"
+      - "packaging=={{ art_packaging_version }}"
+    virtualenv: "/opt/art-py{{ art_python }}-venv"
+    virtualenv_command: "{{ uv_python_paths[art_python] }} -m venv"
+    state: present
+  environment: "{{ dast_root_build_cache_env }}"
+  become: true
+  when: uv_python_paths is defined
+
+- name: Expose the toolbox's interpreter as a command
+  ansible.builtin.copy:
+    dest: /usr/local/bin/art-python
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/art-py{{ art_python }}-venv/bin/python "$@"
+  become: true
+  when: uv_python_paths is defined
+
+- name: Verify the toolbox imports at the pinned version
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    /usr/local/bin/art-python -c 'import art; print(art.__version__)' | grep -qxF '{{ art_version }}'
+  # noqa: command-instead-of-shell risky-shell-pipe  the grep is the assertion.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  when: uv_python_paths is defined
+
+# ---------------- wkhtmltopdf container image ----------------
+# `headless-browser` runs it with `docker run --pull=never`, which fails unless the image is already
+# present. Pulled by digest, so the content is fixed, then tagged with the name the check uses.
+- name: Pull the wkhtmltopdf image by digest
+  community.docker.docker_image:
+    name: "{{ wkhtmltopdf_image }}@{{ wkhtmltopdf_image_digest }}"
+    source: pull
+  become: true
+
+- name: Tag the wkhtmltopdf image with the name the check runs
+  community.docker.docker_image_tag:
+    name: "{{ wkhtmltopdf_image }}@{{ wkhtmltopdf_image_digest }}"
+    repository:
+      - "{{ wkhtmltopdf_image }}:{{ wkhtmltopdf_image_tag }}"
+  become: true
+
+- name: Verify the tagged image runs wkhtmltopdf offline as the tools user
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    docker run --rm --pull=never --network none {{ wkhtmltopdf_image }}:{{ wkhtmltopdf_image_tag }} \
+      wkhtmltopdf --version 2>&1 | grep -q '0.12.6'
+  # noqa: command-instead-of-shell risky-shell-pipe  the grep is the assertion.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false

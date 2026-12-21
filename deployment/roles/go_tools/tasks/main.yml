@@ -35,6 +35,105 @@
   loop_control:
     label: "{{ item.item.name }}"
 
+# A built binary is not a working tool. Each line runs one and greps text only a real start prints: a
+# usage line, a subcommand, a finding. actionlint lints a workflow with a known script injection and has to
+# report it. The workflow's `${{ … }}` braces are produced by printf octal escapes at run time: loop items are
+# templated again when the task runs, so no Jinja-looking brace may appear in the item text itself.
+- name: Verify the IIS, CI/CD and origin scanners run
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+    PATH: "{{ gopath }}/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  loop:
+    - "shortscan --help 2>&1 | grep -qi 'usage: shortscan'"
+    - "poutine --help 2>&1 | grep -q 'analyze_local'"
+    - "hakoriginfinder -h 2>&1 | grep -q 'Usage of'"
+    - >-
+      d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
+      && ob=$(printf '\044\173\173') && cb=$(printf '\175\175')
+      && printf '%s\n' 'on: issues' 'jobs:' '  a:' '    runs-on: ubuntu-latest' '    steps:'
+      "      - run: echo \"$ob github.event.issue.title $cb\"" > "$d/t.yml"
+      && out=$(actionlint -no-color "$d/t.yml" 2>&1 || true) && grep -q 'potentially untrusted' <<< "$out"
+
+# ---------------- wpprobe vulnerability DB ----------------
+# `wordpress` matches plugin versions against wpprobe's Wordfence DB, which `wpprobe update-db` downloads
+# with the operator's Wordfence API key. The key is read from the engine's own credentials store, the
+# store `dast_log_shipper` reads its token from, and never written anywhere: a host without the store
+# entry skips the warm-up and the check runs `update-db` itself when its run environment has the key.
+- name: Check whether this host carries the engine's org config
+  ansible.builtin.stat:
+    path: "{{ go_tools_org_config }}"
+  register: go_tools_org_config_file
+
+- name: Read the engine's org config
+  ansible.builtin.slurp:
+    src: "{{ go_tools_org_config }}"
+  register: go_tools_org_config_raw
+  when: go_tools_org_config_file.stat.exists
+
+- name: Resolve the credentials store the engine uses
+  ansible.builtin.set_fact:
+    go_tools_creds_path: >-
+      {{ ((go_tools_org_config_raw.content | b64decode | from_yaml).creds_path | default(''))
+         | regex_replace('^~', tools_home) }}
+  when: go_tools_org_config_file.stat.exists
+
+- name: Check whether the credentials store exists
+  ansible.builtin.stat:
+    path: "{{ go_tools_creds_path }}"
+  register: go_tools_creds_file
+  when: go_tools_creds_path | default('') | length > 0
+
+- name: Read the credentials store
+  ansible.builtin.slurp:
+    src: "{{ go_tools_creds_path }}"
+  register: go_tools_creds_raw
+  no_log: true
+  when: go_tools_creds_file.stat.exists | default(false)
+
+- name: Resolve the Wordfence API key, if the operator stored one
+  ansible.builtin.set_fact:
+    go_tools_wordfence_key: >-
+      {{ ((go_tools_creds_raw.content | b64decode | from_json)[go_tools_wordfence_ref] | default({})).secret
+         | default('') if (go_tools_creds_file.stat.exists | default(false)) else '' }}
+  no_log: true
+
+- name: Report that the wpprobe DB warm-up is skipped
+  ansible.builtin.debug:
+    msg: >-
+      No `{{ go_tools_wordfence_ref }}` secret in the engine's credentials store, so wpprobe's Wordfence DB
+      is not downloaded at deploy time. Store the key under that ref to warm it.
+  when: go_tools_wordfence_key | length == 0
+
+- name: Download wpprobe's vulnerability DB with the operator's Wordfence key
+  ansible.builtin.command: "{{ gopath }}/bin/wpprobe update-db"
+  environment:
+    HOME: "{{ tools_home }}"
+    WORDFENCE_API_KEY: "{{ go_tools_wordfence_key }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  no_log: true
+  # The DB is live data and is replaced on every run that has the key.
+  changed_when: true
+  when: go_tools_wordfence_key | length > 0
+
+# wpprobe writes the DB under the user config directory (`os.UserConfigDir()`/wpprobe); an empty or
+# missing file means the scan reports no known vulnerability for any plugin.
+- name: Assert the Wordfence DB landed where wpprobe reads it
+  ansible.builtin.command: test -s "{{ tools_home }}/.config/wpprobe/wordfence_vulnerabilities.json"
+  changed_when: false
+  when: go_tools_wordfence_key | length > 0
+
 # No interactsh client config is written here, and no registration is probed.
 #
 # The engine passes `-server` on the argv from `oob.interactsh_server` in dast/config/org.yaml and the
@@ -88,12 +187,17 @@
 - name: Verify ppmap starts
   ansible.builtin.shell: |
     set -eu
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
     # ppmap reads target URLs from stdin and waits for them even with -h, so stdin is closed and the run bounded.
     rc=0; out=$(timeout 30 {{ gopath }}/bin/ppmap -h </dev/null 2>&1) || rc=$?
     [ "$rc" -ne 124 ] || { echo "ppmap -h did not return with stdin closed"; exit 1; }
     grep -qF -- '{{ ppmap_ref }}' <<< "$out" || { echo "ppmap did not start: $out"; exit 1; }
   args:
     executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
   become: true
   become_user: "{{ tools_user }}"
   changed_when: false
@@ -139,6 +243,9 @@
 - name: Verify gf lists and applies the patterns the checks call
   ansible.builtin.shell: |
     set -eu
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
     listed=$(gf -list)
     for p in idor ssrf sqli redirect; do
       grep -qx "$p" <<< "$listed" || { echo "gf has no '$p' pattern"; exit 1; }

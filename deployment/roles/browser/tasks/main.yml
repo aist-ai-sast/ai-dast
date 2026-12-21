@@ -41,9 +41,11 @@
   become: true
   become_user: "{{ tools_user }}"
 
-- name: Install the pinned Playwright wheel into it
+- name: Install the pinned Playwright and Selenium wheels into it
   ansible.builtin.pip:
-    name: "playwright=={{ browser_playwright_version }}"
+    name:
+      - "playwright=={{ browser_playwright_version }}"
+      - "selenium=={{ browser_selenium_version }}"
     virtualenv: "{{ browser_playwright_venv }}"
   become: true
   become_user: "{{ tools_user }}"
@@ -89,7 +91,10 @@
         page.set_content("<title>launch-ok</title>");
         print(page.title());
         b.close(); p.stop()
+    # The tools user cannot write to /, so the browser cannot leave files in its working directory.
+    chdir: /
   environment:
+    HOME: "{{ tools_home }}"
     DEBUG: "pw:browser"
   register: browser_launch
   changed_when: false
@@ -105,3 +110,313 @@
       The browser either did not render ({{ browser_launch.stdout | trim }}) or was launched with
       --no-sandbox. Playwright adds that flag unless chromium_sandbox=True is passed, and this browser
       renders the pages under test.
+
+# ---------------- Playwright's ffmpeg (video evidence) ----------------
+# Fetched with a pinned digest rather than `playwright install ffmpeg`, which downloads unverified; a bare
+# `playwright install` would also fetch its own Chromium, which this role never uses. The archive is
+# staged root-owned under /opt and unpacked into the tools user's Playwright cache, where the driver looks.
+- name: Read the ffmpeg revision the pinned Playwright expects
+  ansible.builtin.command:
+    argv:
+      - "{{ browser_playwright_venv }}/bin/python"
+      - "-c"
+      - >-
+        import json, os, playwright;
+        p = os.path.join(os.path.dirname(playwright.__file__), "driver", "package", "browsers.json");
+        print([b["revision"] for b in json.load(open(p))["browsers"] if b["name"] == "ffmpeg"][0])
+    chdir: /
+  register: browser_ffmpeg_expected
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Assert the pinned ffmpeg revision is the one Playwright expects
+  ansible.builtin.assert:
+    that: browser_ffmpeg_expected.stdout | trim == browser_playwright_ffmpeg_revision
+    fail_msg: >-
+      Playwright {{ browser_playwright_version }} expects ffmpeg revision {{ browser_ffmpeg_expected.stdout | trim }},
+      but browser_playwright_ffmpeg_revision is {{ browser_playwright_ffmpeg_revision }}. Bump the revision
+      and its sha256 together with the Playwright pin.
+
+- name: Create the root-owned ffmpeg staging directory
+  ansible.builtin.file:
+    path: "/opt/playwright-ffmpeg-{{ browser_playwright_ffmpeg_revision }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download Playwright's ffmpeg build at its pinned digest
+  ansible.builtin.get_url:
+    url: >-
+      https://cdn.playwright.dev/dbazure/download/playwright/builds/ffmpeg/{{ browser_playwright_ffmpeg_revision }}/ffmpeg-linux.zip
+    dest: "/opt/playwright-ffmpeg-{{ browser_playwright_ffmpeg_revision }}/ffmpeg-linux.zip"
+    checksum: "sha256:{{ browser_playwright_ffmpeg_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the Playwright ffmpeg directory in the tools user's cache
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.cache/ms-playwright/ffmpeg-{{ browser_playwright_ffmpeg_revision }}"
+    state: directory
+    mode: "0755"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Unpack Playwright's ffmpeg where the driver looks for it
+  ansible.builtin.unarchive:
+    src: "/opt/playwright-ffmpeg-{{ browser_playwright_ffmpeg_revision }}/ffmpeg-linux.zip"
+    dest: "{{ tools_home }}/.cache/ms-playwright/ffmpeg-{{ browser_playwright_ffmpeg_revision }}"
+    remote_src: true
+    creates: "{{ tools_home }}/.cache/ms-playwright/ffmpeg-{{ browser_playwright_ffmpeg_revision }}/ffmpeg-linux"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Make Playwright's ffmpeg executable
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.cache/ms-playwright/ffmpeg-{{ browser_playwright_ffmpeg_revision }}/ffmpeg-linux"
+    mode: "0755"
+  become: true
+  become_user: "{{ tools_user }}"
+
+# The marker `playwright install` writes after a download; with it present, a later `playwright install
+# ffmpeg` treats the pinned build as installed instead of replacing it with an unverified one.
+- name: Mark the pinned ffmpeg as installed for Playwright
+  ansible.builtin.copy:
+    dest: "{{ tools_home }}/.cache/ms-playwright/ffmpeg-{{ browser_playwright_ffmpeg_revision }}/INSTALLATION_COMPLETE"
+    content: ""
+    mode: "0644"
+  become: true
+  become_user: "{{ tools_user }}"
+
+# Recorded the way a check records it: the sandboxed launch above plus `record_video_dir`. The video has to
+# exist, be non-empty and carry a video stream per ffprobe (apt_tools), and the launch must still be
+# sandboxed.
+- name: Verify Playwright records a video with the sandbox on
+  ansible.builtin.shell: |
+    set -euo pipefail
+    d=$(mktemp -d)
+    trap 'cd / && rm -rf "$d"' EXIT
+    cd "$d"
+    DEBUG=pw:browser "{{ browser_playwright_venv }}/bin/python" - "$d" > "$d/out" 2> "$d/err" <<'PY' || { tail -20 "$d/err"; exit 1; }
+    import glob, sys
+    from playwright.sync_api import sync_playwright
+    out = sys.argv[1]
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True, executable_path="{{ browser_chromium_path }}", chromium_sandbox=True)
+        c = b.new_context(record_video_dir=out)
+        page = c.new_page()
+        page.set_content("<title>video-ok</title><body style='background:#c00'>video</body>")
+        page.wait_for_timeout(1000)
+        c.close()
+        b.close()
+    print(glob.glob(out + "/*.webm")[0])
+    PY
+    if grep -q -- '--no-sandbox' "$d/err"; then echo "the recording browser ran with --no-sandbox"; exit 1; fi
+    f=$(tail -1 "$d/out")
+    test -s "$f" || { echo "no video written"; tail -5 "$d/err"; exit 1; }
+    ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$f" | grep -qx video
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
+# ---------------- Selenium ----------------
+# Selenium Manager would discover or download a driver whenever a script omits the Service; offline mode
+# makes that mistake fail instead of fetching. Its config file is read from the user's Selenium cache.
+- name: Create the tools user's Selenium cache directory
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.cache/selenium"
+    state: directory
+    mode: "0755"
+  become: true
+  become_user: "{{ tools_user }}"
+
+- name: Put Selenium Manager in offline mode for the tools user
+  ansible.builtin.copy:
+    dest: "{{ tools_home }}/.cache/selenium/se-config.toml"
+    content: |
+      offline = true
+    mode: "0644"
+  become: true
+  become_user: "{{ tools_user }}"
+
+# Driven the way CLAUDE.md prescribes, with the explicit apt chromedriver; the page title has to come back,
+# and the browser chromedriver started must not carry --no-sandbox.
+- name: Verify Selenium drives the apt Chromium through the explicit chromedriver, sandboxed
+  ansible.builtin.command:
+    argv:
+      - "{{ browser_playwright_venv }}/bin/python"
+      - "-c"
+      - |
+        import os
+        from selenium import webdriver
+        from selenium.webdriver.chrome.options import Options
+        from selenium.webdriver.chrome.service import Service
+        o = Options()
+        o.binary_location = "{{ browser_chromium_path }}"
+        o.add_argument("--headless=new")
+        d = webdriver.Chrome(service=Service("{{ browser_chromedriver_path }}"), options=o)
+        try:
+            d.get("data:text/html,<title>selenium-ok</title>")
+            assert d.title == "selenium-ok", d.title
+            driver_pid = d.service.process.pid
+            browsers = []
+            for pid in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    ppid = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+                    if ppid == driver_pid:
+                        browsers.append(open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode())
+                except (OSError, ValueError, IndexError):
+                    continue
+            assert browsers, "chromedriver started no browser"
+            assert not any("--no-sandbox" in b for b in browsers), browsers
+            print("selenium-ok")
+        finally:
+            d.quit()
+    chdir: /
+  environment:
+    HOME: "{{ tools_home }}"
+    SE_OFFLINE: "true"
+  register: browser_selenium
+  changed_when: false
+  failed_when: browser_selenium.rc != 0 or 'selenium-ok' not in browser_selenium.stdout
+  become: true
+  become_user: "{{ tools_user }}"
+
+# ---------------- nuclei headless on the sandboxed Chromium ----------------
+# How a check runs a nuclei headless template (the wrapper's header says the same):
+#
+#   WS=$(dast-chromium-cdp start)
+#   nuclei -u "$URL" -headless -cdpe "$WS" <template/tag flags>
+#   dast-chromium-cdp stop "$WS"
+#
+# nuclei's own launcher adds --no-sandbox on Linux whatever the flags (`-sc` included), and without `-sc`
+# or `-cdpe` it downloads an unpinned Chromium into ~/.cache/rod/browser. With `-cdpe` it launches nothing
+# and drives this browser, which is the apt Chromium in its namespace sandbox.
+- name: Install the sandboxed CDP browser command
+  ansible.builtin.copy:
+    src: dast-chromium-cdp
+    dest: /usr/local/bin/dast-chromium-cdp
+    owner: root
+    group: root
+    mode: "0755"
+
+# The download guard. A browser rod already fetched is removed (the tools user's own files, removed as that
+# user, so nothing is followed with root's rights), and the directory rod downloads into is recreated
+# root-owned and read-only: a `-headless` run without `-cdpe` then fails on a permission error that names
+# the path, instead of fetching a browser. A guard against mistakes, not a boundary: the tools user owns
+# ~/.cache and could move it aside.
+- name: Read the state of nuclei's browser download directory
+  ansible.builtin.stat:
+    path: "{{ tools_home }}/.cache/rod/browser"
+    follow: false
+  register: browser_rod_dir
+
+- name: Remove a browser nuclei downloaded, as the tools user
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.cache/rod/browser"
+    state: absent
+  become: true
+  become_user: "{{ tools_user }}"
+  when:
+    - browser_rod_dir.stat.exists
+    - not browser_rod_dir.stat.isdir or browser_rod_dir.stat.pw_name != 'root'
+
+- name: Create rod's cache directory for the tools user
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.cache/rod"
+    state: directory
+    mode: "0755"
+  become: true
+  become_user: "{{ tools_user }}"
+
+# Root acts inside the tools user's tree here, so the directory is made through descriptors opened without
+# following links (files/rod_download_guard.py): a link planted at ~/.cache, ~/.cache/rod or the directory
+# itself fails the task instead of steering root's chown/chmod elsewhere.
+- name: Make nuclei's browser download directory root-owned and read-only, refusing links
+  ansible.builtin.script:
+    cmd: rod_download_guard.py "{{ tools_home }}"
+    executable: /usr/bin/python3 -I
+  register: browser_rod_guard
+  changed_when: "'unchanged' not in browser_rod_guard.stdout"
+
+- name: Create the nuclei headless fixture directory
+  ansible.builtin.file:
+    path: "{{ browser_fixture_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the nuclei headless release template
+  ansible.builtin.copy:
+    src: nuclei-headless-selftest.yaml
+    dest: "{{ browser_fixture_dir }}/nuclei-headless-selftest.yaml"
+    owner: root
+    group: root
+    mode: "0644"
+
+# The invocation above, end to end, as the tools user: the browser runs without --no-sandbox, nuclei matches
+# a fixture page through it, its renderers sit in their own user namespace (the namespace sandbox), nothing
+# lands in rod's download directory, and `stop` ends the browser.
+- name: Verify nuclei headless runs on the sandboxed Chromium without downloading one
+  ansible.builtin.shell: |
+    set -euo pipefail
+    ws=""
+    server=""
+    d=$(mktemp -d)
+    trap '[ -n "$ws" ] && dast-chromium-cdp stop "$ws"; kill "$server" 2>/dev/null; cd / && rm -rf "$d"' EXIT
+    cd "$d"
+    rod="{{ tools_home }}/.cache/rod/browser"
+    [ "$(find "$rod" -mindepth 1 | wc -l)" -eq 0 ] || { echo "$rod is not empty"; exit 1; }
+    if touch "$rod/probe" 2>/dev/null; then echo "$rod is writable by the tools user"; exit 1; fi
+
+    ws=$(dast-chromium-cdp start)
+    pid=$(dast-chromium-cdp pid "$ws")
+    argv=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+    grep -q 'chromium' <<< "$argv" || { echo "not the apt chromium: $argv"; exit 1; }
+    if grep -q -- '--no-sandbox' <<< "$argv"; then echo "browser runs with --no-sandbox"; exit 1; fi
+
+    printf '<html><head><title>nuclei-headless-ok</title></head><body>nuclei-headless-ok</body></html>' > "$d/index.html"
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    python3 -m http.server "$port" --bind 127.0.0.1 --directory "$d" >/dev/null 2>&1 &
+    server=$!
+    sleep 1
+    out=$(nuclei -u "http://127.0.0.1:$port/" -headless -cdpe "$ws" -t "{{ browser_fixture_dir }}/nuclei-headless-selftest.yaml" \
+      -duc -nc -silent 2>&1 || true)
+    grep -q 'dast-headless-selftest' <<< "$out" || { echo "nuclei matched nothing through the CDP browser: $out"; exit 1; }
+
+    own_ns=$(readlink "/proc/$pid/ns/user")
+    sandboxed=0
+    pending="$pid"
+    while [ -n "$pending" ]; do
+      read -r p pending <<< "$pending"
+      for child in $(pgrep -P "$p" || true); do
+        pending="$pending $child"
+        tr '\0' ' ' < "/proc/$child/cmdline" 2>/dev/null | grep -q -- '--type=renderer' || continue
+        ns=$(readlink "/proc/$child/ns/user" 2>/dev/null || true)
+        if [ -n "$ns" ] && [ "$ns" != "$own_ns" ]; then sandboxed=1; fi
+      done
+    done
+    [ "$sandboxed" -eq 1 ] || { echo "no renderer runs in its own user namespace: the sandbox is off"; exit 1; }
+
+    [ "$(find "$rod" -mindepth 1 | wc -l)" -eq 0 ] || { echo "nuclei downloaded into $rod"; exit 1; }
+    dast-chromium-cdp stop "$ws"
+    ws=""
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then echo "stop left the browser running"; exit 1; fi
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+    PATH: "/usr/local/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false

@@ -101,6 +101,74 @@ mongosh_version: "2.3.8"
 # Pinned like the rest: the `rapid` channel URL is rolling, so two hosts provisioned a month apart
 # would carry different `gcloud`/`gsutil`/`bq` and neither would ever move again.
 gcloud_sdk_version: "584.0.0"
+# The trufflehog release tarball, verified against the digest its release `checksums.txt` publishes, so
+# the install does not depend on an unpinned installer script fetched from the repository's tip.
+trufflehog_sha256: "5d836eae522540a32ca0f1a1e00efd4c3153a52462466a4b4008fac1e6c1a548"
+# `api-graphql-hunter` brute-forces API routes with kiterunner. `go install` builds the binary as
+# `kiterunner` rather than the `kr` the check calls, so the release tarball is the channel; the digest is
+# the one the release's `kiterunner_<ver>_checksums.txt` publishes.
+kiterunner_version: "1.0.2"
+kiterunner_sha256: "6f0b70aabf747de592445a690281897eebbc45927e9264185d34ffb11637613b"
+# The `.kite` route corpora `kr scan -w` reads. Assetnote's CDN publishes no digest, so both are
+# self-computed (sha256 of the streamed archive): a changed upstream file fails the release instead of
+# silently changing which routes a run tries.
+kiterunner_routes_large_sha256: "e6f4d78f6e607d0352527dee0123ce1ff7ab18fe845ea898b7ca38e0c6a321f2"
+kiterunner_routes_small_sha256: "6f7249887cd66fdbb1220caa2281ee6290111ca444d49d4eafabfee2549e40d9"
+# The Assetnote list `kr scan -A=<name>` otherwise downloads at run time. Cached at deploy time into the
+# tools user's kiterunner directory; that download is TLS-only, the CDN publishes no digest for it.
+kiterunner_assetnote_wordlist: "apiroutes-260227"  # Assetnote retires old names; `kr wordlist list` shows the current one
+# `dependency-confusion` runs `snyk test`. The vendor binary is the honest pin: the npm `snyk` package
+# is a wrapper that downloads this same binary at first run. Digest matches the vendor's
+# `snyk-linux.sha256` and the GitHub release asset. It needs an operator `SNYK_TOKEN` to test anything.
+snyk_version: "1.1310.0"
+snyk_sha256: "a7ce3733bf7f46264ba1981dc7985fb50d6cda5dfd37d35ed774f7924af4854d"
+# `prompt-injection`'s LLM probe runner. The digest is the release asset digest; its `checksums.txt` is
+# sigstore-signed upstream.
+augustus_version: "0.17.1"
+augustus_sha256: "1e86672d2ba983e83d04f81f0a72d91748c698a6f421a5802925572346da2990"
+# SwaggerJacker, for `api-graphql-hunter`'s OpenAPI endpoint sweep. Its tags carry no `v`, so `go install`
+# resolves it only as a pseudo-version; the release asset (GitHub-published digest) is the pin.
+sj_version: "2.8.4"
+sj_sha256: "8fde13c88b55024ff71713c11632fdf3ab891ab7616c67d3d22e72fe8571a4fc"
+# octoscan, one of the GitHub Actions scanners `cicd-pipeline` lists. Its go.mod carries a `replace`
+# directive (actionlint → a fork), which `go install module@version` refuses, so the release binary is the
+# channel; the digest is GitHub's published asset digest, and the streamed binary matched it.
+octoscan_version: "v0.1.7"
+octoscan_sha256: "6435e9cc0e6346741367cbb1803e5b545d8e7031d188c733a0b30f768ab6ebe2"
+# Container-image layer inspection (`dive --ci`); digest from the release's checksums file.
+dive_version: "0.13.1"
+dive_sha256: "0970549eb4a306f8825a84145a2534153badb4d7dcf3febd1967c706367c3d0e"
+# assetnote/surf, the SSRF-candidate host filter `ssrf` names. The release publishes no digest: this one is
+# self-computed from the streamed tarball.
+surf_version: "0.0.5"
+surf_sha256: "e74918cf5e47591c2f80ad3bce3d9c98d835f9c23e0bc3aa5f486d9f53c3b5d0"
+# Eclipse Memory Analyzer, for `spring-actuator`/`deserialization` heap-dump triage. sha512 as published
+# by eclipse.org's download sums; the build stamp is part of the archive name.
+eclipse_mat_release: "1.16.1"
+eclipse_mat_build: "1.16.1.20250109"
+eclipse_mat_sha512: "bf31765edbad3185d3d6a2f2ff23c23a43838b0d46566b0c1d2152dc199e7277492d62318a5b298305870673cb503040fe2ee1000a68f949f333222bdac09149"
+# .NET SDK, so `dependency-confusion` can `dotnet pack`/`dotnet nuget push` (nuget.exe is a Windows
+# binary). Microsoft's own tarball with its published sha512 (release-metadata `releases.json`) rather
+# than the packages.microsoft.com apt repository: the SDK then lives under /opt, off the small system
+# disk, and its `dotnet` cannot collide with the Kali `dotnet-sdk-6.0` package's /usr/bin/dotnet.
+dotnet_sdk_version: "10.0.405"
+dotnet_sdk_sha512: "04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5"
+# Adversarial Robustness Toolbox for `prompt-injection`. A library, so it gets its own venv (the ds-store
+# shape) rather than a system pip install that PEP 668 refuses.
+art_version: "1.20.1"
+# ART imports `packaging` (art.estimators.object_detection) without declaring it, so `import art` fails
+# with ModuleNotFoundError unless the venv carries it; pinned here. The venv is on the uv-managed
+# python3.12 rather than the moving system interpreter.
+art_packaging_version: "25.0"
+art_python: "3.12"
+# `headless-browser` renders with `docker run --pull=never` against this image, so it must already be on
+# the host. Pulled by digest and tagged with the name the check uses.
+wkhtmltopdf_image: "surnet/alpine-wkhtmltopdf"
+wkhtmltopdf_image_tag: "3.20.0-0.12.6-small"
+wkhtmltopdf_image_digest: "sha256:1cc4a5a577acb11e8b0543b52ffc781ffbcd674ca3e277a713fa54bc8fc8ab47"
+# A JDK whose `java` runs a single-file source program: the self-tests that need a live JVM (a heap dump
+# for Eclipse MAT) use it, and the default JRE lacks `jdk.compiler`. apt_tools installs it.
+selftest_jdk_home: "/usr/lib/jvm/java-21-openjdk-amd64"
 
 # ---- Java deserialization / RMI-JMX tooling ----------------------------------
 # Runtime checks may not download these JARs; roles install their pinned artifacts.
@@ -132,6 +200,19 @@ jmxterm_version: "1.0.4"
 marshalsec_repo: "https://github.com/mbechler/marshalsec.git"
 marshalsec_ref: "243c5aa878b7385ca91c6c17c31eef6dc39f6a6b"
 marshalsec_version: "0.0.3"
+# JNDI-Injection-Exploit, the one-shot LDAP/RMI/HTTP referral server `jndi-log4shell` names. The 2019
+# release publishes no digest: self-computed from the streamed jar.
+jndi_injection_exploit_version: "1.0"
+jndi_injection_exploit_sha256: "53517fdc0d386c7dfd4546e9e83150f85dab0662dbcaf9bf0f9dd82fab3a07e9"
+# GadgetProbe (library + Burp extension) for `deserialization`'s classpath fingerprinting. No published
+# digest: self-computed from the streamed jar.
+gadgetprobe_version: "1.0"
+gadgetprobe_sha256: "6f69f2d8fb896e8151d00dd9b22ea021b05ebda0b5893be02785e2050c054199"
+# The WildFly CLI client jar behind `jboss-cli.sh` (`insecure-management-interface`). Maven Central
+# publishes sha1 19303a23d1a5d448939d44c2a3a4da8cb6871439 for it; the sha256 here is self-computed from the
+# same streamed jar, which matched that sha1, so the install is not pinned to a SHA-1 digest alone.
+wildfly_cli_version: "34.0.1.Final"
+wildfly_cli_sha256: "d155b49e57fc8c759003cb97c1463bf92b81435bfb9ae80cd6dc42c7e719f90e"
 
 # ---- Agent CLI ---------------------------------------------------------------
 # Claude Code, native installer (~/.local/share/claude/versions/<ver>). Soft
@@ -147,6 +228,24 @@ claude_code_version: "2.1.332"
 # supports (the same per-patch limitation sdkmanager's platform-tools carry). plormber has one commit.
 uv_version: "0.12.20"
 uv_sha256: "6590717592ace991ff83a63fef799e3ad9d33ecc8f96c5d6bdd732496e79337f"
+# Shared, root-owned uv-managed interpreters for the tools the host's own python cannot run (each consumer
+# says why). uv verifies each python-build-standalone download against the digest it ships with, and
+# the interpreter resolved for a minor version is fixed by `uv_version`.
+uv_python_install_dir: /opt/uv-python
+uv_python_versions: ["3.11", "3.12"]
+# Where root-run package installs (pip into /opt venvs, npm into /opt prefixes, uv, go builds) keep
+# their download caches: under /opt, which the `data_disk` role bind-mounts from the data disk (and
+# asserts is on it) when the config names `dast_data_root`, instead of /root on the system disk. Not the
+# tools user's home: root writing into a tree that account controls is the planted-link hazard the
+# binary_tools staging comment describes. Tools-user installs keep their caches in that user's home,
+# which the same role places on the data disk.
+dast_root_build_cache: /opt/dast-build-cache
+dast_root_build_cache_env:
+  PIP_CACHE_DIR: "{{ dast_root_build_cache }}/pip"
+  npm_config_cache: "{{ dast_root_build_cache }}/npm"
+  UV_CACHE_DIR: "{{ dast_root_build_cache }}/uv"
+  GOCACHE: "{{ dast_root_build_cache }}/go-build"
+  GOMODCACHE: "{{ dast_root_build_cache }}/go-mod"
 plormber_repo: "https://github.com/elttam/plormber.git"
 plormber_ref: "b1231758eccc9609eb514ff2d77196d28d8baa26"
 # `api-graphql-hunter`'s schema-driven sweep. GraphQLer (MIT) requires-python <3.13, so it builds through
@@ -158,7 +257,19 @@ graphqler_ref: "8e87e41d4d4d95b13ed6ddf05ebb352a17aa8531"
 
 # ---- git+build tools ---------------------------------------------------------
 jwt_tool_repo: "https://github.com/ticarpi/jwt_tool"
-jwt_tool_ref: "master"                  # repo has no tags; pin a commit in CI if needed
+# The repository has no tags; pinned to a commit like the other clones.
+jwt_tool_ref: "3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b"
+# jwt_tool runs in its own venv on the uv-managed python3.12: on python3.14, configparser refuses to
+# write a key containing a delimiter (`InvalidWriteError`), and jwt_tool's first-run config has such a
+# key, so the file is cut off before `[argvals]` and every later run dies on `KeyError: 'argvals'`. Its
+# requirements.txt names no versions, so they are pinned here.
+jwt_tool_python: "3.12"
+jwt_tool_requirements:
+  - "termcolor==3.3.0"
+  - "cprint==1.2.2"
+  - "pycryptodomex==3.24.2"
+  - "requests==2.34.2"
+  - "ratelimit==2.2.1"
 # `network-services` drives PRET (Printer Exploitation Toolkit) for PJL/PS/PCL filesystem access and
 # NVRAM dumps. A py2-era cmd.Cmd tool that runs on python3 (SyntaxWarnings only) and batches commands
 # over stdin; colorama + pysnmp are its optional deps. Pinned by commit (the repo has no tags).
@@ -295,6 +406,51 @@ shapeshifter_ref: "7df74fb75942cce1a8bc9395c88391564217ef41"
 # module and `go mod tidy` fetches its two deps (argparse, x/net/websocket) before `go build`.
 whitechocolate_repo: "https://github.com/slyd0g/WhiteChocolateMacademiaNut"
 whitechocolate_ref: "b024f72f6350fb62853f06052a8431d20e76db7a"
+# npm releases into versioned /opt prefixes (the asar shape). npm verifies each tarball against the
+# registry's sha512 `dist.integrity` for the pinned version.
+#   retire (`pci-webapp`, `browser-extension`): known-vulnerable JS libraries.
+retire_version: "6.1.3"
+#   pp-finder (`dependency-confusion` reference): prototype-pollution gadget finder.
+pp_finder_version: "2.0.1"
+#   promptfoo (`prompt-injection` red-team runner). Declares Node 22.22+/24.15+, so its wrapper names the
+#   apt /usr/bin/node rather than the tools user's nvm Node 20 — the webcrack shape.
+promptfoo_version: "0.128.0"
+#   wscat (`websocket` names it beside websocat).
+wscat_version: "6.1.0"
+# DepFuzzer (`dependency-confusion`): dependency-takeover checker. No releases; its requirements.txt pins
+# every dependency.
+depfuzzer_repo: "https://github.com/synacktiv/DepFuzzer"
+depfuzzer_ref: "4fbf3c522918257a668aba3b00e08b5d66065962"
+# tplmap (`ssti`): imports `telnetlib`, removed from the stdlib in python3.13, and its requirements.txt pins
+# python2-era wheels, so it runs on the uv-managed python3.11 with current pins of its two real imports.
+tplmap_repo: "https://github.com/epinna/tplmap"
+tplmap_ref: "616b0e527f62dd0930e6346ede6bef79e9bcf717"
+tplmap_python: "3.11"
+tplmap_requirements: ["requests==2.34.2", "PyYAML==6.0.3"]
+# promptmap (`prompt-injection`). The PyPI `promptmap` is an unrelated project, so it is a clone. Its
+# requirements.txt names no versions; these are the releases current at the pinned commit. On the
+# uv-managed python3.12, where every one of them ships a wheel.
+promptmap_repo: "https://github.com/utkusen/promptmap"
+promptmap_ref: "432e072ae654788ad5b30172d42f3b1bcbda21cf"
+promptmap_python: "3.12"
+promptmap_requirements:
+  - "openai==2.8.1"
+  - "anthropic==0.75.0"
+  - "ollama==0.6.1"
+  - "google-genai==1.52.0"
+  - "requests==2.34.2"
+  - "tiktoken==0.12.0"
+  - "PyYAML==6.0.3"
+# sjet (`java-rmi`): the siberas JMX MLet exploit, a jython program like MJET.
+sjet_repo: "https://github.com/siberas/sjet"
+sjet_ref: "dd2a4e61efc6cd0c6d92077bfc674fcaf4679590"
+# Read-only reference data `type-juggling` reads: spaze/hashes (the magic-hash catalogue) and
+# Loose-Compare-Tables (per-language loose-comparison tables). Neither carries a license file, the same
+# standing as mt_rand-reverse: cloned at deploy time, not redistributed.
+magic_hashes_repo: "https://github.com/spaze/hashes"
+magic_hashes_ref: "3156a9d17d8b5cbba561aef2338e64d2e4428b15"
+loose_compare_tables_repo: "https://github.com/Hakumarachi/Loose-Compare-Tables"
+loose_compare_tables_ref: "1193db49930f1e9fa5edf11a96467f501b0c6f75"
 
 # Where the controller can read this repository. It is the bind-mount point inside the pinned
 # ansible container (`execution-environment.Dockerfile`), meaningless to any other execution model —
@@ -344,3 +500,9 @@ dast_metrics_listener_port: 9464
 # GitHub CLI apt repository keyring (cli.github.com), pinned by digest; it carries the 2C61... and
 # 7F38... signing keys. A rotation upstream fails `binary_tools` until this is reviewed and bumped.
 github_cli_keyring_sha256: "6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b"
+
+# File capabilities for the raw-socket scanners (the `capabilities` role). On: the checks run unattended as
+# the tools user, which has no sudo for these, so without the grant masscan and arp-scan cannot open a raw
+# socket at all and their checks fall back or report nothing. The grant only works while the runner unit
+# keeps `NoNewPrivileges=no`; hardening it to `yes` silently voids every file capability.
+grant_rawsocket_caps: true

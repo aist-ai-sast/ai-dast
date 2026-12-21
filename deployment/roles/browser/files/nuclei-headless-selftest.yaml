@@ -1,0 +1,19 @@
+id: dast-headless-selftest
+
+info:
+  name: DAST headless self-test
+  author: dast
+  severity: info
+  description: Release check for nuclei attached to the sandboxed Chromium over CDP; matches a fixture page.
+
+headless:
+  - steps:
+      - action: navigate
+        args:
+          url: "{{BaseURL}}"
+      - action: waitload
+    matchers:
+      - type: word
+        part: body
+        words:
+          - "nuclei-headless-ok"

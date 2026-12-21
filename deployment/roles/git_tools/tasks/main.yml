@@ -2,22 +2,20 @@
 # Tools installed from pinned git revisions and exposed through PATH wrappers.
 
 # ---------------- jwt_tool ----------------
+# all.yml says why it runs on the managed python3.12 (the `uv` role) and not the system interpreter.
 - name: Clone jwt_tool
   ansible.builtin.git:
     repo: "{{ jwt_tool_repo }}"
     dest: /opt/jwt_tool
     version: "{{ jwt_tool_ref }}"
-    depth: 1
-  register: git_tools_jwt_clone
 
-- name: Install jwt_tool python deps
+- name: Give jwt_tool its own venv on the managed python3.12, with its dependencies pinned
   ansible.builtin.pip:
-    requirements: /opt/jwt_tool/requirements.txt
+    name: "{{ jwt_tool_requirements }}"
+    virtualenv: /opt/jwt_tool-venv
+    virtualenv_command: "{{ uv_python_paths[jwt_tool_python] }} -m venv"
     state: present
-    extra_args: "--break-system-packages"
-  # A handler would fire once at the end of the play; this must run BEFORE the wrapper below
-  # exposes jwt_tool on PATH, or the first invocation hits missing dependencies.
-  when: git_tools_jwt_clone is changed  # noqa: no-handler
+  when: uv_python_paths is defined
 
 - name: Expose jwt_tool on PATH
   ansible.builtin.copy:
@@ -27,7 +25,62 @@
     mode: "0755"
     content: |
       #!/bin/sh
-      exec /usr/bin/python3 /opt/jwt_tool/jwt_tool.py "$@"
+      exec /opt/jwt_tool-venv/bin/python /opt/jwt_tool/jwt_tool.py "$@"
+  when: uv_python_paths is defined
+
+# jwt_tool keeps its config in the caller's ~/.jwt_tool and builds it on first run, then exits 1. A file a
+# python3.14 run cut off before `[argvals]` is never rebuilt by jwt_tool itself, so it is removed here and
+# the first run happens at deploy time rather than as a failed check.
+- name: Check whether the tools user's jwt_tool config is complete
+  ansible.builtin.command: grep -q '^\[argvals\]' "{{ tools_home }}/.jwt_tool/jwtconf.ini"
+  register: git_tools_jwt_conf
+  changed_when: false
+  failed_when: git_tools_jwt_conf.rc not in [0, 1, 2]
+  when: uv_python_paths is defined
+
+- name: Remove a jwt_tool config that stops before [argvals]
+  ansible.builtin.file:
+    path: "{{ tools_home }}/.jwt_tool/jwtconf.ini"
+    state: absent
+  when: uv_python_paths is defined and git_tools_jwt_conf.rc == 1
+
+# jwt_tool exits 1 on every path, a finished decode included, so its status separates nothing; the output
+# does. A run that printed no decoded claim built (or, after a version change, rebuilt) the config.
+- name: Let jwt_tool build its config as the tools user
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    /usr/local/bin/jwt_tool "{{ git_tools_jwt_selftest_token }}"
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  register: git_tools_jwt_first_run
+  changed_when: "'dast-selftest' not in git_tools_jwt_first_run.stdout"
+  failed_when: git_tools_jwt_first_run.rc not in [0, 1]
+  when: uv_python_paths is defined
+
+# The claim value is only in the token's base64 payload, so seeing it in clear proves the decode ran. A
+# traceback (the `KeyError: 'argvals'` mode) exits 1 too, so the claim is what is asserted.
+- name: Verify jwt_tool decodes a token as the tools user
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    /usr/local/bin/jwt_tool "{{ git_tools_jwt_selftest_token }}"
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  register: git_tools_jwt_decode
+  changed_when: false
+  failed_when: git_tools_jwt_decode.rc not in [0, 1] or 'dast-selftest' not in git_tools_jwt_decode.stdout
+  when: uv_python_paths is defined
 
 # ---------------- PRET ----------------
 # PRET has no requirements file; install its output and SNMP dependencies explicitly.
@@ -58,7 +111,17 @@
 
 # ``--help`` imports every PRET mode without contacting a printer.
 - name: Verify PRET loads on python3
-  ansible.builtin.command: /usr/local/bin/pret --help
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    /usr/local/bin/pret --help
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- corsy ----------------
@@ -90,14 +153,42 @@
       exec /usr/bin/python3 /opt/corsy/corsy.py "$@"
 
 - name: Verify corsy answers
-  ansible.builtin.shell: corsy --help
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    corsy --help
   # noqa: command-instead-of-shell  the wrapper is found through PATH, which the command module skips
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- smuggler / h2csmuggler / openredirex ----------------
 # Three bare script repos the batch-6 checks name. Same shape as corsy: pinned clone plus a PATH
 # wrapper, because none of them ships an installable package. Their Python imports are already on the
 # image, so there is no pip step to drift.
+
+# h2csmuggler, evilarc and php_filter_chains_oracle_exploit are patched in place after their clone. The git
+# module (with `force`) resets a modified checkout on every run, and the patch then reapplies — two changes
+# per provision for nothing. So each clone runs only when the checkout is not at its pinned commit (absent,
+# or the pin was bumped); a checkout already at the pin keeps its patch, and the idempotent `replace`
+# tasks then report ok. The refs are full commit SHAs, so the comparison is exact.
+- name: Read the commit each patched clone has checked out
+  ansible.builtin.command:
+    argv: [git, -C, "/opt/{{ item }}", rev-parse, HEAD]
+  register: git_tools_patched_heads
+  changed_when: false
+  failed_when: false
+  loop: [smuggler, h2csmuggler, openredirex, evilarc, php_filter_chains_oracle_exploit]
+
+- name: Record the checked-out commits
+  ansible.builtin.set_fact:
+    git_tools_checked_out: >-
+      {{ dict(git_tools_patched_heads.results | map(attribute='item')
+              | zip(git_tools_patched_heads.results | map(attribute='stdout') | map('trim'))) }}
+
 - name: Clone the script-repo scanners
   ansible.builtin.git:
     repo: "{{ item.repo }}"
@@ -115,6 +206,7 @@
     - { name: openredirex, repo: "{{ openredirex_repo }}", ref: "{{ openredirex_ref }}", entry: openredirex.py }
   loop_control:
     label: "{{ item.name }}"
+  when: git_tools_checked_out[item.name] != item.ref
 
 # Replace removed ``ssl.wrap_socket`` on Python 3.12+ while preserving CERT_NONE and adding SNI.
 - name: Make h2csmuggler work on Python 3.12+
@@ -144,8 +236,18 @@
     label: "{{ item.name }}"
 
 - name: Verify the script-repo scanners answer
-  ansible.builtin.shell: "{{ item }} --help"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    {{ item }} --help
+  args:
+    executable: /bin/bash
   # noqa: command-instead-of-shell  the wrappers are found through PATH, which the command module skips
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
   loop: [smuggler, h2csmuggler, openredirex]
 
@@ -167,6 +269,11 @@
         assert "ssl.wrap_socket(" not in code, "still calls the API removed in Python 3.12"
         assert "SSLContext" in code and "server_hostname" in code, "TLS path was not patched"
         print("h2csmuggler TLS path OK on", sys.version.split()[0])
+    chdir: /
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # reverse_mt_rand's obsolete shebang is bypassed by the explicit Python 3 wrapper below.
@@ -194,12 +301,19 @@
 - name: Verify mt_rand-reverse actually recovers a known PHP mt_rand() seed
   # Full round-trip validates recovery and both interpreter bindings.
   ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
     set -eu
     pair=$(php -r 'mt_srand(1337); $a=mt_rand(); for($i=0;$i<226;$i++) mt_rand(); echo $a," ",mt_rand();')
     reverse_mt_rand $pair 0 4294967295 | grep -q '^1337$'
     php -l /opt/mt_rand-reverse/display_mt_rand.php >/dev/null
   # noqa: risky-shell-pipe  dash (ansible's /bin/sh) lacks pipefail; under `set -e` the `grep -q` on empty
   # input already fails a broken reverser, so it is the assertion.
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # Dedicated venv for Python and V8 PRNG state-recovery libraries without native CLIs.
@@ -255,12 +369,24 @@
             rc.submit(r.getrandbits(32))
         assert rc.predict_getrandbits(32) == r.getrandbits(32), "randcrack did not recover the state"
         print("randcrack OK")
+    chdir: /
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 - name: Verify the V8 Math.random predictor reproduces the known vector
-  ansible.builtin.shell: >
-    test "$(v8-random-predict 0.9311600617849973 0.3551442693830502 0.7923158995678377
-    0.787777942408997 0.376372264303491)" = "0.23137147109312428"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    test "$(v8-random-predict 0.9311600617849973 0.3551442693830502 0.7923158995678377 \
+      0.787777942408997 0.376372264303491)" = "0.23137147109312428"
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- torghostng ----------------
@@ -304,8 +430,14 @@
 
 - name: Verify torghostng on PATH
   ansible.builtin.shell: command -v torghostng
+  args:
+    chdir: /
   # noqa: command-instead-of-shell  `command -v` is a shell builtin; the command module runs no
   # shell, so it looks for an executable named `command` and reports the tool as absent.
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- gopherus (SSRF gopher payload generator) ----------------
@@ -558,7 +690,8 @@
   ansible.builtin.shell: |
     set -eu
     work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work"
     if grep -q dast-webcrack-roundtrip /opt/webcrack-fixture/obfuscated.js; then echo "fixture carries the marker in clear"; exit 1; fi
     webcrack /opt/webcrack-fixture/obfuscated.js -o "$work/out" >/dev/null 2>&1 \
       || { echo "webcrack failed on $(/usr/bin/node --version); it needs Node 22 or 24"; exit 1; }
@@ -566,7 +699,10 @@
       || { echo "webcrack recovered nothing on $(/usr/bin/node --version); it needs Node 22 or 24"; exit 1; }
   args:
     executable: /bin/bash
-    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- SSRFmap ----------------
@@ -606,14 +742,47 @@
       # elsewhere. The venv interpreter is what keeps its pinned `requests` off the system.
       cd /opt/ssrfmap && exec /opt/ssrfmap-venv/bin/python ssrfmap.py "$@"
 
+# SSRFmap writes every file it reads off a target (readfiles, the cloud-metadata modules) to `loot/<host>/`
+# relative to the clone, which is root-owned; without this directory each of those modules fails with
+# PermissionError at the moment it has data. Owner-only: the contents are target data. `loot/` is in the
+# repository's .gitignore, so the clone task above does not see it as a local change.
+- name: Give the tools user the SSRFmap loot directory
+  ansible.builtin.file:
+    path: /opt/ssrfmap/loot
+    state: directory
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0750"
+
+- name: Verify SSRFmap can write loot as the tools user
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd /opt/ssrfmap
+    /opt/ssrfmap-venv/bin/python -c "from core.utils import loot_path; p = loot_path('dast-selftest', 't.txt'); p.write_text('ok'); print(p)" \
+      | grep -q 'loot/dast-selftest/t.txt'
+    rm -rf /opt/ssrfmap/loot/dast-selftest
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+
 # Each of these resolves on PATH — a clone plus a wrapper, or an npm release plus a symlink — and still
 # fails when the interpreter, the working directory or a dependency is wrong. Running them from an
 # unrelated directory is the only check that sees that.
 - name: Verify the PATH-exposed tools run from an unrelated working directory
-  ansible.builtin.shell: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
   # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
   args:
-    chdir: /tmp
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
   loop:
     - "gopherus --help 2>&1 | grep -qi exploit"
@@ -703,10 +872,18 @@
 # The same rule as the block above: a wrapper that resolves on PATH still fails on its interpreter, its
 # working directory or a missing dependency, and only running it sees that.
 - name: Verify the two secrets-check clones run from an unrelated working directory
-  ansible.builtin.shell: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
   # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
   args:
-    chdir: /tmp
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
   loop:
     - "SubDomainizer.py -h 2>&1 | grep -qi 'usage\\|subdomain'"
@@ -738,8 +915,10 @@
     version: "{{ evilarc_ref }}"
     # Patched in place below (python2 print → python3), so the next provision's clone would refuse over the
     # local modification without force and abort the role. force re-checks out the pinned ref clean; the
-    # idempotent `replace` re-applies. Same fix as the script-repo clone above.
+    # idempotent `replace` re-applies. Same fix as the script-repo clone above, and like it the clone runs
+    # only when the checkout is not at the pin.
     force: true
+  when: git_tools_checked_out['evilarc'] != evilarc_ref
 
 # evilarc ships one python2 `print` statement and nothing else python2. 2to3 was removed in python3.13, so
 # the single line is rewritten here rather than by a converter — the same targeted-fix shape h2csmuggler
@@ -791,10 +970,18 @@
 # Running each is the only check that catches a wrong interpreter, the evilarc print conversion not landing,
 # or a missing venv dependency — none of which `--help` resolving on PATH alone would show.
 - name: Verify the LFI clones run from an unrelated working directory
-  ansible.builtin.shell: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
   # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
   args:
-    chdir: /tmp
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
   loop:
     - "php_filter_chain_generator --help 2>&1 | grep -qi 'chain\\|usage'"
@@ -812,8 +999,9 @@
     dest: /opt/php_filter_chains_oracle_exploit
     version: "{{ php_filter_chains_oracle_ref }}"
     # Patched in place below; force re-checks out the pinned ref clean and the `replace` re-applies, the
-    # evilarc shape.
+    # evilarc shape, including running only when the checkout is not at the pin.
     force: true
+  when: git_tools_checked_out['php_filter_chains_oracle_exploit'] != php_filter_chains_oracle_ref
 
 # The bruteforcer sizes its progress output with `os.get_terminal_size()`, which raises without a terminal
 # — every agent job and every release runs without one, so the tool died on its first character.
@@ -878,7 +1066,8 @@
     set -eu
     server=""
     work=$(mktemp -d)
-    trap 'kill "$server" 2>/dev/null; rm -rf "$work"' EXIT
+    trap 'kill "$server" 2>/dev/null; cd / && rm -rf "$work"' EXIT
+    cd "$work"
     printf 'dastoracle!!' > "$work/secret"
     port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     python3 -I /opt/php_filter_chains_oracle_exploit-sink.py "$port" &
@@ -890,21 +1079,28 @@
       || { echo "the oracle did not leak the known file"; tail -5 "$work/oracle.log" 2>/dev/null; exit 1; }
   args:
     executable: /bin/bash
-    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 - name: Verify wrapwrap's chain wraps a file when PHP applies it
   ansible.builtin.shell: |
     set -eu
     work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work"
     printf 'dastwrapwrap-18byt' > "$work/secret"
     wrapwrap "$work/secret" '{"message":"' '"}' 18 --output "$work/chain" >/dev/null < /dev/null
     out=$(php -r 'echo file_get_contents(file_get_contents($argv[1]));' "$work/chain")
     [ "$out" = '{"message":"dastwrapwrap-18byt"}' ] || { echo "unexpected wrapwrap output: $out"; exit 1; }
   args:
     executable: /bin/bash
-    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- GWTMap (GWT-RPC method enumeration) ----------------
@@ -949,7 +1145,8 @@
     set -eu
     server=""
     work=$(mktemp -d)
-    trap 'kill "$server" 2>/dev/null; rm -rf "$work"' EXIT
+    trap 'kill "$server" 2>/dev/null; cd / && rm -rf "$work"' EXIT
+    cd "$work"
     port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     python3 -m http.server "$port" --bind 127.0.0.1 --directory /opt/GWTMap-fixture >/dev/null 2>&1 &
     server=$!
@@ -959,7 +1156,10 @@
     ls "$work"/*.cache.js >/dev/null || { echo "gwtmap wrote no backup"; exit 1; }
   args:
     executable: /bin/bash
-    chdir: /tmp
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- graphql-advanced GraphQL tooling: graphql-cop / clairvoyance / shapeshifter ----------
@@ -1062,10 +1262,18 @@
 # Running each catches a wrong interpreter, a missing venv dependency or a broken console entry — none of
 # which a PATH resolution alone would show.
 - name: Verify the GraphQL clones run from an unrelated working directory
-  ansible.builtin.shell: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
   # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
   args:
-    chdir: /tmp
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
   # grep only the success-only token `usage` — NOT the tool's own name, which an import-error traceback
   # prints inside its /opt path and would false-pass on a broken venv (the whole point of running it).
@@ -1110,9 +1318,17 @@
   when: git_tools_wcmn_clone is changed or not git_tools_wcmn_binary.stat.exists  # noqa: no-handler
 
 - name: Verify WhiteChocolateMacademiaNut runs
-  ansible.builtin.shell: WhiteChocolateMacademiaNut --help 2>&1 | grep -qi 'usage'
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    WhiteChocolateMacademiaNut --help 2>&1 | grep -qi 'usage'
   # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline (binary found through PATH); the
   # `grep -qi` is the assertion, so pipefail on the tool's own exit would only fight it.
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- SALSA (salesforce Aura scanner) ----------------
@@ -1155,9 +1371,17 @@
 - name: Verify salsa runs
   # `salsa -h` prints its banner but exits non-zero (argparse variant), so grep the banner rather than
   # trust the exit code; a broken/absent jar prints neither the banner nor exits through this line.
-  ansible.builtin.shell: salsa -h 2>&1 | grep -qi 'SALesforce Scanner for Aura'
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    salsa -h 2>&1 | grep -qi 'SALesforce Scanner for Aura'
   # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline (binary found through PATH); the
   # `grep -qi` is the assertion.
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- aura-dump (salesforce object/Apex dumper) ----------------
@@ -1185,9 +1409,17 @@
   # Grep the -h description line, not "aura": the tool's name is a substring of its own /opt path, so a
   # broken-clone traceback printing that path would false-pass `grep aura`. The description prints only
   # on a real argparse start.
-  ansible.builtin.shell: aura-dump -h 2>&1 | grep -qi 'exploit salesforce'
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    aura-dump -h 2>&1 | grep -qi 'exploit salesforce'
   # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline (binary found through PATH); the
   # `grep -qi` is the assertion.
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # ---------------- STEWS (WebSocket security suite) ----------------
@@ -1231,9 +1463,281 @@
   # One success-only token per binary from its argparse -h (a working start prints it; a broken venv/clone
   # traceback prints path frames, not these). vuln-detect: the `-1` option help line. fingerprint: the
   # "Fingerprinting" description word — the path frame is STEWS-fingerprint.py (no -ing), so it cannot match.
-  ansible.builtin.shell: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
   # noqa: command-instead-of-shell risky-shell-pipe  guarded pipeline; the `grep -qi` is the assertion.
   loop:
     - "stews-vuln-detect -h 2>&1 | grep -qi 'Cross-site WebSocket Hijacking'"
     - "stews-fingerprint -h 2>&1 | grep -qi 'fingerprinting'"
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
+
+# ---------------- npm releases: retire / pp-finder / promptfoo / wscat ----------------
+# The asar shape: a pinned release into a versioned /opt prefix, npm checking each tarball against the
+# registry's sha512. npm is already on root's PATH from the asar block, and its cache lives under
+# `dast_root_build_cache` through this role's environment (site.yml).
+- name: Create the versioned npm release directories
+  ansible.builtin.file:
+    path: "/opt/{{ item.name }}-{{ item.version }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ git_tools_npm_releases }}"
+  loop_control:
+    label: "{{ item.name }} {{ item.version }}"
+
+- name: Install the pinned npm releases
+  community.general.npm:
+    name: "{{ item.package }}"
+    version: "{{ item.version }}"
+    path: "/opt/{{ item.name }}-{{ item.version }}"
+    state: present
+  loop: "{{ git_tools_npm_releases }}"
+  loop_control:
+    label: "{{ item.name }} {{ item.version }}"
+
+- name: Expose the npm releases that need no wrapper on PATH
+  ansible.builtin.file:
+    src: "/opt/{{ item.name }}-{{ item.version }}/node_modules/.bin/{{ item.bin }}"
+    dest: "/usr/local/bin/{{ item.bin }}"
+    state: link
+    force: true
+  loop: "{{ git_tools_npm_releases | selectattr('link') | list }}"
+  loop_control:
+    label: "{{ item.bin }}"
+
+# retire's vulnerability repository is live data: pinning it would freeze the advisories it knows. So it is
+# refreshed at each deploy into the release's prefix (TLS-only, no digest exists for a moving file), and
+# the wrapper points retire at that copy unless the caller names a repository, so a run reads a fixed local
+# file instead of fetching GitHub per scan.
+- name: Refresh retire's vulnerability repository
+  ansible.builtin.get_url:
+    url: https://raw.githubusercontent.com/RetireJS/retire.js/master/repository/jsrepository-v5.json
+    dest: "/opt/retire-{{ retire_version }}/jsrepository-v5.json"
+    force: true
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Expose retire on PATH with the local vulnerability repository
+  ansible.builtin.copy:
+    dest: /usr/local/bin/retire
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      bin=/opt/retire-{{ retire_version }}/node_modules/.bin/retire
+      for arg in "$@"; do
+        case "$arg" in --jsrepo|--jsrepo=*) exec "$bin" "$@" ;; esac
+      done
+      exec "$bin" --jsrepo /opt/retire-{{ retire_version }}/jsrepository-v5.json "$@"
+
+# The webcrack reason: npm built promptfoo's native modules against the apt Node it ran under, and the
+# release declares Node 22.22+/24.15+, while the tools user's PATH puts nvm Node 20 first. Telemetry and
+# the update check are off, so a run sends nothing to the vendor and does not stall on a version probe.
+- name: Expose promptfoo on PATH on the apt Node
+  ansible.builtin.copy:
+    dest: /usr/local/bin/promptfoo
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      export PROMPTFOO_DISABLE_TELEMETRY=1 PROMPTFOO_DISABLE_UPDATE=1
+      exec /usr/bin/node /opt/promptfoo-{{ promptfoo_version }}/node_modules/promptfoo/dist/src/entrypoint.js "$@"
+
+# retire must match a known-vulnerable library in a fixture, which proves it read the local repository and
+# scanned the file; it exits 13 on a finding, so the output is captured rather than piped.
+- name: Verify the npm releases run as the tools user
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+    PATH: "{{ tools_home }}/.config/nvm/versions/node/{{ node_version }}/bin:/usr/local/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  loop:
+    - >-
+      d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && printf '/*! jQuery v1.8.1 */\n' > "$d/jquery-1.8.1.min.js"
+      && out=$(retire --path "$d" --outputformat json 2>/dev/null || true) && grep -q '"component":"jquery"' <<< "$out"
+    - "pp-finder --help 2>&1 | grep -qi 'subcommand'"
+    - "promptfoo --version 2>&1 | grep -qxF '{{ promptfoo_version }}'"
+    - "wscat --version 2>&1 | grep -qxF '{{ wscat_version }}'"
+
+# ---------------- DepFuzzer (dependency takeover) ----------------
+# No releases; its requirements.txt pins every dependency, so the venv installs exactly those. The entry
+# point is main.py, which imports `utils/` relative to its own directory.
+- name: Clone DepFuzzer
+  ansible.builtin.git:
+    repo: "{{ depfuzzer_repo }}"
+    dest: /opt/DepFuzzer
+    version: "{{ depfuzzer_ref }}"
+
+- name: Install DepFuzzer's pinned requirements into its own venv
+  ansible.builtin.pip:
+    requirements: /opt/DepFuzzer/requirements.txt
+    virtualenv: /opt/DepFuzzer-venv
+    virtualenv_command: /usr/bin/python3 -m venv
+    state: present
+
+- name: Expose depfuzzer on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/depfuzzer
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # Run by path, so sys.path starts with the clone (where main.py finds `utils/`), never the caller's
+      # working directory; `-P` would drop the clone too and break that import.
+      exec /opt/DepFuzzer-venv/bin/python /opt/DepFuzzer/main.py "$@"
+
+# ---------------- tplmap (SSTI exploitation) ----------------
+# all.yml says why python3.11; requirements.txt is ignored because it pins python2-era wheels, and the two
+# imports it actually needs are pinned in all.yml.
+- name: Clone tplmap
+  ansible.builtin.git:
+    repo: "{{ tplmap_repo }}"
+    dest: /opt/tplmap
+    version: "{{ tplmap_ref }}"
+
+- name: Give tplmap its own venv on the managed python3.11
+  ansible.builtin.pip:
+    name: "{{ tplmap_requirements }}"
+    virtualenv: /opt/tplmap-venv
+    virtualenv_command: "{{ uv_python_paths[tplmap_python] }} -m venv"
+    state: present
+  when: uv_python_paths is defined
+
+- name: Expose tplmap on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/tplmap
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /opt/tplmap-venv/bin/python /opt/tplmap/tplmap.py "$@"
+  when: uv_python_paths is defined
+
+# ---------------- promptmap (prompt-injection rule runner) ----------------
+- name: Clone promptmap
+  ansible.builtin.git:
+    repo: "{{ promptmap_repo }}"
+    dest: /opt/promptmap
+    version: "{{ promptmap_ref }}"
+
+- name: Give promptmap its own venv on the managed python3.12
+  ansible.builtin.pip:
+    name: "{{ promptmap_requirements }}"
+    virtualenv: /opt/promptmap-venv
+    virtualenv_command: "{{ uv_python_paths[promptmap_python] }} -m venv"
+    state: present
+  when: uv_python_paths is defined
+
+- name: Expose promptmap on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/promptmap
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # `cd` first: promptmap2.py globs `rules/**` and opens `system-prompts.txt` relative to the working
+      # directory. The clone is read-only, so pass `--output` under the run's work_dir; its default
+      # `results.json` would land in the clone and fail.
+      cd /opt/promptmap && exec /opt/promptmap-venv/bin/python promptmap2.py "$@"
+  when: uv_python_paths is defined
+
+# ---------------- sjet (JMX MLet exploitation) ----------------
+# A jython program like MJET; it opens `./payloads/` relative to its clone, so the wrapper enters it.
+- name: Clone sjet
+  ansible.builtin.git:
+    repo: "{{ sjet_repo }}"
+    dest: /opt/sjet
+    version: "{{ sjet_ref }}"
+
+- name: Expose sjet on PATH
+  ansible.builtin.copy:
+    dest: /usr/local/bin/sjet
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      cd /opt/sjet && exec /usr/bin/jython /opt/sjet/sjet.py "$@"
+
+# Each runs from an unrelated directory and greps text only a real start prints (an option name or an
+# argparse header), not its own name, which a traceback prints in its /opt path.
+- name: Verify DepFuzzer and sjet run from an unrelated working directory
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  loop:
+    - "depfuzzer --help 2>&1 | grep -q -- '--provider'"
+    - "sjet --help 2>&1 | grep -qi 'usage'"
+
+# tplmap and promptmap exist only where the uv role ran (it is skipped on arm64).
+- name: Verify tplmap and promptmap run from an unrelated working directory
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line is a guarded pipeline, not a bare argv.
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  when: uv_python_paths is defined
+  loop:
+    # tplmap's banner and option list print only after every plugin module imported.
+    - "tplmap --help 2>&1 | grep -q -- '--os-shell'"
+    - "promptmap --help 2>&1 | grep -q -- '--target-model-type'"
+
+# ---------------- reference data: magic-hash catalogue / Loose-Compare-Tables ----------------
+# `type-juggling` reads both; neither is executed. Root-owned and read-only to the tools user, so a check
+# cannot alter the reference it compares against.
+- name: Clone the reference data the checks read
+  ansible.builtin.git:
+    repo: "{{ item.repo }}"
+    dest: "{{ item.dest }}"
+    version: "{{ item.ref }}"
+  loop: "{{ git_tools_reference_clones }}"
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Verify the reference data is present and readable as the tools user
+  ansible.builtin.command: test -r "{{ item.dest }}/{{ item.probe }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  loop: "{{ git_tools_reference_clones }}"
+  loop_control:
+    label: "{{ item.dest }}"

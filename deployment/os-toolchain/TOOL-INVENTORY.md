@@ -74,7 +74,7 @@ Legend — **Method**: `apt` (Kali repo, pinned pkg=version) · `go` (`go instal
 | commix | apt | 4.1-0kali1 | kali-rolling |
 | dalfox | go | v2.13.0 | github.com/hahwul/dalfox/v2 |
 | crlfuzz | go | v1.4.1 | github.com/dwisiswant0/crlfuzz |
-| jwt_tool | git | master clone + PATH wrapper | github.com/ticarpi/jwt_tool |
+| jwt_tool | git + uv | 3bc7407 clone, venv `/opt/jwt_tool-venv` on uv python3.12 (pinned deps), PATH wrapper | github.com/ticarpi/jwt_tool (python3.14 configparser truncates its first-run config before `[argvals]`; release check removes such a config and decodes a token as the tools user) |
 | corsy | git | 2985ae2 clone + PATH wrapper | github.com/s0md3v/Corsy (`cors` scanner; bare script repo, so pipx refuses it) |
 | smuggler | git | 2be871e clone + PATH wrapper | github.com/defparam/smuggler (`smuggling` desync scanner) |
 | h2csmuggler | git | 7ea573a clone + PATH wrapper + a Python 3.12 TLS patch | github.com/BishopFox/h2csmuggler. The `git_tools` role replaces the removed `ssl.wrap_socket` API with `SSLContext`, preserves the tool's certificate-verification policy, adds SNI and checks the patched connection function. |
@@ -130,7 +130,7 @@ Legend — **Method**: `apt` (Kali repo, pinned pkg=version) · `go` (`go instal
 ## Secrets / source review
 | Tool | Method | Version | Source |
 |------|--------|---------|--------|
-| trufflehog | binary | 3.95.3 | trufflesecurity install.sh → /usr/local/bin |
+| trufflehog | binary | 3.95.3 | release tarball (sha256) → `/opt/trufflehog-3.95.3`; `/usr/local/bin/trufflehog` wrapper adds `--no-update` (its self-updater exits 1 for the tools user); release check scans a planted key as that user |
 | gitleaks | go | v8.30.1 | github.com/zricethezav/gitleaks/v8 |
 | semgrep | pipx | 1.163.0 | PyPI |
 | bandit | pipx | 1.9.4 | PyPI |
@@ -237,3 +237,41 @@ The owning roles install these dependencies and compatibility settings for scann
 |------|--------|---------|--------|
 | gh | apt (GitHub's signed repo, keyring pinned by sha256 in `group_vars/all.yml`) | repository current | cli.github.com/packages |
 | gdb | apt | kali-rolling | kali-rolling |
+
+## Tools the check corpus invokes (versions in `group_vars/all.yml` and the role vars)
+Everything that is not an apt package lives under `/opt` (or the tools user's home); `/usr/local/bin`
+carries only wrappers and links. Every entry has a release check in its role that runs the tool.
+
+| Tool | Method | Version | Lands on disk | Source / integrity |
+|------|--------|---------|---------------|--------------------|
+| xsstrike, joomscan, dotdotpwn, routersploit, gvm-cli | apt (`apt_tools`) | 3.1.6-0kali1 / 0.0.7-0kali2 / 3.0.2-0kali4 / 3.4.7-0kali3 / gvm-tools 25.4.6-1 | /usr (apt) | kali-rolling, signed |
+| ffmpeg/ffprobe, rsvg-convert, prips | apt (`apt_tools`) | 7:9.1-3 / librsvg2-bin 2.63.4+dfsg-4 / 1.4.0-1 | /usr (apt) | kali-rolling, signed |
+| tesseract (+ English model) | apt (`apt_tools`) | tesseract-ocr 5.5.4-1, tesseract-ocr-eng 1:4.1.0-2 | /usr (apt) | kali-rolling, signed |
+| pyinstxtractor (+ `pyinstxtractor.py` link) | apt (`apt_tools`) | 2026.07-0kali1 | /usr (apt) | kali-rolling, signed |
+| php8.4-xml (XSLTProcessor) | apt (`apt_tools`) | = `ver_php_cli` | /usr (apt) | kali-rolling, signed |
+| Saxon-HE (`saxon` wrapper) | apt (`apt_tools`) | libsaxonhe-java 9.9.1.5+dfsg-1 | /usr/share/java (apt) | kali-rolling, signed |
+| Rscript + rmarkdown | apt (`apt_tools`) | r-base-core 4.6.2-2, r-cran-rmarkdown 2.32+dfsg-1 | /usr (apt) | kali-rolling, signed |
+| SNMP MIBs | apt (`apt_tools`) + `snmp.conf` `mibs :` commented out | snmp-mibs-downloader 1.8 | /var/lib/mibs (apt postinst download) | kali non-free, signed; MIB text over TLS |
+| arp-scan, dumpcap | apt (`apt_tools`) + `capabilities` | repository current | /usr (apt) | kali-rolling, signed |
+| shortscan, actionlint, poutine, hakoriginfinder | go (`go_tools`) | v0.9.2 / v1.7.12 / v1.1.7 / pseudo-version 837a771 | ~/go/bin | Go checksum DB |
+| octoscan | binary (`binary_tools`; its go.mod has a `replace`, which `go install` refuses) | v0.1.7 | /opt/octoscan-v0.1.7, link /usr/local/bin/octoscan | GitHub asset sha256 |
+| wpprobe DB | `go_tools`, only with a `wordfence-api-key` store entry | live | ~/.config/wpprobe | Wordfence API (TLS) |
+| gixy-ng, creds, PyRIT (+ `pyrit-python`), zizmor, gato-x | pipx (`pipx_tools`) | 0.2.71 / 0.5.4.0 / 1.2.1 / 1.33.1 / 1.4.0 | ~/.local/share/pipx | PyPI |
+| droopescan, Neto | pipx on uv python3.11 (`pipx_tools`) | 1.45.1 / 0.6.2 | ~/.local/share/pipx | PyPI |
+| DonPAPI | pipx on uv python3.12 (`pipx_tools`; dploot pins lxml 4.9.3, wheels only through cp312) + `setuptools<81` inject | 2.0.1 | ~/.local/share/pipx | PyPI |
+| uv-managed CPython 3.11, 3.12 | `uv` role | resolved by uv 0.12.20 | /opt/uv-python | python-build-standalone, uv-verified |
+| kr (kiterunner) + `.kite` corpora + apiroutes-260227 | binary (`binary_tools`) | 1.0.2 | /opt/kiterunner-1.0.2 (`/opt/kiterunner` link), ~/.cache/kiterunner | sha256 (release checksums; corpora self-computed) |
+| snyk | binary (`binary_tools`) | 1.1310.0 | /opt/snyk-1.1310.0 | vendor sha256; needs operator `SNYK_TOKEN` |
+| augustus, sj, dive, surf | binary (`binary_tools`) | 0.17.1 / 2.8.4 / 0.13.1 / 0.0.5 | /opt/<name>-<ver> | sha256 (surf self-computed) |
+| jndi-injection-exploit, gadgetprobe, jboss-cli.sh | jar + `java -jar` wrapper (`binary_tools`) | 1.0 / 1.0 / wildfly-cli 34.0.1.Final | /opt/*.jar | sha256 (self-computed; wildfly matches Maven sha1) |
+| dotnet (pack / nuget push) | vendor tarball (`binary_tools`) | SDK 10.0.405 | /opt/dotnet-10.0.405 | Microsoft-published sha512 |
+| Eclipse MAT (`mat-parse-heap`) | vendor zip (`binary_tools`) | 1.16.1.20250109 | /opt/eclipse-mat-1.16.1.20250109 | eclipse.org sha512 |
+| ART (`art-python`) | venv on uv python3.12 (`binary_tools`) | 1.20.1 | /opt/art-py3.12-venv | PyPI |
+| surnet/alpine-wkhtmltopdf:3.20.0-0.12.6-small | docker pull by digest (`binary_tools`) | sha256:1cc4a5a5… | /var/lib/docker | registry digest |
+| retire (+ local jsrepository-v5.json), pp-finder, promptfoo, wscat | npm (`git_tools`) | 6.1.3 / 2.0.1 / 0.128.0 / 6.1.0 | /opt/<name>-<ver> | npm sha512 integrity |
+| depfuzzer, tplmap, promptmap, sjet | git (`git_tools`) | 4fbf3c5 / 616b0e5 (uv py3.11) / 432e072 (uv py3.12) / dd2a4e6 (jython) | /opt/<repo>, /opt/<repo>-venv | pinned commit + pinned deps |
+| magic-hashes, Loose-Compare-Tables | git (`git_tools`), read-only data | 3156a9d / 1193db4 | /opt/magic-hashes, /opt/Loose-Compare-Tables | pinned commit |
+| SSRFmap loot dir | `git_tools` | — | /opt/ssrfmap/loot (tools user, 0750) | — |
+| Playwright ffmpeg | `browser` | revision 1011 | ~/.cache/ms-playwright/ffmpeg-1011 | sha256 (self-computed) |
+| selenium | pip into `~/.dast-browser-venv` (`browser`) | 4.55.0 | tools home | PyPI; Selenium Manager offline |
+| dast-chromium-cdp (nuclei `-headless -cdpe`) | file (`browser`) | — | /usr/local/bin wrapper, ~/.cache/dast-chromium-cdp | sandboxed apt Chromium; `~/.cache/rod/browser` root-owned 0555 |

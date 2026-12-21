@@ -38,7 +38,12 @@
   become_user: "{{ tools_user }}"
 
 - name: Assert badsecrets actually starts (pipx list can report a broken venv as installed)
-  ansible.builtin.command: "{{ tools_home }}/.local/bin/badsecrets --help"
+  ansible.builtin.command:
+    cmd: "{{ tools_home }}/.local/bin/badsecrets --help"
+    # The tools user cannot write to /, so a self-test can leave nothing in its working directory.
+    chdir: /
+  environment:
+    HOME: "{{ tools_home }}"
   become: true
   become_user: "{{ tools_user }}"
   changed_when: false
@@ -62,10 +67,46 @@
 - name: Assert MobSF's venv imports (pipx list can report a broken venv as installed)
   # Import rather than `mobsf --help`, which boots the whole Django app + DB — the import proves the venv
   # is intact without the server side effects.
-  ansible.builtin.command: "{{ tools_home }}/.local/share/pipx/venvs/mobsf/bin/python -c 'import mobsf'"
+  ansible.builtin.command:
+    cmd: "{{ tools_home }}/.local/share/pipx/venvs/mobsf/bin/python -c 'import mobsf'"
+    chdir: /
+  environment:
+    HOME: "{{ tools_home }}"
   become: true
   become_user: "{{ tools_user }}"
   changed_when: false
+
+# The interpreter comes from the `uv` role (`uv_python_paths`), which site.yml runs first; vars/main.yml
+# names why each of these cannot run on the pipx default. Version-aware like badsecrets above.
+- name: Install the pipx tools that need an older interpreter
+  community.general.pipx:
+    name: "{{ item.spec.split('==')[0] }}"
+    source: "{{ item.spec }}"
+    python: "{{ uv_python_paths[item.python] }}"
+    state: present
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+    PIPX_HOME: "{{ tools_home }}/.local/share/pipx"
+    PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  loop: "{{ pipx_tools_on_uv_python }}"
+  loop_control:
+    label: "{{ item.spec }} on python{{ item.python }}"
+  # The uv role is skipped on arm64 (site.yml), so these tools are not provisioned there.
+  when: uv_python_paths is defined
+
+# PyRIT is imported, not run: `prompt-injection` drives it from Python. A command is what a check can gate
+# on with `command -v`, and it names the venv's interpreter so `import pyrit` resolves.
+- name: Expose PyRIT's interpreter as a command
+  ansible.builtin.copy:
+    dest: /usr/local/bin/pyrit-python
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec {{ tools_home }}/.local/share/pipx/venvs/pyrit/bin/python "$@"
 
 # pipx records the app's own version, not the commit it was built from, so `state: present` alone
 # reports a bumped ref as already installed. The marker below is what makes a bump reinstall.
@@ -106,10 +147,31 @@
   loop_control:
     label: "{{ item.name }}"
 
+# pip's own resolver, in dry-run, says whether each venv already satisfies its extra requirements: an empty
+# `install` list in the report means nothing would change. Read-only; it reaches the index only for a
+# requirement the venv does not satisfy. Entries marked `uv` exist only where the uv role ran.
+- name: Check which extra dependencies each tool's own venv lacks
+  ansible.builtin.command:
+    argv: "{{ ['/usr/bin/python3', '-m', 'pipx', 'runpip', item.tool, 'install', '--dry-run', '--quiet', '--report', '-'] + item.packages }}"
+    chdir: /
+  environment:
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+    PIPX_HOME: "{{ tools_home }}/.local/share/pipx"
+    PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  register: pipx_tools_injection_report
+  changed_when: false
+  loop: "{{ pipx_tools_injections if uv_python_paths is defined else (pipx_tools_injections | rejectattr('uv', 'defined') | list) }}"
+  loop_control:
+    label: "{{ item.tool }}"
+
+# Only where the report names something to install, so a second provision reports ok. `force` is what
+# makes pipx replace an injected package whose pinned version changed; without it pipx keeps the old one.
 - name: Inject the extra dependencies a tool's own venv needs
   community.general.pipx:
-    name: "{{ item.tool }}"
-    inject_packages: "{{ item.packages }}"
+    name: "{{ item.item.tool }}"
+    inject_packages: "{{ item.item.packages }}"
     state: inject
     force: true
   environment:
@@ -118,16 +180,24 @@
     PIPX_BIN_DIR: "{{ tools_home }}/.local/bin"
   become: true
   become_user: "{{ tools_user }}"
-  loop: "{{ pipx_tools_injections }}"
+  loop: "{{ pipx_tools_injection_report.results }}"
   loop_control:
-    label: "{{ item.tool }}"
+    label: "{{ item.item.tool }}"
+  when: (item.stdout | from_json).install | length > 0
 
 # `pipx list` reports installation state; run each app to verify its imports and startup.
+# Each line in a fresh scratch directory, removed afterwards, so nothing an app writes into its working
+# directory lands in the tools user's home.
 - name: Assert each installed app actually starts
-  ansible.builtin.shell: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
   # noqa: command-instead-of-shell  each line pipes into a guard; that pipeline is the assertion.
   changed_when: false
   environment:
+    HOME: "{{ tools_home }}"
     PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
   become: true
   become_user: "{{ tools_user }}"
@@ -170,3 +240,40 @@
     - "waymore --help 2>&1 | grep -qi 'usage: waymore'"
     # Anchor to the click subcommand so an import traceback cannot satisfy the check.
     - "xcat --help 2>&1 | grep -qiE '^[[:space:]]*detect$'"
+    # gixy has to flag the alias-traversal plugin on a known-bad config, which a dead venv cannot print.
+    - >-
+      d=$(mktemp -d) && printf 'http { server { location /a { alias /x/; } } }\n' > "$d/nginx.conf"
+      && gixy "$d/nginx.conf" 2>&1 | grep -qiE 'alias_traversal|path traversal via misconfigured alias';
+      r=$?; rm -rf "$d"; exit $r
+    # A table row (`|`) naming the vendor: the bundled CSV was read and printed.
+    - "creds search tomcat 2>&1 | grep -i tomcat | grep -q '|'"
+    - "/usr/local/bin/pyrit-python -c 'import pyrit; print(pyrit.__version__)' | grep -qx 1.2.1"
+    # zizmor must report the dangerous trigger on a fixture workflow; `--offline` keeps it off the GitHub API.
+    - >-
+      d=$(mktemp -d) && printf '%s\n' 'on: pull_request_target' 'jobs:' '  a:' '    runs-on: ubuntu-latest'
+      '    steps:' '      - uses: actions/checkout@v4' > "$d/w.yml"
+      && zizmor --offline "$d/w.yml" 2>&1 | grep -q 'dangerous-triggers'; r=$?; rm -rf "$d"; exit $r
+    - "gato-x --help 2>&1 | grep -qi 'enumerate'"
+
+# The same check for the older-interpreter tools, which exist only where the uv role ran.
+- name: Assert each older-interpreter app actually starts
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line pipes into a guard; that pipeline is the assertion.
+  changed_when: false
+  environment:
+    HOME: "{{ tools_home }}"
+    PATH: "{{ tools_home }}/.local/bin:/usr/bin:/bin"
+  become: true
+  become_user: "{{ tools_user }}"
+  when: uv_python_paths is defined
+  loop:
+    # argparse's section header, which prints only once every import succeeded; DonPAPI's own package
+    # path contains `collectors`, so a subcommand word would also match a traceback.
+    - "donpapi --help 2>&1 | grep -qE '^(options|optional arguments):'"
+    - "droopescan --help 2>&1 | grep -q 'usage: droopescan'"
+    # Neto's help has no argparse `options:` header; its subcommand description prints only on a real start.
+    - "neto --help 2>&1 | grep -q 'Starts the JSON RPC daemon'"

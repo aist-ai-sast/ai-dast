@@ -64,18 +64,32 @@
 
   # Stack tags are also present where a release depends on an OS-level prerequisite.
   roles:
+    # First, and under every tag a tool role carries: it puts /opt and the tools home on the data disk (or
+    # fails naming the operator step) before any role writes into them.
+    - role: data_disk
+      tags: ["os", "base", "apt", "go", "pipx", "binary", "git", "tools", "claude", "agent", "plormber", "graphqler",
+             "nuclei", "msf", "browser", "android", "caps", "state"]
     - { role: base, tags: ["os", "base", "apt"] }
     - { role: apt_tools, tags: ["os", "apt", "tools"] }
     - { role: go_tools, tags: ["os", "go", "tools"] }
+    # x86_64 only: uv ships an x86_64 static binary here and fetches x86_64 standalone interpreters: the
+    # python3.12 plormber's pinned scientific stack (wheels only ≤ cp312) and GraphQLer (requires-python
+    # <3.13) need, and the shared /opt/uv-python 3.11/3.12 that pipx_tools (droopescan, Neto, DonPAPI),
+    # binary_tools (ART) and git_tools (jwt_tool, tplmap, promptmap) build on. On arm64 the pinned URL is
+    # wrong-arch, so these are skipped there rather than aborting the provision: plormber and graphqler
+    # here, and in the other three roles every task that needs `uv_python_paths` is guarded on it being
+    # defined. `uv` runs before every role that installs an interpreter through it, and carries those
+    # roles' tags so a tag-filtered run still has it.
+    - role: uv
+      when: "ansible_architecture in ['x86_64', 'amd64']"
+      tags: ["os", "plormber", "graphqler", "pipx", "git", "binary", "tools"]
     - { role: pipx_tools, tags: ["os", "pipx", "tools"] }
     - { role: binary_tools, tags: ["os", "binary", "tools"] }
     - { role: claude_code, tags: ["os", "claude", "agent"] }
-    - { role: git_tools, tags: ["os", "git", "tools"] }
-    # x86_64 only: uv ships an x86_64 static binary here and fetches an x86_64 standalone python3.12 that
-    # plormber's pinned scientific stack (wheels only ≤ cp312) and GraphQLer (requires-python <3.13)
-    # need. On arm64 the pinned URL is wrong-arch, so the three roles are skipped there rather than
-    # aborting the provision. `uv` runs first: the other two install their interpreter through it.
-    - { role: uv, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "plormber", "graphqler", "tools"] }
+    # git_tools installs as root, so its pip/npm/go downloads are cached under /opt rather than /root, which
+    # is on the small system disk (`dast_root_build_cache` states the rule). Its self-tests run as the tools
+    # user and run no installer, so the root-owned cache paths in their environment are never written.
+    - { role: git_tools, tags: ["os", "git", "tools"], environment: "{{ dast_root_build_cache_env }}" }
     - { role: plormber, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "plormber", "tools"] }
     - { role: graphqler, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "graphqler", "tools"] }
     - { role: nuclei_templates, tags: ["os", "nuclei", "state"] }
@@ -86,6 +100,24 @@
     # case degrades inside the role instead — it installs the SDK and skips the accel-check).
     - { role: android_sdk, when: "ansible_architecture in ['x86_64', 'amd64']", tags: ["os", "android", "state"] }
     - { role: capabilities, tags: ["os", "caps", "state"] }
+
+  # After every role, because several of them install apt packages (apt_tools, binary_tools' build
+  # toolchain, browser, android_sdk). Downloaded .debs stay in /var/cache/apt/archives on the small
+  # system disk otherwise; installed packages do not need them.
+  post_tasks:
+    - name: Look for downloaded package files in the apt cache
+      ansible.builtin.find:
+        paths: [/var/cache/apt/archives, /var/cache/apt/archives/partial]
+        patterns: "*.deb"
+      register: apt_cache_debs
+      tags: ["os", "apt", "tools", "base", "go", "pipx", "binary", "git", "browser", "android", "state", "caps"]
+
+    # Only when there is something to remove, so a provision that downloaded nothing reports ok.
+    - name: Remove downloaded package files from the apt cache
+      ansible.builtin.apt:
+        clean: true
+      when: apt_cache_debs.matched > 0
+      tags: ["os", "apt", "tools", "base", "go", "pipx", "binary", "git", "browser", "android", "state", "caps"]
 
 
 # Deployed stacks selected by tag:

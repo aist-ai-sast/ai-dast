@@ -31,7 +31,10 @@
   become_user: "{{ tools_user }}"
 
 - name: Verify claude is on PATH and reports a version
-  ansible.builtin.command: "{{ tools_home }}/.local/bin/claude --version"
+  ansible.builtin.command:
+    cmd: "{{ tools_home }}/.local/bin/claude --version"
+    # The tools user cannot write to /, so the check can leave nothing in its working directory.
+    chdir: /
   register: claude_code_claude_ver
   changed_when: false
   environment:

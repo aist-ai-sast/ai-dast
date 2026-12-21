@@ -733,6 +733,17 @@ QUESTIONS: tuple[Question, ...] = (
         default=lambda _answers: True,
         note="snapshot.kali.org has no DNS record from some hosts; there, only no can provision.",
     ),
+    Question(
+        "dast_data_root",
+        "Mount point of the data disk that /opt and the runner home are bind-mounted from "
+        "(blank where the system disk holds them)",
+        _parse_text,
+        note=(
+            "The toolchain under /opt and the runner home take tens of GB. With a data disk named here, the "
+            "deployment adds both bind mounts and fails, naming the operator step, when either already "
+            "holds data that is not on the data disk. The disk itself must already be mounted there."
+        ),
+    ),
 )
 
 

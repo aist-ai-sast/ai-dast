@@ -59,3 +59,52 @@
   ansible.builtin.assert:
     that: "uv_version in uv_after.stdout"
     fail_msg: "uv is '{{ uv_after.stdout }}', expected {{ uv_version }}"
+
+# ---------------- shared managed interpreters ----------------
+# Root-owned under /opt, the graphqler shape: a venv's python is a link into this tree, so an interpreter
+# the tools user could write would be every dependent tool the tools user could rewrite. pipx_tools
+# (droopescan, Neto, DonPAPI) and git_tools (jwt_tool, tplmap, promptmap) build on these; each says why
+# it cannot use the system python. The links uv would otherwise drop into root's ~/.local/bin go under the same tree.
+- name: Install the shared managed interpreters
+  ansible.builtin.command:
+    argv: [/usr/local/bin/uv, python, install, "{{ item }}"]
+  environment:
+    UV_PYTHON_INSTALL_DIR: "{{ uv_python_install_dir }}"
+    UV_PYTHON_BIN_DIR: "{{ uv_python_install_dir }}/bin"
+    UV_CACHE_DIR: "{{ dast_root_build_cache }}/uv"
+  register: uv_python_install
+  # uv says "Installed Python …" only when it downloaded one; an already-present version prints nothing of the kind.
+  changed_when: "'Installed' in uv_python_install.stderr"
+  loop: "{{ uv_python_versions }}"
+
+# uv leaves some of its own lock files world-writable (measured in the graphqler role's tree); nothing in
+# an interpreter tree others link to is meant to be writable by anyone but root.
+- name: Remove group and world write from the shared interpreter tree
+  ansible.builtin.command:
+    argv: [find, "{{ uv_python_install_dir }}", "!", -type, l, -perm, "/0022", -exec, chmod, go-w, "{}", +, -print]
+  register: uv_python_group_world_writable
+  changed_when: uv_python_group_world_writable.stdout | length > 0
+
+- name: Resolve each managed interpreter's path
+  ansible.builtin.command:
+    argv: [/usr/local/bin/uv, python, find, "{{ item }}"]
+  environment:
+    UV_PYTHON_INSTALL_DIR: "{{ uv_python_install_dir }}"
+    UV_PYTHON_PREFERENCE: only-managed
+  register: uv_python_found
+  changed_when: false
+  loop: "{{ uv_python_versions }}"
+
+# A fact, so the roles after this one name an interpreter by its minor version and never by a patch-level
+# directory that changes with `uv_version`.
+- name: Record the managed interpreters for the roles that build on them
+  ansible.builtin.set_fact:
+    uv_python_paths: "{{ dict(uv_python_versions | zip(uv_python_found.results | map(attribute='stdout') | map('trim'))) }}"
+
+- name: Assert each managed interpreter runs and is the requested version
+  ansible.builtin.command:
+    argv: ["{{ uv_python_paths[item] }}", -c, "import sys; print('%d.%d' % sys.version_info[:2])"]
+  register: uv_python_version
+  changed_when: false
+  failed_when: uv_python_version.stdout | trim != item
+  loop: "{{ uv_python_versions }}"

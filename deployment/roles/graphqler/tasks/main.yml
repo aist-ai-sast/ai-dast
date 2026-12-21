@@ -29,7 +29,8 @@
   environment:
     UV_PYTHON_DOWNLOADS: automatic
     UV_PYTHON_INSTALL_DIR: /opt/graphqler-python
-    UV_CACHE_DIR: /root/.cache/uv
+    # Under /opt (data disk), not /root on the small system disk; `dast_root_build_cache` states the rule.
+    UV_CACHE_DIR: "{{ dast_root_build_cache }}/uv"
   when: graphqler_clone.changed or not graphqler_venv.stat.exists
   changed_when: true
 

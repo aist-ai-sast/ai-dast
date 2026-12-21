@@ -39,18 +39,50 @@ apt_tools_apt_security_tools:
   - "ldap-utils=2.6.10+dfsg-1+b2" # ldapsearch
   - "onesixtyone=0.3.4-1"
   - "snmp=5.9.5.2+dfsg-2.1+b1" # snmpwalk
+  # Without MIBs snmpwalk prints numeric OIDs, so `network-services`' greps for `sysDescr`,
+  # `hrSWRunName` and `ifDescr` find nothing on a responsive agent. Its postinst downloads the IETF/IANA
+  # MIBs (over TLS, no digest); the task in tasks/main.yml turns MIB loading on. From `non-free`.
+  - "snmp-mibs-downloader=1.8"
   - "snmpcheck=1.9-0kali2" # snmp-check
   - "ike-scan=1.9.5-2"
+  # `.support/pci-network` sweeps layer 2 with it; the `capabilities` role grants it cap_net_raw so the
+  # tools user can run it unattended.
+  - "arp-scan=1.10.0-2+b1"
+  # dumpcap: `dns-rebinding` captures with it as a member of the `wireshark` group (the `capabilities`
+  # role), which the package's own `root:wireshark` capability-bearing dumpcap is built for.
+  - "wireshark-common=4.6.10-1"
   # --- web fingerprint / scan ---
   - "whatweb=0.6.4-1"
   - "nikto=1:2.6.0-0kali4"
   - "wpscan=3.8.28-0kali1"
   - "nuclei=3.8.0-0kali1"
+  # `.support/searchsploit` fingerprints Joomla with it (nuclei `-tags joomla` is the fallback); it ships
+  # its vulnerability DB under /usr/share/joomscan.
+  - "joomscan=0.0.7-0kali2"
+  # Path-traversal fuzzer `path-traversal` references.
+  - "dotdotpwn=3.0.2-0kali4"
   # --- web injection / exploitation ---
   - "sqlmap=1.10.5-1"
   - "commix=4.1-0kali1"
   # Automated SSTI payload and blind/error modes.
   - "sstimap=1.4-0kali1"
+  # Reflected/DOM XSS fuzzer kept for the XSS checks beside dalfox. The Kali build is the maintained one.
+  - "xsstrike=3.1.6-0kali1"
+  # `xslt-injection` reproduces a PHP XSLTProcessor sink locally. The extension depends on exactly the
+  # php8.4-common of `php8.4-cli`, so this pin must always equal `ver_php_cli` (group_vars) — bump both
+  # together. A literal, not a template: the engine reads this list raw to compare it with the host.
+  - "php8.4-xml=8.4.21-1"
+  # Saxon-HE for the same check's Java XSLT reproductions; the task in tasks/main.yml wraps the jar as `saxon`.
+  - "libsaxonhe-java=9.9.1.5+dfsg-1"
+  # `default-credentials` tries router/IoT default credentials with it; the package also carries the vendor
+  # SSH private keys that check references.
+  - "routersploit=3.4.7-0kali3"
+  # gvm-cli, for `.support/pci-network` where an OpenVAS/GVM manager is reachable.
+  - "gvm-tools=25.4.6-1"
+  # Rscript + rmarkdown: `latex-injection`'s R-Markdown vector renders locally with these. Heavy, and an
+  # apt package, so it lands on the system disk.
+  - "r-base-core=4.6.2-2"
+  - "r-cran-rmarkdown=2.32+dfsg-1"
   # --- tls/ssl ---
   - "sslscan=2.1.5-1"
   - "sslyze=6.3.1-0kali1"
@@ -116,6 +148,17 @@ apt_tools_apt_security_tools:
   # --- document and archive handling ---
   - "poppler-utils"  # pdftotext, pdfinfo
   - "pandoc"
+  # rsvg-convert, which the docs-maintainer agent renders SVG diagrams with.
+  - "librsvg2-bin=2.63.4+dfsg-4"
+  # ffprobe/ffmpeg for checking and transcoding Playwright video evidence and for local command-injection
+  # reproductions. Playwright's own recorder uses its pinned ffmpeg build (the `browser` role), not this.
+  - "ffmpeg=7:9.1-3"
+  # IP range expansion for the network sweeps.
+  - "prips=1.4.0-1"
+  # `headless-browser` OCRs its PNG renders with it. The English model is a separate package and the
+  # OCR reads nothing without it.
+  - "tesseract-ocr=5.5.4-1"
+  - "tesseract-ocr-eng=1:4.1.0-2"
   - "skopeo"  # container-image inspection without pulling
   # --- java / deserialization ---
   - "maven"  # mvn, for building a gadget PoC
@@ -132,6 +175,9 @@ apt_tools_apt_security_tools:
   # API 30+ refuses an APK whose uncompressed entries are not 4-byte aligned; aligned before signing.
   - "zipalign"
   - "jadx"
+  # `rce` unpacks a PyInstaller client with it; the package installs `pyinstxtractor`, and the task in
+  # tasks/main.yml links the `pyinstxtractor.py` name the check calls.
+  - "pyinstxtractor=2026.07-0kali1"
   - "aapt"
   - "androguard"
   - "adb"

@@ -14,3 +14,16 @@
 browser_playwright_venv: "{{ tools_home }}/.dast-browser-venv"
 browser_playwright_version: "1.55.0"
 browser_chromium_path: /usr/bin/chromium
+
+# Playwright's `record_video_dir` encodes with its own ffmpeg build, found at
+# ~/.cache/ms-playwright/ffmpeg-<revision>/ffmpeg-linux; a system ffmpeg is never used for it. The revision is
+# the one the pinned wheel's driver/package/browsers.json names, and the role asserts they agree, so a
+# Playwright bump that moves it fails here instead of breaking video evidence. The CDN publishes no digest:
+# the sha256 is self-computed from the streamed archive.
+browser_playwright_ffmpeg_revision: "1011"
+browser_playwright_ffmpeg_sha256: "ebc74fc5b94830176a3c2914ae96bd8bc7f6a91f4f33890230f84a172ee61ccc"
+# Selenium in the same venv, driven only through the explicit apt chromedriver (CLAUDE.md's Selenium rule).
+browser_selenium_version: "4.55.0"
+browser_chromedriver_path: /usr/bin/chromedriver
+# Root-owned home of the nuclei headless release fixture.
+browser_fixture_dir: /opt/dast-browser

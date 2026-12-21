@@ -39,6 +39,15 @@
     cache_valid_time: 3600
   tags: ["gateway", "triage", "backup"]
 
+# The engine reads the package list raw, so that pin is a literal; this keeps it equal to the php8.4-cli
+# pin, because the extension depends on exactly the same php8.4-common.
+- name: Assert the php8.4-xml pin equals the php8.4-cli pin
+  ansible.builtin.assert:
+    that: ("php8.4-xml=" ~ ver_php_cli) in apt_tools_apt_security_tools
+    fail_msg: >-
+      apt_tools_apt_security_tools pins php8.4-xml to a version other than ver_php_cli ({{ ver_php_cli }});
+      bump them together.
+
 - name: Build effective apt tool list (version pins only on the strict snapshot)
   ansible.builtin.set_fact:
     apt_tools_effective: >-
@@ -85,6 +94,30 @@
   loop:
     - { src: /usr/bin/certipy-ad, dest: /usr/local/bin/certipy }
     - { src: /usr/bin/xfreerdp3, dest: /usr/local/bin/xfreerdp }
+    # The upstream script name, which `rce` and every public write-up call.
+    - { src: /usr/bin/pyinstxtractor, dest: /usr/local/bin/pyinstxtractor.py }
+
+# The package ships the jar and no command. `saxon` is the name a check can gate on with `command -v`,
+# which can never see a jar under /usr/share/java.
+- name: Expose Saxon-HE as a command
+  ansible.builtin.copy:
+    dest: /usr/local/bin/saxon
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec java -cp /usr/share/java/Saxon-HE.jar net.sf.saxon.Transform "$@"
+  become: true
+
+# Debian's snmp.conf ships `mibs :`, which disables MIB loading because the package carries no MIBs.
+# snmp-mibs-downloader provides them, so the line is commented out and snmpwalk prints symbolic names.
+- name: Let net-snmp load the MIBs snmp-mibs-downloader installs
+  ansible.builtin.lineinfile:
+    path: /etc/snmp/snmp.conf
+    regexp: '^\s*mibs\s*:'
+    line: "#mibs :"
+  become: true
 
 # The package ships it compressed; every skill that names it names the uncompressed path, and
 # hashcat/john/hydra read it directly.
@@ -101,8 +134,13 @@
   # noqa: command-instead-of-shell  `command -v` is a shell builtin; the command module runs no
   # shell, so it looks for an executable named `command` and reports the tool as absent.
   changed_when: false
+  args:
+    chdir: /
   environment:
+    HOME: "{{ tools_home }}"
     PATH: "{{ tools_home }}/.local/bin:{{ ansible_env.PATH }}"
+  become: true
+  become_user: "{{ tools_user }}"
   loop:
     - dig
     - nmap
@@ -119,12 +157,26 @@
     - apktool
 
 # These checks validate behavior or required data, not only PATH presence.
+#
+# Run as the account that runs checks, never as root, and each line in a fresh scratch directory removed
+# afterwards. Several of these tools write into their working directory (routersploit's
+# `routersploit.log`, an `output/` log directory) or refuse root outright (gvm-cli); run as root from the
+# tools user's home, they leave root-owned files there that then break the tool for that user.
 - name: Verify the tools whose failure mode is producing nothing rather than being absent
-  ansible.builtin.shell: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
   # noqa: command-instead-of-shell  each line is a guarded test expression, not a bare argv.
+  args:
+    executable: /bin/bash
   changed_when: false
   environment:
+    HOME: "{{ tools_home }}"
     PATH: "{{ tools_home }}/.local/bin:{{ ansible_env.PATH }}"
+  become: true
+  become_user: "{{ tools_user }}"
   loop:
     - "amass -version 2>&1 | grep -qE '^v[0-9]'"
     # A non-interactive shell proves that rg is a binary rather than a session function.
@@ -147,6 +199,41 @@
     # The scope helpers read the public-suffix list; a private-section entry proves the full list is there, not
     # only the ICANN half a stripped copy might carry.
     - "grep -qx 'herokuapp.com' /usr/share/publicsuffix/public_suffix_list.dat"
+    # Each line below greps text only a working start prints (an option, a prompt, a result), never the
+    # tool's own name, which an import traceback prints in its path.
+    - "xsstrike -h 2>&1 | grep -q -- '--crawl'"
+    - "joomscan --help 2>&1 | grep -q -- '--url' && ls /usr/share/joomscan/exploit/db/*.txt >/dev/null"
+    - "dotdotpwn 2>&1 | grep -qi 'usage'"
+    - "pyinstxtractor.py 2>&1 | grep -qi 'usage'"
+    # routersploit prints its banner only to a terminal, so it runs under `script`'s pseudo-terminal; the
+    # banner appears once the interpreter and its module index loaded. Measured as the tools user.
+    - "printf 'exit\\n' | timeout 120 script -qec routersploit /dev/null 2>&1 | grep -aq 'Exploitation Framework for'"
+    - "gvm-cli --version 2>&1 | grep -q 'API version'"
+    - "prips 10.0.0.0/30 | wc -l | grep -qx 4"
+    - "ffmpeg -version 2>&1 | grep -q '^ffmpeg version' && ffprobe -version 2>&1 | grep -q '^ffprobe version'"
+    # Rendering, not `--version`: an empty or non-PNG output is the failure mode.
+    - >-
+      printf '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>' | rsvg-convert -w 8
+      | head -c 4 | grep -q PNG
+    # The XSLTProcessor class only exists when the xsl extension actually loaded into the CLI.
+    - "php -m | grep -qx xsl && php -r 'echo get_class(new XSLTProcessor);' | grep -qx XSLTProcessor"
+    # A transform that reports the processor's own name proves the wrapper runs Saxon, not another XSLT engine.
+    - >-
+      d=$(mktemp -d) && printf '<a/>' > "$d/in.xml"
+      && printf '%s' '<xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">'
+      '<xsl:template match="/"><xsl:value-of select="system-property(&apos;xsl:product-name&apos;)"/>'
+      '</xsl:template></xsl:stylesheet>' > "$d/t.xsl"
+      && saxon -s:"$d/in.xml" -xsl:"$d/t.xsl" | grep -q SAXON; r=$?; rm -rf "$d"; exit $r
+    - "Rscript -e 'library(rmarkdown); cat(\"ok\")' | grep -qx ok"
+    # Symbolic-to-numeric translation needs the MIB files AND the snmp.conf line above; either one missing
+    # leaves snmptranslate unable to resolve the name.
+    - "snmptranslate -On SNMPv2-MIB::sysDescr.0 | grep -qx .1.3.6.1.2.1.1.1.0"
+    - "snmptranslate -On HOST-RESOURCES-MIB::hrSWRunName | grep -q 25.4.2.1.2"
+    # OCR of a rendered line of known text: the English model is loaded and recognises it.
+    - >-
+      printf '%s' '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="100"><rect width="100%" height="100%" fill="white"/>'
+      '<text x="20" y="66" font-family="DejaVu Sans" font-size="48" fill="black">DAST 4721</text></svg>'
+      | rsvg-convert -o ocr.png && tesseract ocr.png - 2>/dev/null | grep -q 'DAST 4721'
     # apksigner is a Java front end: PATH presence does not show it can open a keystore and write a v2
     # signature. Align, sign and verify a minimal APK with a throwaway key, as `mobile-app` does after a
     # rebuild; alignment is checked again after signing, which must preserve it.

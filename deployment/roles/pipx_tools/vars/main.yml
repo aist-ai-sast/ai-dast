@@ -44,6 +44,29 @@ pipx_tools_pipx_tools:
   # `xpath-injection` automates blind-XPath boolean/binary-search extraction with xcat; without it that
   # check has only hand-sent boolean payloads and no automated character-by-character leak.
   - "xcat==1.1.0"
+  # `reverse-proxy-misconfig` analyses a recovered nginx.conf with it; its console script is `gixy`.
+  - "gixy-ng==0.2.71"
+  # `creds`: the default-credentials cheat sheet as a CLI, for `default-credentials`.
+  - "defaultcreds-cheat-sheet==0.5.4.0"
+  # Microsoft PyRIT for `prompt-injection`. A library whose apps are `pyrit_scan`/`pyrit_shell`; the
+  # `pyrit-python` wrapper in tasks/main.yml runs its venv's interpreter for `import pyrit`.
+  - "pyrit==1.2.1"
+  # GitHub Actions auditors `cicd-pipeline` lists. zizmor ships its prebuilt binary in the wheel.
+  - "zizmor==1.33.1"
+  - "gato-x==1.4.0"
+
+# Tools the pipx default interpreter cannot install or import, each on a uv-managed interpreter (the `uv`
+# role) named by minor version. Same reason as badsecrets/MobSF pinning python3.13:
+#   droopescan pins `cement<2.6.99`, whose foundation module does `from imp import reload`, and `imp`
+#     is gone from the stdlib since python3.12;
+#   Neto's setup.py imports `distutils`, also gone since python3.12;
+#   DonPAPI (`active-directory`, DPAPI secret collection) pulls dploot, which pins `lxml==4.9.3`; that
+#     release ships wheels only through cp312, so on a newer interpreter pip compiles it and needs the
+#     libxml2/libxslt headers, which are not installed on the system disk for this.
+pipx_tools_on_uv_python:
+  - { spec: "droopescan==1.45.1", python: "3.11" }
+  - { spec: "neto==0.6.2", python: "3.11" }
+  - { spec: "donpapi==2.0.1", python: "3.12" }
 
 # Tools with no usable published distribution, installed from their repository. Named separately because
 # the list above is `name==version` and the install task derives the app name from that shape.
@@ -74,3 +97,7 @@ pipx_tools_injections:
   # objection 1.12.5 wants >=16.
   - { tool: "frida-tools", packages: ["frida=={{ frida_version }}"] }
   - { tool: "objection", packages: ["frida=={{ frida_version }}"] }
+  # DonPAPI pins impacket <0.12, whose version module does `import pkg_resources` — the dirsearch failure: a
+  # pipx venv on a current interpreter carries no setuptools, so it dies on import without this. `uv`: the
+  # tool exists only where the uv role ran (pipx_tools_on_uv_python).
+  - { tool: "donpapi", packages: ["setuptools<81"], uv: true }

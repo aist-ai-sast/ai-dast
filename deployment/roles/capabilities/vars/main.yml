@@ -1,0 +1,13 @@
+---
+# The raw-socket grants, one capability per entry (tasks/main.yml says why). Paths are the real ELF
+# binaries, never a wrapper script. Written with `=`, the operator getcap prints: the module compares the
+# operator too, so a `+` entry never matches what is on the file and is rewritten on every run.
+capabilities_rawsocket_grants:
+  - { path: /usr/lib/nmap/nmap, cap: "cap_net_raw=eip" }
+  - { path: /usr/lib/nmap/nmap, cap: "cap_net_admin=eip" }
+  - { path: /usr/bin/masscan, cap: "cap_net_raw=eip" }
+  - { path: /usr/bin/masscan, cap: "cap_net_admin=eip" }
+  - { path: /usr/bin/rustscan, cap: "cap_net_raw=eip" }
+  - { path: /usr/bin/rustscan, cap: "cap_net_admin=eip" }
+  # arp-scan only needs to send and receive raw frames.
+  - { path: /usr/sbin/arp-scan, cap: "cap_net_raw=ep" }

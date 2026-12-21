@@ -43,3 +43,10 @@ go_tools_go_tools:
   # `wordpress` runs fast plugin enumeration with wpprobe, whose bundled offline vuln DB is the tokenless
   # stand-in for WPVulnDB (root main.go; v0.x tag, so the module path needs no /vN suffix, resolves directly).
   - { name: wpprobe, pkg: "github.com/Chocapikk/wpprobe@v0.12.11" }
+  # `.support/cve-quick-reference` enumerates IIS 8.3 short names with it beside nmap's NSE script.
+  - { name: shortscan, pkg: "github.com/bitquark/shortscan/cmd/shortscan@v0.9.2" }
+  # The CI/CD scanners `cicd-pipeline` lists for workflow review.
+  - { name: actionlint, pkg: "github.com/rhysd/actionlint/cmd/actionlint@v1.7.12" }
+  - { name: poutine, pkg: "github.com/boostsecurityio/poutine@v1.1.7" }
+  # Origin-IP discovery behind a CDN. No release tags, so pinned by its pseudo-version.
+  - { name: hakoriginfinder, pkg: "github.com/hakluke/hakoriginfinder@v0.0.0-20260805040542-837a771381f2" }

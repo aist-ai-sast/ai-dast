@@ -99,12 +99,13 @@ def _complete_answers(target_name):
         "",                            # log-shipping endpoint -> blank, no shipper
         "",                            # metrics scraper cidr -> blank, no metrics port
         "",                            # reproducible package slice -> default yes
+        "",                            # data disk root -> blank, system disk holds /opt
     ]
 
 
 def _complete_answers_with_triage(target_name):
     """An operator configures triage while retaining an existing certificate authority."""
-    return _complete_answers(target_name)[:-4] + [
+    return _complete_answers(target_name)[:-5] + [
         "triage.example.internal",     # triage domain -> opts the stack in
         "dast-admin@example.com",      # acme contact
         "8443",                        # triage edge port, distinct from the gateway's 443
@@ -117,18 +118,20 @@ def _complete_answers_with_triage(target_name):
         "",                            # log-shipping endpoint -> blank, no shipper
         "",                            # metrics scraper cidr -> blank, no metrics port
         "",                            # reproducible package slice -> default yes
+        "",                            # data disk root -> blank
     ]
 
 
 def _complete_answers_with_log_shipping(target_name):
     """The same session, naming an ingest endpoint. Blank on the endpoint skips the two that follow,
     so the two shapes differ by exactly the questions the opt-in adds."""
-    return _complete_answers(target_name)[:-3] + [
+    return _complete_answers(target_name)[:-4] + [
         "https://logs.example.internal",  # endpoint -> opts shipping in
         "monitoring",                   # tenant
         "",                             # fail a deploy on no delivery -> default no
         "",                             # metrics scraper cidr -> blank, no metrics port
         "",                             # reproducible package slice -> default yes
+        "",                             # data disk root -> blank
     ]
 
 
@@ -455,3 +458,23 @@ def test_leaving_the_triage_domain_blank_deploys_no_triage_stack(repository_root
     assert not config.get("dast_triage_domain")
     assert "dast_triage_acme_email" not in config or not config["dast_triage_acme_email"]
     _module("deployment_config").GatewayDeploymentConfig.from_mapping(config)
+
+
+def test_a_data_disk_root_is_written_and_only_an_absolute_non_root_path_is_accepted(repository_root):
+    """The data-disk mount point drives the bind mounts the deploy adds, so a relative path or `/` must be
+    refused before the host is touched."""
+    prompts = _prompts()
+    ask, remaining = _scripted_operator(_complete_answers(OPTED_IN_TARGET)[:-1] + ["/srv/dast-data"])
+
+    config = prompts.run_interactive_session(
+        ask=ask, emit=lambda _line: None, facts=_healthy_facts(prompts),
+        repository_root=repository_root,
+    )
+
+    assert remaining == [], "not every scripted answer was consumed"
+    assert config["dast_data_root"] == "/srv/dast-data"
+    module = _module("deployment_config")
+    module.GatewayDeploymentConfig.from_mapping(config)
+    for refused in ("/", "srv/dast-data"):
+        with pytest.raises(module.DeploymentConfigError):
+            module.GatewayDeploymentConfig.from_mapping({**config, "dast_data_root": refused})

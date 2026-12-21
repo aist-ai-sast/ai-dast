@@ -148,6 +148,10 @@ Use the provisioned tool environments and verify that each tool completed its in
   `set_extra_http_headers` send the header to every host the page loads from, so third-party CORS preflights
   fail (the site looks broken) and the credential leaks to those hosts. Add it in `context.route` for the
   target's hosts only, or send that request from curl.
+- **nuclei headless** — nuclei's own browser always runs with `--no-sandbox`, so the host blocks its download.
+  Attach nuclei to the sandboxed system Chromium instead: `WS=$(dast-chromium-cdp start)`, then
+  `nuclei … -headless -cdpe "$WS"`, and `dast-chromium-cdp stop "$WS"` when done (put the stop in a trap).
+  `-sc`/`-system-chrome` is not a substitute: it still passes `--no-sandbox`.
 - **Selenium** — pass `Service("/usr/bin/chromedriver")` explicitly. The default `webdriver.Chrome()` asks
   Selenium Manager to discover or download a driver; use the provisioned matching driver explicitly.
 - **semgrep** — select an applicable registry pack (`r/…`, `p/…`) or local rule file. Check loaded

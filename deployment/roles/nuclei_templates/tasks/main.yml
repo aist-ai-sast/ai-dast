@@ -1,26 +1,76 @@
 ---
-# Clone nuclei-templates from the official repository at the configured release tag
-# so provisioning does not silently select a newer rolling template set.
+# nuclei-templates at the configured release tag as a floor, not a freeze. nuclei updates its own templates
+# at run time (the doctrine has tools update themselves), so a provision installs the pinned tag only where
+# the templates are absent, do not load, or are older than the pin. A tree nuclei has moved to the pin or
+# beyond is left as it is, and its version is logged.
 
-# Spaces around the colon are optional: nuclei writes the marker compact, while the `copy` task below
-# writes it through Ansible, which re-serialises JSON-looking content with a space after each colon.
-- name: Check existing nuclei-templates version marker
-  ansible.builtin.command: >
-    grep -oE '"nuclei-templates-version" *: *"[^"]*"'
-    {{ tools_home }}/.config/nuclei/.templates-config.json
-  register: nuclei_templates_nt_marker
+# The version nuclei (or this role) recorded, read with a JSON parser. Unreadable or missing reads as empty.
+- name: Read the templates version nuclei recorded
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - "import json, sys; print(json.load(open(sys.argv[1])).get('nuclei-templates-version', ''))"
+      - "{{ tools_home }}/.config/nuclei/.templates-config.json"
+    chdir: /
+  register: nuclei_templates_found
   changed_when: false
   failed_when: false
   become: true
   become_user: "{{ tools_user }}"
 
+# Whether the tree actually loads, as nuclei itself sees it: the number of templates `-tl` lists. Public
+# downloads are disabled for this probe, so a missing tree is reported as such instead of being fetched.
+- name: Count the templates nuclei loads from the existing tree
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    listed=$(nuclei -tl -duc -nc -silent </dev/null 2>/dev/null) || true
+    grep -c '\.yaml$' <<< "$listed" || true
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ tools_home }}"
+    DISABLE_NUCLEI_TEMPLATES_PUBLIC_DOWNLOAD: "true"
+  register: nuclei_templates_loaded
+  changed_when: false
+  become: true
+  become_user: "{{ tools_user }}"
+  when: (nuclei_templates_found.stdout | default('') | trim) | length > 0
+
+# Kept when nuclei recorded the pin or a later release and the tree loads; installed otherwise.
+- name: Decide whether the pinned templates must be installed
+  ansible.builtin.set_fact:
+    nuclei_templates_install: >-
+      {{ not (
+           (nuclei_templates_found.stdout | default('') | trim) is match('^v?[0-9]+(\.[0-9]+)*$')
+           and ((nuclei_templates_loaded.stdout | default('0') | trim | int) > 0)
+           and ((nuclei_templates_found.stdout | trim | regex_replace('^v', ''))
+                is version(nuclei_templates_version | regex_replace('^v', ''), '>='))
+         ) }}
+
+- name: Report the templates decision
+  ansible.builtin.debug:
+    msg: >-
+      nuclei-templates: recorded version '{{ nuclei_templates_found.stdout | default('') | trim }}',
+      {{ nuclei_templates_loaded.stdout | default('0') | trim }} templates load; pin {{ nuclei_templates_version }}.
+      {{ 'Installing the pinned tag.' if nuclei_templates_install | bool else 'Leaving the existing templates in place.' }}
+
 # The dest may already hold a nuclei-MANAGED download (no `.git`), which the git module cannot clone
 # over ("destination path already exists and is not an empty directory"). `force` only discards repo
 # modifications, so a non-git directory has to be removed first — it is a regenerable template cache.
+# A `.git` directory alone is not a checkout: nuclei's own template update rewrites the tree in place and
+# leaves a `.git` without refs or objects, which the git module then refuses ("not a git repository").
+# Ask git itself whether the directory is a working tree.
 - name: Detect whether the existing nuclei-templates dir is a git checkout
-  ansible.builtin.stat:
-    path: "{{ tools_home }}/.local/nuclei-templates/.git"
+  ansible.builtin.command:
+    cmd: git -C "{{ tools_home }}/.local/nuclei-templates" rev-parse --is-inside-work-tree
   register: nuclei_templates_git_dir
+  changed_when: false
+  failed_when: false
+  # noqa: command-instead-of-module  a read-only probe; the git module has no "is this a work tree" query.
   become: true
   become_user: "{{ tools_user }}"
 
@@ -31,8 +81,8 @@
   become: true
   become_user: "{{ tools_user }}"
   when:
-    - nuclei_templates_version not in (nuclei_templates_nt_marker.stdout | default(''))
-    - not nuclei_templates_git_dir.stat.exists
+    - nuclei_templates_install | bool
+    - nuclei_templates_git_dir.rc != 0 or (nuclei_templates_git_dir.stdout | trim) != 'true'
 
 - name: Clone nuclei-templates at pinned tag
   ansible.builtin.git:
@@ -43,7 +93,7 @@
     force: true
   become: true
   become_user: "{{ tools_user }}"
-  when: nuclei_templates_version not in (nuclei_templates_nt_marker.stdout | default(''))
+  when: nuclei_templates_install | bool
 
 - name: Ensure ~/.config/nuclei exists
   ansible.builtin.file:
@@ -55,7 +105,9 @@
   become: true
   become_user: "{{ tools_user }}"
 
+# Only with a freshly installed pinned tree: a newer version nuclei recorded is never overwritten.
 - name: Write nuclei templates-config pinning the version
+  when: nuclei_templates_install | bool
   ansible.builtin.copy:
     dest: "{{ tools_home }}/.config/nuclei/.templates-config.json"
     owner: "{{ tools_user }}"
@@ -76,4 +128,6 @@
 
 - name: Show template count
   ansible.builtin.debug:
-    msg: "nuclei-templates {{ nuclei_templates_version }}: {{ nuclei_templates_nt_count.stdout }} yaml templates"
+    msg: >-
+      nuclei-templates {{ nuclei_templates_version if nuclei_templates_install | bool
+      else (nuclei_templates_found.stdout | trim) }}: {{ nuclei_templates_nt_count.stdout }} yaml templates

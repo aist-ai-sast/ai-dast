@@ -1,26 +1,92 @@
 ---
-# Raw-socket privileges for SYN scanning (nmap -sS, masscan, naabu, rustscan).
+# Raw-socket privileges for SYN scanning and layer-2 sweeps (nmap -sS, masscan, rustscan, arp-scan).
 #
-# File capabilities are opt-in. Set `grant_rawsocket_caps: true` to allow these
-# tools to perform SYN scans as the non-root tools user without sudo.
-
+# File capabilities are opt-in through `grant_rawsocket_caps` (group_vars sets it, with why). They let the
+# tools user — which has no sudo for these — open raw sockets unattended. They take effect only while the
+# runner unit keeps `NoNewPrivileges=no`.
+#
+# One capability per entry: the module compares single capabilities against what getcap reports, so a
+# combined entry never matches and is rewritten on every run. Capabilities a binary already carries (Kali
+# gives nmap cap_net_bind_service too) are kept.
+#
+# nmap's capabilities belong on /usr/lib/nmap/nmap, the ELF. /usr/bin/nmap is a shell wrapper, and a file
+# capability on a script is ignored by the kernel.
 - name: (Optional) Grant raw-socket capabilities to scanners
   community.general.capabilities:
-    path: "{{ item }}"
-    capability: cap_net_raw,cap_net_admin+eip
+    path: "{{ item.path }}"
+    capability: "{{ item.cap }}"
     state: present
-  loop:
-    - /usr/bin/nmap
-    - /usr/bin/masscan
-    - /usr/bin/rustscan
+  loop: "{{ capabilities_rawsocket_grants }}"
+  loop_control:
+    label: "{{ item.path }} {{ item.cap }}"
   when: grant_rawsocket_caps | default(false) | bool
+
+# dumpcap is `root:wireshark 0754` with cap_net_raw/cap_net_admin only when the package was configured
+# to allow non-root capture; Debian's non-interactive default is not to. So the answer is preseeded and the
+# package reconfigured when it changes, and capture rights then come from the group rather than a new
+# capability on tcpdump.
+- name: Allow members of the wireshark group to capture
+  ansible.builtin.debconf:
+    name: wireshark-common
+    question: wireshark-common/install-setuid
+    value: "true"
+    vtype: boolean
+  register: capabilities_wireshark_debconf
+  when: grant_rawsocket_caps | default(false) | bool
+
+- name: Reapply the wireshark-common capture setting
+  ansible.builtin.command: dpkg-reconfigure -f noninteractive wireshark-common
+  changed_when: true
+  when: capabilities_wireshark_debconf is changed  # noqa: no-handler
+
+- name: Let the tools user capture through dumpcap
+  ansible.builtin.user:
+    name: "{{ tools_user }}"
+    groups: wireshark
+    append: true
+  register: capabilities_wireshark_member
+  when: grant_rawsocket_caps | default(false) | bool
+
+# A process keeps the groups it started with, so the scan runner sees the new group only after a restart.
+# A full provision restarts it in the gateway play anyway; an `os`-only run does it here. Restarting ends
+# the runner's own process only (its unit uses KillMode=process), and sessions already running keep their
+# old groups until they finish.
+- name: Check whether this host runs the scan runner unit
+  ansible.builtin.stat:
+    path: /etc/systemd/system/dast-runner.service
+  register: capabilities_runner_unit
+
+- name: Restart the scan runner so it holds the wireshark group
+  ansible.builtin.systemd_service:
+    name: dast-runner.service
+    state: restarted
+  when:
+    - capabilities_wireshark_member is changed
+    - capabilities_runner_unit.stat.exists
+
+# Kali ships ip_unprivileged_port_start=0, which is why nothing here grants cap_net_bind_service (nbtscan's
+# udp/137, a self-hosted DNS rebinder on 53). Asserted so a host that hardens it fails here, by name,
+# instead of those checks failing to bind.
+- name: Read the lowest port an unprivileged process may bind
+  ansible.builtin.slurp:
+    src: /proc/sys/net/ipv4/ip_unprivileged_port_start
+  register: capabilities_unprivileged_port_start
+
+- name: Assert unprivileged processes may bind low ports
+  ansible.builtin.assert:
+    that: (capabilities_unprivileged_port_start.content | b64decode | trim | int) == 0
+    fail_msg: >-
+      net.ipv4.ip_unprivileged_port_start is
+      {{ capabilities_unprivileged_port_start.content | b64decode | trim }}; the checks that bind udp/137 or
+      53 as the tools user need it at 0, or a cap_net_bind_service grant on the binaries that bind.
 
 - name: Record current scanner capabilities (audit)
   ansible.builtin.command: "getcap {{ item }}"
   loop:
-    - /usr/bin/nmap
+    - /usr/lib/nmap/nmap
     - /usr/bin/masscan
     - /usr/bin/rustscan
+    - /usr/sbin/arp-scan
     - /usr/bin/dumpcap
   register: capabilities_cap_audit
   changed_when: false
@@ -29,3 +95,44 @@
 - name: Show capability audit
   ansible.builtin.debug:
     msg: "{{ capabilities_cap_audit.results | map(attribute='stdout') | select('string') | list }}"
+
+# Each grant, read back from the binary, and exercised as the tools user: a raw-socket tool without its
+# capability fails with "Operation not permitted" / "permission denied", which is what is looked for.
+- name: Assert every granted capability is on its binary
+  ansible.builtin.command: "/usr/sbin/getcap {{ item.path }}"
+  register: capabilities_granted
+  changed_when: false
+  failed_when: (item.cap | regex_replace('[+=].*$', '')) not in capabilities_granted.stdout
+  loop: "{{ capabilities_rawsocket_grants }}"
+  loop_control:
+    label: "{{ item.path }} {{ item.cap }}"
+  when: grant_rawsocket_caps | default(false) | bool
+
+- name: Verify the tools user can use the raw-socket grants
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  each line is a guarded expression, not a bare argv.
+  args:
+    executable: /bin/bash
+  # `sg` starts the check in the wireshark group now; the membership added above reaches a login only
+  # from its next session.
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
+  when: grant_rawsocket_caps | default(false) | bool
+  loop:
+    - "/usr/sbin/getcap /usr/bin/dumpcap | grep -q cap_net_raw && stat -c %G /usr/bin/dumpcap | grep -qx wireshark"
+    # Absolute paths, and arp-scan must also print its `Interface:` header, which it does only once the
+    # capture device is open: a missing binary or an unprivileged run then fails instead of matching nothing.
+    - >-
+      out=$(/usr/sbin/arp-scan --localnet --retry 1 -q 2>&1 || true);
+      grep -q '^Interface: ' <<< "$out" && ! grep -qiE 'permission|not permitted|CAP_NET_RAW|be root' <<< "$out"
+    - >-
+      test -x /usr/bin/masscan && out=$(timeout 30 /usr/bin/masscan 127.0.0.1 -p 9 --rate 10 --wait 0 2>&1 || true)
+      && ! grep -qiE 'operation not permitted|permission denied' <<< "$out"
+    - "sg wireshark -c 'dumpcap -D' 2>&1 | grep -qw lo"

@@ -1,5 +1,11 @@
 ---
-# This role installs the pinned Go tools and nothing else. The out-of-band callback channel's server is
-# named in dast/config/org.yaml (`oob.interactsh_server`) and passed to the client on the argv by the
-# engine; the server itself is built by the `oob_relay` role. Neither is configured from here, so that
+# This role installs the pinned Go tools and the data they read (gf patterns, wpprobe's DB). The
+# out-of-band callback channel's server is named in dast/config/org.yaml (`oob.interactsh_server`) and
+# passed to the client on the argv by the engine; the server itself is built by the `oob_relay` role. Neither is configured from here, so that
 # the site fact has exactly one home.
+
+# The engine's org config on this host, which names the credentials store. Read only to find the
+# operator's Wordfence key for warming wpprobe's vulnerability DB; the same path the gateway role uses.
+go_tools_org_config: "{{ dast_runner_instance_root | default('') }}/dast/config/org.yaml"
+# The credentials-store ref holding the Wordfence API key. Absent, the DB warm-up is skipped.
+go_tools_wordfence_ref: wordfence-api-key

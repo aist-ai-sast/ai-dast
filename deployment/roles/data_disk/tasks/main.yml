@@ -1,0 +1,118 @@
+---
+# Put /opt and the tools home on the data disk before any role writes into them. The system disk is small
+# and the toolchain is not: without this the tool roles fill it and nothing fails until it is full.
+#
+# Data is never moved here. A target that already holds files and is not yet a mount point fails with the
+# exact copy step instead, because a bind mount over it would hide those files, and a silent copy of a home
+# directory in use (this play's own SSH session) is not safe to do from inside the play.
+
+- name: Report that the data-disk placement is not managed on this host
+  ansible.builtin.debug:
+    msg: >-
+      No `dast_data_root` in the deployment config: /opt and {{ tools_home }} stay on whatever filesystem
+      holds them now. Set it to the data disk's mount point to have them bind-mounted from it.
+  when: data_disk_root | length == 0
+
+- name: Place /opt and the tools home on the data disk
+  when: data_disk_root | length > 0
+  block:
+    - name: Read whether the data disk is mounted at its configured root
+      ansible.builtin.command: findmnt -n -o SOURCE --mountpoint "{{ data_disk_root }}"
+      register: data_disk_root_mount
+      changed_when: false
+      failed_when: false
+
+    - name: Require the data disk to be mounted at its configured root
+      ansible.builtin.assert:
+        that: data_disk_root_mount.rc == 0
+        fail_msg: >-
+          {{ data_disk_root }} is not a mount point. Mount the data disk there first (an fstab line such as
+          `UUID=<data disk uuid> {{ data_disk_root }} ext4 defaults 0 2`, then `mount {{ data_disk_root }}`):
+          the bind mounts this role adds hang off it.
+
+    - name: Read whether each bind target is already a mount point
+      ansible.builtin.command: findmnt -n -o SOURCE --mountpoint "{{ item.path }}"
+      register: data_disk_target_mounts
+      changed_when: false
+      failed_when: false
+      loop: "{{ data_disk_binds }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Look for existing content in each bind target that is not yet mounted
+      ansible.builtin.command: find "{{ item.item.path }}" -mindepth 1 -maxdepth 1 -print -quit
+      register: data_disk_target_content
+      changed_when: false
+      failed_when: false
+      when: item.rc != 0
+      loop: "{{ data_disk_target_mounts.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+
+    - name: Refuse to hide existing data under a new bind mount
+      ansible.builtin.assert:
+        that: (item.stdout | default('')) | length == 0
+        fail_msg: >-
+          {{ item.item.item.path }} already holds data and is not yet bind-mounted from
+          {{ item.item.item.source }}. Move it once, by hand, with nothing using it, then re-run the
+          provision: `systemctl stop dast-runner.service` (and log the account out if the path is its home);
+          `mkdir -p {{ item.item.item.source }} && rsync -aHAX --numeric-ids {{ item.item.item.path }}/
+          {{ item.item.item.source }}/`; `mv {{ item.item.item.path }} {{ item.item.item.path }}.pre-data-disk
+          && mkdir {{ item.item.item.path }}`. Delete {{ item.item.item.path }}.pre-data-disk once the
+          provision has passed.
+      loop: "{{ data_disk_target_content.results }}"
+      loop_control:
+        label: "{{ item.item.item.path }}"
+
+    # Only for a target not yet mounted: on a mounted one the source is live data whose ownership and mode
+    # are its own.
+    - name: Create the bind source on the data disk
+      ansible.builtin.file:
+        path: "{{ item.item.source }}"
+        state: directory
+        owner: "{{ item.item.owner }}"
+        group: "{{ item.item.group }}"
+        mode: "{{ item.item.mode }}"
+      when: item.rc != 0
+      loop: "{{ data_disk_target_mounts.results }}"
+      loop_control:
+        label: "{{ item.item.source }}"
+
+    # `x-systemd.requires-mounts-for` orders each bind after the data disk at boot; without it systemd may
+    # mount the bind first and bind the empty directory underneath.
+    - name: Bind-mount each tree from the data disk and record it in fstab
+      ansible.posix.mount:
+        src: "{{ item.source }}"
+        path: "{{ item.path }}"
+        fstype: none
+        opts: "bind,x-systemd.requires-mounts-for={{ data_disk_root }}"
+        state: mounted
+      loop: "{{ data_disk_binds }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Read the device of the data disk root
+      ansible.builtin.stat:
+        path: "{{ data_disk_root }}"
+      register: data_disk_root_stat
+
+    - name: Read the device of each bind target
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      register: data_disk_target_stat
+      loop: "{{ data_disk_binds }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    # The preflight every later role relies on: a bind mount reports the device of the filesystem it comes
+    # from, so a target on any other device is not on the data disk, whatever fstab says.
+    - name: Assert /opt and the tools home are on the data disk
+      ansible.builtin.assert:
+        that: item.stat.dev == data_disk_root_stat.stat.dev
+        fail_msg: >-
+          {{ item.item.path }} is on device {{ item.stat.dev }}, not the data disk mounted at
+          {{ data_disk_root }} (device {{ data_disk_root_stat.stat.dev }}). The tool roles would fill the
+          system disk.
+      loop: "{{ data_disk_target_stat.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"

@@ -87,6 +87,8 @@ _OPTIONAL_FIELDS = {
     "dast_triage_gid",
     # Snapshot selection and exact package pins are one coupled deployment policy.
     "apt_pins_strict",
+    # Mount point of the data disk; /opt and the runner home are bind-mounted from it (role `data_disk`).
+    "dast_data_root",
     # The plaintext config names no ingest token; the target credentials store owns it.
     "dast_log_shipper_endpoint",
     "dast_log_shipper_tenant",
@@ -596,6 +598,12 @@ class _GatewayConfigParser:
                 raise DeploymentConfigError("dast_runner_instance_root cannot be the filesystem root")
         if "apt_pins_strict" in self.payload and not isinstance(self.payload["apt_pins_strict"], bool):
             raise DeploymentConfigError("apt_pins_strict must be true or false")
+        if "dast_data_root" in self.payload:
+            data_root = _absolute_path(self.payload, "dast_data_root", label="data disk root")
+            if data_root == PurePosixPath("/"):
+                raise DeploymentConfigError(
+                    "dast_data_root must be the data disk's mount point, not the filesystem root"
+                )
         if "dast_gateway_runtime_root" in self.payload:
             runtime_root = _absolute_path(
                 self.payload,

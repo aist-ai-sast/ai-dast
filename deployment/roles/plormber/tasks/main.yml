@@ -64,7 +64,10 @@
   changed_when: true
 
 - name: Assert plormber starts (a broken tool env can still leave a shim)
-  ansible.builtin.command: "{{ tools_home }}/.local/bin/plormber --help"
+  ansible.builtin.command:
+    cmd: "{{ tools_home }}/.local/bin/plormber --help"
+    # The tools user cannot write to /, so a self-test can leave nothing in its working directory.
+    chdir: /
   environment:
     HOME: "{{ tools_home }}"
   become: true

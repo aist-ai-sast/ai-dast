@@ -88,7 +88,6 @@
   environment:
     JAVA_HOME: "{{ android_java_home }}"
   become: true
-  changed_when: true
 
 - name: Install platform-tools, emulator, the platform and the system image
   ansible.builtin.command: >
@@ -99,7 +98,6 @@
   environment:
     JAVA_HOME: "{{ android_java_home }}"
   become: true
-  changed_when: true
 
 # Expose the SDK tools on PATH as wrappers, so a check calls bare `emulator`/`avdmanager`/`sdkmanager` and
 # never carries the SDK's install path — the same stable interface binary_tools gives codeql/gcloud. The
@@ -192,7 +190,6 @@
     ANDROID_AVD_HOME: "{{ tools_home }}/.android/avd"
   become: true
   become_user: "{{ tools_user }}"
-  changed_when: true
 
 # Frida requires matching client/server versions; the archive is digest-pinned and staged under /opt.
 - name: Fetch the frida-server archive
@@ -235,7 +232,20 @@
 # `emulator` is a /usr/local/bin wrapper this role wrote; `adb` is Kali's own packaged binary (apt_tools),
 # already on PATH — neither the check nor this task carries the SDK install path.
 - name: Read back the SDK tools from PATH
-  ansible.builtin.command: "{{ item }}"
+  ansible.builtin.shell: |
+    work=$(mktemp -d) || exit 1
+    trap 'cd / && rm -rf "$work"' EXIT
+    cd "$work" || exit 1
+    ( {{ item }} )
+  # noqa: command-instead-of-shell  the shell only provides the scratch directory around the argv.
+  args:
+    executable: /bin/bash
+  # As the tools user in a scratch directory: adb and the emulator write state into the caller's home and
+  # working directory, which run as root would leave root-owned in the tools user's tree.
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
   register: android_sdk_versions
   loop:

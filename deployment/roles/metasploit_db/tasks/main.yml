@@ -31,7 +31,14 @@
 # rc points at it. -u would pull newer entries (breaks the pin) so we DON'T run
 # it — the pinned apt pkg (20260516-0kali1) is the source of truth.
 - name: Verify searchsploit DB is queryable
-  ansible.builtin.command: searchsploit apache
+  ansible.builtin.command:
+    cmd: searchsploit apache
+    # As the account that runs checks, from a directory it cannot write.
+    chdir: /
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   register: metasploit_db_ss_check
   changed_when: false
   failed_when: metasploit_db_ss_check.rc != 0

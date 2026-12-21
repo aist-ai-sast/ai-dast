@@ -1,0 +1,54 @@
+---
+# Release tarballs unpacked into /opt/<name>-<version>/ and linked onto PATH as `bin`. Each digest is in
+# group_vars/all.yml beside its version, with where it comes from.
+binary_tools_release_tarballs:
+  - name: kiterunner
+    version: "{{ kiterunner_version }}"
+    sha256: "{{ kiterunner_sha256 }}"
+    bin: kr
+    url: >-
+      https://github.com/assetnote/kiterunner/releases/download/v{{ kiterunner_version }}/kiterunner_{{ kiterunner_version }}_linux_amd64.tar.gz
+  - name: augustus
+    version: "{{ augustus_version }}"
+    sha256: "{{ augustus_sha256 }}"
+    bin: augustus
+    url: >-
+      https://github.com/praetorian-inc/augustus/releases/download/v{{ augustus_version }}/augustus_{{ augustus_version }}_linux_amd64.tar.gz
+  - name: sj
+    version: "{{ sj_version }}"
+    sha256: "{{ sj_sha256 }}"
+    bin: sj
+    url: "https://github.com/BishopFox/sj/releases/download/{{ sj_version }}/sj_Linux_x86_64.tar.gz"
+  - name: dive
+    version: "{{ dive_version }}"
+    sha256: "{{ dive_sha256 }}"
+    bin: dive
+    url: >-
+      https://github.com/wagoodman/dive/releases/download/v{{ dive_version }}/dive_{{ dive_version }}_linux_amd64.tar.gz
+  - name: surf
+    version: "{{ surf_version }}"
+    sha256: "{{ surf_sha256 }}"
+    bin: surf
+    url: >-
+      https://github.com/assetnote/surf/releases/download/v{{ surf_version }}/surf_{{ surf_version }}_linux_amd64.tar.gz
+
+binary_tools_jndi_release: >-
+  https://github.com/welk1n/JNDI-Injection-Exploit/releases/download/v{{ jndi_injection_exploit_version }}
+
+# Jars with a pinned sha256, installed as /opt/<jar> and run through a `java -jar` wrapper named `command`.
+binary_tools_pinned_jars:
+  - jar: "JNDI-Injection-Exploit-{{ jndi_injection_exploit_version }}.jar"
+    command: jndi-injection-exploit
+    sha256: "{{ jndi_injection_exploit_sha256 }}"
+    url: "{{ binary_tools_jndi_release }}/JNDI-Injection-Exploit-{{ jndi_injection_exploit_version }}-SNAPSHOT-all.jar"
+  - jar: "GadgetProbe-{{ gadgetprobe_version }}.jar"
+    command: gadgetprobe
+    sha256: "{{ gadgetprobe_sha256 }}"
+    url: >-
+      https://github.com/BishopFox/GadgetProbe/releases/download/v{{ gadgetprobe_version }}/GadgetProbe-{{ gadgetprobe_version }}-SNAPSHOT-all.jar
+  # The client jar carries the CLI's Main-Class; `jboss-cli.sh` is the name the check gates on.
+  - jar: "wildfly-cli-{{ wildfly_cli_version }}-client.jar"
+    command: jboss-cli.sh
+    sha256: "{{ wildfly_cli_sha256 }}"
+    url: >-
+      https://repo1.maven.org/maven2/org/wildfly/core/wildfly-cli/{{ wildfly_cli_version }}/wildfly-cli-{{ wildfly_cli_version }}-client.jar

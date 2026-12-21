@@ -105,7 +105,14 @@
     extra_args: --break-system-packages
 
 - name: Verify the host python libraries import (a broken wheel installs but fails on import)
-  ansible.builtin.command: /usr/bin/python3 -c 'import mmh3'
+  ansible.builtin.command:
+    cmd: /usr/bin/python3 -c 'import mmh3'
+    # As the account that imports it, from a directory it cannot write, so the check leaves nothing behind.
+    chdir: /
+  environment:
+    HOME: "{{ tools_home }}"
+  become: true
+  become_user: "{{ tools_user }}"
   changed_when: false
 
 # The pinned Kali snapshot predates the SDK's effective-context field. Keep this dependency

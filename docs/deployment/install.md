@@ -15,6 +15,23 @@ them:
 - the account that will run scans already present on the host and already logged in once as itself —
   to the agent CLI, and to any cloud session it needs
 - the password for the durable backup repository
+- where the system disk is small, a data disk mounted at its own mount point (for example
+  `/srv/dast-data`, by an fstab line on the disk's UUID). Name it as `dast_data_root` in the
+  configuration: the deployment then bind-mounts `/opt` and the runner home from it and fails if
+  either ends up anywhere else. The toolchain under those two takes tens of gigabytes.
+
+  On a host where `/opt` or the runner home already holds data, the deployment does not move it. It
+  stops and prints the copy step for that path instead. Do that copy once, with the runner stopped
+  and the runner account logged out:
+
+  ```bash
+  systemctl stop dast-runner.service
+  mkdir -p <data root>/opt && rsync -aHAX --numeric-ids /opt/ <data root>/opt/
+  mv /opt /opt.pre-data-disk && mkdir /opt
+  ```
+
+  For the runner home, do the same with `<data root>/runner-home`. Then provision again. Delete the
+  `.pre-data-disk` copy once the provision has passed.
 
 ## 1. Write the configuration
 

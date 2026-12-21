@@ -1,0 +1,17 @@
+---
+# A JWT whose payload is {"sub":"dast-selftest"} (HS256, throwaway signature). The release check decodes it.
+git_tools_jwt_selftest_token: >-
+  eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkYXN0LXNlbGZ0ZXN0In0.eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg
+
+# Pinned npm releases installed into /opt/<name>-<version> (the asar shape). `bin` is the package's own
+# executable under node_modules/.bin; `link: false` marks one exposed by a wrapper instead of a symlink.
+git_tools_npm_releases:
+  - { name: retire, package: retire, version: "{{ retire_version }}", bin: retire, link: false }
+  - { name: pp-finder, package: pp-finder, version: "{{ pp_finder_version }}", bin: pp-finder, link: true }
+  - { name: promptfoo, package: promptfoo, version: "{{ promptfoo_version }}", bin: promptfoo, link: false }
+  - { name: wscat, package: wscat, version: "{{ wscat_version }}", bin: wscat, link: true }
+
+# Reference data the checks read and never execute: commit-pinned clones, root-owned and read-only.
+git_tools_reference_clones:
+  - { dest: /opt/magic-hashes, repo: "{{ magic_hashes_repo }}", ref: "{{ magic_hashes_ref }}", probe: md5.md }
+  - { dest: /opt/Loose-Compare-Tables, repo: "{{ loose_compare_tables_repo }}", ref: "{{ loose_compare_tables_ref }}", probe: results }

@@ -1,0 +1,107 @@
+#!/bin/bash
+# A sandboxed headless Chromium for CDP clients that cannot launch one themselves with the sandbox on.
+#
+# nuclei's own launcher adds --no-sandbox on every Linux launch, and without -sc/-cdpe it downloads an
+# unpinned Chromium into ~/.cache/rod/browser. A check therefore starts the apt Chromium here and attaches
+# nuclei to it over CDP:
+#
+#   WS=$(dast-chromium-cdp start)
+#   nuclei -u "$URL" -headless -cdpe "$WS" ...      # never -sc: that path relaunches with --no-sandbox
+#   dast-chromium-cdp stop "$WS"
+#
+# `start` prints the browser's ws:// endpoint and returns once it is listening. The browser is bound to
+# 127.0.0.1 on a random port with a throwaway profile and lives until `stop`; any local process can drive
+# it meanwhile, as with nuclei's own launcher. `stop` with no argument stops every browser this account
+# started through this command. `pid "$WS"` prints the browser's process id.
+set -euo pipefail
+
+chromium=/usr/bin/chromium
+state="$HOME/.cache/dast-chromium-cdp"
+
+usage() {
+  echo "usage: dast-chromium-cdp start | stop [WS] | pid WS" >&2
+  exit 2
+}
+
+# The session whose endpoint is $1, or every session when $1 is empty.
+sessions() {
+  local s
+  for s in "$state"/session.*; do
+    [ -d "$s" ] || continue
+    if [ -z "$1" ] || [ "$(cat "$s/ws" 2>/dev/null)" = "$1" ]; then
+      printf '%s\n' "$s"
+    fi
+  done
+}
+
+# True only while $2 is still the browser this session started: a recycled pid runs another command line.
+owns() {
+  local pid=$1 session=$2
+  [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "--user-data-dir=$session/profile"
+}
+
+start() {
+  mkdir -p "$state"
+  chmod 700 "$state"
+  local session pid port="" path="" i
+  session=$(mktemp -d "$state/session.XXXXXX")
+  # No --no-sandbox: Chromium enters its namespace sandbox, which the browser role requires the host to allow.
+  # --ignore-certificate-errors matches what nuclei's own launcher sets, so targets with test certificates load.
+  setsid "$chromium" --headless=new --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 \
+    --user-data-dir="$session/profile" --disable-gpu --ignore-certificate-errors --no-first-run \
+    --no-default-browser-check about:blank > "$session/chromium.log" 2>&1 < /dev/null &
+  pid=$!
+  printf '%s\n' "$pid" > "$session/pid"
+  for i in $(seq 1 300); do
+    if [ -s "$session/profile/DevToolsActivePort" ]; then
+      port=$(sed -n 1p "$session/profile/DevToolsActivePort")
+      path=$(sed -n 2p "$session/profile/DevToolsActivePort")
+      [ -n "$port" ] && [ -n "$path" ] && break
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "chromium exited before listening:" >&2
+      tail -5 "$session/chromium.log" >&2
+      rm -rf "$session"
+      exit 1
+    fi
+    sleep 0.1
+  done
+  if [ -z "$port" ] || [ -z "$path" ]; then
+    echo "chromium did not open its DevTools port within 30s" >&2
+    kill "$pid" 2>/dev/null || true
+    rm -rf "$session"
+    exit 1
+  fi
+  printf 'ws://127.0.0.1:%s%s\n' "$port" "$path" | tee "$session/ws"
+}
+
+stop() {
+  local s pid i
+  while IFS= read -r s; do
+    pid=$(cat "$s/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && owns "$pid" "$s"; then
+      kill "$pid" 2>/dev/null || true
+      for i in $(seq 1 50); do
+        owns "$pid" "$s" || break
+        sleep 0.1
+      done
+      if owns "$pid" "$s"; then kill -9 "$pid" 2>/dev/null || true; fi
+    fi
+    rm -rf "$s"
+  done < <(sessions "${1:-}")
+}
+
+pid_of() {
+  [ -n "${1:-}" ] || usage
+  local s
+  s=$(sessions "$1" | head -1)
+  [ -n "$s" ] || { echo "no browser serves $1" >&2; exit 1; }
+  cat "$s/pid"
+}
+
+case "${1:-}" in
+  start) start ;;
+  stop) stop "${2:-}" ;;
+  pid) pid_of "${2:-}" ;;
+  *) usage ;;
+esac

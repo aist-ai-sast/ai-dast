@@ -1,0 +1,14 @@
+---
+# Mount point of the data disk, from the deployment config (`dast_data_root`). Empty: the system disk holds
+# /opt and the tools home, and this role only reports that.
+data_disk_root: "{{ dast_data_root | default('') }}"
+# The trees the toolchain fills, each bind-mounted from a directory on the data disk. /opt carries every
+# release, venv and clone the tool roles install; the tools home carries the user-scoped toolchains (go,
+# pipx, nvm, caches) and the runs' scratch.
+data_disk_binds:
+  - { path: /opt, source: "{{ data_disk_root }}/opt", owner: root, group: root, mode: "0755" }
+  - path: "{{ tools_home }}"
+    source: "{{ data_disk_root }}/runner-home"
+    owner: "{{ tools_user }}"
+    group: "{{ tools_user }}"
+    mode: "0700"
