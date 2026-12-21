@@ -1,0 +1,15 @@
+[Unit]
+Description=FTP connection tracking for the OOB relay
+After=network-pre.target ufw.service
+Before=interactsh-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/sbin/modprobe nf_conntrack_ftp
+ExecStart=/usr/sbin/nft -f /etc/oob-ftp-helper.nft
+ExecReload=/usr/sbin/nft -f /etc/oob-ftp-helper.nft
+ExecStop=/usr/sbin/nft delete table inet oob_ftp
+
+[Install]
+WantedBy=multi-user.target

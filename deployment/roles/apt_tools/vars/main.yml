@@ -101,6 +101,8 @@ apt_tools_apt_security_tools:
   # --- local analysis the rce and latex checks perform on a downloaded client ---
   - "strace"
   - "clang"
+  # Native debugging of a downloaded client binary; named by the checks as an executable on PATH.
+  - "gdb"
   # `java-rmi` drives MJET, which is a jython program.
   - "jython"
   # `secrets` mirrors a site with it and greps the mirror offline, which reaches pages no single fetch

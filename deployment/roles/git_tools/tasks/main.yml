@@ -384,6 +384,36 @@
       #!/bin/sh
       cd /opt/mjet && exec /usr/bin/jython /opt/mjet/mjet.py "$@"
 
+# mjet loads `./jars/ysoserial.jar` relative to its own clone, so the PATH wrapper above does not reach
+# it. Linked here, after the clone: `binary_tools` installs the jar but runs before this role, and on a
+# fresh host /opt/mjet does not exist yet. Without this link its `deserialize` and `cve-2016-3427`
+# modes print "did not find ysoserial.jar" and stop — which `java-rmi` Block 1 reports on, and which is why the link is part of this release
+# rather than a note in a check.
+- name: Give mjet the ysoserial jar it loads by relative path
+  ansible.builtin.file:
+    src: "/opt/ysoserial-{{ ysoserial_version }}.jar"
+    dest: /opt/mjet/jars/ysoserial.jar
+    state: link
+    force: true
+  become: true
+
+# The link, asserted separately: it is a different failure from the jar not running, and mjet is the
+# only tool here whose dependency is a PATH inside another tool's clone.
+- name: Assert mjet can see the ysoserial jar it needs
+  ansible.builtin.stat:
+    path: /opt/mjet/jars/ysoserial.jar
+    follow: true
+  register: git_tools_mjet_yso
+
+- name: Assert the mjet ysoserial link resolves to a real jar
+  ansible.builtin.assert:
+    that:
+      - git_tools_mjet_yso.stat.exists
+      - git_tools_mjet_yso.stat.size > 1000000
+    fail_msg: >-
+      /opt/mjet/jars/ysoserial.jar does not resolve to the pinned jar, so mjet deserialize and
+      cve-2016-3427 will stop on a missing file
+
 # ---------------- asar (Electron archive unpacker) ----------------
 # `electron` reads an app's source out of app.asar; no apt package provides the tool. A published
 # release into a versioned prefix, the same shape as mongosh and the Cloud SDK — `all.yml` carries why

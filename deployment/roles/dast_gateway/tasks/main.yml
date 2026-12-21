@@ -1122,6 +1122,9 @@
     state: restarted
     daemon_reload: true
 
+- name: Verify the organisation's OOB callback channel
+  ansible.builtin.include_tasks: oob_channel.yml
+
 # Wait beyond RestartSec so a crash loop is visible before checking service state.
 - name: Let the workers run past their restart interval before judging them
   ansible.builtin.wait_for:

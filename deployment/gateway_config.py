@@ -71,6 +71,7 @@ _OPTIONAL_FIELDS = {
     "oob_relay_ntlm",
     "oob_relay_jndi",
     "oob_relay_listener",
+    "oob_relay_stage_authorized_keys",
     # The IdP hostname must be covered by the relay's wildcard certificate.
     "saml_idp_enabled",
     "saml_idp_hostname",
@@ -241,6 +242,7 @@ class _GatewayConfigParser:
     def parse(self, config_type):
         self._validate_shape()
         self._validate_boolean_flags()
+        self._validate_stage_authorized_keys()
         identity = self._identity_values()
         self._validate_runner_path()
         network = self._network_values()
@@ -286,6 +288,21 @@ class _GatewayConfigParser:
         missing = _REQUIRED_FIELDS - set(self.payload)
         if missing:
             raise DeploymentConfigError(f"missing deployment config fields: {', '.join(sorted(missing))}")
+
+    def _validate_stage_authorized_keys(self):
+        """Scanning hosts' staging keys for the relay: public keys only, an optional bare `from` list."""
+        values = self.payload.get("oob_relay_stage_authorized_keys", [])
+        if not isinstance(values, list):
+            raise DeploymentConfigError("oob_relay_stage_authorized_keys must be a list")
+        for item in values:
+            if not isinstance(item, Mapping) or set(item) - {"key", "from"} or not isinstance(item.get("key"), str):
+                raise DeploymentConfigError("each oob_relay_stage_authorized_keys entry is {key, from}")
+            parts = item["key"].split()
+            if len(parts) < 2 or not re.fullmatch(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))", parts[0]):
+                raise DeploymentConfigError("oob_relay_stage_authorized_keys holds public keys only")
+            source = item.get("from", "")
+            if not isinstance(source, str) or re.search(r'[\s"\\]', source):
+                raise DeploymentConfigError("oob_relay_stage_authorized_keys `from` is a bare address list")
 
     def _validate_boolean_flags(self):
         flags = (

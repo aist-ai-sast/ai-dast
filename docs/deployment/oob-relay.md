@@ -160,6 +160,23 @@ The entry named by `oob.stage_ref` is a mapping with these fields:
 The two optional fields can be omitted when only staging files. An absent capture setting makes its
 corresponding read unavailable; it does not mean that no callback occurred.
 
+The relay must accept the scanning host's key. Generate a dedicated key as the account that runs scans
+(`ssh-keygen -t ed25519 -N '' -f ~/.ssh/oob-stage`), name its path in the entry's `key`, and list its
+public half in the relay's deployment configuration, ideally bound to the scanning host's egress address,
+then reapply the relay with `--only oob`. The relay installs listed keys for its own SSH user
+(`oob_relay_ssh_user`) with `restrict`, so the entry's `user` must be that account:
+
+```yaml
+oob_relay_stage_authorized_keys:
+  - key: "ssh-ed25519 AAAA... oob-stage"
+    from: "203.0.113.10"
+```
+
+The scanning host's own deployment verifies all of this as the scan runner: with `oob.interactsh_server`
+declared, the token must resolve, and with `oob.stage_ref` declared, the entry must be complete and the
+relay must let its user write the served root with the named key. A gap fails that deployment with the
+missing piece named, instead of surfacing later as checks settling `inconclusive`.
+
 Deployment settings install services; organisation settings tell runs where to use them. Keep them
 aligned when changing a service or port. In particular, `operator.responder_host` identifies the
 separate HTTP responder, including its port. Disabling that service does not automatically clear the
@@ -175,7 +192,7 @@ firewall ports. This leaves its captured data for the retention policy below; it
 Upstream interactsh supports optional dynamic responses, but this deployment does not enable its
 dynamic-response flag. The separate HTTP responder
 preserves the path-based routes and paced body delivery used by runs. It is publicly accessible and
-requires a non-empty operator contact. While enabled, its dedicated nginx service
+shows the operator contact when one is configured. While enabled, its dedicated nginx service
 replaces the packaged nginx service, which is stopped and masked to avoid taking interactsh's ports.
 Disabling the responder removes that mask but does not start the packaged service.
 

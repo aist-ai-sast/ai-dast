@@ -83,3 +83,9 @@ oob_relay_smb: false
 # `ftp-dir` is the same document root the HTTP listener serves, so a file staged once is reachable
 # by both.
 oob_relay_ftp: true
+
+# Public keys of the scanning hosts allowed to stage files and read captures over SSH, each
+# `{key: "ssh-ed25519 AAAA... comment", from: "<scanning host's egress address>"}` (`from` optional).
+# Declared here so a relay a scanning host depends on is reproduced by its own deployment rather than by
+# a hand edit of authorized_keys; the scanning host's deployment fails until its key is listed.
+oob_relay_stage_authorized_keys: []

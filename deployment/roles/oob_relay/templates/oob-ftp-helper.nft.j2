@@ -1,0 +1,15 @@
+# Assign connection tracking only; UFW owns the packet filtering policy.
+# Encrypted FTPS control traffic cannot be inspected by this plain FTP helper.
+add table inet oob_ftp
+flush table inet oob_ftp
+table inet oob_ftp {
+    ct helper ftp {
+        type "ftp" protocol tcp
+    }
+    chain attach {
+        type filter hook prerouting priority filter; policy accept;
+        # By port only: behind 1:1 NAT the public address is not on any interface, and a rule keyed on it
+        # never matches, which silently breaks every passive transfer.
+        tcp dport 21 ct helper set "ftp"
+    }
+}

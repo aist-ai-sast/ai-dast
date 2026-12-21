@@ -1,0 +1,22 @@
+---
+# The callback channel the checks use is declared in org.yaml and held in the credentials store, outside
+# this deployment, and nothing else proves the two meet. A missing `oob.stage_ref` entry, or a relay that
+# does not hold the runner's key, shows up only when a check needs a served file — and that check then
+# settles `inconclusive` for a reason that is not about the target. So the deployment proves it here,
+# through the engine's own resolution, as the account that runs scans. An organisation declaring no
+# relay passes: that is a stated choice, not a gap.
+- name: Verify the organisation's OOB channel resolves and its relay accepts the scan runner
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ lookup('ansible.builtin.file', 'oob_channel_check.py') }}"
+  environment: "{{ {'HOME': dast_runner_home, 'PATH': dast_runner_path} | combine(dast_gateway_engine_locations) }}"
+  register: dast_gateway_oob_channel
+  changed_when: false
+
+- name: Report the verified OOB channel
+  ansible.builtin.debug:
+    msg: "{{ dast_gateway_oob_channel.stdout }}"

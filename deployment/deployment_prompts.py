@@ -295,6 +295,23 @@ def _parse_list(value: str) -> list[str]:
     return [item.strip() for item in value.replace(",", " ").split() if item.strip()]
 
 
+def _parse_stage_keys(value: str) -> list[dict[str, str]]:
+    """`<public key> [from=<addresses>]` entries separated by `;`, as the relay's key list."""
+    entries = []
+    for chunk in (part.strip() for part in value.split(";")):
+        if not chunk:
+            continue
+        words = chunk.split()
+        source = ""
+        if words and words[-1].startswith("from="):
+            source = words.pop()[len("from="):]
+        entry = {"key": " ".join(words)}
+        if source:
+            entry["from"] = source
+        entries.append(entry)
+    return entries
+
+
 def _provided_certificate(answers: dict[str, Any]) -> bool:
     return answers.get("dast_gateway_tls_mode") == TLSMode.PROVIDED_CERTIFICATE
 
@@ -520,6 +537,16 @@ QUESTIONS: tuple[Question, ...] = (
     Question("oob_relay_listener", "Run the raw TCP listener", _parse_bool,
              default=lambda _answers: True,
              note="Records chosen-port and reverse-connection evidence."),
+    Question(
+        "oob_relay_stage_authorized_keys",
+        "Scanning hosts' staging keys (`<public key> from=<address>`, `;`-separated)",
+        _parse_stage_keys,
+        default=lambda _answers: [],
+        note=(
+            "Each scanning host that stages files here or reads its captures logs in with its own key. "
+            "Bind each to that host's egress address; the scanning host's deployment fails until it is listed."
+        ),
+    ),
     Question("saml_idp_enabled", "Run an identity provider on the relay (9443)", _parse_bool,
              default=lambda _answers: False,
              note=("An IdP we control is what makes a target's federation flow testable end to end: "

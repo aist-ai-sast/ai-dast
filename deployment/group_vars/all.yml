@@ -340,3 +340,7 @@ dast_edge_container_metrics_certificate: /etc/caddy/metrics-scraper.crt
 # The port each application's metrics listener binds inside the container network, and what its edge
 # proxies a scrape to. Not published to the host by the application container.
 dast_metrics_listener_port: 9464
+
+# GitHub CLI apt repository keyring (cli.github.com), pinned by digest; it carries the 2C61... and
+# 7F38... signing keys. A rotation upstream fails `binary_tools` until this is reviewed and bumped.
+github_cli_keyring_sha256: "6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b"

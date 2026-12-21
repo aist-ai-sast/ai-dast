@@ -140,6 +140,22 @@
     install_recommends: false
   tags: [os, base, apt, gateway, triage, backup, logs]
 
+# Kali's sudo 1.9.17p2-11 ships `secure_path="/usr/sbin:/usr/bin:/sbin:/bin"`, dropping the /usr/local
+# entries earlier packages carried. Every task here runs through `become`, and the roles install tools into
+# /usr/local/bin and self-test them by name, so without this each of those checks reports the tool absent.
+# Restores the Debian default, which adds no command root could not already run; `@includedir` follows the
+# package's own Defaults line, so this later one wins.
+- name: Keep /usr/local on sudo's secure_path
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/dast-secure-path
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+    content: |
+      Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  tags: [os, base, apt, gateway, triage, backup, logs]
+
 - name: Grant the scanning account only normalized package installation
   ansible.builtin.copy:
     dest: /etc/sudoers.d/dast-apt-install

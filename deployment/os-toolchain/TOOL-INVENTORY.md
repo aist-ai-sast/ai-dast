@@ -231,3 +231,9 @@ The owning roles install these dependencies and compatibility settings for scann
 | setuptools<81 → dirsearch | pipx inject (`pipx_tools`) | PyPI | Retain `pkg_resources`, which dirsearch imports and setuptools 81 removed. |
 | Playwright venv | venv + pip (`browser`) | PyPI 1.55.0 | `~/.dast-browser-venv`, driving apt Chromium through `executable_path` with a matching Python/Node Playwright distribution. |
 | interactsh-client config | file (`go_tools`) | — | Select the configured callback server explicitly. |
+
+## Added for fresh hosts (were hand-installed on the first production host)
+| Tool | Method | Version | Source |
+|------|--------|---------|--------|
+| gh | apt (GitHub's signed repo, keyring pinned by sha256 in `group_vars/all.yml`) | repository current | cli.github.com/packages |
+| gdb | apt | kali-rolling | kali-rolling |

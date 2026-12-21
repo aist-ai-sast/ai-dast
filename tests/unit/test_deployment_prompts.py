@@ -82,6 +82,7 @@ def _complete_answers(target_name):
         "",                            # NTLM endpoint -> default on
         "",                            # JNDI endpoint -> default on
         "",                            # raw listener -> default on
+        "",                            # scanning hosts' staging keys -> none
         "",                            # identity provider on the relay -> default off
         "",                            # identity provider public name -> blank, no relay zone to derive from
         "",                            # port -> default
@@ -402,13 +403,13 @@ def test_an_identity_provider_takes_its_name_from_the_relay_zone_it_sits_under(r
     prompts = _prompts()
     answers = _complete_answers(OPTED_IN_TARGET)
     # The relay block, by the comments in `_complete_answers`: host, ssh user, zone, public address,
-    # contact; then six listener questions; then the identity provider's own two.
+    # contact; then six listener questions and the staging keys; then the identity provider's own two.
     relay = answers.index("", 14)
     answers[relay:relay + 5] = [
         "198.51.100.7", "", "cdn.example.com", "198.51.100.7", "soc@example.com",
     ]
-    answers[relay + 11] = "yes"   # run an identity provider
-    answers[relay + 12] = ""      # its name -> derived from the zone answered above
+    answers[relay + 12] = "yes"   # run an identity provider
+    answers[relay + 13] = ""      # its name -> derived from the zone answered above
     ask, _ = _scripted_operator(answers)
 
     config = prompts.run_interactive_session(

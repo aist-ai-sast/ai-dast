@@ -7,7 +7,10 @@ dast_backup_fuse_version: "3.18.2-2"
 
 # Relax the exact pins when the target's mirror no longer carries them (foreign architecture, a
 # newer snapshot). The package SET stays identical; only the '=version' part is dropped.
-dast_backup_pin_versions: true
+# Pinned under the condition `apt_tools` and `base` pin under — strict pins AND the snapshot mirror: a
+# host on the live mirror has no source for the exact versions. Pinned wherever neither switch is set
+# (`bootstrap.yml`, which runs without site.yml's facts).
+dast_backup_pin_versions: "{{ (apt_pins_strict | default(true) | bool) and (use_apt_snapshot | default(true) | bool) }}"
 
 # Backup settings come from the same org.yaml read by the engine.
 dast_backup_org_config: "{{ dast_backup_project_root }}/dast/config/org.yaml"

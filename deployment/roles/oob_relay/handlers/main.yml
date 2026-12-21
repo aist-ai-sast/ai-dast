@@ -33,3 +33,9 @@
   ansible.builtin.systemd_service:
     name: systemd-resolved
     state: restarted
+
+- name: Reload the FTP connection helper
+  ansible.builtin.systemd_service:
+    name: oob-ftp-helper
+    state: reloaded
+    daemon_reload: true

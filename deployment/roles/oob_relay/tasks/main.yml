@@ -6,7 +6,6 @@
     that:
       - oob_relay_zone | length > 0
       - oob_relay_public_ip | length > 0
-      - not oob_relay_responder or oob_relay_contact | length > 0
       - not (oob_relay_smb and oob_relay_ntlm)
       - oob_relay_retention_days | int > 0
       - oob_relay_responder_chain_hops | int > 0
@@ -17,7 +16,7 @@
 
 - name: Install the tools this role needs
   ansible.builtin.apt:
-    name: [unzip, ufw, ca-certificates, socat, curl, openssl, python3, cron, logrotate]
+    name: [unzip, ufw, nftables, ca-certificates, socat, curl, openssl, python3, cron, logrotate]
     state: present
     update_cache: true
 
@@ -420,6 +419,17 @@
     state: directory
     mode: "0755"
 
+- name: Authorize the scanning hosts that stage files on this relay
+  ansible.posix.authorized_key:
+    user: "{{ ansible_user }}"
+    key: "{{ item.key }}"
+    # `restrict` removes forwarding, the pty and agent use; staging and capture reads run commands only.
+    key_options: "{{ 'restrict' ~ ((',from=\"' ~ item['from'] ~ '\"') if item['from'] | default('') else '') }}"
+    state: present
+  loop: "{{ oob_relay_stage_authorized_keys }}"
+  loop_control:
+    label: "{{ item.key.split()[-1] }}"
+
 - name: Install staged payload retention
   ansible.builtin.template:
     src: oob-payloads.tmpfiles.j2
@@ -464,6 +474,30 @@
     enabled: true
     state: started
 
+- name: Configure connection tracking for plain FTP data transfers
+  ansible.builtin.template:
+    src: oob-ftp-helper.nft.j2
+    dest: /etc/oob-ftp-helper.nft
+    mode: "0600"
+  when: oob_relay_ftp
+  notify: Reload the FTP connection helper
+
+- name: Render the FTP connection helper unit
+  ansible.builtin.template:
+    src: oob-ftp-helper.service.j2
+    dest: /etc/systemd/system/oob-ftp-helper.service
+    mode: "0644"
+  when: oob_relay_ftp
+  notify: Reload the FTP connection helper
+
+- name: Start the FTP connection helper
+  ansible.builtin.systemd_service:
+    name: oob-ftp-helper
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: oob_relay_ftp
+
 - name: Stop disabled optional relay services
   ansible.builtin.systemd_service:
     name: "{{ item.name }}"
@@ -474,6 +508,7 @@
     - {name: oob-responder, enabled: "{{ oob_relay_responder }}"}
     - {name: oob-ntlm, enabled: "{{ oob_relay_ntlm }}"}
     - {name: slapd, enabled: "{{ oob_relay_jndi }}"}
+    - {name: oob-ftp-helper, enabled: "{{ oob_relay_ftp }}"}
   when: not item.enabled | bool and (item.name ~ '.service') in ansible_facts.services
 
 - name: Close ports of disabled optional relay services

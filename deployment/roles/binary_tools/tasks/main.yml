@@ -380,13 +380,20 @@
 # resolve interactively and be absent in a run.
 # `gem` itself comes from the `ruby` package the `base` role pins as `ver_ruby`; `site.yml` runs that
 # role first, so `--tags binary` on a host that has never run `base` fails here rather than silently.
+# Plain `gem` rather than `community.general.gem`: the pinned collection probes with `gem query`, which
+# RubyGems 4 removed, so the module fails on a current Kali before it installs anything.
+- name: Check whether the pinned bundler-audit gem is installed
+  ansible.builtin.command:
+    argv: [/usr/bin/gem, list, --norc, --installed, --exact, bundler-audit, --version, "{{ bundler_audit_version }}"]
+  register: binary_tools_bundler_audit_present
+  changed_when: false
+  failed_when: binary_tools_bundler_audit_present.rc not in [0, 1]
+
 - name: Install the pinned bundler-audit gem
-  community.general.gem:
-    name: bundler-audit
-    version: "{{ bundler_audit_version }}"
-    state: present
-    user_install: false
-    include_doc: false
+  ansible.builtin.command:
+    argv: [/usr/bin/gem, install, --norc, --no-document, --no-user-install, bundler-audit, --version, "{{ bundler_audit_version }}"]
+  when: binary_tools_bundler_audit_present.rc != 0
+  changed_when: true
   become: true
 
 - name: Read back the bundler-audit version
@@ -436,6 +443,49 @@
   changed_when: false
   become: true
   become_user: "{{ tools_user }}"
+
+# ---------------- GitHub CLI ----------------
+# The cicd-pipeline, secrets, source-review and dependency-confusion checks query GitHub through `gh`, and
+# no Kali package provides it. GitHub's own signed repository, with its keyring pinned by digest so a
+# changed key is a failed deployment rather than a silently trusted one.
+- name: Install the GitHub CLI repository keyring at its pinned digest
+  ansible.builtin.get_url:
+    url: https://cli.github.com/packages/githubcli-archive-keyring.gpg
+    dest: /etc/apt/keyrings/githubcli-archive-keyring.gpg
+    checksum: "sha256:{{ github_cli_keyring_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: Add the GitHub CLI repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/github-cli.list
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main
+  become: true
+  register: binary_tools_github_cli_repo
+
+- name: Install the GitHub CLI
+  ansible.builtin.apt:
+    name: gh
+    state: present
+    update_cache: "{{ binary_tools_github_cli_repo is changed }}"
+    install_recommends: false
+  become: true
+
+- name: Read back the GitHub CLI version
+  ansible.builtin.command: /usr/bin/gh --version
+  changed_when: false
+  register: binary_tools_gh_version
+
+- name: Assert the GitHub CLI runs
+  ansible.builtin.assert:
+    that: "binary_tools_gh_version.stdout is search('^gh version ')"
+    fail_msg: "gh --version returned '{{ binary_tools_gh_version.stdout }}'"
 
 # ---------------- mongosh ----------------
 - name: Check for the pinned mongosh
@@ -642,18 +692,6 @@
   loop_control:
     label: "{{ item.name }}"
 
-# mjet loads `./jars/ysoserial.jar` relative to its own clone, so the PATH wrapper above does not reach
-# it. Without this link its `deserialize` and `cve-2016-3427` modes print "did not find ysoserial.jar"
-# and stop — which `java-rmi` Block 1 reports on, and which is why the link is part of this release
-# rather than a note in a check.
-- name: Give mjet the ysoserial jar it loads by relative path
-  ansible.builtin.file:
-    src: "/opt/ysoserial-{{ ysoserial_version }}.jar"
-    dest: /opt/mjet/jars/ysoserial.jar
-    state: link
-    force: true
-  become: true
-
 # rmiscout's `wordlist` mode needs the prototype list via `-i`; the release jar does NOT carry it (it
 # lives in the repo under `lists/prototypes.txt`). `java-rmi`'s method-signature guessing references it,
 # so fetch it from the pinned commit to the path that check names.
@@ -829,23 +867,6 @@
       rmiscout={{ binary_tools_java_sec.results[3].stdout_lines | default([]) | first | default('') }};
       BaRMIe={{ binary_tools_java_sec.results[4].stdout_lines | default([]) | first | default('') }};
       jmxterm={{ binary_tools_java_sec.results[5].stdout_lines | default([]) | first | default('') }}
-
-# The link, asserted separately: it is a different failure from the jar not running, and mjet is the
-# only tool here whose dependency is a PATH inside another tool's clone.
-- name: Assert mjet can see the ysoserial jar it needs
-  ansible.builtin.stat:
-    path: /opt/mjet/jars/ysoserial.jar
-    follow: true
-  register: binary_tools_mjet_yso
-
-- name: Assert the mjet ysoserial link resolves to a real jar
-  ansible.builtin.assert:
-    that:
-      - binary_tools_mjet_yso.stat.exists
-      - binary_tools_mjet_yso.stat.size > 1000000
-    fail_msg: >-
-      /opt/mjet/jars/ysoserial.jar does not resolve to the pinned jar, so mjet deserialize and
-      cve-2016-3427 will stop on a missing file
 
 - name: Assert the Cloud SDK on PATH is the pinned version
   # `gcloud --version` opens with "Google Cloud SDK <version>". Running it proves the symlink resolves;
