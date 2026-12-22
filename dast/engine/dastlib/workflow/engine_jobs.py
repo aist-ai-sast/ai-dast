@@ -170,14 +170,14 @@ class CoreJobRow(WorkflowJob):
         dumps and `says_anything` that read `model_fields_set` do not see a model default as a value
         someone set.
         """
-        restated = sorted(self.model_fields_set & set(authority))
+        restated = sorted(self.model_fields_set & set(authority.job_fields()))
         if restated:
             raise ValueError(
                 f"core job {self.job_id!r} restates run authority it is granted: {', '.join(restated)}"
             )
         return WorkflowJob.model_validate(
             self.model_dump(exclude={"applies"}, exclude_unset=True)
-            | {"origin": JobOrigin.ENGINE, "required": True, **authority}
+            | {"origin": JobOrigin.ENGINE, "required": True, **authority.job_fields()}
         )
 
 
@@ -229,7 +229,8 @@ CORE_JOBS = (
         agent_contract=AgentContractName.DISCOVERY,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         purpose=JobPurpose.DISCOVER,
-        objective="Sweep CVE sources for this run's pinned build and tech stack, exercise the "
+        objective="Sweep CVE sources for this run's deployed build — pinned, or fingerprinted from the live "
+        "service — and tech stack, exercise the "
         "methodologies the live surface calls for, and record what was checked",
         phase=RunPhase.DEPTH,
         required_outputs=["artifacts/discovery.json"],
@@ -326,7 +327,7 @@ def plan_row_job(section, row, authority):
         plan_section=section,
         plan_rows=[row.id],
         concurrency_key=row.work_unit,
-        **authority,
+        **authority.job_fields(),
     )
 
 
@@ -368,5 +369,5 @@ def plan_work_unit_job(section, rows, authority):
         plan_rows=row_ids,
         work_unit=unit,
         concurrency_key=unit,
-        **authority,
+        **authority.job_fields(),
     )

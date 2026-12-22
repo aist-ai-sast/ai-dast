@@ -27,7 +27,9 @@ class EnvRules(StrEnum):
 class RuntimeEnvironmentContext(ArtifactModel):
     tier: Text = ""
     stand: Text = ""
+    #: The run's one host when it has exactly one; `addresses` names every asset's.
     host: Text = ""
+    addresses: dict[str, str] = Field(default_factory=dict)
     rules: Text = ""
     aws_profile: Text = ""
 

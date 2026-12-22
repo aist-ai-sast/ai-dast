@@ -23,7 +23,7 @@ class LaunchFloor(ArtifactModel):
 
 class LaunchExploration(ArtifactModel):
     count: Count = 0
-    skills: Texts = []
+    ids: Texts = []
 
 
 class LaunchAuthentication(ArtifactModel):
@@ -49,6 +49,10 @@ class RunPreparation(ArtifactModel):
     tier: Text = ""
     env_rules: Text = ""
     target_host: Text = ""
+    #: Asset id -> its address on the resolved tier, as `TargetSpec.resolve_environment` answered.
+    addresses: Mapping = {}
+    #: Hosts the operator named that no asset serves: part of the run, owed no asset's floor.
+    extra_hosts: Texts = []
     aws_profile: Text = ""
     stands: Texts = []
     stand: Text = ""
@@ -96,6 +100,8 @@ class WorkflowLaunch(ArtifactModel):
     host_resolution: Any = {}
     note: Text = ""
     hosts: Texts = []
+    #: Asset id -> address the scenario armed, for the work that resolves against one asset's host.
+    addresses: Mapping = {}
     scoped_assets_path: Text = ""
     engagement_assets: Texts = []
     phase_0_prepared: Flag = False

@@ -23,7 +23,7 @@ component_type: api-backend
 product_family: {PROGRAM}
 environments:
   default_tier: prod
-  prod: {{host: "{HOST}", rules: read-only}}
+  prod: {{rules: read-only, addresses: {{api: "{HOST}"}}}}
 auth:
   methods:
     - {{id: form-login, type: form}}
@@ -32,8 +32,10 @@ auth:
 sources:
   - {{repo: {SOURCE_REPO}, path: ".", role: "the API source"}}
 schema_urls: {{}}
-required_checks:
-  - {{id: AUTHZ, skill: idor, scope: "toy bookmark ownership"}}
+assets:
+  - id: api
+    required_checks:
+      - {{id: AUTHZ, skill: idor, scope: "toy bookmark ownership"}}
 """
 RUN = "2026-08-20_prod_deep_acme-api"
 #: A later run of the SAME target, which is what gives the report a previous run to diff against.

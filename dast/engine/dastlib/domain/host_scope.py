@@ -3,11 +3,46 @@
 from __future__ import annotations
 
 import ipaddress
-from urllib.parse import urlsplit
+import re
+import socket
+from collections.abc import Mapping
+from dataclasses import dataclass
+from urllib.parse import urlsplit, urlunsplit
 
 import idna
 
 from dastlib.domain.domain_base import comma_values
+
+
+def split_address(text):
+    """`urlsplit` of an address: a URL, or a bare `host[:port][/path]` read as the authority it names."""
+    text = str(text if text is not None else "")
+    return urlsplit(text if "://" in text else f"//{text}")
+
+
+#: The placeholder an auth method's URL carries for its asset's host on the tested tier.
+HOST_PLACEHOLDER = "{host}"
+
+
+def url_on_host(url, address):
+    """`url` with `{host}` standing for `address`'s host and port; unchanged where `address` is blank.
+
+    The one statement of what `{host}` means, for every reader of an auth method's URLs.
+    """
+    text = str(address or "")
+    host = split_address(text).netloc if text else ""
+    return str(url or "").replace(HOST_PLACEHOLDER, host) if host else str(url or "")
+
+
+#: The fields of an auth method that may carry `{host}`.
+AUTH_URL_FIELDS = ("token_url", "authorize_url")
+
+
+def auth_urls_on_host(method, addresses):
+    """The URL fields of an auth `method` (anything with `asset` and `AUTH_URL_FIELDS`) with `{host}` bound to
+    its asset's address in `addresses` — the update every auth-method model applies on a tier."""
+    address = addresses.get(method.asset) if method.asset else ""
+    return {name: url_on_host(url, address) for name in AUTH_URL_FIELDS if (url := getattr(method, name))}
 
 
 def named_hosts(scope):
@@ -22,37 +57,6 @@ def scope_naming(hosts):
     reader already lives in this module, and a writer that spells it elsewhere is a format with two.
     """
     return ",".join(named_hosts(",".join(str(host) for host in hosts or () if host)))
-
-
-class ScopeNamesNoSingleHost(ValueError):
-    """An operator scope names several hosts where the run needs the one host it is about."""
-
-
-def environment_host(scope):
-    """The host a scope pins a run's environment to, or `""` when it names an estate or nothing.
-
-    An estate has no single host, and taking the first entry would put one asset's name on every job a
-    run prepares — including the jobs about the others.
-    """
-    hosts = named_hosts(scope)
-    return hosts[0] if len(hosts) == 1 else ""
-
-
-def run_host(scope, resolved):
-    """The host a run is about, given its scope and the host resolved under that scope.
-
-    A scope naming nothing or one host leaves `resolved` standing: it was resolved under that scope and
-    carries whatever path the target declares around it. A scope naming an estate pins no host, so
-    `resolved` is the target's own declared host — refused rather than carried, because it is an asset
-    the operator never named and it would become the plan's default target for every row.
-    """
-    hosts = named_hosts(scope)
-    if len(hosts) > 1 and resolved:
-        raise ScopeNamesNoSingleHost(
-            f"scope names {len(hosts)} hosts ({', '.join(hosts)}) while this run resolves to the single "
-            f"host {resolved!r}, which the scope did not pin — name the one host this run is about"
-        )
-    return resolved
 
 
 def _domain_name(value):
@@ -71,18 +75,7 @@ def _domain_name(value):
 def is_ip_or_cidr(value):
     """True if value is a bare IPv4/IPv6 address or CIDR network."""
     text = (value or "").strip()
-    if not text:
-        return False
-    try:
-        ipaddress.ip_address(text)
-        return True
-    except ValueError:
-        pass
-    try:
-        ipaddress.ip_network(text, strict=False)
-        return "/" in text
-    except ValueError:
-        return False
+    return bool(text) and _address_range(text) is not None
 
 
 def normalize_host(value):
@@ -96,7 +89,7 @@ def normalize_host(value):
         elif candidate:
             candidate = candidate.removeprefix("*.")
             try:
-                parsed = urlsplit(candidate if "://" in candidate else f"//{candidate}")
+                parsed = split_address(candidate)
                 host = parsed.hostname
                 _ = parsed.port
             except ValueError:
@@ -107,5 +100,293 @@ def normalize_host(value):
     return normalized
 
 
-is_ip_or_cidr.__module__ = "dastlib.scenarios.network.assets"
-normalize_host.__module__ = "dastlib.scenarios.network.assets"
+#: What may sit either side of an asset name without the match being that asset: the characters a host name is
+#: made of mean the match is part of a longer one. Both sides are needed and each drops its own class —
+#: `example.com` inside `maps.example.com` on the left, `10.0.0.1` inside `10.0.0.15` on the right. The optional `.`
+#: on the right admits one form and one only, the trailing-dot FQDN a resolver prints (`dig example.com.`),
+#: while still refusing a longer name that extends the asset by a label. `/` and `:` are outside the class, so
+#: `host/path` and `host:port` match regardless.
+_LEFT_OF_ASSET = r"(?<![A-Za-z0-9.\-_])"
+_RIGHT_OF_ASSET = r"(?!\.?[A-Za-z0-9\-_])"
+
+
+def asset_matcher(names):
+    """Compile a case-insensitive whole-asset matcher, longest names first."""
+    wanted = sorted({str(name).strip() for name in names if str(name or "").strip()}, key=len, reverse=True)
+    if not wanted:
+        return None
+    alternatives = "|".join(re.escape(name) for name in wanted)
+    return re.compile(f"{_LEFT_OF_ASSET}({alternatives}){_RIGHT_OF_ASSET}", re.IGNORECASE)
+
+
+def matched_assets(text, matcher):
+    """The distinct asset names `matcher` finds in `text`, lower-cased, in first-seen order."""
+    if not (text and matcher):
+        return []
+    return list(dict.fromkeys(match.group(1).lower() for match in matcher.finditer(text)))
+
+
+def is_at_or_below(host, domain):
+    """Whether normalised `host` is `domain` or a host below it — the one statement of that relation."""
+    return bool(host) and bool(domain) and (host == domain or host.endswith("." + domain))
+
+
+def _canonical_ip(text):
+    """One spelling per address: compressed lower-case IPv6, an IPv4-mapped IPv6 address as its IPv4."""
+    address = ipaddress.ip_address(text)
+    mapped = getattr(address, "ipv4_mapped", None)
+    return str(mapped or address)
+
+
+def canonical_host(text):
+    """`normalize_host` with one spelling per IP address, plus — in a URL — the shorthand IPv4 spellings a
+    resolver accepts (`http://2130706433/`, `http://0x7f.1/`).
+
+    For comparing a host read out of free text a tool will act on: curl contacts `http://2130706433/` at
+    `127.0.0.1`, and `[2001:DB8::1]` is `2001:db8::1`. The shorthand is read only in a URL, where it names a
+    host; a bare `10.5` in free text is a number.
+    """
+    host = normalize_host(text)
+    if host:
+        return _canonical_ip(host) if is_ip_or_cidr(host) and "/" not in host else host
+    candidate = str(text or "").strip()
+    if "://" not in candidate:
+        return None
+    try:
+        bare = urlsplit(candidate).hostname or ""
+    except ValueError:
+        return None
+    try:
+        return socket.inet_ntoa(socket.inet_aton(bare)) if bare else None
+    except OSError:
+        return None
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+@dataclass(frozen=True)
+class _Locator:
+    host: str
+    port: int | None
+    path: str
+
+
+def _locator(value):
+    """The host, port and path a URL, host or `host:port` names; the port is unknown when neither a port
+    nor a scheme states it."""
+    text = str(value or "").strip()
+    host = normalize_host(text)
+    if not host:
+        return None
+    if is_ip_or_cidr(text.rstrip(".")):
+        return _Locator(host, None, "")
+    parsed = split_address(text)
+    port = _explicit_port(text)
+    if port is None and parsed.scheme:
+        port = _DEFAULT_PORTS.get(parsed.scheme.lower())
+    path = parsed.path.strip("/")
+    return _Locator(host, port, f"/{path}" if path else "")
+
+
+def _ports_agree(first, second):
+    return first.port is None or second.port is None or first.port == second.port
+
+
+def same_origin(first, second):
+    """Whether two addresses name the same host on the same port; an unstated port agrees with any."""
+    one, other = _locator(first), _locator(second)
+    return one is not None and other is not None and one.host == other.host and _ports_agree(one, other)
+
+
+def owning_key(target, addresses):
+    """The key whose address owns `target`, or `""` when none does or two keys own it equally.
+
+    `addresses` maps a key to its address, or is `(key, address)` pairs where one key has several (an
+    asset on every tier). The one answer to "which declared address is this host part of". An address owns
+    a target on its own host and on every host below it, on its port when both state one. The most
+    specific owner wins: the exact host over a parent domain, then an address whose path the target sits
+    under, the longer path first. Two keys equally specific for the target answer nothing rather than one
+    picked at random.
+    """
+    located = _locator(target)
+    if located is None:
+        return ""
+    best = {}
+    for key, address in addresses.items() if isinstance(addresses, Mapping) else addresses:
+        owner = _locator(address)
+        if owner is None or not is_at_or_below(located.host, owner.host) or not _ports_agree(located, owner):
+            continue
+        under_path = not owner.path or located.path == owner.path or located.path.startswith(owner.path + "/")
+        rank = (located.host == owner.host, len(owner.path) if under_path else -1)
+        best[str(key)] = max(rank, best.get(str(key), rank))
+    ranked = sorted(((rank, key) for key, rank in best.items()), reverse=True)
+    if not ranked or (len(ranked) > 1 and ranked[0][0] == ranked[1][0]):
+        return ""
+    return ranked[0][1]
+
+
+def served_by(named, addresses):
+    """The keys of `addresses` a named host designates: every address on its origin, or — when the name
+    states a path — the one address owning that path."""
+    serving = {key: address for key, address in addresses.items() if same_origin(named, address)}
+    located = _locator(named)
+    if located is not None and located.path and serving:
+        owner = owning_key(named, serving)
+        return (owner,) if owner else tuple(serving)
+    return tuple(serving)
+
+
+def _rehosted(declared, named):
+    """`declared` moved to the host `named` gives, keeping the declared scheme and path where `named` states
+    none.
+
+    A tier's address can carry the path the product is served under; an operator naming the stand to test
+    names a host, and the product is still served under that path there.
+    """
+    target = split_address(named)
+    source = split_address(declared)
+    if target.path.strip("/"):
+        return named
+    scheme = target.scheme or source.scheme
+    rebuilt = urlunsplit((scheme, target.netloc, source.path, source.query, ""))
+    return rebuilt if scheme else rebuilt.removeprefix("//")
+
+
+def narrowed(addresses, named):
+    """`addresses` confined to the hosts `named` gives, and the named hosts no address serves.
+
+    The one rule for confining a run to what someone named. A named host keeps every address it designates
+    (`served_by`); a name stating a port the address leaves open is that address on the port named, and a
+    second such name for the same address joins the run beside it. When nothing named is served and there is
+    exactly one address and one named host, that host is the one address at another place — a stand chosen by
+    name — and keeps the declared path.
+    """
+    wanted = tuple(str(host).strip() for host in named or () if str(host).strip())
+    if not wanted:
+        return dict(addresses), ()
+    kept, unserved = {}, []
+    for host in wanted:
+        keys = served_by(host, addresses)
+        if not keys:
+            unserved.append(host)
+        for key in keys:
+            on_named_port = bool(_explicit_port(host)) and not _explicit_port(addresses[key])
+            address = _rehosted(addresses[key], host) if on_named_port else addresses[key]
+            if key not in kept or kept[key] == address:
+                kept[key] = address
+            elif on_named_port:
+                unserved.append(host)
+    if not kept and len(addresses) == 1 and len(unserved) == 1:
+        return {key: _rehosted(address, unserved[0]) for key, address in addresses.items()}, ()
+    return {key: kept[key] for key in addresses if key in kept}, tuple(unserved)
+
+
+def _explicit_port(address):
+    """The port `address` writes out, or `None` when it states none (a scheme's default is not stated)."""
+    try:
+        return split_address(address).port
+    except ValueError:
+        return None
+
+
+def _address_range(text):
+    """The IP network `text` names — one address as a network of one — or `None` for a name."""
+    try:
+        return ipaddress.ip_network(str(text or ""), strict=False)
+    except ValueError:
+        return None
+
+
+def is_address_range(text):
+    """Whether `text` names more than one IP address (a CIDR wider than one host)."""
+    network = _address_range(normalize_host(text) or "")
+    return network is not None and network.num_addresses > 1
+
+
+def _excluded_by(host, exclusion):
+    """Whether one `exclude` entry names `host`: a host exactly, an address range that shares any address
+    with it — an IP inside an excluded CIDR, a CIDR holding an excluded IP — or `*.domain` naming every host
+    below that domain (not the domain itself)."""
+    entry = str(exclusion or "").strip()
+    if entry.startswith("*."):
+        domain = normalize_host(entry)
+        return bool(domain) and host != domain and is_at_or_below(host, domain)
+    entry_host = canonical_host(entry) or entry
+    host_range, entry_range = _address_range(host), _address_range(entry_host)
+    if host_range is not None and entry_range is not None:
+        return host_range.version == entry_range.version and host_range.overlaps(entry_range)
+    return host == entry_host
+
+
+def canonical_exclusion(entry):
+    """An `exclude` entry in the one spelling every reader compares: `*.` and the normalised domain, the
+    normalised network of a range, the canonical host or address of anything else; `""` for no host."""
+    text = str(entry or "").strip()
+    if text.startswith("*."):
+        domain = normalize_host(text)
+        return f"*.{domain}" if domain else ""
+    if is_address_range(text):
+        return str(_address_range(normalize_host(text)))
+    return canonical_host(text) or ""
+
+
+def url_host(line):
+    """The host a URL — or a bare `host[:port][/path]` — is sent to, read as an HTTP client reads it; `""` when
+    the line names none."""
+    try:
+        return (split_address(str(line or "").strip()).hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+
+
+#: One character of a host name in a URL: anything up to the port, path, query, fragment or user part.
+_HOST_CHAR = r"[^/?#@:\[\]]"
+
+
+def _none_of(words):
+    """A pattern for any non-empty run of host characters except exactly one of `words` — RE2 has no lookahead,
+    so the exceptions are spelled out along a trie of them."""
+    def node(prefixes, top):
+        children = sorted({word[0] for word in prefixes if word})
+        alternatives = [re.escape(char) + node({word[1:] for word in prefixes if word[:1] == char}, False)
+                        for char in children]
+        other = "".join(re.escape(char) for char in children)
+        alternatives.append(r"[^/?#@:\[\]" + other + "]" + _HOST_CHAR + "*")
+        group = "(?:" + "|".join(alternatives) + ")"
+        return group if top or "" in prefixes else group + "?"
+    return node(set(words), True)
+
+
+def excluded_url_pattern(exclusions, *, kept=()):
+    """One regular expression (RE2, as Go crawlers read it) matching a URL on a host `exclusions` names and on
+    no host `kept` lists — `excluded`'s rule for the names and addresses a pattern can spell; `""` when there
+    is none. A range is no pattern: a crawler's output still goes through `excluded`."""
+    kept_hosts = {host for host in (canonical_host(address) for address in kept) if host}
+    hosts = []
+    for entry in filter(None, (canonical_exclusion(raw) for raw in exclusions or ())):
+        if "/" in entry:
+            continue
+        if entry.startswith("*."):
+            domain = entry[2:]
+            below = {host[: -len(domain) - 1] for host in kept_hosts if host.endswith("." + domain)}
+            hosts.append((_none_of(below) if below else _HOST_CHAR + "+") + r"\." + re.escape(domain))
+        elif entry not in kept_hosts:
+            hosts.append(r"\[" + re.escape(entry) + r"\]" if ":" in entry else re.escape(entry))
+    if not hosts:
+        return ""
+    return r"(?i)^[a-z][a-z0-9+.-]*://([^/?#@]*@)?(" + "|".join(hosts) + r")\.?(:[0-9]+)?([/?#]|$)"
+
+
+def excluded(target, exclusions, *, in_scope=()):
+    """The `exclude` entry that puts `target` outside the engagement, or `""` when none does.
+
+    A host that is one of `in_scope` is never excluded, whatever pattern covers it: an engagement that
+    lists a host has authorised it.
+    """
+    host = canonical_host(target)
+    if not host:
+        return ""
+    if host in {canonical_host(address) for address in in_scope}:
+        return ""
+    return next((str(entry) for entry in exclusions or () if _excluded_by(host, entry)), "")

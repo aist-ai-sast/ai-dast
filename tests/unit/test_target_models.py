@@ -21,7 +21,15 @@ def _resolves_every_skill(_skill):
     return "/checks/any.md"
 
 
-def _problems(payload, resolve_check_skill=_resolves_every_skill):
+def _every_check_names_a_host(_skill):
+    """A placement resolver that says every check binds a host — so each belongs on an asset.
+
+    Named for the same reason as `_resolves_every_skill`: the validator takes no default for it.
+    """
+    return True
+
+
+def _problems(payload, resolve_check_skill=_resolves_every_skill, check_names_host=_every_check_names_a_host):
     return targets_mod.validate_target_spec(
         payload,
         schema_path="",
@@ -29,7 +37,17 @@ def _problems(payload, resolve_check_skill=_resolves_every_skill):
         resolve_spec_model=scenarios_registry.resolve_spec_model,
         resolve_launch_requirements=scenarios_registry.launch_requirements_for,
         resolve_check_skill=resolve_check_skill,
+        check_names_host=check_names_host,
     )
+
+
+def _asset(*, required_checks=None, explore=None, asset_id="app"):
+    """The one asset `_valid_target` declares, with the rows a case puts on it."""
+    asset = {"id": asset_id, "required_checks": [{"id": "AUTH", "skill": "auth"}] if required_checks is None
+             else required_checks}
+    if explore is not None:
+        asset["explore"] = explore
+    return asset
 
 
 def _valid_target(**overrides):
@@ -38,8 +56,23 @@ def _valid_target(**overrides):
         "description": "Target used by contract tests",
         "component_type": "api-backend",
         "product_family": "catalog",
-        "environments": {"default_tier": "test", "test": {"host": "https://test.invalid", "rules": "full"}},
-        "required_checks": [{"id": "AUTH", "skill": "auth"}],
+        "environments": {"default_tier": "test", "test": {"rules": "full", "addresses": {"app": "https://test.invalid"}}},
+        "assets": [_asset()],
+    }
+    target.update(overrides)
+    return target
+
+
+def _network_target(**overrides):
+    """A perimeter spec: a tier with rules and no addresses, network checks and no assets."""
+    target = {
+        "name": "catalog-target",
+        "description": "Target used by contract tests",
+        "component_type": "api-backend",
+        "product_family": "catalog",
+        "scenario_type": "network",
+        "environments": {"default_tier": "test", "test": {"rules": "full"}},
+        "network_checks": [{"skill": "network-services"}],
     }
     target.update(overrides)
     return target
@@ -115,8 +148,7 @@ def test_a_scenario_with_no_repository_and_no_stands_can_still_opt_into_an_unatt
         "parameters": _INTEGRATION_PARAMETERS,
         "autonomous": {"enabled": True},
     }
-    estate = _valid_target(
-        scenario_type="network",
+    estate = _network_target(
         required_checks=[],
         network_checks=[{"skill": "network-services"}],
         integration=integration,
@@ -165,8 +197,7 @@ def test_a_declared_stand_pool_owes_an_eligibility_policy_whichever_scenario_dec
             "inventory": {"source": "static", "stands": []},
         },
     }
-    declares_a_pool_and_no_filter = _valid_target(
-        scenario_type="network",
+    declares_a_pool_and_no_filter = _network_target(
         required_checks=[],
         network_checks=[{"skill": "network-services"}],
         integration=integration,
@@ -199,7 +230,7 @@ def test_root_level_unknown_keys_are_rejected():
 def test_target_tracker_accepts_reviewed_asset_bounded_queries():
     tracker = {
         "enabled": True,
-        "assets": {"include_resolved_host": True, "aliases": ["Catalog API"]},
+        "assets": {"include_resolved_hosts": True, "aliases": ["Catalog API"]},
         "queries": [
             {
                 "id": "open-security-issues",
@@ -265,9 +296,9 @@ def test_a_declared_check_name_is_refused_when_padding_would_make_it_bind_nowher
     """
     padded = " cors "
     assert any("required_checks skill" in problem for problem in _problems(
-        _valid_target(required_checks=[{"id": "AUTH", "skill": padded}])))
+        _valid_target(assets=[_asset(required_checks=[{"id": "AUTH", "skill": padded}])])))
     assert any("explore skill" in problem for problem in _problems(
-        _valid_target(explore=[{"skill": padded, "scope": "everything"}])))
+        _valid_target(assets=[_asset(explore=[{"id": "XPL-cors", "skill": padded, "scope": "everything"}])])))
 
     tracker = {
         "queries": [
@@ -282,9 +313,7 @@ def test_a_declared_check_name_is_refused_when_padding_would_make_it_bind_nowher
     }
     assert any("tracker query skill" in problem for problem in _problems(_valid_target(tracker=tracker)))
 
-    network = _valid_target(scenario_type="network", network_checks=[{"id": "NET-X", "skill": padded}])
-    network.pop("sources", None)
-    network.pop("required_checks", None)
+    network = _network_target(network_checks=[{"id": "NET-X", "skill": padded}])
     assert any("network_checks skill" in problem for problem in _problems(network))
 
 
@@ -295,15 +324,14 @@ def test_a_check_row_that_names_an_empty_skill_is_refused_by_name():
     Asserted on each section the walker holds to it, not one: the obligation is a per-section flag, so
     a section dropped from the table reads as protected while its rows stop being judged.
     """
-    problems = _problems(_valid_target(required_checks=[{"id": "AUTH", "skill": ""}]))
+    problems = _problems(_valid_target(assets=[_asset(required_checks=[{"id": "AUTH", "skill": ""}])]))
     assert any("'AUTH' names no skill" in problem for problem in problems)
 
-    explore = _problems(_valid_target(explore=[{"skill": "", "scope": "everything"}]))
+    blank = {"id": "XPL-blank", "skill": "", "scope": "everything"}
+    explore = _problems(_valid_target(assets=[_asset(explore=[blank])]))
     assert any("explore:" in problem and "names no skill" in problem for problem in explore)
 
-    network = _valid_target(scenario_type="network", network_checks=[{"id": "NET-X", "skill": ""}])
-    network.pop("sources", None)
-    network.pop("required_checks", None)
+    network = _network_target(network_checks=[{"id": "NET-X", "skill": ""}])
     assert any("'NET-X' names no skill" in problem for problem in _problems(network))
 
 
@@ -357,7 +385,7 @@ def test_enabled_tracker_is_refused_before_arming_when_it_cannot_resolve_any_ass
     tracker = {
         "enabled": True,
         "assets": {
-            "include_resolved_host": False,
+            "include_resolved_hosts": False,
             "include_selected_assets": False,
             "aliases": [],
         },
@@ -404,7 +432,7 @@ def test_aws_discovery_service_names_must_be_strings_before_snapshot_calls_strin
 
 def test_stand_ids_must_be_strings_before_stand_selection_builds_the_candidate_pool():
     payload = _valid_target(
-        environments={"default_tier": "test", "test": {"stands": [7], "host_template": "https://{stand}"}}
+        environments={"default_tier": "test", "test": {"stands": [7], "addresses": {"app": "https://{stand}"}}}
     )
     assert any("stands/0" in problem for problem in _problems(payload))
 
@@ -511,15 +539,15 @@ def test_source_identity_requires_exactly_one_real_identity():
         (_valid_target(environments=[]), "environments"),
         (_valid_target(environments={"test": []}), "environments"),
         (
-            _valid_target(environments={"test": {"stands": [], "host_template": "https://{stand}"}}),
+            _valid_target(environments={"test": {"stands": [], "addresses": {"app": "https://{stand}"}}}),
             "stands must contain at least one value",
         ),
         (
-            _valid_target(environments={"test": {"stands": ["bad!"], "host_template": "https://{stand}"}}),
+            _valid_target(environments={"test": {"stands": ["bad!"], "addresses": {"app": "https://{stand}"}}}),
             "stand is not a valid identifier",
         ),
         (
-            _valid_target(environments={"test": {"stands": ["qa", "qa"], "host_template": "https://{stand}"}}),
+            _valid_target(environments={"test": {"stands": ["qa", "qa"], "addresses": {"app": "https://{stand}"}}}),
             "stands must contain unique values",
         ),
         (
@@ -537,18 +565,23 @@ def test_source_identity_requires_exactly_one_real_identity():
             "stand id is not a valid identifier",
         ),
         (
+            # Whether a stand owes commits is the scenario's answer, not the stand model's: a commit-triggered
+            # (source-driven) target ranks its stands on them.
             _valid_target(
-                integration=_disabled_integration(
-                    autonomous={
-                        "enabled": False,
-                        "inventory": {
-                            "source": "static",
-                            "stands": [{"id": "qa", "labels": {}, "source_commits": {}}],
-                        },
-                    }
-                )
+                sources=[{"repo": "app", "path": "src", "role": "core"}],
+                integration={
+                    "enabled": True,
+                    "scenarios": ["autonomous"],
+                    "repository_keys": ["app"],
+                    "parameters": _INTEGRATION_PARAMETERS,
+                    "autonomous": {
+                        "enabled": True,
+                        "inventory": {"source": "static", "stands": [{"id": "test", "labels": {}}]},
+                        "eligibility": {"required_labels": {"autonomous": "approved"}, "denied_labels": {}},
+                    },
+                },
             ),
-            "source_commits must not be empty",
+            "every static stand declares source_commits — missing on: test",
         ),
         (
             _valid_target(
@@ -666,15 +699,15 @@ def test_source_identity_requires_exactly_one_real_identity():
             "enabled integration must declare at least one scenario",
         ),
         (
-            _valid_target(scenario_type="source-driven", sources=[], required_checks=[]),
-            "required_checks",
+            _valid_target(scenario_type="source-driven", sources=[], assets=[_asset(required_checks=[])]),
+            "a deployed product owes a floor: declare required_checks on an asset",
         ),
         (
-            _valid_target(scenario_type="blackbox", required_checks=[]),
-            "required_checks",
+            _valid_target(scenario_type="blackbox", assets=[_asset(required_checks=[])]),
+            "a deployed product owes a floor: declare required_checks on an asset",
         ),
         (
-            _valid_target(scenario_type="network", required_checks=[], network_checks=[]),
+            _network_target(network_checks=[]),
             "network target must declare at least one network check",
         ),
         (_valid_target(source_pin=[{"method": "unknown"}]), "source_pin/0/method"),
@@ -742,36 +775,28 @@ def test_source_identity_requires_exactly_one_real_identity():
             "resolver",
         ),
         (
-            _valid_target(
-                scenario_type="network",
-                required_checks=[],
+            _network_target(
                 network_checks=[{"skill": "tls"}],
                 network_scope={"default_limit": 0},
             ),
             "default_limit",
         ),
         (
-            _valid_target(
-                scenario_type="network",
-                required_checks=[],
+            _network_target(
                 network_checks=[{"skill": "tls"}],
                 network_scope={"per_role_cap": 0},
             ),
             "per_role_cap",
         ),
         (
-            _valid_target(
-                scenario_type="network",
-                required_checks=[],
+            _network_target(
                 network_checks=[{"skill": "tls"}],
                 network_scope={"recheck_after_days": 0},
             ),
             "recheck_after_days",
         ),
         (
-            _valid_target(
-                scenario_type="network",
-                required_checks=[],
+            _network_target(
                 network_checks=[{"skill": "tls"}],
                 network_scope={"deep_recheck_after_days": 0},
             ),
@@ -800,11 +825,13 @@ def test_source_identity_requires_exactly_one_real_identity():
             _valid_target(scenario_type="source-driven", sources=[{"repo": "app", "path": "src"}]),
             "sources/0/role",
         ),
-        (_valid_target(required_checks=[{"skill": "auth"}]), "required_checks/0/id"),
-        (_valid_target(required_checks=[{"id": "AUTH"}]), "required_checks/0/skill"),
-        (_valid_target(explore=[{"skill": "auth"}]), "explore/0/scope"),
+        (_valid_target(assets=[_asset(required_checks=[{"skill": "auth"}])]), "assets/0/required_checks/0/id"),
+        (_valid_target(assets=[_asset(required_checks=[{"id": "AUTH"}])]), "assets/0/required_checks/0/skill"),
+        (_valid_target(assets=[_asset(explore=[{"id": "XPL-auth", "skill": "auth"}])]), "assets/0/explore/0/scope"),
+        # Every exploration entry names the plan row it is worked under.
+        (_valid_target(assets=[_asset(explore=[{"skill": "auth", "scope": "s"}])]), "assets/0/explore/0/id"),
         (
-            _valid_target(scenario_type="network", required_checks=[], network_checks=[{}]),
+            _network_target(network_checks=[{}]),
             "network_checks/0/skill",
         ),
     ],
@@ -834,13 +861,16 @@ def test_each_cross_field_spec_declaration_refuses_its_invalid_business_state(pa
         ),
         (_valid_target(source_pin=[{"diff_paths": "src"}]), "source_pin/0/diff_paths"),
         (_valid_target(source_pin=[{"resolve_from": "app"}]), "source_pin/0/resolve_from"),
-        (_valid_target(required_checks=[{"id": 42, "skill": "auth"}]), "required_checks/0/id"),
-        (_valid_target(required_checks=[{"id": "AUTH", "skill": 42}]), "required_checks/0/skill"),
-        (_valid_target(explore=[{"skill": 42, "scope": "target"}]), "explore/0/skill"),
+        (_valid_target(assets=[_asset(required_checks=[{"id": 42, "skill": "auth"}])]),
+         "assets/0/required_checks/0/id"),
+        (_valid_target(assets=[_asset(required_checks=[{"id": "AUTH", "skill": 42}])]),
+         "assets/0/required_checks/0/skill"),
+        (_valid_target(assets=[_asset(explore=[{"id": "XPL-x", "skill": 42, "scope": "target"}])]),
+         "assets/0/explore/0/skill"),
+        (_valid_target(assets=[_asset(explore=[{"id": 42, "skill": "xss", "scope": "target"}])]),
+         "assets/0/explore/0/id"),
         (
-            _valid_target(
-                scenario_type="network",
-                required_checks=[],
+            _network_target(
                 network_checks=[{"skill": 42}],
             ),
             "network_checks/0/skill",
@@ -867,7 +897,7 @@ def test_target_admission_refuses_wrong_json_types_before_rows_reach_consumers(p
             ),
             "repo",
         ),
-        (_valid_target(required_checks=[{"id": "AUTH", "skill": "auth", "scope": None}]), "scope"),
+        (_valid_target(assets=[_asset(required_checks=[{"id": "AUTH", "skill": "auth", "scope": None}])]), "scope"),
         (_valid_target(build={"setup": None}), "setup"),
         (_valid_target(integration=None), "integration"),
         (
@@ -898,8 +928,7 @@ def test_history_keeps_the_two_null_values_the_former_schema_explicitly_allowed(
 
 
 def test_network_check_extras_keep_the_open_shape_the_former_schema_allowed():
-    payload = _valid_target(
-        scenario_type="network",
+    payload = _network_target(
         required_checks=[],
         network_checks=[{"skill": "network-tls", "id": None, "scope": None}],
     )
@@ -915,6 +944,7 @@ def test_validation_reports_non_mapping_specs_and_duplicate_skill_names():
         resolve_spec_model=scenarios_registry.resolve_spec_model,
         resolve_launch_requirements=scenarios_registry.launch_requirements_for,
         resolve_check_skill=_resolves_every_skill,
+        check_names_host=_every_check_names_a_host,
         duplicate_skill_names=("auth",),
     )
     assert problems == ["skill basenames must be unique across the skill tree — duplicated: auth"]
@@ -959,22 +989,24 @@ def test_a_scenario_that_materialises_its_floor_may_omit_required_checks_entirel
     The second half is what keeps the relaxation from reaching the scenarios that DO have a static floor —
     there the omission is a spec with no floor at all, and the audit would hold the run to nothing.
     """
-    network = _valid_target(scenario_type="network", network_checks=[{"skill": "network-tls"}])
-    del network["required_checks"]
+    network = _network_target(network_checks=[{"skill": "network-tls"}])
+    assert "required_checks" not in network
     assert _problems(network) == []
 
+    # A deployed product's floor may live on an asset or at target level; omitting it from both is the
+    # spec with no floor at all.
     source_driven = _valid_target(sources=[{"repo": "app", "path": "src", "role": "core"}])
-    del source_driven["required_checks"]
-    assert any("required_checks" in problem for problem in _problems(source_driven))
+    del source_driven["assets"][0]["required_checks"]
+    assert "required_checks" not in source_driven
+    assert any("a deployed product owes a floor" in problem for problem in _problems(source_driven))
 
     blackbox = _valid_target()
-    del blackbox["required_checks"]
-    assert any("required_checks" in problem for problem in _problems(blackbox))
+    del blackbox["assets"][0]["required_checks"]
+    assert any("a deployed product owes a floor" in problem for problem in _problems(blackbox))
 
 
 def test_network_model_rejects_source_material():
-    payload = _valid_target(
-        scenario_type="network",
+    payload = _network_target(
         required_checks=[],
         network_checks=[{"skill": "network-tls"}],
         sources=[{"repo": "app", "path": "src", "role": "core"}],
@@ -983,8 +1015,7 @@ def test_network_model_rejects_source_material():
 
 
 def test_network_model_rejects_source_pin_used_by_application_inventory():
-    payload = _valid_target(
-        scenario_type="network",
+    payload = _network_target(
         required_checks=[],
         network_checks=[{"skill": "network-tls"}],
         source_pin=[{"method": "version-endpoint", "endpoint": "GET /version", "repo": "app"}],
@@ -1010,8 +1041,8 @@ component_type: spa-frontend
 product_family: twostand
 environments:
   default_tier: test
-  test: {stands: [qa, qa2], host_template: "https://{stand}.example.test", rules: full}
-  prod: {host: "https://live.example.test", rules: controlled-write}
+  test: {stands: [qa, qa2], addresses: {app: "https://{stand}.example.test"}, rules: full}
+  prod: {addresses: {app: "https://live.example.test"}, rules: controlled-write}
 auth:
   methods:
     - {id: form-login, type: form-login}
@@ -1020,8 +1051,10 @@ auth:
     - {ref: secondary, privilege: low, tier: test, role: "second tenant"}
     - {ref: prod-primary, tier: prod, role: "our own prod account, controlled-write"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 #: Accounts an operator must place by hand (2FA / SSO / admin-managed), plus one store field the engine
@@ -1033,7 +1066,7 @@ component_type: api-backend
 product_family: handheld
 environments:
   default_tier: test
-  test: {host: "https://handheld.example.test", rules: full}
+  test: {addresses: {app: "https://handheld.example.test"}, rules: full}
 auth:
   methods:
     - {id: session-2fa, type: form-login}
@@ -1041,8 +1074,10 @@ auth:
     - {ref: held-admin, privilege: high, tier: test, provisioning: operator-supplied, role: "admin behind 2FA"}
     - {ref: held-user, privilege: low, tier: test, provisioning: operator-supplied, role: "low-priv behind 2FA"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 #: The self-service control: the same shape with no `provisioning` marker, so its keys stay
@@ -1054,10 +1089,9 @@ component_type: api-backend
 product_family: selfserve
 environments:
   default_tier: test
-  # A fixed instance declared the way a tier that names no stands is declared — a `host_template` with
-  # no `{stand}` in it. The case is about a tier with no stands to key accounts by, which the simpler
-  # `host` spelling resolves through a different branch and so no longer exercises.
-  test: {host_template: "https://selfserve.example.test", rules: full}
+  # A fixed instance declared the way a tier that names no stands is declared — an address with no
+  # `{stand}` in it. The case is about a tier with no stands to key accounts by.
+  test: {addresses: {app: "https://selfserve.example.test"}, rules: full}
 auth:
   methods:
     - {id: basic, type: basic}
@@ -1065,8 +1099,10 @@ auth:
     - {ref: serve-admin, privilege: high, tier: test, role: "administrator"}
     - {ref: serve-reporter, privilege: low, tier: test, role: "reporting user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 
@@ -1247,7 +1283,9 @@ def test_a_run_reuses_explicit_external_credentials_without_reprovisioning(isola
     )
     assert prepared["auth"]["missing_account_refs"] == []
     assert resolved["account_refs"] == ["prepared-registration.customer"]
-    assert resolved["account_privileges"] == {"prepared-registration.customer": "low"}
+    assert resolved["accounts"] == [
+        {"key": "prepared-registration.customer", "privilege": "low", "role": "", "primary": False}
+    ]
     assert runtime.load_valid_spec("selfserve").account_keys(stand="prod", tier="prod") == []
 
 
@@ -1310,7 +1348,7 @@ component_type: spa-frontend
 product_family: resolved
 environments:
   default_tier: prod
-  prod: {host: "https://resolved.example.test", rules: read-only}
+  prod: {addresses: {web: "https://resolved.example.test"}, rules: read-only}
 auth:
   methods:
     - {id: server-local, type: form}
@@ -1321,8 +1359,10 @@ sources:
 depends_on:
   - {target: backing-service, why: "served by a running backing service"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: web
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 
@@ -1343,6 +1383,7 @@ def test_the_resolved_target_snapshot_writes_is_the_one_the_model_reads_back(iso
     assert resolved_target.sources[0].repo == "portal"
     assert resolved_target.depends_on[0].target == "backing-service"
     assert resolved_target.auth_methods[0].identifier == "server-local"
+    assert resolved_target.addresses == {"web": "https://resolved.example.test"}
     assert resolved_target.model_dump(by_alias=True, exclude_unset=True) == payload
 
 
@@ -1392,7 +1433,7 @@ component_type: spa-frontend
 product_family: pinned
 environments:
   default_tier: local
-  local: {host_template: "https://127.0.0.1:8123", rules: full}
+  local: {addresses: {ui: "https://127.0.0.1:8123"}, rules: full}
 auth:
   methods:
     - {id: server-local, type: form-login, note: "local admin session"}
@@ -1408,8 +1449,10 @@ source_pin:
     resolve_pattern: 'PALETTE_REVISION\\s*=\\s*"([0-9a-f]{40})"'
     diff_paths: [labels, colors, preview]
     use: "record as this target's source-head and diff the set between runs"
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: ui
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 
@@ -1506,7 +1549,9 @@ def test_a_tier_naming_an_undeclared_aws_profile_does_not_validate():
     """The declared set is what the login gate branches on, so an undeclared name resolves to no branch
     at all and the gate silently does not happen."""
     payload = _valid_target(
-        environments={"test": {"host": "https://qa.example.test", "rules": "full", "aws_profile": "audit"}},
+        environments={
+            "test": {"addresses": {"app": "https://qa.example.test"}, "rules": "full", "aws_profile": "audit"}
+        },
     )
 
     assert any("aws.profiles" in problem for problem in _problems(payload)), _problems(payload)
@@ -1518,6 +1563,7 @@ def test_a_tier_naming_an_undeclared_aws_profile_does_not_validate():
             resolve_spec_model=scenarios_registry.resolve_spec_model,
             resolve_launch_requirements=scenarios_registry.launch_requirements_for,
             resolve_check_skill=_resolves_every_skill,
+            check_names_host=_every_check_names_a_host,
             declared_aws_profiles=("audit",),
         )
         == []
@@ -1582,15 +1628,16 @@ def test_a_check_row_is_refused_unless_it_both_binds_a_checkout_and_has_a_sectio
     A name no `sources[]` declares binds no checkout and settles the row unperformable at plan time;
     a name the binding does not declare files its findings into a section the platform refuses.
     """
+    # `source-review` binds `target_url`, so its row is declared on the asset it tests.
     unbindable = _valid_target(
         sources=[{"repo": "app", "path": "api", "role": "backend"}],
-        required_checks=[{"id": "SRC", "skill": "source-review", "repository": "frontend"}],
+        assets=[_asset(required_checks=[{"id": "SRC", "skill": "source-review", "repository": "frontend"}])],
     )
     assert any("no checkout binds" in problem for problem in _problems(unbindable)), _problems(unbindable)
 
     unsectioned = _valid_target(
         sources=[{"repo": "app", "path": "api", "role": "backend"}, {"repo": "ui", "path": "ui", "role": "ui"}],
-        required_checks=[{"id": "SRC", "skill": "source-review", "repository": "ui"}],
+        assets=[_asset(required_checks=[{"id": "SRC", "skill": "source-review", "repository": "ui"}])],
         integration=_autonomous_integration(repository_keys=["app"]),
     )
     assert any("no section" in problem for problem in _problems(unsectioned)), _problems(unsectioned)

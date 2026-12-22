@@ -525,21 +525,9 @@ def _resolved_auth_methods(p) -> tuple:
         raise AgentInputBuildError(f"cannot resolve auth_methods: {error}") from error
 
 
-def _resolved_account_privileges(p) -> dict:
-    """Store key -> the privilege its spec row declares, for this run's resolved identities.
-
-    Keys, never values: an account key is not a secret, and a check that receives one asks the shared
-    credential mechanism for the value — which keeps the secret out of the invocation line and out of
-    the activity log.
-
-    Read from the snapshot rather than re-derived here: Phase 0 already decided which stand and tier
-    this run is on, and deciding it twice is how the two answers drift apart.
-    """
-    snapshot = p.json(run_folder.resolved_target_file(p.runs_dir, p.run_id))
-    rows = snapshot.get("account_privileges") if isinstance(snapshot, dict) else None
-    if not isinstance(rows, dict):
-        return {}
-    return {str(key): str(value) for key, value in rows.items() if str(key) and str(value)}
+def _resolved_accounts(p) -> tuple:
+    """This run's declared-privilege identities (`skill_arguments.resolved_accounts`)."""
+    return skill_arguments.resolved_accounts(p.json(run_folder.resolved_target_file(p.runs_dir, p.run_id)))
 
 
 def _fixtures_by_key(payload) -> dict:

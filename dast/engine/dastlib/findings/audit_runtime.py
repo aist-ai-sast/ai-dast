@@ -13,6 +13,7 @@ from dastlib.domain import (
     analysis_models as analysis_models_mod,
     check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
+    report_models as report_models_mod,
 )
 from dastlib.domain.check_result_models import NOT_DERIVED_VERDICT_SQL, VerdictStatus
 from dastlib.findings import (
@@ -25,8 +26,10 @@ from dastlib.findings import (
 )
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
+    activity_writer as activity_writer_mod,
     command_assets as command_assets_mod,
     lifecycle as lifecycle_mod,
+    plan_persistence as plan_persistence_mod,
 )
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 from dastlib.store import indexing as indexing_mod
@@ -58,7 +61,9 @@ def _recorded_check_rows(db_connection, run_id):
 
 
 def _logged_sequence_numbers(db_connection, run_id):
-    return {row[0] for row in db_connection.execute("SELECT seq FROM activity WHERE run_id=?", (run_id,))}
+    """The trail rows a verdict may cite: commands that ran, never a call the engagement guard refused."""
+    return {row[0] for row in db_connection.execute(
+        f"SELECT seq FROM activity WHERE run_id=? AND {activity_writer_mod.EXECUTED_SQL}", (run_id,))}
 
 
 #: Spelled here for this module's readers; declared in the domain because the planner reads the same two sets
@@ -106,7 +111,7 @@ class AuditAssessment:
     annotated_rows: int
     named_assets: int
     requirements: scenarios_base.AuditRequirements
-    exploration_metrics: object
+    exploration_metrics: report_models_mod.ExplorationMetrics | None
     extra_check_count: int
     prod_validation: ProdValidationAssessment
     prod_validation_required: bool
@@ -115,6 +120,7 @@ class AuditAssessment:
     logged_count: int
     sequence_gaps: tuple[int, ...]
     target_name: str
+    plan_built: bool
     missing_required_check_ids: tuple[str, ...]
     unplaced_items: object
     settled_regression_rows: tuple
@@ -138,10 +144,11 @@ class AuditEvidence:
 
 @dataclass(frozen=True, slots=True)
 class AuditTargetAssessment:
+    plan_built: bool
     missing_required_check_ids: tuple[str, ...]
     unplaced_items: object
     settled_regression_rows: tuple
-    exploration_metrics: object
+    exploration_metrics: report_models_mod.ExplorationMetrics | None
     cve_research_evidenced: bool
     prod_validation_required: bool
     has_prod_tier: bool
@@ -160,14 +167,14 @@ class AuditRemainingGates:
 
 
 def _downgrade_unbacked_verdicts(
-    db_connection, run_id, recorded_rows, agent_index, logged_sequences, *, evidence_required
+    db_connection, run_id, recorded_rows, attributed_sequences_of, logged_sequences, *, evidence_required
 ):
     """Downgrade verdicts that lack supporting command evidence."""
     downgraded_rows = []
     for target_name, item, status, evidence_seqs, evidence_files, check_id, verdict_id in recorded_rows:
         cited_sequences = check_result_models_mod.cited_evidence_seqs(evidence_seqs)
         cited_and_logged = any(sequence_number in logged_sequences for sequence_number in cited_sequences)
-        attributed_sequences = [] if agent_index is None else agent_index["resolve"](target_name, item, check_id)
+        attributed_sequences = attributed_sequences_of(target_name, item, check_id)
         if cited_and_logged:
             # The recorder named the commands that settled it, and those are narrower than anything derived
             # here: a citation is the confirming probe, while attribution answers only which probes could
@@ -272,7 +279,7 @@ def _unplaced_verdicts(db_connection, run_id, target_name, target_spec, requirem
 
 def _settled_regression_rows(runs_dir, run_id):
     """Return settled regression rows as ``(id, asset, reason)`` tuples."""
-    plan = plan_models_mod.CheckPlan.model_validate(kernel_mod.jload(run_folder.check_plan_file(runs_dir, run_id), {}))
+    plan = plan_persistence_mod.load_plan(runs_dir, run_id)
     return [
         (row.id, row.target or "?", row.rationale or "no reason recorded")
         for row in plan.regression
@@ -509,9 +516,10 @@ def _render_authority_gates(assessment, *, layout, load_spec):
                 f"  AIST-REPORT FAIL: {assessment.aist_report_reason} "
                 "(the envelope's field contract is `dast report-format`)."
             )
+    # Any plan file, the placeholder a run is created with included: a run the workflow created and whose target
+    # cannot be resolved attests nothing, whether or not it reached plan-build.
     target_unresolved = not assessment.target_name and os.path.exists(
-        run_folder.check_plan_file(layout.runs_dir, assessment.run_id)
-    )
+        run_folder.check_plan_file(layout.runs_dir, assessment.run_id))
     if target_unresolved:
         print(
             "  TARGET UNRESOLVED FAIL: this run has a check plan but no resolvable target, so the "
@@ -527,6 +535,7 @@ def _assessment_failed(assessment, *, integrity_failed, spec_drift, spec_drift_s
         or bool(assessment.sequence_gaps)
         or integrity_failed
         or bool(assessment.missing_required_check_ids)
+        or not assessment.plan_built
         or bool(assessment.unplaced_items and assessment.unplaced_items.named_the_program)
         or bool(assessment.missing_decision_items)
         or bool(assessment.missing_inconclusive_reports)
@@ -553,18 +562,17 @@ def _audit_evidence(runs_dir, run_id, recorded_rows, downgraded_rows):
     )
 
 
-def _audit_target(db_connection, run_id, target_name, target_spec, requirements, *, layout, load_spec):
+def _audit_target(db_connection, run_id, target_name, target_spec, requirements, *, layout):
     from dastlib.workflow.result_identity import missing_published_results
 
     lost = missing_published_results(layout.runs_dir, run_id)
     if not target_name:
-        return AuditTargetAssessment(lost, None, (), None, True, False, False)
-    required_check_ids = run_insights_mod.floor_check_ids(
-        layout.runs_dir,
-        run_id,
-        target_name,
-        load_spec=load_spec,
-    )
+        return AuditTargetAssessment(
+            plan_built=True, missing_required_check_ids=lost, unplaced_items=None, settled_regression_rows=(),
+            exploration_metrics=None, cve_research_evidenced=True, prod_validation_required=False,
+            has_prod_tier=False,
+        )
+    required_check_ids = run_insights_mod.floor_check_ids(layout.runs_dir, run_id)
     covered_check_ids = run_insights_mod.recorded_check_ids(db_connection, run_id)
     unplaced_items = _unplaced_verdicts(
         db_connection,
@@ -575,21 +583,16 @@ def _audit_target(db_connection, run_id, target_name, target_spec, requirements,
         workspace_dir=layout.operator_workspace_dir,
     )
     settled_regression_rows = tuple(_settled_regression_rows(layout.runs_dir, run_id))
-    exploration_metrics = run_insights_mod.exploration_metrics(
-        db_connection,
-        run_id,
-        target_name,
-        runs_dir=layout.runs_dir,
-        load_spec=load_spec,
-    )
+    exploration_metrics = run_insights_mod.exploration_metrics(db_connection, run_id, runs_dir=layout.runs_dir)
     return AuditTargetAssessment(
+        plan_built=required_check_ids is not None,
         missing_required_check_ids=tuple(dict.fromkeys([
-            *lost, *(check_id for check_id in required_check_ids if check_id not in covered_check_ids),
+            *lost, *(check_id for check_id in required_check_ids or () if check_id not in covered_check_ids),
         ])),
         unplaced_items=unplaced_items,
         settled_regression_rows=settled_regression_rows,
         exploration_metrics=exploration_metrics,
-        cve_research_evidenced=exploration_metrics["cve_research_evidenced"],
+        cve_research_evidenced=exploration_metrics.cve_research_evidenced,
         prod_validation_required=prod_validation_applies(requirements, target_spec),
         has_prod_tier=bool(target_spec and target_spec.capabilities().has_prod_tier),
     )
@@ -600,9 +603,8 @@ def _audit_remaining_gates(db_connection, run_id, *, layout, load_spec, known_fa
     vuln_verdict_count = sum(
         1 for row in _recorded_check_rows(db_connection, run_id) if _normalised_status(row[2]) == VerdictStatus.VULN
     )
-    production_asset = targets_mod.production_asset_for_run(layout.runs_dir, run_id)
     prod_validation = run_insights_mod.prod_validation(
-        db_connection, run_id, production_asset=production_asset
+        db_connection, run_id, production=targets_mod.production_surface_for_run(layout.runs_dir, run_id)
     )
     missing_decision_items = _findings_missing_decision(layout.runs_dir, db_connection, run_id)
     missing_inconclusive_reports = _inconclusive_missing_reports(
@@ -664,16 +666,15 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
         target_spec=target_spec,
         workspace_dir=layout.operator_workspace_dir,
     )
-    agent_index = {
-        "resolve": lambda target, item, check_id: run_insights_mod.verdict_evidence_seqs(
-            verdict_assets.get(((target or ""), (check_id or "")), ""), item, None, raw_agent_index
-        ),
-    }
+    def attributed_sequences_of(target, item, check_id):
+        return run_insights_mod.verdict_evidence_seqs(
+            verdict_assets.get(((target or ""), (check_id or "")), ""), item, None, raw_agent_index)
+
     downgraded_rows = _downgrade_unbacked_verdicts(
         db_connection,
         run_id,
         recorded_rows,
-        agent_index,
+        attributed_sequences_of,
         logged_sequences,
         evidence_required=requirements.evidence_backed_verdicts,
     )
@@ -687,7 +688,6 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
         target_spec,
         requirements,
         layout=layout,
-        load_spec=load_spec,
     )
     try:
         remaining = _audit_remaining_gates(
@@ -731,6 +731,7 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
         logged_count=evidence.logged_count,
         sequence_gaps=evidence.sequence_gaps,
         target_name=target_name,
+        plan_built=target.plan_built,
         missing_required_check_ids=target.missing_required_check_ids,
         unplaced_items=target.unplaced_items,
         settled_regression_rows=target.settled_regression_rows,

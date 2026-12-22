@@ -92,7 +92,7 @@ class RunPreparation:
                     )
         heads = kernel.json_file_or_default(run_folder.source_heads_file(self.layout.runs_dir, self.run_id), {})
         sources = snapshot_sources.pinned_source_inputs(spec, heads)
-        boundary = scenarios.resolve(scenarios.scenario_type_for(spec.to_dict())).read_boundary(self.layout)
+        boundary = scenarios.scenario_for(spec).read_boundary(self.layout)
         if any(Path(self.layout.target_sources_dir).resolve().is_relative_to(Path(path).resolve())
                for path in boundary):
             sources = {}

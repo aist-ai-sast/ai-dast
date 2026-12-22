@@ -22,6 +22,7 @@ from dastlib.registry.targets import (
     RUN_WRITABLE_SPEC_PATHS,
     authorization_facts_changed,
 )
+from dastlib.scenarios import registry as scenarios_registry
 
 
 def over_base_paths(baseline, current):
@@ -36,17 +37,17 @@ def over_base_paths(baseline, current):
 
 def test_a_moved_host_stops_the_run():
     """The reason the gate exists: a run authorised against one host must not continue against another."""
-    launched = {"environments": {"prod": {"host": "https://real.example.test"}}}
-    current = {"environments": {"prod": {"host": "https://attacker.example.test"}}}
+    launched = {"environments": {"prod": {"addresses": {"app": "https://real.example.test"}}}}
+    current = {"environments": {"prod": {"addresses": {"app": "https://attacker.example.test"}}}}
 
-    assert over_base_paths(launched, current) == ["environments.prod.host"]
+    assert over_base_paths(launched, current) == ["environments.prod.addresses.app"]
 
 
 def test_relaxed_env_rules_stop_the_run():
     """`rules` is what bounds a run to reading rather than writing, so loosening it mid-run is the same
     class of change as moving the host — the run would push harder than what was authorised."""
-    launched = {"environments": {"prod": {"host": "https://real.example.test", "rules": "read-only"}}}
-    current = {"environments": {"prod": {"host": "https://real.example.test", "rules": "full"}}}
+    launched = {"environments": {"prod": {"addresses": {"app": "https://real.example.test"}, "rules": "read-only"}}}
+    current = {"environments": {"prod": {"addresses": {"app": "https://real.example.test"}, "rules": "full"}}}
 
     assert over_base_paths(launched, current) == ["environments.prod.rules"]
 
@@ -249,3 +250,36 @@ def test_an_edit_to_any_account_row_is_reported_with_its_index():
 
     assert over_base_paths(launched, first_row_edited) == ["auth.accounts[0].ref"]
     assert over_base_paths(launched, last_row_edited) == ["auth.accounts[1].ref"]
+
+
+DEPLOYED = {
+    "scenario_type": "blackbox",
+    "environments": {"prod": {"addresses": {"site": "https://example.test"}, "rules": "controlled-write"}},
+    "assets": [{"id": "site", "required_checks": [{"id": "AUTH", "skill": "auth"}],
+                "explore": [{"id": "XPL-xss", "skill": "xss"}]}],
+    "exclude": ["*.example.test", "help.example.org"],
+}
+
+
+def _over_deployed_paths(current):
+    return authorization_facts_changed(
+        DEPLOYED, current, scenario_paths=scenarios_registry.authorization_spec_paths_for(DEPLOYED))
+
+
+def test_dropping_an_exclusion_mid_run_stops_the_run():
+    """An exclusion removed is a host the run may now reach that nobody authorised it to."""
+    current = {**DEPLOYED, "exclude": ["*.example.test"]}
+    assert _over_deployed_paths(current) == ["exclude[] (item added or removed)"]
+
+
+def test_an_edit_to_an_assets_floor_stops_the_run_and_its_menu_does_not():
+    """An asset's floor binds authority as the target-level floor does; its exploration menu does not."""
+    floor = {**DEPLOYED, "assets": [{**DEPLOYED["assets"][0], "required_checks": [{"id": "AUTH", "skill": "idor"}]}]}
+    assert _over_deployed_paths(floor) == ["assets[0].required_checks[0].skill"]
+    menu = {**DEPLOYED, "assets": [{**DEPLOYED["assets"][0], "explore": [{"id": "XPL-cors", "skill": "cors"}]}]}
+    assert _over_deployed_paths(menu) == []
+
+
+def test_renaming_the_asset_an_address_belongs_to_stops_the_run():
+    renamed = {**DEPLOYED, "assets": [{**DEPLOYED["assets"][0], "id": "admin"}]}
+    assert _over_deployed_paths(renamed) == ["assets[0].id"]

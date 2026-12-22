@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import prometheus_client.registry as prometheus_registry
 import pytest
 from dastlib import host_run_spool as spool, integration_contract as contract_mod, run_folder
-from dastlib.domain.workflow_models import JobExecutor, WorkflowJob
+from dastlib.domain.workflow_models import JobExecutor, ScopePublication, WorkflowJob
 from dastlib.gateway import (
     integrators as integrators_mod,
     stream_log as stream_log_mod,
@@ -509,7 +509,10 @@ def test_admitting_a_lead_past_the_check_budget_is_its_own_refusal(isolated_dast
     # nothing to spend. Zero declares no ceiling at all, which is not the same as no budget.
     (snapshot / "target-spec.armed.json").write_text(json.dumps({
         "checks": {"max_per_run": 1},
-        "environments": {"default_tier": "test", "test": {"host": "https://asset.example", "rules": "full"}},
+        "environments": {
+            "default_tier": "test", "test": {"addresses": {"app": "https://asset.example"}, "rules": "full"},
+        },
+        "assets": [{"id": "app"}],
     }))
     (snapshot / "resolved-target.json").write_text(json.dumps({"target_host": "https://asset.example"}))
     # What the gateway's store judges the edited lead against: the values plan-build binds.
@@ -519,7 +522,8 @@ def test_admitting_a_lead_past_the_check_budget_is_its_own_refusal(isolated_dast
         store, parent_job_id="research", objective=objective, skill="idor",
         scope=["https://asset.example"], inputs=["shared-account"],
     ) for objective in ("Investigate a distinct mechanism", "Investigate a second mechanism")]
-    store.add_scope_relations_and_jobs(run_id, [], [store.prepare_proposal(run_id, row) for row in leads])
+    store.add_scope_relations_and_jobs(
+        run_id, ScopePublication(jobs=tuple(store.prepare_proposal(run_id, row) for row in leads)))
     retained = leads[1].job_id
     assert [row.proposal.job_id for row in store.ledger(run_id).rejected_proposals] == [retained]
 
@@ -693,8 +697,15 @@ def _v2_spec(gateway):
             "description": "Cloud backend",
             "component_type": "api-backend",
             "product_family": "cloud",
-            "environments": {"default_tier": "test", "test": {"rules": "full"}},
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "environments": {
+                "default_tier": "test",
+                "test": {
+                    "rules": "full",
+                    "stands": ["qa-shared"],
+                    "addresses": {"api": "https://{stand}.acme.example"},
+                },
+            },
+            "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
             "repos": {"acme-backend": "."},
             # `scenario_type_for` reads `sources` (not `repos`, a separate checkout-path map) to select
             # `source_driven` over `blackbox`. Every case in this file assumes REPOSITORY_TRIGGER +
@@ -743,7 +754,7 @@ def _v2_spec(gateway):
 def _v2_body(gateway, **overrides):
     spec = _v2_spec(gateway)
     capability = gateway.targets_mod.target_capability(
-        spec, requires_repository=True, requires_stands=True, operator_selects_worklist=False,
+        spec, requires_repository=True, requires_stands=True,
     )
     payload = {
         "contract_version": "2.0",
@@ -1228,7 +1239,7 @@ def test_v2_start_accepts_an_omitted_trigger_for_a_target_with_no_repository_req
     monkeypatch.setattr(gateway.admission_mod, "_start_background", lambda *args: None)
     public_id, secret = _register(gateway, targets=["perimeter-standless"])
     capability = gateway.targets_mod.target_capability(
-        spec, requires_repository=False, requires_stands=False, operator_selects_worklist=False,
+        spec, requires_repository=False, requires_stands=False,
     )
     body = _standless_v2_body(capability)
 
@@ -1252,12 +1263,35 @@ def test_v2_start_accepts_an_explicit_null_trigger_for_a_target_with_no_reposito
     monkeypatch.setattr(gateway.admission_mod, "_start_background", lambda *args: None)
     public_id, secret = _register(gateway, targets=["perimeter-standless"])
     capability = gateway.targets_mod.target_capability(
-        spec, requires_repository=False, requires_stands=False, operator_selects_worklist=False,
+        spec, requires_repository=False, requires_stands=False,
     )
     body = _standless_v2_body(capability, idempotency_key="launch-standless-http-null", trigger=None)
 
     explicit_null = client.post("/integrations/v2/runs", headers=_auth(public_id, secret), json=body)
     assert explicit_null.status_code == 202, "an explicit `trigger: null` must be accepted the same way"
+
+
+def test_v2_start_refuses_a_trigger_for_a_target_with_no_repository_requirement(isolated_dast, monkeypatch):
+    """A trigger names the commit that caused a run; a target no commit causes has nothing for it to name."""
+    gateway, client = _gateway(isolated_dast, monkeypatch)
+    spec = _standless_v2_spec(gateway)
+    monkeypatch.setattr(gateway, "RUNTIME", dataclasses.replace(
+        gateway.RUNTIME, load_spec=lambda name: spec if name == spec.name else None))
+    started = []
+    monkeypatch.setattr(gateway.admission_mod, "_start_background", lambda *args: started.append(args))
+    public_id, secret = _register(gateway, targets=["perimeter-standless"])
+    capability = gateway.targets_mod.target_capability(
+        spec, requires_repository=False, requires_stands=False,
+    )
+    body = _standless_v2_body(
+        capability, idempotency_key="launch-standless-http-trigger",
+        trigger={"repository_key": "core", "type": "GIT_BRANCH", "ref": "master"},
+    )
+
+    refused = client.post("/integrations/v2/runs", headers=_auth(public_id, secret), json=body)
+    assert refused.status_code == 400
+    assert refused.get_json()["code"] == "INVALID_REQUEST"
+    assert started == []
 
 
 def test_v2_request_parameters_override_target_defaults_key_by_key(isolated_dast, monkeypatch):

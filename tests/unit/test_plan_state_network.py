@@ -53,9 +53,16 @@ def _check_skill_path(skill):
 
 def test_floor_rows_are_the_static_and_scenario_owned_requirements_with_prior_state_preserved(isolated_dast):
     static_spec = targets_mod.TargetSpec.from_mapping(
-        {"required_checks": [{"id": "REQ-1", "skill": "auth", "scope": "/login"}]}
+        {
+            "environments": {"default_tier": "test", "test": {"addresses": {"app": "https://app.example.com"}}},
+            "assets": [{"id": "app", "required_checks": [{"id": "REQ-1", "skill": "auth", "scope": "/login"}]}],
+        }
     )
-    assert [row.id for row in plan_state_mod._floor_rows(static_spec, {})] == ["REQ-1"]
+    static_rows = plan_state_mod._floor_rows(
+        plan_state_mod._PlanInputs.of(static_spec, static_spec.resolve_environment("")))
+    assert [(row.id, row.target) for row in static_rows] == [("REQ-1", "https://app.example.com")]
+    # The network specs below declare no assets: their floor is the scenario's, over the run's asset list.
+    no_addresses = targets_mod.ResolvedEnvironment(tier="test")
 
     network_spec = targets_mod.TargetSpec.from_mapping(
         {
@@ -65,7 +72,9 @@ def test_floor_rows_are_the_static_and_scenario_owned_requirements_with_prior_st
         }
     )
 
-    rows = plan_state_mod._floor_rows(network_spec, {}, assets=["a.example.com", "10.0.0.1"])
+    rows = plan_state_mod._floor_rows(
+        plan_state_mod._PlanInputs.of(network_spec, no_addresses), assets=["a.example.com", "10.0.0.1"]
+    )
 
     assert len(rows) == 4
     assert {row.id for row in rows} == {
@@ -87,7 +96,9 @@ def test_floor_rows_are_the_static_and_scenario_owned_requirements_with_prior_st
         }
     )
 
-    assert [row.id for row in plan_state_mod._floor_rows(combined_spec, {}, assets=["a.example.com"])] == [
+    assert [row.id for row in plan_state_mod._floor_rows(
+        plan_state_mod._PlanInputs.of(combined_spec, no_addresses), assets=["a.example.com"]
+    )] == [
         "REQ-1",
         "NET-a-example-com-network-services",
     ]
@@ -96,7 +107,10 @@ def test_floor_rows_are_the_static_and_scenario_owned_requirements_with_prior_st
         {"scenario_type": "network", "network_checks": [{"skill": "network-services"}]}
     )
     previous_status = {("floor", "NET-a-example-com-network-services"): "done"}
-    assert plan_state_mod._floor_rows(resumed_spec, previous_status, assets=["a.example.com"])[0].status == "done"
+    assert plan_state_mod._floor_rows(
+        plan_state_mod._PlanInputs.of(resumed_spec, no_addresses, previous_status_by_row=previous_status),
+        assets=["a.example.com"],
+    )[0].status == "done"
     assert network_spec.network_check_skills() == ["network-services", "default-credentials"]
 
 
@@ -183,26 +197,28 @@ def test_plan_build_sets_change_analysis_done_from_file_existence_not_content(is
     assert observed == expected
 
 
-def test_a_spec_naming_a_scenario_the_engine_cannot_run_refuses_before_a_plan_exists(isolated_dast, capsys):
+def test_a_spec_naming_a_scenario_the_engine_cannot_run_refuses_before_a_plan_exists(isolated_dast):
     """A plan built for an unimplemented scenario is a run held to the wrong floor, so it must not be built.
 
     The floor and the audit requirements both come from the scenario, and a spec is free to declare a
-    `scenario_type` for one the engine does not carry. Before
-    the floor was resolved through the registry on every build, such a target planned as if it were ordinary and
-    the disagreement first surfaced at the audit, by which point the run had already happened.
+    `scenario_type` for one the engine does not carry. `plan-build` names the scenario and stops with 2,
+    writing no plan over the one the run holds, rather than planning the target as if it were ordinary and
+    leaving the disagreement to surface at the audit, after the run had already happened.
     """
-    spec = targets_mod.TargetSpec.from_mapping(
-        {"scenario_type": "pci", "required_checks": [{"id": "STATIC-1", "skill": "xss"}]}
-    )
+    from tests.unit.test_cli_exit_codes import ACME_SPEC, _armed_acme
 
-    try:
-        plan_state_mod._floor_rows(spec, {})
-    except SystemExit as refusal:
-        assert refusal.code == 2
-    else:
-        raise AssertionError("a spec naming an unimplemented scenario built a floor instead of refusing")
+    run_id = "2026-08-18_test_deep_acme"
+    _armed_acme(isolated_dast, run_id)
+    plan_file = isolated_dast.history_dir / "runs" / run_id / "plan" / "check-plan.json"
+    armed_plan = plan_file.read_bytes()
+    isolated_dast.add_target("acme", ACME_SPEC + "scenario_type: pci\n")
 
-    assert "pci" in capsys.readouterr().out
+    result = isolated_dast.run("plan-build", run_id, check=False)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "pci" in result.stdout
+    # The plan the run was armed with stands: nothing was planned for the unknown scenario.
+    assert plan_file.read_bytes() == armed_plan
 
 
 def test_a_source_driven_targets_floor_is_its_static_checks_and_nothing_the_scenario_adds(isolated_dast):
@@ -215,13 +231,14 @@ def test_a_source_driven_targets_floor_is_its_static_checks_and_nothing_the_scen
     spec = targets_mod.TargetSpec.from_mapping(
         {
             "sources": [{"repo": "app", "path": "src", "role": "core"}],
-            "required_checks": [{"id": "REQ-1", "skill": "auth", "scope": "/login"}],
+            "environments": {"default_tier": "test", "test": {"addresses": {"app": "https://app.example.com"}}},
+            "assets": [{"id": "app", "required_checks": [{"id": "REQ-1", "skill": "auth", "scope": "/login"}]}],
         }
     )
 
-    rows = plan_state_mod._floor_rows(spec, {})
+    rows = plan_state_mod._floor_rows(plan_state_mod._PlanInputs.of(spec, spec.resolve_environment("")))
 
-    assert [(row.id, row.origin) for row in rows] == [("REQ-1", "required")]
+    assert [(row.id, row.origin, row.target) for row in rows] == [("REQ-1", "required", "https://app.example.com")]
 
 
 def test_an_asset_list_on_a_target_whose_scenario_has_no_asset_floor_is_refused(isolated_dast, capsys):
@@ -233,10 +250,16 @@ def test_an_asset_list_on_a_target_whose_scenario_has_no_asset_floor_is_refused(
     bare `KeyError` out of the command. What it must do is what this module's other refusals do: say what is wrong and
     exit 2, before anything is written.
     """
-    spec = targets_mod.TargetSpec.from_mapping({"required_checks": [{"id": "STATIC-1", "skill": "xss"}]})
+    spec = targets_mod.TargetSpec.from_mapping(
+        {
+            "environments": {"default_tier": "test", "test": {"addresses": {"app": "https://app.example.com"}}},
+            "assets": [{"id": "app", "required_checks": [{"id": "STATIC-1", "skill": "xss"}]}],
+        }
+    )
 
     try:
-        plan_state_mod._floor_rows(spec, {}, assets=["a.example.com"])
+        plan_state_mod._floor_rows(
+            plan_state_mod._PlanInputs.of(spec, spec.resolve_environment("")), assets=["a.example.com"])
     except SystemExit as refusal:
         assert refusal.code == 2
     else:
@@ -334,13 +357,8 @@ def test_a_prior_finding_off_this_runs_scope_is_settled_without_a_runner(tmp_pat
         ],
     )
     _write_pool(tmp_path, ["old.example.com", "picked.example.com", "other.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
 
-    rows = plan_state_mod._regression_rows(
-        "perimeter", {}, history_db=history, work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-        in_scope=["picked.example.com"], assets_of=assets_of
-    )
+    rows = _regression(tmp_path, history, assets=["picked.example.com"])
 
     by_item = {row.item: row for row in rows}
     assert by_item["Django DEBUG console"].status == plan_models_mod.PlanRowStatus.OUT_OF_SCOPE
@@ -365,16 +383,10 @@ def test_a_run_that_selected_no_scope_re_tests_every_prior_finding(tmp_path):
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
 
-    no_scenario = plan_state_mod._regression_rows(
-        "perimeter", {}, history_db=history, work_of=_registered_work(tmp_path),
-        performable=_performable_run(), in_scope=()
-    )
-    no_selection = plan_state_mod._regression_rows(
-        "perimeter", {}, history_db=history, work_of=_registered_work(tmp_path),
-        performable=_performable_run(), in_scope=(), assets_of=assets_of
-    )
+    no_scenario = _regression(
+        tmp_path, history, spec=targets_mod.TargetSpec.from_mapping({"name": "perimeter", "scenario_type": "blackbox"}))
+    no_selection = _regression(tmp_path, history)
 
     assert [row.status for row in no_scenario] == ["pending", "pending"]
     assert [row.status for row in no_selection] == ["pending", "pending"]
@@ -387,30 +399,14 @@ def test_a_row_the_run_brought_back_into_scope_is_re_tested(tmp_path):
     """
     history = _perimeter_history(tmp_path, [("AGENT-debug-console", "Django DEBUG console", "old.example.com")])
     _write_pool(tmp_path, ["old.example.com", "picked.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
 
-    settled = plan_state_mod._regression_rows(
-        "perimeter", {}, history_db=history, work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-        in_scope=["picked.example.com"], assets_of=assets_of
-    )
+    settled = _regression(tmp_path, history, assets=["picked.example.com"])
     carried = {("regression", settled[0].id): settled[0].status}
-    rebuilt = plan_state_mod._regression_rows(
-        "perimeter", carried, history_db=history, work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-        in_scope=["old.example.com"], assets_of=assets_of
-    )
+    rebuilt = _regression(tmp_path, history, previous=carried, assets=["old.example.com"])
 
     # And the reverse: a scope narrowed between two builds withdraws the row, over a carried `pending`.
-    renarrowed = plan_state_mod._regression_rows(
-        "perimeter",
-        {("regression", settled[0].id): "pending"},
-        history_db=history,
-        work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-        in_scope=["picked.example.com"],
-        assets_of=assets_of,
-    )
+    renarrowed = _regression(
+        tmp_path, history, previous={("regression", settled[0].id): "pending"}, assets=["picked.example.com"])
 
     assert settled[0].status == plan_models_mod.PlanRowStatus.OUT_OF_SCOPE
     assert rebuilt[0].status == "pending"
@@ -438,17 +434,10 @@ def test_a_regression_set_built_twice_holds_the_same_rows(tmp_path):
         ("AGENT-form", f"{long_prefix} — via the form", "perimeter"),
         ("AGENT-api", f"{long_prefix} — via the API", "perimeter"),
     ]
-    rows = plan_state_mod._regression_rows(
-        "perimeter", {}, history_db=_perimeter_history(tmp_path, findings), work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-    )
+    rows = _regression(tmp_path, _perimeter_history(tmp_path, findings))
     # The history is built first: it is what lays down the prior runs the resolver then reads.
     backwards = _perimeter_history(tmp_path / "b", list(reversed(findings)))
-    reordered = plan_state_mod._regression_rows(
-        "perimeter", {}, work_of=_registered_work(tmp_path / "b"),
-        performable=_performable_run(),
-        history_db=backwards,
-    )
+    reordered = _regression(tmp_path, backwards, work_root=tmp_path / "b")
 
     assert sorted(row.check_id for row in rows) == [
         "AGENT-api",
@@ -569,7 +558,7 @@ def test_a_finding_settled_days_ago_is_not_re_tested_again_tonight(tmp_path):
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter", history_db=history, in_scope=["app.example.com"], assets_of=assets_of, today=today,
@@ -606,7 +595,7 @@ def test_a_row_that_answered_nothing_does_not_buy_a_finding_another_cooldown(tmp
         work_of=_registered_work(tmp_path / "own"),
         performable=_performable_run(),
         in_scope=["app.example.com"],
-        assets_of=plan_state_mod._assets_of(_network_spec(), str(tmp_path / "own")),
+        assets_of=_network_assets_of(tmp_path / "own"),
         today=today,
     )
     # The check as well as the status: `pending` is the word for both "selected" and "handed to the
@@ -627,7 +616,7 @@ def test_a_row_that_answered_nothing_does_not_buy_a_finding_another_cooldown(tmp
         work_of=_registered_work(tmp_path / "retest"),
         performable=_performable_run(),
         in_scope=["app.example.com"],
-        assets_of=plan_state_mod._assets_of(_network_spec(), str(tmp_path / "retest")),
+        assets_of=_network_assets_of(tmp_path / "retest"),
         today=today,
     )
     assert [(row.status, row.skill) for row in still_due] == [("pending", "cors")]
@@ -645,7 +634,7 @@ def test_a_finding_re_tested_and_found_fixed_still_rests(tmp_path):
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter", history_db=history, in_scope=["app.example.com"], assets_of=assets_of, today=today,
@@ -674,7 +663,7 @@ def test_a_re_test_row_names_the_check_that_produced_its_own_finding(tmp_path):
         recorded_by={"NET-app-cors": "cors", "NET-app-idor": "idor"},
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter",
@@ -707,7 +696,7 @@ def test_a_re_test_of_a_source_finding_binds_the_checkout_the_original_work_read
     # The prior run's own plan bound a checkout, which is the fact the re-test has to inherit.
     _register_in_plan(tmp_path, "r0", [("SRC-GO", "source-review", "app.example.com", "core")])
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter",
@@ -742,7 +731,7 @@ def test_a_re_test_whose_source_run_no_longer_registers_the_work_says_so(tmp_pat
     # The state this is about: the verdict is in the history and that run's plan is not on disk.
     shutil.rmtree(_runs_dir(tmp_path) / "r0")
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
     ask = dict(history_db=history, in_scope=["app.example.com"], assets_of=assets_of,
                work_of=_registered_work(tmp_path), performable=_performable_run(),
                today=datetime.date(2026, 8, 19))
@@ -777,7 +766,7 @@ def test_a_finding_nothing_can_re_test_does_not_spend_the_runs_share_of_re_tests
     for stale in ("r0", "r1"):
         shutil.rmtree(_runs_dir(tmp_path) / stale)
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter",
@@ -810,7 +799,7 @@ def test_one_run_takes_the_oldest_findings_up_to_the_cap(tmp_path):
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter", history_db=history, in_scope=["app.example.com"], assets_of=assets_of, today=today,
@@ -837,7 +826,7 @@ def test_a_finding_on_a_host_the_pool_no_longer_carries_is_out_of_scope_not_unpl
         ],
     )
     _write_pool(tmp_path, ["picked.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter", history_db=history, in_scope=["picked.example.com"], assets_of=assets_of, today=today,
@@ -864,7 +853,7 @@ def test_a_target_paces_its_own_regression_channel(tmp_path):
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
     scoped = ["app.example.com"]
 
     patient = plan_state_mod.regression_items(
@@ -971,7 +960,7 @@ def test_a_run_whose_pool_is_missing_settles_nothing_out_of_scope(tmp_path):
         ],
     )
     # No pool file at all: `finding_assets` returns "" for everything, including the selected host.
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter", history_db=history, in_scope=["picked.example.com"], assets_of=assets_of, today=today,
@@ -998,7 +987,7 @@ def test_a_re_test_recorded_the_phase_5_way_refreshes_its_finding_s_clock(tmp_pa
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter", history_db=history, in_scope=["app.example.com"], assets_of=assets_of, today=today,
@@ -1034,18 +1023,8 @@ def test_the_run_takes_the_engine_s_share_when_nothing_narrows_it(tmp_path):
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
 
-    rows = plan_state_mod._regression_rows(
-        "perimeter",
-        {},
-        history_db=history,
-        work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-        in_scope=["app.example.com"],
-        assets_of=assets_of,
-        today=datetime.date(2026, 8, 19),
-    )
+    rows = _regression(tmp_path, history, assets=["app.example.com"], today=datetime.date(2026, 8, 19))
 
     working = [row for row in rows if row.status == "pending"]
     assert len(rows) == 12
@@ -1065,21 +1044,13 @@ def test_a_carried_status_does_not_resurrect_a_row_this_build_deferred(tmp_path)
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    paced = _network_spec(regression={"cooldown_days": 14})
     scoped = ["app.example.com"]
 
     today = datetime.date(2026, 8, 19)
-    first = plan_state_mod._regression_rows(
-        "perimeter", {}, history_db=history, work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-        in_scope=scoped, assets_of=assets_of, cooldown_days=14, today=today
-    )
+    first = _regression(tmp_path, history, spec=paced, assets=scoped, today=today)
     carried = {("regression", first[0].id): "pending"}
-    rebuilt = plan_state_mod._regression_rows(
-        "perimeter", carried, history_db=history, work_of=_registered_work(tmp_path),
-        performable=_performable_run(),
-        in_scope=scoped, assets_of=assets_of, cooldown_days=14, today=today
-    )
+    rebuilt = _regression(tmp_path, history, spec=paced, previous=carried, assets=scoped, today=today)
 
     assert first[0].status == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
     assert rebuilt[0].status == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
@@ -1101,7 +1072,7 @@ def test_a_bookkeeping_verdict_is_not_a_finding_this_run_owes_a_re_test(tmp_path
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter",
@@ -1127,7 +1098,7 @@ def test_a_finding_whose_history_cannot_be_dated_is_treated_as_due(tmp_path):
         ],
     )
     _write_pool(tmp_path, ["app.example.com"])
-    assets_of = plan_state_mod._assets_of(_network_spec(), str(tmp_path))
+    assets_of = _network_assets_of(tmp_path)
 
     rows = plan_state_mod.regression_items(
         "perimeter",
@@ -1142,3 +1113,49 @@ def test_a_finding_whose_history_cannot_be_dated_is_treated_as_due(tmp_path):
     by_item = {row.item: row.status for row in rows}
     assert by_item["undatable"] == "pending"
     assert by_item["settled yesterday"] == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
+
+
+def _network_assets_of(tmp_path):
+    """The planner's prior-finding placement for `_network_spec`, over the pool written under `tmp_path`."""
+    inputs = plan_state_mod._PlanInputs.of(_network_spec(), targets_mod.ResolvedEnvironment(tier="test"))
+    return plan_state_mod._assets_of(inputs, str(tmp_path))
+
+
+def _regression(tmp_path, history, *, previous=None, assets=(), spec=None, environment=None, work_root=None,
+                today=None, performable=None):
+    """The regression section plan-build builds for a perimeter run of `spec` (the network target by default)
+    over the pool written under `tmp_path`, through the planner's own wiring."""
+    inputs = plan_state_mod._PlanInputs.of(
+        spec or _network_spec(), environment or targets_mod.ResolvedEnvironment(tier="test"),
+        previous_status_by_row=previous or {}, target_name="perimeter", history_db=history)
+    return plan_state_mod._regression_rows(
+        inputs, work_of=_registered_work(work_root or tmp_path), performable=performable or _performable_run(),
+        assets=assets, workspace_dir=str(tmp_path), today=today)
+
+
+def test_a_deployed_products_prior_finding_is_retested_on_its_own_asset_and_settled_where_the_tier_lacks_it(tmp_path):
+    """A stage run re-tests a production `admin` finding at stage's `admin` address, and settles the `site`
+    finding out of scope because stage runs no `site` — never re-testing one asset's finding on another."""
+    spec = targets_mod.TargetSpec.from_mapping({
+        "name": "perimeter",
+        "scenario_type": "blackbox",
+        "environments": {
+            "default_tier": "stage",
+            "stage": {"rules": "full", "addresses": {"admin": "https://stage-admin.example.com"}},
+            "prod": {"rules": "controlled-write",
+                     "addresses": {"site": "https://example.com", "admin": "https://admin.example.com"}},
+        },
+        "assets": [{"id": "site"}, {"id": "admin"}],
+    })
+    history = _perimeter_history(tmp_path, [
+        ("IDOR-admin", "roles", "https://admin.example.com/users"),
+        ("XSS-site", "search", "https://example.com/q"),
+    ])
+    stage = spec.resolve_environment("", tier_override="stage")
+
+    rows = _regression(tmp_path, history, spec=spec, environment=stage, performable=lambda *_: True,
+                       today=datetime.date(2026, 8, 19))
+
+    by_item = {row.item: row for row in rows}
+    assert (by_item["roles"].status, by_item["roles"].target) == ("pending", "https://stage-admin.example.com")
+    assert by_item["search"].status == "out-of-scope"

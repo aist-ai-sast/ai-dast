@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from dastlib import kernel as kernel_mod, message_blocks, run_folder
@@ -39,6 +40,26 @@ OUT_TAIL_CHARS = 600
 OUT_SHA1_CHARS = 12
 
 
+class ActivitySource(StrEnum):
+    """Which capture path recorded a trail row. The live hook leaves the field empty."""
+
+    LIVE_HOOK = ""
+    HOST_OPERATION = "host-operation"
+    TRANSCRIPT_RECONCILIATION = "transcript-reconciliation"
+    #: A call the pre-tool guard refused, recorded so the trail accounts for it: it never ran, so it is
+    #: neither a probe nor evidence.
+    REFUSED_BEFORE_EXECUTION = "refused-before-execution"
+
+
+def executed(row) -> bool:
+    """Whether a stored trail row records a command that actually ran."""
+    return str((row or {}).get("source") or "") != ActivitySource.REFUSED_BEFORE_EXECUTION
+
+
+#: `executed` over the indexed `activity` table, for a query that must count only commands that ran.
+EXECUTED_SQL = f"source <> '{ActivitySource.REFUSED_BEFORE_EXECUTION.value}'"
+
+
 @dataclass(frozen=True, slots=True)
 class ActivityRow:
     """One command this run performed, as the trail records it.
@@ -63,8 +84,9 @@ class ActivityRow:
     phase: str = ""
     description: str = ""
     redaction: str = ""
-    exit_code: int | None = None
-    source: str = ""
+    #: The exit status the harness reported: a number, or its own reading of the result when it gives none.
+    exit_code: int | str | None = None
+    source: ActivitySource = ActivitySource.LIVE_HOOK
 
     def published(self) -> dict[str, Any]:
         """The row as the trail stores it: every field but `output`, plus the size, digest and tail

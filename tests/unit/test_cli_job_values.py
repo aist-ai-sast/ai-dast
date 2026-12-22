@@ -33,15 +33,17 @@ component_type: spa-frontend
 product_family: api
 environments:
   default_tier: prod
-  prod: {host: "https://api.example.test:8443/path", rules: read-only}
+  prod: {rules: read-only, addresses: {api: "https://api.example.test:8443/path"}}
 auth:
   methods:
     - {id: login, type: bearer, token_url: "https://api.example.test/token", note: "account required"}
   accounts:
     - {ref: api-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: chosen-row, skill: idor, scope: "object access across users"}
+assets:
+  - id: api
+    required_checks:
+      - {id: chosen-row, skill: idor, scope: "object access across users"}
 """
 
 
@@ -197,6 +199,33 @@ def test_an_asset_that_is_not_an_address_has_no_target_to_answer(monkeypatch, tm
     assert cli_registry_mod._run_job(
         Namespace(what="target_host", run="run-1", job=""), _runtime(tmp_path)) == 4
     assert "plan row's target" in capsys.readouterr().err
+
+
+def test_a_run_wide_value_is_answered_for_any_job_and_none_is_an_answer(monkeypatch, tmp_path, capsys):
+    """The run's exclusions and accounts are the same for every job, so a job naming several assets is
+    answered too; a run that excludes nothing answers with nothing, which a methodology reads as "none"."""
+    jobs = [_job(scope=("https://a.example", "https://b.example"))]
+    monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime, writes=False: _store(jobs))
+    runtime = _runtime(tmp_path)
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+
+    assert cli_registry_mod._run_job(Namespace(what="excluded_hosts", run="run-1", job=""), runtime) is None
+    assert capsys.readouterr().out.strip() == ""
+
+    kernel.jdump(run_folder.workflow_launch_spec_file(runtime.layout.runs_dir, "run-1"),
+                 {"name": "t", "exclude": ["*.example.org", "help.example.net"]})
+    assert cli_registry_mod._run_job(Namespace(what="excluded_hosts", run="run-1", job=""), runtime) is None
+    assert capsys.readouterr().out.split() == ["*.example.org", "help.example.net"]
+
+
+def test_a_run_that_resolved_no_auth_method_is_refused_rather_than_answered_empty(monkeypatch, tmp_path, capsys):
+    """`session-auth` stops on this refusal: an empty answer would send its authenticated half in anonymously,
+    and a 401 there would then read as a control that holds."""
+    monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime, writes=False: _store([_job()]))
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+
+    assert cli_registry_mod._run_job(Namespace(what="auth_methods", run="run-1", job=""), _runtime(tmp_path)) == 4
+    assert "has no auth_methods" in capsys.readouterr().err
 
 
 def test_no_armed_run_is_refused_with_the_reason(monkeypatch, tmp_path, capsys):

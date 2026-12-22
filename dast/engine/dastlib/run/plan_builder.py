@@ -26,6 +26,7 @@ def build_check_plan(
         target_host=resolved_target.target_host,
         env_rules=resolved_target.env_rules,
         generated_at=kernel_mod.now_iso(),
+        built_at=kernel_mod.now_iso(),
         tracker_status=tracker_status,
         floor=floor_rows,
         explore=explore_rows,

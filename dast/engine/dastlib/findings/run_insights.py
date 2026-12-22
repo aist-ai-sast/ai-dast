@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import os
+from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,9 +19,10 @@ from dastlib.domain import (
     artifact_models as artifact_models_mod,
     check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
+    report_models as report_models_mod,
     workflow_models as workflow_models_mod,
 )
-from dastlib.domain.analysis_models import PROD_STATUSES, ProdStatusValue
+from dastlib.domain.analysis_models import PROD_NOT_VALIDATED, PROD_STATUSES, ProdStatusValue
 from dastlib.domain.check_result_models import (
     IS_PRODUCTION_VALIDATION_SQL,
     NOT_DERIVED_VERDICT_SQL,
@@ -30,6 +32,7 @@ from dastlib.domain.check_result_models import (
     production_answer_address,
 )
 from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
+from dastlib.run import activity_writer as activity_writer_mod, plan_persistence as plan_persistence_mod
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 from dastlib.triage import board as triage_mod
 from dastlib.workflow import result_identity as result_identity_mod
@@ -40,35 +43,23 @@ def _discovery_artifact_payload(runs_dir, run_id):
     return kernel_mod.jload(run_folder.discovery_file(runs_dir, run_id), {})
 
 
-def floor_check_ids(runs_dir, run_id, target_name, *, load_spec):
-    """The floor THIS run is accountable for — the materialized plan, not just the spec.
+def floor_check_ids(runs_dir, run_id):
+    """The floor THIS run is accountable for — its materialised plan's floor — or `None` when the run never
+    built its plan, so the floor it owed is unknown.
 
-    `plan-build` writes the run's floor into `plan/check-plan.json`. For a target whose floor is
-    static those rows equal the spec's `required_checks[]`, so the two agree. For a network-scenario
-    target they do not: its spec declares no static `required_checks[]` because the rows are
-    generated per (selected asset x skill) at plan time. Deriving the floor from the spec alone
-    would hold such a run to an EMPTY floor and pass it however much went untested.
-
-    Falls back to the spec ids when the run has no plan yet (it never reached plan-build).
+    `plan-build` writes the run's floor into `plan/check-plan.json`: the rows of the assets the run's tier
+    addresses, or for a network target the rows generated per selected asset and skill. No spec-wide list
+    stands in for an unbuilt plan: it would hold the run to every tier's rows, or to none at all.
 
     A floor row the per-run budget deferred (`deferred-rotation`), or the scenario put out of scope, is
     NOT part of what this run is accountable for: the limit outranks the floor, so the deferred rows are
     carried to the next run rather than owed here. Only the planner sets those settled statuses — an
     agent cannot — so excluding them relaxes the gate for exactly the rows the engine itself deferred.
     """
-    plan_payload = kernel_mod.jload(run_folder.check_plan_file(runs_dir, run_id), {}) if run_id else {}
-    floor_section = plan_payload.get("floor")
-    if isinstance(floor_section, list) and floor_section:
-        # The plan was built, so this is the authoritative floor — the accountable rows being the ones
-        # the budget did not defer. An empty result here means the run genuinely owes no floor verdict
-        # (everything was deferred), which is not the same as never having planned.
-        return [
-            row.id
-            for row in plan_models_mod.CheckPlan.model_validate(plan_payload).floor
-            if row.id and row.status not in plan_models_mod.SETTLED_PLAN_ROW_STATUSES
-        ]
-    target_spec = load_spec(target_name) if target_name else None
-    return target_spec.required_check_ids() if target_spec else []
+    plan = plan_persistence_mod.load_built_plan(runs_dir, run_id)
+    if plan is None:
+        return None
+    return tuple(row.id for row in plan.floor if row.id and row.status not in plan_models_mod.SETTLED_PLAN_ROW_STATUSES)
 
 
 def cve_research_evidence(discovery_payload):
@@ -128,43 +119,40 @@ def agent_raised_verdict_count(runs_dir, run_id):
         )
 
 
-def exploration_metrics(db_connection, run_id, target_name, *, runs_dir, load_spec):
-    """Summarize floor, exploration, and novel-check coverage for a run."""
-    target_spec = load_spec(target_name) if target_name else None
-    required_check_ids = floor_check_ids(runs_dir, run_id, target_name, load_spec=load_spec)
-    exploration_skills = target_spec.explore_skills() if target_spec else []
-    covered_check_ids = recorded_check_ids(db_connection, run_id)
-    exploration_check_id = plan_models_mod.explore_row_id
+def exploration_rows(runs_dir, run_id):
+    """The exploration menu this run drew from: its materialised plan's menu rows, none before it built one.
 
-    completed_floor_checks = [check_id for check_id in required_check_ids if check_id in covered_check_ids]
-    untouched_exploration_skills = [
-        skill_name for skill_name in exploration_skills if exploration_check_id(skill_name) not in covered_check_ids
-    ]
+    The plan holds only the entries of the assets the run's tier addresses; its backlog leads are not menu
+    rows.
+    """
+    plan = plan_persistence_mod.load_built_plan(runs_dir, run_id)
+    if plan is None:
+        return ()
+    return tuple(row for row in plan.explore if row.origin == plan_models_mod.PlanRowOrigin.EXPLORATION)
+
+
+def exploration_metrics(db_connection, run_id, *, runs_dir):
+    """Summarize floor, exploration, and novel-check coverage for a run."""
+    required_check_ids = floor_check_ids(runs_dir, run_id)
+    exploration = exploration_rows(runs_dir, run_id)
+    covered_check_ids = recorded_check_ids(db_connection, run_id)
+
+    completed_floor_checks = [check_id for check_id in required_check_ids or () if check_id in covered_check_ids]
+    untouched_exploration = [row.id for row in exploration if row.id not in covered_check_ids]
     novel_check_count = agent_raised_verdict_count(runs_dir, run_id)
 
-    discovery_payload = _discovery_artifact_payload(runs_dir, run_id)
-    discovery_cve_research = cve_research_evidence(discovery_payload)
-    # Informational "did a sweep happen" signal (lenient): a recorded discovery sweep counts, and
-    # so does the older manual-explore-menu path (an XPL-searchsploit/XPL-cve-quick-reference
-    # verdict) as an OR-fallback so pre-existing runs and manual sweeps still count.
-    cve_swept = bool(discovery_cve_research["cves_checked"]) or any(
-        exploration_check_id(skill_name) in covered_check_ids for skill_name in ("searchsploit", "cve-quick-reference")
+    discovery_cve_research = cve_research_evidence(_discovery_artifact_payload(runs_dir, run_id))
+    return report_models_mod.ExplorationMetrics(
+        floor=report_models_mod.FloorCoverage(
+            done=len(completed_floor_checks), total=len(required_check_ids or ()),
+            planned=required_check_ids is not None),
+        explore=report_models_mod.MenuCoverage(
+            done=len(exploration) - len(untouched_exploration), total=len(exploration),
+            untouched=untouched_exploration),
+        novel=novel_check_count,
+        cve_swept=bool(discovery_cve_research["cves_checked"]),
+        cve_research_evidenced=discovery_cve_research["evidenced"],
     )
-    return {
-        "floor": {"done": len(completed_floor_checks), "total": len(required_check_ids)},
-        "explore": {
-            "done": len(exploration_skills) - len(untouched_exploration_skills),
-            "total": len(exploration_skills),
-            "untouched": untouched_exploration_skills,
-        },
-        # Discovery's own leads are counted here: they travel as pending `new_checks`, become
-        # agent-origin registered checks, and their verdicts are exactly what this sums.
-        "novel": novel_check_count,
-        "cve_swept": cve_swept,
-        # Stricter evidence bar for the audit hard gate (B4): a sweep must have pinned something,
-        # or documented a genuinely component-less n/a escape with a reason.
-        "cve_research_evidenced": discovery_cve_research["evidenced"],
-    }
 
 
 def qualifies_for_report(status, check_id, hypothesis, reasoning, item=""):
@@ -202,6 +190,8 @@ class ProdValidationItem(BaseModel):
     finding: str
     prod: ProdStatusValue | Literal[PENDING]
     gap: bool
+    #: Why the finding is prod-not-validated without a cross-validation; `""` otherwise.
+    reason: str = ""
 
 
 class ProdValidationAssessment(BaseModel):
@@ -230,13 +220,13 @@ class _ProductionAnswer(NamedTuple):
     reasoning: str
 
 
-def prod_validation(db_connection, run_id, *, production_asset=""):
+def prod_validation(db_connection, run_id, *, production=None):
     """Each confirmed finding's production standing, and which of them the audit's hard gate still counts.
 
-    A finding established on the production asset already IS a production verdict and is excluded.
-    Every other one answers the gate with a `PRODVAL-<check-id>` verdict on the run's exact
-    controlled-write production asset — any status, or `not-tested` carrying a reason. A bare
-    `not-tested`, a row on another asset, and several rows at one address each answer nothing, and a
+    A finding established on a production address already IS a production verdict and is excluded.
+    Every other one answers the gate with a `PRODVAL-<check-id>` verdict at its asset's exact
+    controlled-write production address — any status, or `not-tested` carrying a reason. A bare
+    `not-tested`, a row on another address, and several rows at one address each answer nothing, and a
     finding whose production standing the engine will not state is a gap.
     """
     vulnerable_findings = db_connection.execute(
@@ -245,7 +235,7 @@ def prod_validation(db_connection, run_id, *, production_asset=""):
         (run_id,),
     ).fetchall()
     answers_by_address = collections.defaultdict(list)
-    if production_asset:
+    if production:
         for check_id, item, target, status, reasoning in db_connection.execute(
             "SELECT check_id,item,target,status,reasoning FROM check_results "
             f"WHERE run_id=? AND {IS_PRODUCTION_VALIDATION_SQL}",
@@ -256,11 +246,17 @@ def prod_validation(db_connection, run_id, *, production_asset=""):
             )
     items = []
     for check_id, item, source_asset in vulnerable_findings:
-        if production_asset and source_asset == production_asset:
+        if production and production.holds(source_asset):
             # This finding was established on production already; validating it again on the same asset is
             # neither a second environment nor additional evidence, and would collide with source identity.
             continue
-        speaking = answers_by_address.get(production_answer_address(check_id, item, production_asset), ())
+        unvalidated = production.unvalidated_reason(source_asset) if production else ""
+        if unvalidated:
+            # Production has nothing to re-test this finding on: it is prod-not-validated, for that reason.
+            items.append(ProdValidationItem(finding=item, prod=PROD_NOT_VALIDATED, gap=False, reason=unvalidated))
+            continue
+        counterpart = production.counterpart(source_asset) if production else ""
+        speaking = answers_by_address.get(production_answer_address(check_id, item, counterpart), ())
         # What the rows settle comes from the rule's owner; whether they ANSWER the gate is a further
         # question, since a bare `not-tested` is a stub rather than a documented escape.
         answer = speaking[0] if len(speaking) == 1 else None
@@ -306,7 +302,20 @@ def _option(arguments, name, *, multiword=False):
     return " ".join(arguments[start:end])
 
 
-def agent_index(runs_dir, run_id):
+@dataclass(frozen=True)
+class AgentIndex:
+    """Who ran what in a run's activity log: the agent of each sequence, each agent's probes, the probes of
+    each asset, and each agent's `dast check` commands."""
+
+    seq_agent: dict[int, str]
+    agent_probes: dict[str, list[int]]
+    asset_probes: dict[str, list[int]]
+    checkcalls: list[tuple[str, str]]
+    #: Whether the log attributes rows to agents at all; a log that does not cannot name a recorder.
+    has_agent: bool
+
+
+def agent_index(runs_dir, run_id) -> AgentIndex:
     """Map activity sequences to agents, probe sequences, per-asset probe sequences, and check commands."""
     activity_log_path = run_folder.activity_log_file(runs_dir, run_id)
     sequence_to_agent = {}
@@ -316,7 +325,7 @@ def agent_index(runs_dir, run_id):
     has_agent_ids = False
     if os.path.exists(activity_log_path):
         for activity_row, _line in kernel_mod.jsonl_rows(activity_log_path):
-            if activity_row is None:
+            if activity_row is None or not activity_writer_mod.executed(activity_row):
                 continue
             if "agent" in activity_row:
                 has_agent_ids = True
@@ -331,13 +340,13 @@ def agent_index(runs_dir, run_id):
             elif not invocations and sequence_number is not None:
                 agent_probe_sequences.setdefault(agent_id, []).append(sequence_number)
                 probe_sequences.add(sequence_number)
-    return {
-        "seq_agent": sequence_to_agent,
-        "agent_probes": agent_probe_sequences,
-        "asset_probes": _asset_probe_sequences(runs_dir, run_id, probe_sequences),
-        "checkcalls": agent_check_commands,
-        "has_agent": has_agent_ids,
-    }
+    return AgentIndex(
+        seq_agent=sequence_to_agent,
+        agent_probes=agent_probe_sequences,
+        asset_probes=_asset_probe_sequences(runs_dir, run_id, probe_sequences),
+        checkcalls=agent_check_commands,
+        has_agent=has_agent_ids,
+    )
 
 
 def verdict_assets(rows, *, target_spec, workspace_dir):
@@ -353,7 +362,7 @@ def verdict_assets(rows, *, target_spec, workspace_dir):
     if target_spec is None:
         return {}
     pairs = [((recorded_target or ""), (check_id or "")) for recorded_target, check_id in rows]
-    scenario = scenarios_registry.resolve(scenarios_registry.scenario_type_for(target_spec.to_dict()))
+    scenario = scenarios_registry.scenario_for(target_spec)
     assets = scenario.finding_assets(
         target_spec,
         workspace_dir=workspace_dir,
@@ -395,7 +404,7 @@ def verdict_asset_seqs(asset, agent_index_payload):
     """Probe sequences that visited this asset, as the annotation beside the command trail records it."""
     if not asset:
         return []
-    return agent_index_payload.get("asset_probes", {}).get(asset.lower(), [])
+    return agent_index_payload.asset_probes.get(asset.lower(), [])
 
 
 def verdict_evidence_seqs(asset, item, check_id, agent_index_payload):
@@ -418,12 +427,12 @@ def verdict_recording_agent(item, check_id, agent_index_payload):
     asset. Naming the prober as the author of a verdict it did not record is a misattribution a reader has no
     way to see.
     """
-    if not agent_index_payload.get("has_agent"):
+    if not agent_index_payload.has_agent:
         return ""
     return next(
         (
             agent_id
-            for agent_id, command in agent_index_payload["checkcalls"]
+            for agent_id, command in agent_index_payload.checkcalls
             for arguments in _engine_check_argument_lists(command)
             if item and _option(arguments, "--item", multiword=True) == item
         ),
@@ -434,13 +443,13 @@ def verdict_recording_agent(item, check_id, agent_index_payload):
 def verdict_agent_seqs(item, check_id, agent_index_payload):
     """Return probe sequences for the agent that recorded the verdict."""
     recorder = verdict_recording_agent(item, check_id, agent_index_payload)
-    return agent_index_payload["agent_probes"].get(recorder, []) if recorder else []
+    return agent_index_payload.agent_probes.get(recorder, []) if recorder else []
 
 
 def agent_labels(agent_index_payload):
     """Derive stable, human-readable labels from each agent's recorded check IDs."""
     check_ids_by_agent = {}
-    for agent_id, command in agent_index_payload["checkcalls"]:
+    for agent_id, command in agent_index_payload.checkcalls:
         for arguments in _engine_check_argument_lists(command):
             check_id = _option(arguments, "--check-id")
             if check_id:
@@ -452,11 +461,11 @@ def agent_labels(agent_index_payload):
             labels[agent_id] = real_check_ids[0]
         elif real_check_ids:
             labels[agent_id] = real_check_ids[0] + f" +{len(real_check_ids) - 1}"
-        elif len(agent_index_payload["agent_probes"].get(agent_id, [])) > 12:
+        elif len(agent_index_payload.agent_probes.get(agent_id, [])) > 12:
             labels[agent_id] = "discovery"
         else:
             labels[agent_id] = "extras"
-    for agent_id in agent_index_payload["agent_probes"]:
+    for agent_id in agent_index_payload.agent_probes:
         labels.setdefault(agent_id, "orchestrator")
     return labels
 

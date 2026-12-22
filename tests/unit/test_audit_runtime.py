@@ -40,11 +40,13 @@ component_type: api-backend
 product_family: twostand
 environments:
   default_tier: test
-  test: {stands: [qa, qa2], host_template: "https://{stand}.example.test", rules: full}
-  prod: {host: "https://live.example.test", rules: controlled-write}
+  test: {stands: [qa, qa2], rules: full, addresses: {api: "https://{stand}.example.test"}}
+  prod: {rules: controlled-write, addresses: {api: "https://live.example.test"}}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: api
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 #: An estate of discovered hosts: the network scenario, no production tier, nothing to prod-validate on.
@@ -104,6 +106,7 @@ def _write_run_fixture(
     cve_sweep_evidenced=False,
     network_assets=None,
     annotate=True,
+    plan_floor=(),
 ):
     registered_target(isolated_dast, target_name)
     if network_assets is not None:
@@ -135,6 +138,13 @@ def _write_run_fixture(
         encoding="utf-8",
     )
     (run_dir / "check_results.json").write_text(json.dumps(check_results or []), encoding="utf-8")
+    # The plan `plan-build` materialised: the floor a run is held to is its plan's, and a run that never
+    # built one owes a floor nobody knows. `plan_floor=None` leaves the run without a built plan.
+    if plan_floor is not None:
+        (run_dir / "plan").mkdir(parents=True, exist_ok=True)
+        (run_dir / "plan" / "check-plan.json").write_text(json.dumps({
+            "built_at": "2026-06-30T00:00:00Z",
+            "floor": [{"id": check_id, "skill": "auth"} for check_id in plan_floor]}), encoding="utf-8")
     if activity_rows is not None:
         (run_dir / "activity.jsonl").write_text(
             "".join(json.dumps(row) + "\n" for row in activity_rows),
@@ -214,7 +224,8 @@ def test_audit_fails_a_run_whose_authorising_facts_moved_since_it_was_launched(i
         "description": "a target this test owns, so only the gate under test can decide the outcome",
         "component_type": "api-backend",
         "product_family": "acme-cloud",
-        "environments": {"default_tier": "test", "test": {"host": "https://qa.example", "rules": "full"}},
+        "environments": {"default_tier": "test", "test": {"addresses": {"api": "https://qa.example"}, "rules": "full"}},
+        "assets": [{"id": "api", "required_checks": [{"id": "AUTHN", "skill": "auth", "scope": "session"}]}],
     }
     work_dir = isolated_dast.history_dir / "runs" / run_id / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -223,7 +234,7 @@ def test_audit_fails_a_run_whose_authorising_facts_moved_since_it_was_launched(i
         runtime.layout.runs_dir, run_id, launched, database_path=runtime.layout.database_path)
 
     moved = json.loads(json.dumps(launched))
-    moved["environments"]["test"]["host"] = "https://elsewhere.test"
+    moved["environments"]["test"]["addresses"]["api"] = "https://elsewhere.test"
     # Driven through `cmd_audit` rather than the helper: the helper answering correctly while the audit
     # never called it, or never folded the answer into `hard_fail`, would deliver the run with the suite
     # green. The registry is what moved, so it is the loader the audit consults that carries the move.
@@ -239,7 +250,7 @@ def test_audit_fails_a_run_whose_authorising_facts_moved_since_it_was_launched(i
 
     assert exited.value.code == 1
     assert "SPEC-DRIFT FAIL" in printed.getvalue()
-    assert "environments.test.host" in printed.getvalue()
+    assert "environments.test.addresses.api" in printed.getvalue()
     # What the outcome is actually for: the integration gateway reads `audit_done` as "this run may be
     # delivered", so a printed FAIL that left it true would hand the run over anyway.
     run_state = json.loads(
@@ -1890,7 +1901,7 @@ def test_the_stamped_row_settles_a_repeated_call_whichever_order_it_arrives_in(i
         transcript = isolated_dast.root / f"{name.replace(' ', '-')}.jsonl"
         transcript.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
-        calls = transcript_reader_mod.bash_calls(str(transcript))
+        calls = transcript_reader_mod.shell_calls(str(transcript))
 
         assert [(call.ts, call.command) for call in calls] == [(expected_ts, full)], name
 
@@ -2355,6 +2366,25 @@ def test_a_status_outside_the_verdict_vocabulary_is_downgraded_rather_than_audit
     ) == {"Unreadable status": "UNVERIFIED", "Near-miss spelling": "safe"}
 
 
+def test_a_run_that_never_built_its_plan_fails_its_floor_as_unknown(isolated_dast):
+    """A run that stopped before plan-build owes a floor nobody knows: no spec-wide list stands in for it, and
+    the audit fails it rather than holding it to every tier's rows or to none."""
+    isolated_dast.run("init")
+    for run_id, plan_floor in (("never-planned", None), ("planned", ())):
+        _write_run_fixture(
+            isolated_dast, run_id, cve_sweep_evidenced=True, plan_floor=plan_floor,
+            check_results=[_check_row("A recorded verdict", status="safe", evidence_files="evidence/auto/0001.txt")],
+            activity_rows=[],
+        )
+    isolated_dast.run("reindex")
+
+    unplanned = isolated_dast.run("audit", "never-planned", check=False)
+    planned = isolated_dast.run("audit", "planned", check=False)
+
+    assert "FLOOR UNKNOWN FAIL" in unplanned.stdout and unplanned.returncode == 1
+    assert "FLOOR UNKNOWN" not in planned.stdout and "FLOOR OK" in planned.stdout
+
+
 def test_a_generated_floor_is_still_a_floor_the_run_is_held_to(isolated_dast):
     """A run whose worklist its own plan-build materialised is held to those rows, whatever its scenario.
 
@@ -2385,7 +2415,8 @@ def test_a_generated_floor_is_still_a_floor_the_run_is_held_to(isolated_dast):
         plan_dir = run_dir / "plan"
         plan_dir.mkdir(parents=True, exist_ok=True)
         (plan_dir / "check-plan.json").write_text(
-            _json.dumps({"floor": [{"id": "FLOOR-1", "skill": "checks:auth"}]}), encoding="utf-8"
+            _json.dumps({"built_at": "2026-08-20T00:00:00Z", "floor": [{"id": "FLOOR-1", "skill": "checks:auth"}]}),
+            encoding="utf-8",
         )
         isolated_dast.run("reindex")
 
@@ -2588,7 +2619,8 @@ def test_a_run_whose_target_cannot_be_resolved_fails_instead_of_crashing(isolate
     )
     plan_dir = run_dir / "plan"
     plan_dir.mkdir(parents=True, exist_ok=True)
-    (plan_dir / "check-plan.json").write_text(_json.dumps({"floor": []}), encoding="utf-8")
+    (plan_dir / "check-plan.json").write_text(
+        _json.dumps({"built_at": "2026-06-30T00:00:00Z", "floor": []}), encoding="utf-8")
     isolated_dast.run("reindex")
 
     result = isolated_dast.run("audit", "no-target", check=False)

@@ -22,15 +22,17 @@ component_type: spa-frontend
 product_family: plan
 environments:
   default_tier: prod
-  prod: {host: "https://plan.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {web: "https://plan.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: plan-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: web
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 _PLAN_RUN_ID = "2026-08-20_prod_deep_plan-web"

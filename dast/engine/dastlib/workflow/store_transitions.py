@@ -106,13 +106,13 @@ if set(_EXHAUSTION_NOTICES) != set(RetryBound):
 
 
 def grant_authority(candidate, granted):
-    """Stamp the run's granted authority — tier rules, boundary, launch mode — onto a job being added.
+    """Stamp the run's granted authority — tier rules and launch mode — onto a job being added.
 
     A job declaring any of them differently is refused rather than overwritten: the declaration is what
     its author believed it was permitted, and silently replacing it would hand an agent authority it did
     not ask for.
     """
-    for field, value in granted.items():
+    for field, value in granted.job_fields().items():
         declared = getattr(candidate, field, "")
         if declared and declared != value:
             raise JobInvalid(f"job {candidate.job_id!r} declares {field}={declared!r}; this run grants {value!r}")

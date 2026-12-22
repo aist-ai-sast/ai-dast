@@ -52,13 +52,21 @@ def _origin_and_checkout(tmp_path, branch="main"):
 
 
 def _spec(method=None, **source_pin):
-    """A one-entry spec. `method=None` declares no method, which is how a committed-file entry reads."""
+    """A one-entry spec. `method=None` declares no method, which is how a committed-file entry reads.
+
+    A version-endpoint entry reads the address of the asset it names, so it names the spec's one asset.
+    """
     entry = {"repo": "probe-repo", **source_pin}
     if method is not None:
         entry["method"] = method
-    return TargetSpec.from_mapping(
-        {"name": "probe-target", "repos": {"probe-repo": "probe-repo"}, "source_pin": [entry]}
-    )
+    if method == "version-endpoint":
+        entry.setdefault("asset", "app")
+    return TargetSpec.from_mapping({
+        "name": "probe-target",
+        "repos": {"probe-repo": "probe-repo"},
+        "assets": [{"id": "app"}],
+        "source_pin": [entry],
+    })
 
 
 def test_cli_pins_and_gateway_claims_sources_in_the_instance_not_the_engine(tmp_path, capsys):
@@ -169,7 +177,7 @@ def test_a_version_endpoint_naming_a_commit_the_repository_lacks_refuses_instead
     with pytest.raises(source_pin_mod.SourcePinError) as refusal:
         source_pin_mod.resolve_source_pin(
             _spec("version-endpoint", endpoint="GET /probe/version"),
-            host="https://stand.example.invalid",
+            addresses={"app": "https://stand.example.invalid"},
             project_root=str(tmp_path),
             repos={"probe-repo": "probe-repo"},
         )
@@ -209,7 +217,7 @@ def test_version_endpoint_checks_out_supported_response_formats(tmp_path, monkey
 
         result = source_pin_mod.resolve_source_pin(
             _spec("version-endpoint", endpoint="GET /probe/version"),
-            host="https://stand.example.invalid",
+            addresses={"app": "https://stand.example.invalid"},
             project_root=str(case_root),
             repos={"probe-repo": "probe-repo"},
         )
@@ -217,6 +225,35 @@ def test_version_endpoint_checks_out_supported_response_formats(tmp_path, monkey
         assert result.commit == commit, body
         assert result.checked_out is True
         assert _git("rev-parse", "HEAD", cwd=checkout) == commit
+
+
+def test_the_version_endpoint_is_read_from_the_asset_it_names_not_another(tmp_path, monkeypatch):
+    """On a tier of several assets the endpoint is fetched from the named asset's address, never another's."""
+    _origin, _author, checkout = _origin_and_checkout(tmp_path)
+    commit = _git("rev-parse", "HEAD", cwd=checkout)
+    asked = []
+
+    def opened(request, *_args, **_kwargs):
+        asked.append(request.full_url)
+        return _EndpointResponse(f'{{"revision": "{commit}"}}'.encode())
+
+    monkeypatch.setattr(source_pin_mod.credentialed_http_mod, "no_redirect_open", opened)
+    spec = TargetSpec.from_mapping({
+        "name": "probe-target",
+        "repos": {"probe-repo": "probe-repo"},
+        "assets": [{"id": "site"}, {"id": "api"}],
+        "source_pin": [{"repo": "probe-repo", "method": "version-endpoint", "asset": "api",
+                        "endpoint": "GET /probe/version"}],
+    })
+
+    source_pin_mod.resolve_source_pin(
+        spec,
+        addresses={"site": "https://site.example.invalid", "api": "https://api.example.invalid"},
+        project_root=str(tmp_path),
+        repos={"probe-repo": "probe-repo"},
+    )
+
+    assert asked and all(url.startswith("https://api.example.invalid/") for url in asked)
 
 
 @pytest.mark.integration
@@ -266,7 +303,7 @@ def test_the_version_endpoint_is_fetched_over_verified_tls_and_never_follows_a_r
     with pytest.raises(source_pin_mod.SourcePinError) as refusal:
         source_pin_mod.resolve_source_pin(
             _spec("version-endpoint", endpoint="GET /probe/version"),
-            host="https://stand.example.invalid",
+            addresses={"app": "https://stand.example.invalid"},
             project_root=str(tmp_path),
             repos={"probe-repo": "probe-repo"},
         )
@@ -292,7 +329,7 @@ def test_a_json_body_is_read_under_the_earliest_default_label_it_carries(tmp_pat
 
     result = source_pin_mod.resolve_source_pin(
         _spec("version-endpoint", endpoint="GET /probe/version"),
-        host="https://stand.example.invalid",
+        addresses={"app": "https://stand.example.invalid"},
         project_root=str(tmp_path),
         repos={"probe-repo": "probe-repo"},
     )
@@ -316,7 +353,7 @@ def test_a_spec_declared_commit_label_decides_which_value_the_body_is_read_under
 
     result = source_pin_mod.resolve_source_pin(
         _spec("version-endpoint", endpoint="GET /probe/version", commit_label="build-sha"),
-        host="https://stand.example.invalid",
+        addresses={"app": "https://stand.example.invalid"},
         project_root=str(tmp_path),
         repos={"probe-repo": "probe-repo"},
     )
@@ -344,7 +381,7 @@ def test_version_endpoint_expands_an_unambiguous_commit_prefix(tmp_path, monkeyp
 
     result = source_pin_mod.resolve_source_pin(
         _spec("version-endpoint", endpoint="GET /probe/version"),
-        host="https://stand.example.invalid",
+        addresses={"app": "https://stand.example.invalid"},
         project_root=str(tmp_path),
         repos={"probe-repo": "probe-repo"},
     )
@@ -376,7 +413,7 @@ def test_version_endpoint_fetches_a_commit_missing_from_the_checkout(tmp_path, m
 
     result = source_pin_mod.resolve_source_pin(
         _spec("version-endpoint", endpoint="GET /probe/version"),
-        host="https://stand.example.invalid",
+        addresses={"app": "https://stand.example.invalid"},
         project_root=str(tmp_path),
         repos={"probe-repo": "probe-repo"},
         fetch=True,
@@ -406,7 +443,7 @@ def test_version_endpoint_refuses_symbolic_revision_expressions(tmp_path, monkey
         with pytest.raises(source_pin_mod.SourcePinError):
             source_pin_mod.resolve_source_pin(
                 _spec("version-endpoint", endpoint="GET /probe/version"),
-                host="https://stand.example.invalid",
+                addresses={"app": "https://stand.example.invalid"},
                 project_root=str(case_root),
                 repos={"probe-repo": "probe-repo"},
             )
@@ -432,7 +469,7 @@ def test_version_endpoint_refuses_non_string_revisions(tmp_path, monkeypatch):
         with pytest.raises(source_pin_mod.SourcePinError):
             source_pin_mod.resolve_source_pin(
                 _spec("version-endpoint", endpoint="GET /probe/version"),
-                host="https://stand.example.invalid",
+                addresses={"app": "https://stand.example.invalid"},
                 project_root=str(case_root),
                 repos={"probe-repo": "probe-repo"},
             )
@@ -471,12 +508,12 @@ def test_the_snapshot_finds_a_clone_at_the_sources_root_and_nowhere_else(tmp_pat
 
 @pytest.mark.integration
 def test_version_endpoint_hangs_off_the_site_root_when_the_run_hands_an_api_host(tmp_path, monkeypatch):
-    """A run passes `target_host`, which carries the api prefix the target probes under.
+    """An asset's address carries the api prefix the target probes under.
 
     The declared endpoint is a path from the site root, so composing it onto the api prefix requests a
-    URL the stand does not serve and Phase 1 aborts at the pin gate for every target with a
-    `host_path`. This drives the pin with the host a run hands it and reads back both the URL fetched
-    and the commit the tree landed on.
+    URL the stand does not serve and Phase 1 aborts at the pin gate for every target whose address
+    carries a path. This drives the pin with the address a run hands it and reads back both the URL
+    fetched and the commit the tree landed on.
     """
     _origin, _author, checkout = _origin_and_checkout(tmp_path)
     commit = _git("rev-parse", "HEAD", cwd=checkout)
@@ -490,7 +527,7 @@ def test_version_endpoint_hangs_off_the_site_root_when_the_run_hands_an_api_host
 
     result = source_pin_mod.resolve_source_pin(
         _spec("version-endpoint", endpoint="GET /probe/version"),
-        host="https://stand.example.invalid/partners/api",
+        addresses={"app": "https://stand.example.invalid/partners/api"},
         project_root=str(tmp_path),
         repos={"probe-repo": "probe-repo"},
     )
@@ -565,7 +602,7 @@ def test_a_pin_read_from_a_committed_file_refuses_here_instead_of_crashing(tmp_p
                 resolve_from={"repo": "probe-repo", "file": "conanfile.py", "at": "deployed-build-commit"},
                 resolve_pattern=r'VERSION\s*=\s*"([0-9a-f]{40})"',
             ),
-            host="https://stand.example.invalid",
+            addresses={"app": "https://stand.example.invalid"},
             project_root=str(tmp_path),
             repos={"probe-repo": "probe-repo"},
         )
@@ -587,16 +624,22 @@ def test_a_target_declaring_no_pin_refuses_by_naming_the_absent_block(tmp_path):
         "description": "a probe target",
         "component_type": "api-backend",
         "product_family": "probe",
-        "environments": {"default_tier": "test", "test": {"host": "https://h.invalid", "rules": "full"}},
+        "environments": {
+            "default_tier": "test",
+            "test": {"addresses": {"probe": "https://h.invalid"}, "rules": "full"},
+        },
         "repos": {"probe-repo": "probe-repo"},
         "sources": [{"repo": "probe-repo", "path": "src", "role": "the probe app"}],
-        "required_checks": [{"id": "PROBE", "what": "a check", "skill": "probe-skill"}],
+        "assets": [{
+            "id": "probe",
+            "required_checks": [{"id": "PROBE", "what": "a check", "skill": "probe-skill"}],
+        }],
     }
 
     with pytest.raises(source_pin_mod.SourcePinError) as refusal:
         source_pin_mod.resolve_source_pin(
             TargetSpec.from_mapping(payload),
-            host="https://h.invalid",
+            addresses={"probe": "https://h.invalid"},
             project_root=str(tmp_path),
             repos={"probe-repo": "probe-repo"},
         )

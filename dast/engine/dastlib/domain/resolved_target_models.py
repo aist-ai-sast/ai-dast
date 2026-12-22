@@ -12,6 +12,7 @@ from typing import Annotated, Any
 
 from pydantic import AfterValidator, Field, field_serializer
 
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.domain_base import ArtifactModel, Count, Flag, Mapping, Rows, Text, Texts
 from dastlib.domain.target_context_models import DependencyReference, SourceReference
 
@@ -46,6 +47,21 @@ class ResolvedTargetAuthMethod(ArtifactModel):
     note: Text = ""
     token_url: Text = ""
     authorize_url: Text = ""
+    #: The asset whose address on this run's tier a `{host}` in either URL stands for.
+    asset: Text = ""
+
+    def on_tier(self, addresses) -> ResolvedTargetAuthMethod:
+        """This method on a tier whose asset addresses are `addresses` (`host_scope.auth_urls_on_host`)."""
+        return self.model_copy(update=host_scope_mod.auth_urls_on_host(self, addresses))
+
+
+class ResolvedAccount(ArtifactModel):
+    """One identity a run holds, by its credentials-store key — never its secret."""
+
+    key: Text = ""
+    privilege: Text = ""
+    role: Text = ""
+    primary: Flag = False
 
 
 class ResolvedTargetSourcePin(ArtifactModel):
@@ -72,7 +88,11 @@ class ResolvedTarget(ArtifactModel):
     stand: Text = ""
     product_family: Text = ""
     tier: Text = ""
+    #: The run's one host: the sole asset address, or the host an operator named outside every asset;
+    #: empty for a run of several assets, whose hosts are `addresses`.
     target_host: Text = ""
+    #: Asset id -> that asset's address on this run's tier, stand resolved: the assets this run is about.
+    addresses: Mapping = Field(default_factory=dict)
     env_rules: Text = ""
     component_type: Text = ""
     description: Text = ""
@@ -80,10 +100,10 @@ class ResolvedTarget(ArtifactModel):
     #: The external-store keys resolved by TargetSpec.account_key, including explicit credential_ref
     #: bindings. Rows the spec pins to another tier are absent.
     account_refs: Texts = Field(default_factory=list)
-    #: Of those keys, the ones whose spec row DECLARES which principal it is: key -> `privilege`. What
-    #: `account_low` / `account_high` are selected by, so a check that concludes from the difference
-    #: between two principals is told which is which rather than inferring it from list order.
-    account_privileges: Mapping = Field(default_factory=dict)
+    #: Of those keys, the ones whose spec row DECLARES which principal it is. What `account_low` /
+    #: `account_high` are selected by (the primary of a shared privilege), and what `accounts` hands a check
+    #: that needs several principals, so it is told which is which rather than inferring it from list order.
+    accounts: Rows[ResolvedAccount] = Field(default_factory=list)
     sources: Rows[SourceReference] = Field(default_factory=list)
     #: The repository identities this target is triggered by and published under, as
     #: `integration.repository_keys` declares them, primary first. A target declaring several publishes

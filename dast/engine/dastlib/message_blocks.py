@@ -77,11 +77,18 @@ class RateLimitStatus(StrEnum):
 
 
 class ToolName(StrEnum):
-    """The platform tool names this engine decides on. Only the ones a decision keys on are named:
-    whether a block is a Bash call settles whether it enters the activity trail at all, which is the
-    count the audit reconciles against the hook's log."""
+    """The platform tool names this engine decides on. Only the ones a decision keys on are named."""
 
     BASH = "Bash"
+    MONITOR = "Monitor"
+    WEB_FETCH = "WebFetch"
+    WRITE = "Write"
+    EDIT = "Edit"
+
+
+#: The tools whose call runs a shell command. Each such call enters the activity trail, is what the audit
+#: reconciles the transcript against, and is judged by the pre-tool engagement guard.
+SHELL_TOOLS = frozenset({ToolName.BASH, ToolName.MONITOR})
 
 
 def _as_number(name, value, kind):

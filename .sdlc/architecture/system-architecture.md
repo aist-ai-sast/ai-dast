@@ -232,18 +232,22 @@ which is what collapsing the two dimensions into one registry produces. The regi
 `scenario_type` alone and `dastlib/dispatch.py` applies the mode to
 whatever it resolved.
 
-**What decides whether a pairing runs is who chooses the worklist.** A scenario whose target the spec names,
-and one whose slice the engine selects under declared caps against a coverage ledger, both settle it without a
-person — the perimeter scenario is the second kind, and discovering its pool afresh each run does not change
-that. A scenario that assembles what it tests during the run with neither caps nor a ledger leaves the choice
-to the operator-confirmation gate. An unattended run passes that gate from the approval its integrator
-registered (`stand_confirmation.mode`), so a registration that omits it holds the run rather than granting
-it.
-*Checked by:* each scenario answers `launch_requirements()` and `dastlib/dispatch.py` derives
-`launch_modes.<mode>.supported` from it, so which pairings may run is engine data a launcher acts on rather
-than a judgement a contract re-makes per run.
-*Acceptance requirement:* exercise admitted scenario/mode pairs with their actual scope bounds;
-unsupported pairs remain explicitly unavailable.
+**Every pairing runs, because what a run tests never requires the person at launch.** A deployed product's
+worklist is its spec: the assets each tier addresses and the floor and menu declared on each asset, under the
+check budget and its rotation. The perimeter's is a slice the engine selects under declared caps against a
+coverage ledger. Neither worklist leaves a choice to the mode. A person, or an integrator's scope parameter,
+may name hosts: a named host confines the run to the assets it designates; on a tier of one asset, a single
+named host no address serves is that asset at another place; any other host no asset serves joins the run
+beside them, owed no asset's floor; a host the target excludes is refused, whoever names it. Neither has to
+name anything. Naming a host is not an authorisation in R5's sense: the target a run is armed against, its
+exclusions and the integrator's permitted targets stay what the operator registered, and no request field
+changes them. An operator-input gate is the one thing the mode
+answers, and every such gate declares the policy key an unattended run reads, so an unattended run passes the
+operator-confirmation gate from the approval its integrator registered (`stand_confirmation.mode`) — a
+registration that omits it holds the run rather than granting it.
+*Checked by:* `policy.refuse_unregistrable_gate` refuses, at import, a scenario gate whose policy key the
+vocabulary cannot answer, and `dastlib/dispatch.py` states both modes for every scenario.
+*Acceptance requirement:* exercise every scenario under both modes with its actual scope bounds.
 
 **R25 — Every table in the history database has exactly one owning writer module.** `observed`
 `R20`'s "one owning writer per store" at the granularity the store actually has. The re-granulation is an
@@ -312,8 +316,8 @@ moving from a planned seed to a related asset inside that boundary may not. Abse
 may not stop it either: when safe generic agent execution can solve the step, the workflow emits an agent job.
 
 This does not give the gateway a prompt-injection surface. An unattended request still comes only from its typed,
-pre-authorised admission contract, and a scenario that is not admitted unattended remains unavailable there. The
-openness begins inside the admitted run, after its target, mode and policy are fixed.
+pre-authorised admission contract, and a target whose integration does not enable autonomous runs remains
+unavailable there. The openness begins inside the admitted run, after its target, mode and policy are fixed.
 
 *If it breaks:* the product still completes a schedule, but stops being an autonomous security researcher and
 becomes a script that can find only what its author enumerated.
@@ -321,8 +325,7 @@ becomes a script that can find only what its author enumerated.
 relationship from a selected perimeter seed to another authorised endpoint, adds several independent validation
 requirements, changes technique after a failed first route and resolves a reproducible environment blocker without
 operator input; all must survive restart and all required children must delay phase completion. Separate cases prove
-that the same mechanism cannot leave the engagement boundary, weaken tier rules or make an unattended black-box run
-admissible.
+that the same mechanism cannot leave the engagement boundary — a target's `exclude` included — or weaken tier rules.
 
 ---
 

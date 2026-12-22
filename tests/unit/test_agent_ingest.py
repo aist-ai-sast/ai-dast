@@ -30,15 +30,17 @@ component_type: spa-frontend
 product_family: ingest
 environments:
   default_tier: prod
-  prod: {host: "https://ingest.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {web: "https://ingest.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: ingest-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: web
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 

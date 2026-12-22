@@ -18,15 +18,17 @@ component_type: spa-frontend
 product_family: verify
 environments:
   default_tier: prod
-  prod: {host: "https://verify.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {app: "https://verify.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: verify-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 

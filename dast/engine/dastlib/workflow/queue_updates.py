@@ -361,7 +361,7 @@ class QueueUpdater:
             validation_asset=validation_asset,
             concurrency_key=value,
             updated_at=self.now(),
-            **facts_mod.authority(self.runs_dir, run_id),
+            **facts_mod.authority(self.runs_dir, run_id).job_fields(),
         )
 
     def _validation_asset(self, run_id, queue_name, target):
@@ -374,13 +374,19 @@ class QueueUpdater:
         if queue_name != DerivedQueueName.PRODVAL:
             return ""
         try:
-            validation_asset = targets_mod.production_asset_for_run(self.runs_dir, run_id)
+            production = targets_mod.production_surface_for_run(self.runs_dir, run_id)
         except targets_mod.ArmedSpecUnreadable as error:
             raise JobInvalid(f"PRODVAL work cannot be addressed: {error}") from error
-        if not validation_asset:
+        if not production:
             raise JobInvalid("PRODVAL work needs a controlled-write production asset in the run's armed target spec")
-        if target and target == validation_asset:
+        if target and production.holds(target):
             return None
+        validation_asset = production.counterpart(target)
+        if not validation_asset:
+            raise JobInvalid(
+                f"PRODVAL work for {target!r} has no production counterpart: its asset has no address on the "
+                "controlled-write tier"
+            )
         return validation_asset
 
     def _operator_requirements(self, run_id, queue_name):

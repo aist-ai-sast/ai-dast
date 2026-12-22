@@ -21,12 +21,14 @@ from dastlib import (
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     artifact_models as artifact_models_mod,
+    host_scope as host_scope_mod,
     plan_models as plan_models_mod,
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
 )
 from dastlib.domain.plan_models import PlanRowStatus, PlanSection
-from dastlib.registry import spec_models as spec_models_mod
+from dastlib.registry import spec_models as spec_models_mod, targets as targets_mod
+from dastlib.registry.target_spec import ResolvedEnvironment
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
     check_backlog as check_backlog_mod,
@@ -41,6 +43,7 @@ from dastlib.run import (
     scoped_assets as scoped_assets_mod,
 )
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
+from dastlib.store import history_store as history_store_mod
 from dastlib.workflow import result_identity as result_identity_mod, skill_arguments as skill_arguments_mod
 
 #: The purpose a tracker issue must carry for this planner to re-test it, as the spec's own vocabulary
@@ -76,9 +79,7 @@ def cmd_plan_row(a, *, layout):
     every other row too, so opening it for one row loads the whole worklist. Addressed by `--id`, else by
     `--skill` and `--scope` for a row that carries no id.
     """
-    plan = plan_models_mod.CheckPlan.model_validate(
-        kernel_mod.jload(run_folder.check_plan_file(layout.runs_dir, a.run_id), {})
-    )
+    plan = plan_persistence_mod.load_plan(layout.runs_dir, a.run_id)
 
     def wanted(row):
         # A row is addressed only by the current plan id. Historical check_id is provenance carried into a
@@ -114,19 +115,13 @@ def cmd_plan_rows(a, *, layout):
     `plan/check-plan.json` pulls every other row of the worklist into the asker's context alongside the ones
     it wanted.
 
-    Refuses with 3 when the plan is absent or unreadable, as `plan-row` and `activity` do: this answer
-    decides what a wave launches, so "could not read the plan" answered as "nothing pending" would skip the
-    section and read as worked out. A plan that parses to nothing is the unreadable case, not an empty one —
-    `snapshot` writes every section as a named empty list, so a plan carrying no key at all is a file this
-    command could not read.
+    Refuses with 3 when the run has no built plan — absent, unreadable, or still the placeholder the run was
+    created with (`CheckPlan.is_built`), as `plan-row` and `activity` do: this answer decides what a wave
+    launches, so "no plan" answered as "nothing pending" would skip the section and read as worked out.
     """
-    plan_path = run_folder.check_plan_file(layout.runs_dir, a.run_id)
-    if not os.path.exists(plan_path):
-        print(f"plan-rows: no plan at {plan_path}", file=sys.stderr)
-        return 3
-    plan = plan_models_mod.CheckPlan.model_validate(kernel_mod.jload(plan_path, {}))
-    if not plan.says_anything():
-        print(f"plan-rows: could not read the plan at {plan_path}", file=sys.stderr)
+    plan = plan_persistence_mod.load_built_plan(layout.runs_dir, a.run_id)
+    if plan is None:
+        print(f"plan-rows: no built plan at {run_folder.check_plan_file(layout.runs_dir, a.run_id)}", file=sys.stderr)
         return 3
     wanted_status = (getattr(a, "status", "") or "").strip()
     counts = {}
@@ -152,15 +147,15 @@ def cmd_explore_plan(a, *, load_spec, history_db):
     if not target_spec:
         print(f"target '{a.target}' not found/invalid")
         sys.exit(1)
-    exploration_skills = target_spec.explore_skills()
-    if not exploration_skills:
+    menu = target_spec.explore_rows()
+    if not menu:
         print(f"{a.target}: no explore menu.")
         return
-    ranked_skills, last_tested_by_skill = ranked_explore(a.target, load_spec=load_spec, history_db=history_db)
-    print(f"explore-plan [{a.target}] — {len(exploration_skills)} menu checks, least-recently-tested first:")
-    for skill_name in ranked_skills:
-        print(f"  {(last_tested_by_skill.get(skill_name) or 'never'):12} {skill_name}")
-    print(f"\nrecommended rotation slice (light run, top {a.top}): {', '.join(ranked_skills[: a.top])}")
+    ranked, last_tested_by_id = ranked_explore(a.target, menu, history_db=history_db)
+    print(f"explore-plan [{a.target}] — {len(menu)} menu checks, least-recently-tested first:")
+    for row in ranked:
+        print(f"  {(last_tested_by_id.get(row.id) or 'never'):12} {row.id} ({row.skill})")
+    print(f"\nrecommended rotation slice (light run, top {a.top}): {', '.join(row.id for row in ranked[: a.top])}")
     print("(deep run: work the ENTIRE menu, not a slice.)")
 
 
@@ -190,50 +185,74 @@ def _resolved_target_payload_for_plan(runs_dir, run_id, target_name, run_meta, *
         run_meta.get("stand", ""),
         load_spec=load_spec,
         run_type=run_meta.get("run_type", ""),
-        target_scope=target_context.environment.host,
+        target_scope=host_scope_mod.scope_naming(
+            target_context.environment.addresses.values()) or target_context.environment.host,
     )
     kernel_mod.jdump(resolved_target_file, resolved_target_payload)
     return resolved_target_payload
 
 
-def _floor_rows(target_spec, previous_status_by_row, assets=None, *, default_asset=""):
-    """The run's floor: the shared static `required_checks[]`, then whatever the target's scenario adds.
+@dataclasses.dataclass(frozen=True)
+class _PlanInputs:
+    """What every section of one plan build is built from: the target, its scenario, the tier the run tests,
+    the previous plan's row statuses, and the history rotation is read from."""
 
-    The two halves are split that way because `required_checks[]` is a field every spec shape declares, so the
-    core builds those rows for every scenario, while rows materialised from a run's own discovery are the
-    scenario's — the same relation `phases()` has to the shared phase sequence. Both halves become the one
-    `PlanRow` shape, so the shared audit, wave and report machinery needs no per-scenario branch.
+    target_spec: targets_mod.TargetSpec
+    scenario: scenarios_base.Scenario
+    environment: ResolvedEnvironment
+    previous_status_by_row: dict = dataclasses.field(default_factory=dict)
+    target_name: str = ""
+    default_asset: str = ""
+    #: The run history rotation and regression read; `None` where the caller reads none.
+    history_db: history_store_mod.HistoryDatabase | None = None
+
+    @classmethod
+    def of(cls, target_spec, environment, **facts):
+        """Inputs for `target_spec`, with its scenario resolved once; raises `UnknownScenario` for a
+        `scenario_type` no scenario implements."""
+        scenario = scenarios_registry.scenario_for(target_spec)
+        return cls(target_spec=target_spec, scenario=scenario, environment=environment, **facts)
+
+    def status_of(self, section, row_id, default=PlanRowStatus.PENDING):
+        """The status a row carried in the previous plan, or `default` for a row new to this build."""
+        return self.previous_status_by_row.get((section, row_id), default)
+
+
+def _floor_rows(inputs, assets=None):
+    """The run's floor: the checks the spec declares for this tier, then the rows the scenario materialises
+    from the run's own discovery.
+
+    Both halves are the scenario's answer (`declared_floor`, `floor_rows`) — how a floor is built is what a
+    scenario owns — and both become the one `PlanRow` shape, so the shared audit, wave and report machinery
+    needs no per-scenario branch.
 
     Status is applied here and only here: a row's previous status comes from the previous plan, which the
     scenario has never seen.
     """
+    target_spec, scenario, default_asset = inputs.target_spec, inputs.scenario, inputs.default_asset
     floor_rows = []
-    for required_check in target_spec.required_check_rows():
-        check_id = required_check.id
-        if not check_id:
-            continue
+    planned_floor = scenario.declared_floor(target_spec, environment=inputs.environment)
+    # When each row last carried a verdict, so the budget defers the most recently tested floor work and the
+    # rest reaches a later run first; without it every run would defer the same rows.
+    tested = (
+        plan_queries_mod.last_tested(
+            inputs.target_name, [planned.id for planned in planned_floor], history_db=inputs.history_db)
+        if inputs.history_db is not None and inputs.target_name else {}
+    )
+    for planned in planned_floor:
+        required_check = planned.row
         floor_rows.append(
             plan_models_mod.PlanRow(
-                id=check_id,
+                id=required_check.id,
                 skill=required_check.skill,
                 scope=required_check.scope or "",
-                status=previous_status_by_row.get((PlanSection.FLOOR, check_id), PlanRowStatus.PENDING),
+                status=inputs.status_of(PlanSection.FLOOR, required_check.id),
                 origin=plan_models_mod.PlanRowOrigin.REQUIRED,
-                target=default_asset,
+                target=planned.address or default_asset,
                 repository=required_check.repository or "",
+                last_tested=tested.get(required_check.id, ""),
             )
         )
-    # The scenario is resolved for every target, not only for one carrying assets, because a spec whose
-    # `scenario_type` no scenario implements has no floor this run could be held to — and the run would
-    # otherwise reach the audit with a plan built as if it had one.
-    try:
-        scenario = scenarios_registry.resolve(run_state_store_mod.scenario_type(target_spec))
-    except scenarios_registry.UnknownScenario as refusal:
-        # `refusal.args[0]` rather than the exception: `UnknownScenario` subclasses `KeyError`, whose `str()`
-        # wraps its message in quotes, and an operator reads this line. No run id, because this function is not
-        # given one; the run id the module's other refusals print comes from their own arguments.
-        print(f"plan-build: {refusal.args[0]}")
-        sys.exit(2)
     # An asset list only means something to a scenario that materialises its floor from one, and the two gates
     # are independent: `--assets-file` is what supplies the list, and the scenario comes from the spec. Whether
     # a scenario consumes the list is the SCENARIO's answer — it raises rather than the core deciding from some
@@ -249,7 +268,7 @@ def _floor_rows(target_spec, previous_status_by_row, assets=None, *, default_ass
                 id=row.id,
                 skill=row.skill,
                 scope=row.scope,
-                status=previous_status_by_row.get((PlanSection.FLOOR, row.id), PlanRowStatus.PENDING),
+                status=inputs.status_of(PlanSection.FLOOR, row.id),
                 origin=plan_models_mod.PlanRowOrigin.SCENARIO,
                 target=row.target or default_asset,
                 work_unit=row.work_unit,
@@ -258,67 +277,70 @@ def _floor_rows(target_spec, previous_status_by_row, assets=None, *, default_ass
     return floor_rows
 
 
-def _explore_rows(
-    target_spec, target_name, run_type, top_n, previous_status_by_row, *, load_spec, history_db, default_asset=""
-):
-    ranked_skills, last_tested_by_skill = ranked_explore(target_name, load_spec=load_spec, history_db=history_db)
-    scope_by_skill = {row.skill: row.scope for row in target_spec.explore_rows() if row.skill}
-    selected_skills = set(ranked_skills if run_type == plan_models_mod.RunType.DEEP else ranked_skills[:top_n])
+def _explore_rows(inputs, run_type, top_n):
+    menu = inputs.scenario.declared_menu(inputs.target_spec, environment=inputs.environment)
+    ranked, last_tested_by_id = ranked_explore(inputs.target_name, menu, history_db=inputs.history_db)
+    selected = {planned.id for planned in (ranked if run_type == plan_models_mod.RunType.DEEP else ranked[:top_n])}
     exploration_rows = []
-    for skill_name in ranked_skills:
-        check_id = plan_models_mod.explore_row_id(skill_name)
-        default_status = PlanRowStatus.PENDING if skill_name in selected_skills else PlanRowStatus.DEFERRED_ROTATION
+    for planned in ranked:
+        default_status = PlanRowStatus.PENDING if planned.id in selected else PlanRowStatus.DEFERRED_ROTATION
         exploration_rows.append(
             plan_models_mod.PlanRow(
-                id=check_id,
-                skill=skill_name,
-                scope=scope_by_skill.get(skill_name, ""),
-                status=previous_status_by_row.get((PlanSection.EXPLORE, check_id), default_status),
-                last_tested=last_tested_by_skill.get(skill_name, ""),
+                id=planned.id,
+                skill=planned.row.skill,
+                scope=planned.row.scope,
+                status=inputs.status_of(PlanSection.EXPLORE, planned.id, default_status),
+                last_tested=last_tested_by_id.get(planned.id, ""),
                 origin=plan_models_mod.PlanRowOrigin.EXPLORATION,
-                target=default_asset,
+                target=planned.address or inputs.default_asset,
             )
         )
     return exploration_rows
 
 
-def _regression_rows(
-    target_name,
-    previous_status_by_row,
-    *,
-    history_db,
-    work_of,
-    performable,
-    in_scope=(),
-    assets_of=None,
-    today=None,
-    cooldown_days=REGRESSION_COOLDOWN_DAYS,
-    max_rows=REGRESSION_MAX_ROWS_PER_RUN,
-    default_asset="",
-):
+def _regression_rows(inputs, *, work_of, performable, assets=(), workspace_dir="", today=None):
+    """The prior findings this run re-tests, each placed on its asset and re-tested where that asset lives on
+    this tier.
+
+    The assets this run addresses bound which prior findings it re-tests: a scenario's selected slice
+    (`assets`), else the asset ids the run's tier gives an address. The target's own pacing applies where it
+    states one, the engine's default otherwise.
+    """
+    target_spec, environment = inputs.target_spec, inputs.environment
+    retarget = _asset_address_on(environment, target_spec)
     rows = []
     for row in regression_items(
-        target_name,
-        history_db=history_db,
-        in_scope=in_scope,
-        assets_of=assets_of,
+        inputs.target_name,
+        history_db=inputs.history_db,
+        in_scope=tuple(assets) or tuple(environment.addresses),
+        assets_of=_assets_of(inputs, workspace_dir),
         work_of=work_of,
         performable=performable,
         today=today,
-        cooldown_days=cooldown_days,
-        max_rows=max_rows,
+        cooldown_days=target_spec.regression_setting("cooldown_days", REGRESSION_COOLDOWN_DAYS),
+        max_rows=target_spec.regression_setting("max_rows_per_run", REGRESSION_MAX_ROWS_PER_RUN),
     ):
         # This run's scope and its cooldown are decisions this build just made, so a status carried from the
         # previous build never overrides them — and a carried `out-of-scope` never overrides a row this
         # build put in play. What a carried status IS for: a row already worked earlier in this same run.
         settled = plan_models_mod.SETTLED_PLAN_ROW_STATUSES
-        carried = previous_status_by_row.get((PlanSection.REGRESSION, row.id))
+        carried = inputs.status_of(PlanSection.REGRESSION, row.id, default=None)
         if row.status not in settled and carried and carried not in settled:
             row.status = carried
+        # A row names the asset its finding was placed on; it is re-tested where that asset lives on this tier.
+        moved = retarget(row.target) if row.status not in settled else ""
+        if moved:
+            row.target = moved
         if not row.target:
-            row.target = default_asset
+            row.target = inputs.default_asset
         rows.append(row)
     return rows
+
+
+def _asset_address_on(environment, target_spec):
+    """A regression row's placement — an asset id, or a host one of the target's assets owns — as that
+    asset's address on this run's tier; `""` for a placement this tier gives no address."""
+    return lambda placed: environment.address(placed) or environment.address(target_spec.asset_of(placed))
 
 
 def _regression_skill_by_asset(issue):
@@ -415,7 +437,6 @@ def _plan_time_values(runs_dir, run_id, layout, target_spec):
     # for "a host will exist", which is what makes `oob_host` bind here and settle when it will not.
     channel = {} if oob_mod.run_has_no_channel(runs_dir, run_id) else {"host": "per-job"}
     snapshot = kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {}) or {}
-    privileges = snapshot.get("account_privileges") if isinstance(snapshot, dict) else None
     # No `operator=`: none of the four operator arguments is `decided_at_plan`, so it would never be
     # read — and `operator_infrastructure` raises on a misspelled key in `org.yaml`, which nothing here
     # catches. Passing it would end plan build for every target on a typo, which is the blast radius
@@ -428,7 +449,8 @@ def _plan_time_values(runs_dir, run_id, layout, target_spec):
         target="",
         callback=channel,
         oob=(org_config_mod.load_org_config(project_root) or {}).get("oob") or {},
-        account_privileges=privileges if isinstance(privileges, dict) else {},
+        accounts=skill_arguments_mod.resolved_accounts(snapshot),
+        excluded=targets_mod.engagement_exclusions(runs_dir, run_id),
         auth_methods=skill_arguments_mod.resolved_auth_methods(snapshot),
         source_checkouts=_source_checkouts(run_id, layout, target_spec),
         project_root=project_root,
@@ -594,7 +616,7 @@ def _settle_rows_this_run_cannot_perform(runs_dir, run_id, groups, *, check_skil
     return settled
 
 
-def _change_driven_rows(runs_dir, run_id, target_name, previous_status_by_row, *, default_asset=""):
+def _change_driven_rows(inputs, runs_dir, run_id):
     """The change-driven section, every row pending or carried.
 
     A row whose skill is no check (a hallucinated, stale or reference skill id) is not judged here:
@@ -610,11 +632,11 @@ def _change_driven_rows(runs_dir, run_id, target_name, previous_status_by_row, *
         change_rows.append(
             plan_models_mod.PlanRow(
                 id=change_id,
-                target=default_asset,
+                target=inputs.default_asset,
                 skill=prioritized_check.skill,
                 scope=prioritized_check.scope,
                 rationale=prioritized_check.rationale,
-                status=previous_status_by_row.get((PlanSection.CHANGE_DRIVEN, change_id), PlanRowStatus.PENDING),
+                status=inputs.status_of(PlanSection.CHANGE_DRIVEN, change_id),
                 origin=plan_models_mod.PlanRowOrigin.CHANGE_ANALYSIS,
             )
         )
@@ -638,11 +660,11 @@ def _change_driven_rows(runs_dir, run_id, target_name, previous_status_by_row, *
         change_rows.append(
             plan_models_mod.PlanRow(
                 id=change_id,
-                target=default_asset,
+                target=inputs.default_asset,
                 skill=endpoint.skill,
                 scope=scope,
                 rationale=rationale,
-                status=previous_status_by_row.get((PlanSection.CHANGE_DRIVEN, change_id), PlanRowStatus.PENDING),
+                status=inputs.status_of(PlanSection.CHANGE_DRIVEN, change_id),
                 origin=plan_models_mod.PlanRowOrigin.CHANGE_ANALYSIS_ENDPOINT,
             )
         )
@@ -654,14 +676,10 @@ def _scoped_assets(assets_file, *, runs_dir, run_id):
     return scoped_assets_mod.freeze_or_validate(runs_dir=runs_dir, run_id=run_id, source_file=assets_file) or None
 
 
-def _assets_of(target_spec, workspace_dir):
-    """The scenario's answer to which asset each prior finding is on, as one callable over all of them.
-
-    Called after `_floor_rows`, which resolves the same scenario and exits on one the registry does not
-    know, so the refusal is stated once rather than raced here.
-    """
-    scenario = scenarios_registry.resolve(run_state_store_mod.scenario_type(target_spec))
-    return lambda findings: scenario.finding_assets(target_spec, workspace_dir=workspace_dir, findings=findings)
+def _assets_of(inputs, workspace_dir):
+    """The scenario's answer to which asset each prior finding is on, as one callable over all of them."""
+    return lambda findings: inputs.scenario.prior_finding_assets(
+        inputs.target_spec, workspace_dir=workspace_dir, findings=findings)
 
 
 def _backlog_plan_row(backlog_row, default_asset):
@@ -735,34 +753,32 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
     except scoped_assets_mod.ScopedAssetsMismatch as error:
         print(f"plan-build: {error}", file=sys.stderr)
         return 3
-    floor_rows = _floor_rows(target_spec, previous_status_by_row, assets=assets, default_asset=default_asset)
-    explore_rows = _explore_rows(
-        target_spec,
-        target_name,
-        run_type,
-        a.top,
-        previous_status_by_row,
-        load_spec=load_spec,
-        history_db=history_db,
-        default_asset=default_asset,
+    environment = ResolvedEnvironment(
+        tier=resolved_target.tier, addresses=dict(resolved_target.addresses), rules=resolved_target.env_rules,
     )
-    # The target's own pacing where it states one, the engine's default otherwise — read here, at the one
-    # place that builds a regression set, so neither value is stated twice.
+    try:
+        inputs = _PlanInputs.of(
+            target_spec, environment, previous_status_by_row=previous_status_by_row, target_name=target_name,
+            default_asset=default_asset, history_db=history_db,
+        )
+    except scenarios_registry.UnknownScenario as refusal:
+        # `refusal.args[0]` rather than the exception: `UnknownScenario` subclasses `KeyError`, whose `str()`
+        # wraps its message in quotes, and an operator reads this line. A spec no scenario implements has no
+        # floor this run could be held to, so the build stops rather than reach the audit without one.
+        print(f"plan-build: {refusal.args[0]}")
+        return 2
+    floor_rows = _floor_rows(inputs, assets=assets)
+    explore_rows = _explore_rows(inputs, run_type, a.top)
     # One record for every asker of the performability question: the planner, which spends the run's
     # share of re-tests, the settler, which closes what the run cannot perform, and the admission of
     # agent-proposed work later in the run, wherever its ledger is written.
     bound_values = bind_plan_values(runs_dir, run_id, layout, target_spec)
     regression_rows = _regression_rows(
-        target_name,
-        previous_status_by_row,
-        history_db=history_db,
-        in_scope=assets or (),
-        assets_of=_assets_of(target_spec, layout.operator_workspace_dir),
+        inputs,
+        assets=assets or (),
+        workspace_dir=layout.operator_workspace_dir,
         work_of=functools.partial(result_identity_mod.registered_check_sources, runs_dir),
         performable=_performable(check_skill_path, bound_values),
-        cooldown_days=target_spec.regression_setting("cooldown_days", REGRESSION_COOLDOWN_DAYS),
-        max_rows=target_spec.regression_setting("max_rows_per_run", REGRESSION_MAX_ROWS_PER_RUN),
-        default_asset=default_asset,
     )
     tracker_rows, tracker_status = _tracker_regression_rows(runs_dir, run_id, previous_status_by_row)
     # `workflow.facts.tracker_is_enabled` is the one predicate, and it reads an absent `enabled` the way
@@ -778,13 +794,7 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
     if not tracker_enabled:
         tracker_status = artifact_models_mod.TrackerSyncStatus.DISABLED.value
     regression_rows.extend(tracker_rows)
-    change_driven_rows, change_analysis = _change_driven_rows(
-        runs_dir,
-        run_id,
-        target_name,
-        previous_status_by_row,
-        default_asset=default_asset,
-    )
+    change_driven_rows, change_analysis = _change_driven_rows(inputs, runs_dir, run_id)
     # Owed leads carried from earlier runs against this target lead the explore section; then the
     # per-run budget defers whatever discretionary work will not fit above the floor.
     backlog_rows = [_backlog_plan_row(row, default_asset) for row in check_backlog_mod.drain(history_db, target_name)]

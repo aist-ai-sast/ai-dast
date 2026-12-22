@@ -8,21 +8,19 @@ from dastlib.domain.check_result_models import PRODVAL_PREFIX
 from dastlib.findings import run_insights as run_insights_mod
 
 
-def _print_exploration_summary(exploration_metrics):
-    if exploration_metrics:
-        explore_metrics = exploration_metrics["explore"]
+def _print_exploration_summary(metrics):
+    if metrics:
+        floor = f"{metrics.floor.done}/{metrics.floor.total}" if metrics.floor.planned else "unplanned"
         print(
-            f"EXPLORATION: floor {exploration_metrics['floor']['done']}/{exploration_metrics['floor']['total']} · "
-            f"explore-menu {explore_metrics['done']}/{explore_metrics['total']} · "
-            f"novel {exploration_metrics['novel']} · CVE-sweep "
-            f"{'yes' if exploration_metrics['cve_swept'] else 'NO'}"
+            f"EXPLORATION: floor {floor} · explore-menu {metrics.explore.done}/{metrics.explore.total} · "
+            f"novel {metrics.novel} · CVE-sweep {'yes' if metrics.cve_swept else 'NO'}"
         )
-        if explore_metrics["untouched"]:
+        if metrics.explore.untouched:
             print(
-                f"  explore not yet tested ({len(explore_metrics['untouched'])}): "
-                f"{', '.join(explore_metrics['untouched'][:30])}"
+                f"  explore not yet tested ({len(metrics.explore.untouched)}): "
+                f"{', '.join(metrics.explore.untouched[:30])}"
             )
-        if explore_metrics["done"] == 0 and exploration_metrics["novel"] == 0:
+        if metrics.explore.done == 0 and metrics.novel == 0:
             print("  ⚠ run stayed at the floor — work the explore menu, run the CVE sweep, chase novel chains.")
 
 
@@ -68,6 +66,9 @@ def _print_prod_validation_summary(prod_validation, prod_validation_required, ha
             f"PROD-VALIDATION: {prod_validation.findings} confirmed finding(s) — "
             + " · ".join(f"{answer} {counts.get(answer, 0)}" for answer in run_insights_mod.PROD_ANSWERS)
         )
+        for entry in prod_validation.items:
+            if entry.reason:
+                print(f"  {entry.finding}: {entry.prod} — {entry.reason}")
         pending = counts.get(run_insights_mod.PENDING, 0)
         if not pending:
             return
@@ -140,8 +141,12 @@ def _print_integrity_failures(reconciliation, logged_count, sequence_gaps):
     return transcript_shortfall or bool(reconciliation.unreadable)
 
 
-def _print_required_floor_summary(target_name, missing_required_check_ids):
+def _print_required_floor_summary(target_name, missing_required_check_ids, *, plan_built):
     if not target_name:
+        return
+    if not plan_built:
+        print(f"  FLOOR UNKNOWN FAIL [{target_name}]: this run never built its check plan, so the floor it owed is "
+              "unknown and none is attested.")
         return
     if not missing_required_check_ids:
         print(f"  FLOOR OK [{target_name}]: every floor check has a verdict.")
@@ -283,7 +288,8 @@ def render_assessment(assessment, *, runs_dir):
     integrity_failed = _print_integrity_failures(
         assessment.reconciliation, assessment.logged_count, assessment.sequence_gaps
     )
-    _print_required_floor_summary(assessment.target_name, assessment.missing_required_check_ids)
+    _print_required_floor_summary(
+        assessment.target_name, assessment.missing_required_check_ids, plan_built=assessment.plan_built)
     _print_unplaced_verdict_summary(assessment.target_name, assessment.unplaced_items)
     _print_settled_regression_summary(assessment.target_name, assessment.settled_regression_rows)
     _print_cve_research_summary(assessment.target_name, assessment.cve_research_evidenced)

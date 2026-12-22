@@ -57,7 +57,6 @@ from dastlib.workflow.engine_models import BootstrapKind, BootstrapOutcome
 aist_export_mod = finalization_mod.aist_export_mod
 operator_actions_mod = finalization_mod.operator_actions_mod
 handlers_mod = finalization_mod.handlers_mod
-dispatch_mod = bootstrap_coordinator_mod.dispatch_mod
 gates_mod = bootstrap_coordinator_mod.gates_mod
 run_prep_mod = bootstrap_coordinator_mod.run_prep_mod
 scoped_assets_mod = bootstrap_coordinator_mod.scoped_assets_mod
@@ -293,22 +292,11 @@ def finalize_run(runtime, run_id, *, callables, facts, stopped=False):
 
 
 def _scenario_context(runtime, run_id, integration_context, store, phase):
-    return scenarios_base.ScenarioCommandContext(
-        operator_workspace_dir=runtime.layout.operator_workspace_dir,
-        org=runtime.settings.org,
-        load_spec=runtime.load_spec,
-        open_db=runtime.open_connection,
-        project_root=runtime.layout.instance_root,
-        database_path=runtime.layout.database_path,
-        target_specs_dir=runtime.layout.target_specs_dir,
-        repos=runtime.settings.repos,
-        runs_dir=runtime.layout.runs_dir,
-        run_id=run_id,
-        integration_context=integration_context,
+    return scenario_services_mod.command_context(
+        runtime, run_id=run_id, integration_context=integration_context,
         event=lambda operation, message, level=EventLevel.INFO: _event(
             store, run_id, operation, message, level=level, phase=phase
         ),
-        services=scenario_services_mod.build(),
     )
 
 
@@ -383,7 +371,7 @@ def _resolve_dynamic_stand(runtime, target, context, run_id, *, spec, recorded=N
         )
     del target, run_id
     try:
-        scenario = scenarios_registry_mod.resolve(scenarios_registry_mod.scenario_type_for(spec.to_dict()))
+        scenario = scenarios_registry_mod.scenario_for(spec)
         resolver = getattr(scenario, "resolve_dynamic_stand", None)
         if not callable(resolver):
             raise scenarios_base.ScenarioLaunchRefused(
@@ -783,6 +771,7 @@ def restore_and_prepare(runtime, run_id):
             context=_scenario_context(runtime, run_id, context, store, RunPhase.AUTH),
             launch=scenarios_base.LaunchPreparation(
                 hosts=tuple(launch.hosts),
+                addresses=dict(launch.addresses),
                 scoped_assets_path=launch.scoped_assets_path,
                 engagement_assets=tuple(launch.engagement_assets),
             ),

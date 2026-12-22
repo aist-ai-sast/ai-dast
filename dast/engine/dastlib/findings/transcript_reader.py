@@ -17,12 +17,14 @@ class TranscriptUnreadable(OSError):
 
 
 @dataclass(frozen=True, slots=True)
-class TranscriptBashCall:
-    """One Bash call a transcript shows, identified by the platform's own tool-use id."""
+class TranscriptShellCall:
+    """One shell call (`message_blocks.SHELL_TOOLS`) a transcript shows, identified by the platform's own
+    tool-use id."""
 
     tool_use_id: str
     ts: str
     command: str
+    tool: message_blocks.ToolName = message_blocks.ToolName.BASH
     output: str = ""
     exit_code: int | None = None
 
@@ -54,8 +56,8 @@ def _stamped_blocks(transcript_path):
             yield timestamp, block
 
 
-def bash_calls(transcript_path) -> tuple[TranscriptBashCall, ...]:
-    """Every distinct Bash call one transcript shows, in the order it first appears.
+def shell_calls(transcript_path) -> tuple[TranscriptShellCall, ...]:
+    """Every distinct shell call one transcript shows, in the order it first appears.
 
     Distinct by the call's own tool-use id: a transcript carries one assistant message in more than
     one row, so a second row bearing an id is the same call rather than another one, and the call is
@@ -66,12 +68,14 @@ def bash_calls(transcript_path) -> tuple[TranscriptBashCall, ...]:
     shows no call.
     """
     started: dict[str, tuple[str, str]] = {}
+    tools: dict[str, str] = {}
     outputs: dict[str, str] = {}
     exit_codes: dict[str, int | None] = {}
     for timestamp, block in _stamped_blocks(transcript_path):
-        if block.get("type") == BlockType.TOOL_USE and block.get("name") == message_blocks.ToolName.BASH:
+        if block.get("type") == BlockType.TOOL_USE and block.get("name") in message_blocks.SHELL_TOOLS:
             tool_use_id = str(block.get("id") or "")
             if tool_use_id:
+                tools.setdefault(tool_use_id, str(block.get("name")))
                 # The first STAMPED row settles the call: it is the platform's own record of what it
                 # sent, and a repeat carries no timestamp — so keying the stamp on first occurrence
                 # would leave the call unstamped whenever a repeat comes first, and an unstamped call
@@ -86,7 +90,7 @@ def bash_calls(transcript_path) -> tuple[TranscriptBashCall, ...]:
                     command if settles and command else (known_command or command),
                 )
         elif block.get("type") == BlockType.TOOL_RESULT and str(block.get("tool_use_id") or "") in started:
-            # Only for a Bash call this transcript already showed. Every other tool's result — a Read,
+            # Only for a shell call this transcript already showed. Every other tool's result — a Read,
             # a Grep, a fetched page — would otherwise be held in full for a caller that wants nothing
             # from it: the audit reads these calls to count them.
             content = block.get("content")
@@ -94,10 +98,11 @@ def bash_calls(transcript_path) -> tuple[TranscriptBashCall, ...]:
             if isinstance(content, dict):
                 exit_codes[str(block["tool_use_id"])] = content.get("exit_code")
     return tuple(
-        TranscriptBashCall(
+        TranscriptShellCall(
             tool_use_id=tool_use_id,
             ts=timestamp,
             command=command,
+            tool=message_blocks.ToolName(tools[tool_use_id]),
             output=outputs.get(tool_use_id, ""),
             exit_code=exit_codes.get(tool_use_id),
         )

@@ -132,6 +132,32 @@ class NamedHref(ReportModel):
     href: str
 
 
+class FloorCoverage(ReportModel):
+    done: int
+    total: int
+    #: False for a run that never built its plan: the floor it owed is unknown, not empty.
+    planned: bool
+
+
+class MenuCoverage(ReportModel):
+    done: int
+    total: int
+    untouched: list[str] = Field(default_factory=list)
+
+
+class ExplorationMetrics(ReportModel):
+    """How much of its floor and menu a run worked, and what it raised beyond them."""
+
+    floor: FloorCoverage
+    explore: MenuCoverage
+    #: Verdicts on work an agent raised rather than the plan, discovery's leads included.
+    novel: int
+    #: Whether discovery recorded a CVE sweep at all (informational).
+    cve_swept: bool
+    #: The audit's stricter bar: a sweep that pinned a version, or a reasoned n/a for a component-less target.
+    cve_research_evidenced: bool
+
+
 class RunReportData(ReportModel):
     #: The production vocabulary, delivered with the payload so the page cannot hold a value the engine
     #: never publishes — the same reason the triage board receives it.
@@ -144,7 +170,7 @@ class RunReportData(ReportModel):
     date: str
     source_heads: dict[str, Any]
     status: RunStatusSummary
-    exploration: dict[str, Any]
+    exploration: ExplorationMetrics
     prod_validation: dict[str, Any]
     agents: list[dict[str, Any]]
     changed: ChangeSummary

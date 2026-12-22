@@ -7,16 +7,6 @@ import os
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.run import lifecycle as lifecycle_mod
-from dastlib.scenarios import registry as scenarios_registry
-
-
-def scenario_type(target_spec):
-    """The scenario this spec selects, resolved by the registry rather than read off the spec.
-
-    A spec is free to omit `scenario_type`, and the registry is what maps the omission to a scenario; reading
-    the declared value alone here would leave every spec authored before the field with no scenario at all.
-    """
-    return scenarios_registry.scenario_type_for(target_spec.to_dict())
 
 
 def initial_check_plan(run_id, target="", run_type="", tier="", target_host="", env_rules=""):

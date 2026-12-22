@@ -46,10 +46,10 @@ _SYNTHETIC_SPEC = {
     "product_family": "probe-family",
     "environments": {
         "default_tier": "test",
-        "test": {"host_template": "https://{stand}.example.test", "rules": "full"},
-        "host_path": "/probe/api",
+        # The path the product is served under is part of the asset's address.
+        "test": {"rules": "full", "addresses": {"probe": "https://{stand}.example.test/probe/api"}},
     },
-    "required_checks": [{"id": "AUTHN", "skill": "auth"}],
+    "assets": [{"id": "probe", "required_checks": [{"id": "AUTHN", "skill": "auth"}]}],
     "repos": {"probe-repo": "checkouts/probe"},
     "sources": [
         {"repo": "probe-repo", "path": "src", "role": "service source"},
@@ -231,12 +231,9 @@ def test_fresh_fixture_snapshot_reaches_the_next_agent_packet_without_target_los
             schema_urls={},
         ),
     )
-    run_id = arm(
-        isolated_dast, runtime,
-        hosts="https://stand01.example.test", note="fixture snapshot-to-agent boundary",
-    )
-    run_dir = isolated_dast.history_dir / "runs" / run_id
     project_root = Path(runtime.layout.project_root)
+    # The check files exist before arming: validation reads the `auth` skill's arguments to tell that the
+    # check is bound to a host and so belongs on the asset the spec declares it on.
     contract = project_root / ".claude" / "commands" / "scenario-source-driven.md"
     skill = project_root / ".claude" / "commands" / "checks" / "auth.md"
     phase = project_root / ".claude" / "commands" / "monthly-dast-phases" / "phase-6.md"
@@ -252,6 +249,11 @@ def test_fresh_fixture_snapshot_reaches_the_next_agent_packet_without_target_los
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+    run_id = arm(
+        isolated_dast, runtime,
+        hosts="https://stand01.example.test", note="fixture snapshot-to-agent boundary",
+    )
+    run_dir = isolated_dast.history_dir / "runs" / run_id
     runbook = run_dir / "artifacts" / "runbook.json"
     runbook.parent.mkdir(parents=True, exist_ok=True)
     runbook.write_text(json.dumps({"fixture_ids": [], "dependency_ids": {}}), encoding="utf-8")
@@ -362,40 +364,43 @@ def test_the_first_run_of_a_quarter_is_deep_and_the_next_one_is_light(isolated_d
     )
 
 
-def test_arming_refuses_a_scope_that_names_several_hosts_and_not_the_declared_one(isolated_dast, monkeypatch):
-    """One host is this run's target; several are an estate, and this spec declares a host of its own.
+def test_a_scope_that_names_several_hosts_and_not_the_declared_one_narrows_the_run_off_it(
+    isolated_dast, monkeypatch
+):
+    """One host is this run's target; several are an estate, and this spec declares an address of its own.
 
-    Every job a run prepares falls back to that field, so the declared host would reach the jobs about
-    the estate's assets — an asset the operator never named — and the run would spend its budget there.
+    Every job a run prepares falls back to the run's host, so the declared address must not reach the jobs
+    about the estate's hosts — an asset the operator never named — or the run would spend its budget there.
+    A scope naming several hosts no asset owns narrows the run to those hosts: no asset, no single host.
     """
     runtime = isolated_dast.load_runtime()
     monkeypatch.setattr(kernel_mod, "sh", _fake_shell)
     runtime, _spec = _use_synthetic_spec(runtime, schema_urls={})
 
-    def armed_host(run_id):
+    def armed(run_id):
         resolved = isolated_dast.read_json(
             isolated_dast.history_dir / "runs" / run_id / "snapshot" / "resolved-target.json")
-        return resolved["target_host"]
+        return resolved["target_host"], resolved["addresses"]
 
+    # A single named host on a one-asset tier is that asset on the named host, still served under its declared path.
     scoped = arm(isolated_dast, runtime, hosts="https://only.example.test", note="scope fixture")
-    assert armed_host(scoped) == "https://only.example.test/probe/api", \
-        "a scope naming one host no longer gives the run that host"
+    assert armed(scoped) == (
+        "https://only.example.test/probe/api", {"probe": "https://only.example.test/probe/api"}), \
+        "a scope naming one host no longer gives the run that host under the asset's path"
     declared = arm(isolated_dast, runtime, hosts="", note="scope fixture")
-    assert armed_host(declared) == "https://stand01.example.test/probe/api", \
-        "a run confined to nothing no longer resolves the host its spec declares"
+    assert armed(declared) == (
+        "https://stand01.example.test/probe/api", {"probe": "https://stand01.example.test/probe/api"}), \
+        "a run confined to nothing no longer resolves the address its spec declares"
 
-    with pytest.raises(SystemExit) as refusal:
-        arm(
-            isolated_dast, runtime, note="scope fixture",
-            hosts="https://one.example.test,https://two.example.test,https://three.example.test",
-        )
-    assert refusal.value.code == 2, "arming must refuse rather than report the problem and continue"
-
-    # The run id is derived from stand, type and target, so all three arms address ONE run folder and a
-    # refusal that armed anything would have overwritten this artifact rather than added a second. Its
-    # host is the plan's default target: re-read it, and it must still be what the accepted arm resolved.
-    assert armed_host(declared) == "https://stand01.example.test/probe/api", \
-        "the refused scope armed a run over the one before it"
+    # The run id is derived from stand, type and target, so all three arms address ONE run folder: the estate
+    # arm re-arms it, and what it resolved must carry neither the declared address nor any single host.
+    estate = arm(
+        isolated_dast, runtime, note="scope fixture",
+        hosts="https://one.example.test,https://two.example.test,https://three.example.test",
+    )
+    assert estate == declared
+    assert armed(estate) == ("", {}), \
+        "an estate scope put the spec's declared address, or one of the estate's hosts, on the whole run"
 
 
 def test_a_scenario_that_selects_no_stand_fetches_no_schema_from_the_organisations_templates(monkeypatch):

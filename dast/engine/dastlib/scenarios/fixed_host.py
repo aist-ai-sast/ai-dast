@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from dastlib.domain.plan_models import RunPhase
+import re
+
+from dastlib import kernel as kernel_mod
+from dastlib.domain import host_scope as host_scope_mod
+from dastlib.domain.plan_models import SETTLED_PLAN_ROW_STATUSES, CoverageUnit, RunPhase, SurfaceCoverage
 from dastlib.domain.stand_models import StandOption
 from dastlib.domain.workflow_models import AgentContractName, DerivedQueueName, JobPurpose, OutputKind
 from dastlib.scenarios.base import (
@@ -11,6 +15,7 @@ from dastlib.scenarios.base import (
     GateRequest,
     GateTag,
     LaunchPreparation,
+    PlannedCheck,
     ScenarioGate,
     ScenarioStep,
     ScenarioTakesNoAssets,
@@ -62,11 +67,20 @@ def resolve_targets(spec, *, recon_dir, invocation_scope="", scope_is_a_file=Fal
     return TargetResolution(hosts=(invocation_scope,) if invocation_scope else ())
 
 
-def prepare_launch(spec, *, context, target_host="", invocation_scope="", scope_is_a_file=False, limit=0):
-    """Return the fixed target host; recon and source work belong to later steps."""
-    del spec, context, scope_is_a_file, limit
-    host = invocation_scope or target_host
-    return LaunchPreparation(hosts=(host,) if host else ())
+def prepare_launch(spec, *, context, prepared, invocation):
+    """Arm the prepared assets and hosts, confined by `host_scope.narrowed` when the invocation names hosts.
+
+    `prepared.addresses` and `prepared.extra_hosts` are what preparation resolved, already confined by the
+    operator's hosts. An integration's scope parameter (`invocation.scope`) confines them by the same rule.
+    Recon and source work belong to later steps.
+    """
+    del context
+    addresses = dict(prepared.addresses)
+    named = host_scope_mod.named_hosts(invocation.scope)
+    spec.refuse_excluded_names(named, addresses)
+    resolved, unserved = host_scope_mod.narrowed(addresses, named)
+    hosts = (*resolved.values(), *(unserved if named else prepared.extra_hosts))
+    return LaunchPreparation(hosts=tuple(hosts), addresses=resolved)
 
 
 def recon_steps(scenario_type, *, label):
@@ -117,6 +131,15 @@ def prod_validation_steps(scenario_type, *, gate):
     )
 
 
+def authorization_spec_paths():
+    """The deployed-product facts beyond the shared ones that bind a run's authority.
+
+    Each asset's floor, as the target-level floor is; the asset id, which its addresses under
+    `environments` are keyed by; and the exclusions, whose removal mid-run would widen where a run may go.
+    """
+    return ("assets[].id", "assets[].required_checks", "exclude")
+
+
 def handlers(scenario_type):
     """Build the deterministic recon and production-access handlers."""
 
@@ -137,35 +160,108 @@ def handlers(scenario_type):
 
 
 def floor_rows(scenario_type, spec, *, assets=()):
-    """Reject discovered assets because the shared static floor owns all rows."""
+    """Reject discovered assets: the spec's declared floor (`declared_floor`) owns every row."""
     del spec
     if assets:
         raise ScenarioTakesNoAssets(
-            f"the {scenario_type} scenario builds its floor from the spec's required_checks and "
+            f"the {scenario_type} scenario builds its floor from the spec's declared checks and "
             "materialises no rows from a discovered asset list"
         )
     return ()
 
 
-def accepts_related_asset(spec, *, asset, discovered=(), workspace_dir=""):
-    """Accept only the armed hosts and their descendants."""
-    del spec, workspace_dir
+def declared_floor(spec, *, environment):
+    """The floor a run of `environment` owes: the target-level rows, whose checks read an artifact rather
+    than a host, then each resolved asset's rows on that asset's address."""
+    return _planned(environment, spec.required_check_rows_at_target(), spec, lambda asset: asset.required_checks)
+
+
+def declared_menu(spec, *, environment):
+    """The exploration menu a run of `environment` draws from, in the same order as `declared_floor`."""
+    return _planned(environment, spec.explore_rows_at_target(), spec, lambda asset: asset.explore)
+
+
+def _planned(environment, target_rows, spec, rows_of):
+    planned = [PlannedCheck(row=row) for row in target_rows]
+    for asset in spec.asset_rows():
+        address = environment.address(asset.id)
+        if address:
+            planned.extend(PlannedCheck(row=row, asset=asset.id, address=address) for row in rows_of(asset))
+    return tuple(planned)
+
+
+def accepts_related_asset(spec, *, asset, discovered=()):
+    """Accept the armed hosts and their descendants; the engagement's exclusions are judged before this."""
+    del spec
     return host_is_within(asset, discovered)
 
 
 def finding_assets(spec, *, workspace_dir, findings):
-    """Keep every finding in the target-wide regression set."""
+    """Name no asset for any verdict, so each is backed by its own recording agent's probes.
+
+    `run_insights.verdict_assets` credits a verdict naming an asset with any probe of that asset, by any
+    agent. A fixed-host run's agents all probe the same few hosts, so that would let one agent's traffic
+    back another's unprobed verdict. Where a prior finding is re-tested is answered by the spec's
+    `asset_of`, not here.
+    """
     del spec, workspace_dir
     return tuple("" for _ in findings)
 
 
+def prior_finding_assets(spec, *, workspace_dir, findings):
+    """The asset each prior finding is on (`TargetSpec.asset_of`), so it is re-tested at that asset's address on
+    the tier a run tests, and settled out of scope where that tier gives it none. An asset id given as a
+    finding's target names that asset."""
+    del workspace_dir
+    ids = {asset.id for asset in spec.asset_rows()}
+    return tuple(
+        finding.recorded_target if finding.recorded_target in ids else spec.asset_of(finding.recorded_target)
+        for finding in findings
+    )
+
+
+#: A URL in a command: its authority and path, up to where shell syntax resumes.
+_URL_IN_COMMAND = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"`<>|;&()]+")
+
+
 def command_assets(spec, *, workspace_dir, command_texts):
-    """Return an empty asset set for each target-wide command."""
+    """The assets, by id, each command reaches: the owner of every URL and declared host it names, by the
+    one ownership rule (`TargetSpec.asset_of`), so a command lands on the asset its findings would."""
+    del workspace_dir
+    matcher = host_scope_mod.asset_matcher(
+        {host for _asset, address in spec.declared_addresses() if (host := host_scope_mod.normalize_host(address))})
+
+    def named(text):
+        text = str(text or "")
+        return [*_URL_IN_COMMAND.findall(text), *host_scope_mod.matched_assets(_URL_IN_COMMAND.sub(" ", text), matcher)]
+
+    return tuple(
+        tuple(kernel_mod.dedup_keep_order(owner for token in named(text) if (owner := spec.asset_of(token))))
+        for text in command_texts
+    )
+
+
+def coverage(spec, *, workspace_dir, check_ids=(), plan=None):
+    """The run's assets as its plan addressed them: those it planned, and those its verdicts analysed.
+
+    `None` for a run whose rows name no host — an artifact-only target has no enumerable surface.
+    """
     del spec, workspace_dir
-    return tuple(() for _ in command_texts)
-
-
-def coverage(spec, *, workspace_dir, check_ids=()):
-    """Return no coverage fraction because the scenario has no enumerable surface."""
-    del spec, workspace_dir, check_ids
-    return None
+    # A row whose target is a host or URL; a lead scoped by a free-form description names no asset.
+    rows = [] if plan is None else [
+        row for row in (*plan.floor, *plan.explore) if host_scope_mod.normalize_host(row.target)
+    ]
+    declared = {row.target for row in rows}
+    if not declared:
+        return None
+    planned = {row.target for row in rows if row.status not in SETTLED_PLAN_ROW_STATUSES}
+    analysed = {row.target for row in rows if row.id in set(check_ids)}
+    return SurfaceCoverage(
+        unit=CoverageUnit.ASSET,
+        discovered=len(declared),
+        reachable=len(declared),
+        analysed=len(analysed),
+        planned=len(planned),
+        analysed_names=sorted(analysed),
+        beyond_plan_names=sorted(analysed - planned),
+    )

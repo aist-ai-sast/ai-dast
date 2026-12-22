@@ -223,7 +223,7 @@ def test_a_run_with_no_launch_mode_carries_an_empty_one_into_job_authority(tmp_p
     (runs_dir / run_id / "work" / "launch.json").write_text(json.dumps({"run_id": run_id}))
 
     assert facts_mod.launch_mode(str(runs_dir), run_id) is None
-    assert facts_mod.authority(str(runs_dir), run_id)["launch_mode"] == ""
+    assert facts_mod.authority(str(runs_dir), run_id).launch_mode == ""
 
 
 def test_a_launch_field_declared_without_a_tolerant_type_is_a_refusal_the_cli_can_classify(tmp_path):
@@ -262,13 +262,11 @@ def test_a_launch_claiming_phase_zero_without_a_preparation_gets_the_narrow_auth
     runs_dir, run_id = _run(tmp_path, "2026-08-20_qa_deep_unprepared")
     (runs_dir / run_id / "work").mkdir(parents=True)
     _write_launch(runs_dir, run_id, {"env_rules": "full"})
-    assert facts_mod.authority(str(runs_dir), run_id)["engagement_boundary"] == \
-        facts_mod.LAUNCH_ENGAGEMENT_BOUNDARY
+    assert facts_mod.authority(str(runs_dir), run_id).env_rules == "full"
 
     _write(runs_dir / run_id / "work" / "launch.json", {
         "version": 1, "run_id": run_id, "mode": "attended", "phase_0_prepared": True,
     })
 
     narrow = facts_mod.authority(str(runs_dir), run_id)
-    assert narrow["engagement_boundary"] == facts_mod.ENGAGEMENT_BOUNDARY
-    assert narrow["env_rules"] == ""
+    assert narrow.env_rules == ""

@@ -8,6 +8,7 @@ from dataclasses import replace
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import host_scope as host_scope_mod
+from dastlib.domain.production_surface import ProductionSurface
 from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.registry import (
@@ -18,7 +19,7 @@ from dastlib.registry import (
 )
 from dastlib.registry.target_bundles import MANIFEST_FILE, BundleReference, read_bundle
 from dastlib.registry.target_spec import (
-    _ENVIRONMENT_METADATA_KEYS,
+    ExcludedHostNamed as ExcludedHostNamed,
     ResolvedEnvironment,
     SpecDeclarationInvalid,
     TargetSpec,
@@ -36,33 +37,43 @@ load_target_schema = _validation_mod.load_target_schema
 _target_model_problems = _validation_mod._target_model_problems
 _organisation_schema_problems = _validation_mod._organisation_schema_problems
 _skill_reference_problems = _validation_mod._skill_reference_problems
-_duplicate_check_problems = _validation_mod._duplicate_check_problems
 _aws_profile_problems = _validation_mod._aws_profile_problems
 _retired_spec_key_problems = _validation_mod._retired_spec_key_problems
 _account_tier_problems = _validation_mod._account_tier_problems
 
 
 def production_environment(spec):
-    """Return the unambiguous controlled-write production ``(tier, host)``."""
+    """Return the unambiguous controlled-write production ``(tier, ResolvedEnvironment)``, or ``("", None)``."""
     target_spec = spec if isinstance(spec, TargetSpec) else TargetSpec.from_mapping(spec)
     if target_spec is None:
-        return "", ""
+        return "", None
     controlled_tiers = target_spec.controlled_write_tiers()
     if "prod" in controlled_tiers:
         tier = "prod"
     elif len(controlled_tiers) == 1:
         tier = controlled_tiers[0]
     else:
-        return "", ""
+        return "", None
     environment = target_spec.resolve_environment("", tier_override=tier)
     if environment.rules != EnvRules.CONTROLLED_WRITE:
-        return "", ""
-    return tier, environment.host
+        return "", None
+    return tier, environment
 
 
-def production_asset(spec):
-    """Return the concrete controlled-write asset used for production validation."""
-    return production_environment(spec)[1]
+def production_surface(spec, tested=None):
+    """The production addresses `spec` declares, mapped against the addresses a run `tested`."""
+    environment = production_environment(spec)[1]
+    return ProductionSurface(
+        addresses=dict(environment.addresses) if environment is not None else {},
+        tested=dict(tested or {}),
+    )
+
+
+def _tested_addresses(runs_dir, run_id):
+    """The asset addresses the run's resolved target froze, `{}` before Phase 2 resolved it."""
+    resolved = run_folder.resolved_target_file(runs_dir, run_id)
+    payload = kernel_mod.json_file_or_default(resolved, {}) if os.path.exists(resolved) else {}
+    return dict(ResolvedTarget.model_validate(payload if isinstance(payload, dict) else {}).addresses)
 
 
 class ArmedSpecUnreadable(ValueError):
@@ -87,8 +98,37 @@ def launch_spec(runs_dir, run_id) -> TargetSpec:
     return TargetSpec.from_mapping(payload)
 
 
-def production_asset_for_run(runs_dir, run_id):
-    """The controlled-write production asset the run was armed with.
+class EngagementSpecUnreadable(ValueError):
+    """The spec authorising a run's engagement exists and cannot be read, so its boundary is unknown."""
+
+
+def engagement_spec(runs_dir, run_id) -> TargetSpec | None:
+    """The spec that authorises this run's engagement, or `None` before anything authorised it.
+
+    The spec the run was launched with; for a run armed by hand, which never passed through launch, the
+    spec it was armed with. `None` only for a hand-armed run before arming, which no spec has yet scoped.
+    A spec that exists and cannot be read refuses: what it excludes is unknown, not empty.
+    """
+    if os.path.exists(run_folder.workflow_launch_spec_file(runs_dir, run_id)):
+        try:
+            return launch_spec(runs_dir, run_id)
+        except LaunchSpecUnavailable as error:
+            raise EngagementSpecUnreadable(str(error)) from error
+    try:
+        armed = run_folder.armed_target_spec_or_refuse(runs_dir, run_id)
+    except ValueError as error:
+        raise EngagementSpecUnreadable(f"run {run_id!r} has an unreadable armed spec: {error}") from error
+    return TargetSpec.from_mapping(armed) if armed else None
+
+
+def engagement_exclusions(runs_dir, run_id) -> tuple[str, ...]:
+    """What the run's engagement excludes (`engagement_spec`'s `exclude`); none before anything scoped it."""
+    spec = engagement_spec(runs_dir, run_id)
+    return tuple(spec.exclude) if spec is not None else ()
+
+
+def production_surface_for_run(runs_dir, run_id):
+    """The controlled-write production surface the run was armed with.
 
     One owner for the whole question, because every caller publishes the answer as a measured fact: a
     torn spec read as "this run declared no production asset" turns a file nobody could read into a
@@ -98,19 +138,19 @@ def production_asset_for_run(runs_dir, run_id):
         armed = run_folder.armed_target_spec_or_refuse(runs_dir, run_id)
     except ValueError as error:
         raise ArmedSpecUnreadable(f"production standing is unknown: {error}") from error
-    return production_asset(armed)
+    return production_surface(armed, _tested_addresses(runs_dir, run_id))
 
 
-def projected_production_asset(runs_dir, run_id):
-    """The same answer where a torn spec must not be what stops it, and `""` where the spec is torn.
+def projected_production_surface(runs_dir, run_id):
+    """The same answer where a torn spec must not be what stops it: an empty surface where it is torn.
 
     The tolerant half, for the projections that answer what a run still OWES: a run interrupted
     mid-write has to stay readable, and the dispatcher refuses such a run before it drives any phase.
-    Anything that writes or attests the answer takes `production_asset_for_run` instead. Named here
+    Anything that writes or attests the answer takes `production_surface_for_run` instead. Named here
     beside it so the two tolerances are one decision in one place rather than a composition each
     caller makes for itself.
     """
-    return production_asset(run_folder.armed_target_spec(runs_dir, run_id) or {})
+    return production_surface(run_folder.armed_target_spec(runs_dir, run_id) or {}, _tested_addresses(runs_dir, run_id))
 
 
 def resolved_target_from_spec(
@@ -154,13 +194,13 @@ def resolved_target_and_environment_from_spec(
 ):
     """Resolve one environment and project its canonical declared target together.
 
-    `target_scope` is the scope the operator confined the run to, which decides the host the run is
-    about: `host_scope.run_host` reads it against the host resolved under it.
+    `target_scope` is the scope the operator confined the run to: the hosts it names narrow the tier's
+    assets, and any host no asset owns joins the run without an asset's floor.
     """
     resolved_environment = spec.resolve_environment(
         stand,
         tier_override=tier,
-        host_override=host_scope_mod.environment_host(target_scope),
+        scope_hosts=host_scope_mod.named_hosts(target_scope),
         rules_override=env_rules,
     )
     target = ResolvedTarget(
@@ -172,13 +212,14 @@ def resolved_target_and_environment_from_spec(
         stand=stand,
         product_family=spec.product_family,
         tier=resolved_environment.tier,
-        target_host=host_scope_mod.run_host(target_scope, resolved_environment.host),
+        target_host=resolved_environment.host,
+        addresses=dict(resolved_environment.addresses),
         env_rules=resolved_environment.rules,
         component_type=spec.component_type,
         description=spec.description,
         auth_methods=spec.sanitized_auth_methods(),
         account_refs=spec.account_keys(stand=stand, tier=resolved_environment.tier),
-        account_privileges=spec.account_privileges(stand=stand, tier=resolved_environment.tier),
+        accounts=spec.resolved_accounts(stand=stand, tier=resolved_environment.tier),
         sources=spec.sources,
         repository_keys=list(spec.integration_repository_keys()),
         # The field's own type validates it and `ResolvedTarget._serialize_source_pin` writes it with
@@ -310,13 +351,8 @@ def hosts_claimed_by_autonomous_targets(targets_dir, *, exclude=""):
             continue
         if autonomous is None or not autonomous.enabled:
             continue
-        for tier, block in (spec.environments or {}).items():
-            if tier in _ENVIRONMENT_METADATA_KEYS or not isinstance(block, dict):
-                continue
-            for stand in spec.scannable_stand_ids(tier):
-                host = spec.resolve_environment(stand, tier_override=tier).host
-                if host:
-                    claimed.setdefault(host, name)
+        for _asset, address in spec.declared_addresses():
+            claimed.setdefault(address, name)
     return claimed
 
 

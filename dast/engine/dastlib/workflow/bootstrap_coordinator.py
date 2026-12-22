@@ -6,8 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from dastlib import dispatch as dispatch_mod, kernel as kernel_mod, run_folder
-from dastlib.domain import host_scope as host_scope_mod, policy as policy_mod
+from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain import policy as policy_mod
 from dastlib.domain.launch_models import (
     LaunchInvocation,
     RunPreparation,
@@ -224,17 +224,8 @@ class BootstrapCoordinator:
             scenario = scenarios_registry_mod.resolve(prepared.scenario_type)
         except (run_prep_mod.RunPrepRefused, scenarios_registry_mod.UnknownScenario) as refusal:
             raise self.services.refused(refusal, exit_code=3) from refusal
-        self._require_supported_mode(prepared, scenario, inputs.mode)
         if inputs.env_rules_override:
             prepared = prepared.model_copy(update={"env_rules": inputs.env_rules_override})
-        # `prepared.target_host` is the one host the packet falls back to, and `run_prep` has already
-        # resolved it under the operator's scope. What is left is the refusal: a scope naming an estate
-        # pins no host, so the declared one would reach every job as this run's single asset. The
-        # scenario's own `prepare_launch` still receives the whole scope.
-        try:
-            host_scope_mod.run_host(inputs.hosts_override, prepared.target_host)
-        except host_scope_mod.ScopeNamesNoSingleHost as refusal:
-            raise self.services.refused(refusal, exit_code=3) from refusal
         run_id = self.request.run_id or snapshot_runtime_mod.resolve_run_id(
             "",
             stand=prepared.stand or "select",
@@ -282,15 +273,6 @@ class BootstrapCoordinator:
             store=store,
             launch=launch,
             scenario_inputs=scenario_inputs,
-        )
-
-    def _require_supported_mode(self, prepared, scenario, mode):
-        dispatch = dispatch_mod.mode_for_scenario(scenario, mode)
-        if dispatch.supported:
-            return
-        raise self.services.refused(
-            f"{prepared.scenario_type} does not support {mode}: {dispatch.blocked_by}",
-            exit_code=3,
         )
 
     def _validate_durable_launch(self, run_id, launch, inputs):
@@ -557,10 +539,9 @@ class BootstrapCoordinator:
                             run.store,
                             RunPhase.SPEC,
                         ),
-                        target_host=run.prepared.target_host,
-                        invocation_scope=scope,
-                        scope_is_a_file=run.inputs.scope_is_file,
-                        limit=limit,
+                        prepared=run.prepared,
+                        invocation=LaunchInvocation(
+                            scope=scope, scope_is_file=run.inputs.scope_is_file, limit=limit),
                     ),
                 )
                 if prepared_launch.scoped_assets_path:
@@ -608,6 +589,7 @@ class BootstrapCoordinator:
                     "prepared": run.prepared,
                     "connection": connection,
                     "hosts": list(prepared_launch.hosts),
+                    "addresses": dict(prepared_launch.addresses),
                     "scoped_assets_path": prepared_launch.scoped_assets_path,
                     "engagement_assets": list(prepared_launch.engagement_assets),
                     "phase_0_prepared": True,

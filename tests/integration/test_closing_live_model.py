@@ -16,6 +16,7 @@ import pytest
 from dastlib import kernel, run_folder
 from dastlib.cli import registry as cli_registry
 from dastlib.domain.artifact_models import CleanupArtifact, CleanupDisposition
+from dastlib.domain.workflow_models import GrantedAuthority
 from dastlib.run import operator_actions as operator_actions_mod
 from dastlib.workflow import engine_jobs, handlers
 
@@ -37,8 +38,10 @@ def test_live_closer_leaves_an_unreachable_resource_untouched_and_the_run_is_rel
         "name": target, "scenario_type": "blackbox", "component_type": "api-backend",
         "description": "Disposable acceptance target whose upload store lives in another cloud account",
         "product_family": "acceptance",
-        "environments": {"default_tier": "test", "test": {"host": "http://application.invalid", "rules": "full"}},
-        "required_checks": [{"id": "UPLOAD", "skill": "auth", "scope": "presigned upload"}],
+        "environments": {"default_tier": "test", "test": {
+            "addresses": {"application": "http://application.invalid"}, "rules": "full"}},
+        "assets": [{"id": "application",
+                    "required_checks": [{"id": "UPLOAD", "skill": "auth", "scope": "presigned upload"}]}],
     })
     (target_dir / "cleanup.md").write_text(
         "# Upload object cleanup\n\n"
@@ -58,8 +61,8 @@ def test_live_closer_leaves_an_unreachable_resource_untouched_and_the_run_is_rel
     }]})
     store = cli_registry._workflow_store(runtime, writes=True)
     close = next(row for row in engine_jobs.CORE_JOBS if row.agent_contract == "close")
-    store.add_job(run_id, close.as_work({"launch_mode": "attended", "env_rules": "full",
-                                         "scope": ["http://application.invalid"]}))
+    authority = GrantedAuthority(launch_mode="attended", env_rules="full")
+    store.add_job(run_id, close.as_work(authority).model_copy(update={"scope": ["http://application.invalid"]}))
     spec = worker.runtime.load_valid_spec(target)
 
     run_live_job(runtime, store, run_id, close.job_id, spec, worker.store.redactor)

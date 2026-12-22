@@ -112,8 +112,11 @@ def _spec(_runtime_unused=None, *, labels=None, commits=None):
             "description": "Cloud backend",
             "component_type": "api-backend",
             "product_family": "cloud",
-            "environments": {"default_tier": "test", "test": {"rules": "full"}},
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "environments": {
+                "default_tier": "test",
+                "test": {"rules": "full", "stands": ["qa"], "addresses": {"api": "https://{stand}.acme.example.test"}},
+            },
+            "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
             # A `sources` entry is what `scenario_type_for` reads to select `source_driven` over `blackbox`
             # (no explicit `scenario_type` here, matching real target.yaml files authored before the field
             # existed). Every case in this file that builds a command against this spec assumes
@@ -149,13 +152,13 @@ def _spec(_runtime_unused=None, *, labels=None, commits=None):
     )
 
 
-def _integrator(runtime):
+def _integrator(runtime, targets=("acme-backend",)):
     conn = runtime.open_connection()
     public_id, secret = integrators.register(
         conn,
         name="aist",
         cidrs=["127.0.0.1/32"],
-        targets=["acme-backend"],
+        targets=list(targets),
         policy=dict(integrators.DEFAULT_POLICY),
         expires_at=None,
         now=runtime.now(),
@@ -167,7 +170,7 @@ def _integrator(runtime):
 
 def _command(spec):
     capability = targets_mod.target_capability(
-        spec, requires_repository=True, requires_stands=True, operator_selects_worklist=False,
+        spec, requires_repository=True, requires_stands=True,
     )
     return DastStartCommand(
         idempotency_key="launch-1",
@@ -231,12 +234,15 @@ def _standless_spec():
 
 
 def _blackbox_spec():
-    """A `blackbox` spec: declares `DECLARED_STANDS` + `OPERATOR_SELECTS_WORKLIST`, but no
-    `REPOSITORY_TRIGGER` — no `sources`, no `repository_key`. Enters stand selection (static
-    inventory) without ever requiring a trigger to name a repository, which is the diagonal
-    `test_admission_rejects_a_missing_trigger_for_a_repository_bound_target` and
-    `test_a_scenario_that_owes_no_repository_or_stands_is_admitted_rather_than_refused` do not cover
+    """A `blackbox` spec: declares `DECLARED_STANDS` but no `REPOSITORY_TRIGGER` — no `sources`, no
+    `repository_key`. Enters stand selection (static inventory) without any commit to rank stands
+    against, which is the diagonal `test_admission_rejects_a_missing_trigger_for_a_repository_bound_target`
+    and `test_a_scenario_that_owes_no_repository_or_stands_is_admitted_rather_than_refused` do not cover
     between them: one requires a repository AND declares stands, the other requires neither.
+
+    Two eligible stands whose declared priority inverts their id order, so a selection by priority is
+    told apart from one that fell back to the id; and no `source_commits`, which only a
+    repository-triggered scenario owes.
     """
     return targets_mod.TargetSpec.from_mapping(
         {
@@ -245,8 +251,15 @@ def _blackbox_spec():
             "component_type": "api-backend",
             "product_family": "cloud",
             "scenario_type": "blackbox",
-            "environments": {"default_tier": "test", "test": {"rules": "full"}},
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "environments": {
+                "default_tier": "test",
+                "test": {
+                    "rules": "full",
+                    "stands": ["alpha", "qa"],
+                    "addresses": {"app": "https://{stand}.blackbox.example.test"},
+                },
+            },
+            "assets": [{"id": "app", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
             "integration": {
                 "enabled": True,
                 "scenarios": ["autonomous"],
@@ -263,14 +276,8 @@ def _blackbox_spec():
                     "inventory": {
                         "source": "static",
                         "stands": [
-                            {
-                                "id": "qa",
-                                "labels": {"autonomous": "approved"},
-                                # The stand-inventory model requires a non-empty commit map regardless of
-                                # scenario type. Blackbox itself declares `repository_keys=()`, so this
-                                # key is opaque per-stand deployment data, not a repository this run reads.
-                                "source_commits": {"deployed-build": "a" * 40},
-                            },
+                            {"id": "alpha", "labels": {"autonomous": "approved"}, "priority": 20},
+                            {"id": "qa", "labels": {"autonomous": "approved"}, "priority": 10},
                         ],
                     },
                     "eligibility": {"required_labels": {"autonomous": "approved"}, "denied_labels": {}},
@@ -296,16 +303,15 @@ def test_a_scenario_that_owes_no_repository_or_stands_is_admitted_rather_than_re
     estate = _standless_spec()
     runtime = dataclasses.replace(runtime, load_spec=lambda name: estate)
     capability = targets_mod.target_capability(
-        estate, requires_repository=False, requires_stands=False, operator_selects_worklist=False,
+        estate, requires_repository=False, requires_stands=False,
     )
     command = DastStartCommand(
         idempotency_key="launch-estate",
         correlation_id="pipeline-estate",
         target_id="probe-estate",
         capability_revision=capability.capability_revision,
-        # A trigger naming a repository the target does not advertise, which the old unconditional check
-        # refused. This scenario has no repository for such a name to match.
-        trigger=DastTrigger("not-advertised", "GIT_BRANCH", "main"),
+        # No trigger: this scenario has no repository, and no commit causes its runs.
+        trigger=None,
         parameters={},
     )
 
@@ -314,6 +320,14 @@ def test_a_scenario_that_owes_no_repository_or_stands_is_admitted_rather_than_re
     assert spec.name == "probe-estate"
     assert resolved.autonomous_ready is True
     assert parameters == {}
+
+    # A trigger names the commit that caused a run, so one sent for a scenario no commit causes is a
+    # malformed request rather than a repository to match against.
+    with pytest.raises(DastContractError) as refusal:
+        admission._load_capability(
+            _runtime(runtime), dataclasses.replace(command, trigger=DastTrigger("not-advertised", "GIT_BRANCH", "main"))
+        )
+    assert refusal.value.code is ContractErrorCode.INVALID_REQUEST
 
 
 def test_a_registered_perimeter_target_is_admissible_through_the_gateway(isolated_dast):
@@ -338,7 +352,7 @@ def test_a_registered_perimeter_target_is_admissible_through_the_gateway(isolate
     assert served["repository_keys"] == []
     # Resolved through `build_target_catalog`'s own call into `scenarios_registry_mod.launch_requirements_for`
     # (not hand-supplied, unlike `test_target_capability_publishes_launch_requirements_on_the_wire`), so this
-    # is what actually protects the wiring of `operator_selects_worklist=` at that real call site.
+    # is what actually protects the wiring of the scenario's requirements at that real call site.
     assert served["launch_requirements"] == []
 
     command = DastStartCommand(
@@ -346,9 +360,8 @@ def test_a_registered_perimeter_target_is_admissible_through_the_gateway(isolate
         correlation_id="pipeline-perimeter",
         target_id="perimeter",
         capability_revision=served["capability_revision"],
-        # What an integrator has to send to satisfy the wire schema, which requires a trigger even where
-        # the scenario has nothing for one to name.
-        trigger=DastTrigger("core", "GIT_BRANCH", "master"),
+        # The scenario has nothing for a trigger to name, so the integrator sends none.
+        trigger=None,
         parameters={"depth": "deep"},
     )
 
@@ -372,8 +385,8 @@ def test_a_registered_perimeter_target_is_admissible_through_the_gateway(isolate
 
 def test_a_declared_stands_target_publishes_its_launch_requirements_through_the_real_catalog_call(isolated_dast):
     """The `blackbox` half of the same wiring: `build_target_catalog` threading
-    `operator_selects_worklist=launch.operator_selects_worklist()` from the scenario it resolves, not
-    from a hand-supplied boolean, for a target that actually declares that requirement true."""
+    `requires_stands=launch.requires_declared_stands()` from the scenario it resolves, not from a
+    hand-supplied boolean, for a target that declares stands but no repository trigger."""
     runtime = isolated_dast.load_runtime()
     blackbox = _blackbox_spec()
     runtime = dataclasses.replace(runtime, load_spec=lambda name: blackbox)
@@ -386,7 +399,7 @@ def test_a_declared_stands_target_publishes_its_launch_requirements_through_the_
 
     assert [item.to_wire()["id"] for item in catalog] == ["blackbox-app"]
     served = catalog[0].to_wire()
-    assert served["launch_requirements"] == ["declared-stands", "operator-selects-worklist"]
+    assert served["launch_requirements"] == ["declared-stands"]
     assert served["repository_keys"] == []
 
 
@@ -406,8 +419,8 @@ def test_a_target_that_cannot_serve_a_contract_is_refused_with_a_stated_reason(i
             "component_type": "api-backend",
             "product_family": "cloud",
             "sources": [{"repo": "app", "path": "src", "role": "core"}],
-            "environments": {"default_tier": "test", "test": {"rules": "full"}},
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "environments": {"default_tier": "test", "test": {"rules": "full", "addresses": {"api": "https://acme.example.test"}}},
+            "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
             "integration": {
                 "enabled": True,
                 "scenarios": ["autonomous"],
@@ -509,7 +522,7 @@ def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_d
 
     assert status.status == DastRunState.RUNNING
     assert status.selection == {
-        "stand_id": "qa", "relation": "exact", "distance": 0, "fallback": "",
+        "stand_id": "qa", "relation": "exact", "distance": 0, "fallback": "", "rule": "git-ancestry",
     }
     assert context["selected_stand"] == status.selection
     assert context["trigger"] == {"repository_key": "acme-backend", "type": "GIT_BRANCH", "ref": "main"}
@@ -631,21 +644,22 @@ def test_admission_rejects_a_trigger_naming_an_unadvertised_repository(isolated_
     assert excinfo.value.code == ContractErrorCode.INVALID_REQUEST
 
 
-def test_admission_rejects_a_missing_trigger_for_a_stand_selecting_target_with_no_repository(
+def test_a_stand_selecting_target_with_no_repository_is_admitted_and_runs_on_its_declared_priority(
     isolated_dast, monkeypatch,
 ):
     """The diagonal neither of the two tests above covers: `blackbox` declares `DECLARED_STANDS`
-    without `REPOSITORY_TRIGGER`, so `launch.requires_repository()` alone is not the full answer to
-    whether a trigger is owed — `_stand_resolution_for` still routes such a target into live stand
-    selection, and `select_nearest_eligible_stand`/`resolve_trigger` dereference the trigger
-    unconditionally. Refusing this at admission, rather than admitting it and letting execution crash
-    on a `None` trigger, is what `needs_trigger`'s `enters_stand_selection` half exists for.
+    without `REPOSITORY_TRIGGER`. No commit causes its runs, so it owes no trigger: admission accepts a
+    request carrying none, and the executor selects the stand by the spec's declared priority
+    (`select_declared_stand`) instead of ranking git ancestry against a trigger that does not exist —
+    the history a ranking would read is never consulted. A trigger sent for it is a malformed request.
     """
     runtime = isolated_dast.load_runtime()
+    run_supervisor._reset_for_tests()
     blackbox = _blackbox_spec()
     runtime = dataclasses.replace(runtime, load_spec=lambda name: blackbox)
+    integrator, _secret = _integrator(runtime, targets=("blackbox-app",))
     capability = targets_mod.target_capability(
-        blackbox, requires_repository=False, requires_stands=True, operator_selects_worklist=True,
+        blackbox, requires_repository=False, requires_stands=True,
     )
     command = DastStartCommand(
         idempotency_key="launch-blackbox",
@@ -655,11 +669,80 @@ def test_admission_rejects_a_missing_trigger_for_a_stand_selecting_target_with_n
         trigger=None,
         parameters={},
     )
+    monkeypatch.setattr(
+        admission,
+        "_history_for_spec",
+        lambda *args: (_ for _ in ()).throw(AssertionError("no trigger, so no git history is ranked")),
+    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("the gateway must not start a process"))
+    monkeypatch.setattr(admission, "_start_background", lambda target, args: target(*args))
 
-    with pytest.raises(DastContractError) as excinfo:
-        admission._load_capability(_runtime(runtime), command)
+    with pytest.raises(DastContractError) as refusal:
+        admission._load_capability(
+            _runtime(runtime), dataclasses.replace(command, trigger=DastTrigger("deployed-build", "GIT_BRANCH", "main"))
+        )
+    assert refusal.value.code is ContractErrorCode.INVALID_REQUEST
 
-    assert excinfo.value.code == ContractErrorCode.INVALID_REQUEST
+    admitted = admission.admit_run(_runtime(runtime), integrator=integrator, command=command)
+    status = admission.get_run_status(
+        runtime.history_db(), integrator_id=integrator["id"], run_id=admitted.accepted.run_id,
+    )
+    context_path = run_folder.integration_context_file(runtime.layout.runs_dir, admitted.accepted.run_id)
+    with open(context_path, encoding="utf-8") as handle:
+        context = json.load(handle)
+
+    assert status.status == DastRunState.RUNNING, (status.status, status.error_code)
+    # `qa` declares the lower priority, so it wins although `alpha` sorts first by id.
+    assert status.selection == {
+        "stand_id": "qa", "relation": None, "distance": None, "fallback": "", "rule": "declared-priority",
+    }
+    assert context["selected_stand"] == status.selection
+    assert context["trigger"] is None
+    published = spool.read_launch_request(
+        spool.launch_request_path(runtime.layout.runs_dir, admitted.accepted.run_id),
+    )
+    assert published["run_id"] == admitted.accepted.run_id
+    assert published["target"] == "blackbox-app"
+
+
+def test_a_priority_selected_run_delivers_its_sourceless_report_after_a_gateway_restart(isolated_dast, monkeypatch):
+    """The unattended black-box path end to end on the gateway's side: admitted with no trigger, its stand
+    chosen by declared priority, its report carrying no commits, finished while the gateway was down and
+    settled by the restarted gateway from the stored selection — which records the rule and no git relation.
+    """
+    runtime = isolated_dast.load_runtime()
+    run_supervisor._reset_for_tests()
+    blackbox = _blackbox_spec()
+    runtime = dataclasses.replace(runtime, load_spec=lambda name: blackbox)
+    integrator, _secret = _integrator(runtime, targets=("blackbox-app",))
+    capability = targets_mod.target_capability(blackbox, requires_repository=False, requires_stands=True)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("the gateway must not start a process"))
+    monkeypatch.setattr(admission, "_start_background", lambda target, args: target(*args))
+    admission_runtime = _runtime(runtime)
+    run_id = admission.admit_run(admission_runtime, integrator=integrator, command=DastStartCommand(
+        idempotency_key="restart-blackbox", correlation_id="pipeline-restart-blackbox", target_id="blackbox-app",
+        capability_revision=capability.capability_revision, trigger=None, parameters={},
+    )).accepted.run_id
+
+    runs_dir = runtime.layout.runs_dir
+    os.makedirs(run_folder.snapshot_dir(runs_dir, run_id), exist_ok=True)
+    with open(run_folder.resolved_target_file(runs_dir, run_id), "w", encoding="utf-8") as handle:
+        json.dump({"target_name": "blackbox-app", "repository_keys": []}, handle)
+    with open(run_folder.run_file(runs_dir, run_id, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
+        json.dump({"findings": [], "dast_run_metadata": {"source_commits": {}}}, handle)
+    _write_terminal_outcome(runtime, run_id)
+    spool.write_exit_status(runs_dir, run_id, 0)
+    run_supervisor._reset_for_tests()
+
+    admission.reconcile_on_startup(admission_runtime)
+
+    result = admission.get_terminal_result(admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+    assert result["status"] == "succeeded", result
+    assert result["selection"] == {
+        "stand_id": "qa", "relation": None, "distance": None, "fallback": "", "rule": "declared-priority",
+    }
+    assert result["trigger_resolution"] is None
+    assert result["dast_run_metadata"]["source_commits"] == {}
 
 
 def test_clean_audited_report_is_success_and_source_drift_is_failure(isolated_dast, monkeypatch):
@@ -747,11 +830,13 @@ def _dynamic_spec():
             "environments": {
                 "default_tier": "test",
                 "test": {"aws_profile": "probe-test", "stands": ["alpha", "beta"],
-                         "host_template": "https://{stand}.acme.example.test", "rules": "full"},
+                         "addresses": {"api": "https://{stand}.acme.example.test"}, "rules": "full"},
                 "aws_discovery": {"cluster_glob": "sample-cloud__*", "regions": ["us-east-1"]},
             },
-            "source_pin": [{"method": "version-endpoint", "endpoint": "GET /build/version", "repo": "core"}],
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "source_pin": [{
+                "method": "version-endpoint", "endpoint": "GET /build/version", "repo": "core", "asset": "api",
+            }],
+            "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
             # See `_spec()`'s comment: `scenario_type_for` needs `sources` to select `source_driven`.
             "sources": [{"repo": "core", "path": ".", "role": "primary"}],
             "integration": {
@@ -788,7 +873,7 @@ def test_dynamic_finalize_records_the_report_commits_and_the_stand_the_session_r
     integrator, _secret = _integrator(runtime)
     monkeypatch.setattr(admission, "_start_background", lambda *args: None)
     capability = targets_mod.target_capability(
-        spec, requires_repository=True, requires_stands=True, operator_selects_worklist=False,
+        spec, requires_repository=True, requires_stands=True,
     )
     command = DastStartCommand(
         idempotency_key="launch-dyn",
@@ -854,7 +939,7 @@ def test_a_stopped_dynamic_run_carries_the_commits_its_report_names(isolated_das
     integrator, _secret = _integrator(runtime)
     monkeypatch.setattr(admission, "_start_background", lambda *args: None)
     capability = targets_mod.target_capability(
-        spec, requires_repository=True, requires_stands=True, operator_selects_worklist=False,
+        spec, requires_repository=True, requires_stands=True,
     )
     marker = admission._dynamic_selection_record(targets_mod.integration_dynamic_config(spec))
     delivered = {}
@@ -910,7 +995,7 @@ def test_dynamic_worker_records_live_resolution_before_launching_exactly_one_sca
     integrator, secret = _integrator(runtime)
     monkeypatch.setattr(admission, "_start_background", lambda *args: None)
     capability = targets_mod.target_capability(
-        spec, requires_repository=True, requires_stands=True, operator_selects_worklist=False,
+        spec, requires_repository=True, requires_stands=True,
     )
     command = DastStartCommand(
         idempotency_key="launch-dynamic-worker",
@@ -982,7 +1067,7 @@ def test_a_standless_scenario_launches_instead_of_reporting_an_internal_error(is
     integrator, _secret = _integrator(runtime)
     monkeypatch.setattr(admission, "_start_background", lambda *args: None)
     capability = targets_mod.target_capability(
-        spec, requires_repository=False, requires_stands=False, operator_selects_worklist=False,
+        spec, requires_repository=False, requires_stands=False,
     )
     command = DastStartCommand(
         idempotency_key="launch-standless",
@@ -1101,30 +1186,32 @@ def test_a_declared_dynamic_pool_is_validated_at_capability_time_whichever_scena
 
     with pytest.raises(targets_mod.TargetCapabilityError):
         targets_mod.target_capability(
-            broken_pool, requires_repository=False, requires_stands=False, operator_selects_worklist=False,
+            broken_pool, requires_repository=False, requires_stands=False,
         )
 
 
 def test_target_capability_publishes_launch_requirements_on_the_wire():
     """An integrator reads what a target owes off the capability itself, rather than inferring it from
-    `repository_keys` being empty — the same three values `LaunchRequirement` already defines."""
+    `repository_keys` being empty — the same two values `LaunchRequirement` already defines."""
     repository_bound = targets_mod.target_capability(
-        _spec(), requires_repository=True, requires_stands=True, operator_selects_worklist=False,
+        _spec(), requires_repository=True, requires_stands=True,
     )
     assert repository_bound.launch_requirements == ("repository-trigger", "declared-stands")
     assert repository_bound.to_wire()["launch_requirements"] == ["repository-trigger", "declared-stands"]
 
     standless = targets_mod.target_capability(
-        _standless_spec(), requires_repository=False, requires_stands=False, operator_selects_worklist=False,
+        _standless_spec(), requires_repository=False, requires_stands=False,
     )
     assert standless.launch_requirements == ()
     assert standless.to_wire()["launch_requirements"] == []
     assert standless.repository_keys == ()
 
-    attended_only = targets_mod.target_capability(
-        _spec(), requires_repository=False, requires_stands=True, operator_selects_worklist=True,
+    stands_only = targets_mod.target_capability(
+        _blackbox_spec(), requires_repository=False, requires_stands=True,
     )
-    assert attended_only.launch_requirements == ("declared-stands", "operator-selects-worklist")
+    assert stands_only.launch_requirements == ("declared-stands",)
+    assert stands_only.to_wire()["launch_requirements"] == ["declared-stands"]
+    assert stands_only.repository_keys == ()
 
 
 def test_a_standless_run_finalizes_without_demanding_source_commits(isolated_dast, monkeypatch):
@@ -1145,14 +1232,15 @@ def test_a_standless_run_finalizes_without_demanding_source_commits(isolated_das
     integrator, _secret = _integrator(runtime)
     monkeypatch.setattr(admission, "_start_background", lambda *args: None)
     capability = targets_mod.target_capability(
-        spec, requires_repository=False, requires_stands=False, operator_selects_worklist=False,
+        spec, requires_repository=False, requires_stands=False,
     )
     command = DastStartCommand(
         idempotency_key="finalize-standless",
         correlation_id="pipeline-standless-finalize",
         target_id="perimeter",
         capability_revision=capability.capability_revision,
-        trigger=DastTrigger("not-advertised", "GIT_BRANCH", "main"),
+        # No repository and no commit causes the run, so no trigger is sent.
+        trigger=None,
         parameters={},
     )
     runtime = _runtime(runtime)

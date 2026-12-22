@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
 
 import pydantic
 
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.resolved_target_models import TargetCapabilities
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.registry import spec_models
@@ -56,15 +56,37 @@ def _declared_rows(rows, model, label):
     return tuple(_declared_block(row, model, f"{label}[{index}]") for index, row in enumerate(rows))
 
 
-_ENVIRONMENT_METADATA_KEYS = frozenset(("default_tier", "aws_discovery", "host_path"))
+_ENVIRONMENT_METADATA_KEYS = frozenset(("default_tier", "aws_discovery"))
 
 
 @dataclass(frozen=True)
 class ResolvedEnvironment:
+    """One tier as a run resolves it: where each of its assets lives, and the tier's rules.
+
+    `addresses` holds the assets this run is about, keyed by asset id, with `{stand}` resolved. A host the
+    operator named that is no declared asset's address is one of `extra_hosts`: inside the run's boundary,
+    but owed no asset's floor.
+    """
+
     tier: str
     block: dict = field(default_factory=dict)
-    host: str = ""
+    addresses: dict = field(default_factory=dict)
     rules: str = ""
+    extra_hosts: tuple = ()
+
+    @property
+    def host(self):
+        """The run's one host when it has exactly one, asset address or operator-named; `""` otherwise."""
+        hosts = (*self.addresses.values(), *self.extra_hosts)
+        return hosts[0] if len(hosts) == 1 else ""
+
+    def address(self, asset):
+        """This tier's address of `asset`, or `""` where the asset is not part of the resolved run."""
+        return str(self.addresses.get(asset) or "")
+
+
+class ExcludedHostNamed(ValueError):
+    """A run was asked to test a host its target's `exclude` keeps out."""
 
 
 @dataclass(frozen=True)
@@ -82,9 +104,11 @@ class TargetSpec:
     source_pin: list = field(default_factory=list)
     depends_on: list[dict] = field(default_factory=list)
     #: The declared rows as written, so `to_dict` returns the spec unchanged; their fields are read through
-    #: `required_check_rows`, `explore_rows` and `auth_accounts`, never by key.
+    #: `required_check_rows`, `explore_rows`, `asset_rows`, `auth_method_rows` and `auth_accounts`, never by key.
     required_checks: list[dict] = field(default_factory=list)
     explore: list[dict] = field(default_factory=list)
+    assets: list[dict] = field(default_factory=list)
+    exclude: list[str] = field(default_factory=list)
     network_checks: list[dict] = field(default_factory=list)
     network_scope: dict = field(default_factory=dict)
     regression: dict = field(default_factory=dict)
@@ -115,6 +139,8 @@ class TargetSpec:
             depends_on=deepcopy(payload.get("depends_on") or []),
             required_checks=deepcopy(payload.get("required_checks") or []),
             explore=deepcopy(payload.get("explore") or []),
+            assets=deepcopy(payload.get("assets") or []),
+            exclude=deepcopy(payload.get("exclude") or []),
             network_checks=deepcopy(payload.get("network_checks") or []),
             network_scope=deepcopy(payload.get("network_scope") or {}),
             regression=deepcopy(payload.get("regression") or {}),
@@ -143,6 +169,8 @@ class TargetSpec:
             "depends_on": deepcopy(self.depends_on),
             "required_checks": deepcopy(self.required_checks),
             "explore": deepcopy(self.explore),
+            "assets": deepcopy(self.assets),
+            "exclude": deepcopy(self.exclude),
             "network_checks": deepcopy(self.network_checks),
             "regression": deepcopy(self.regression),
             "checks": deepcopy(self.checks),
@@ -151,23 +179,77 @@ class TargetSpec:
             "notes": self.notes,
         }
 
-    def resolve_environment(self, stand, tier_override="", host_override="", rules_override=""):
-        environments = self.environments or {}
-        tier = tier_override or environments.get("default_tier", "test")
-        block = environments.get(tier, {}) if isinstance(environments.get(tier), dict) else {}
-        host = host_override or (block.get("host_template", "").replace("{stand}", stand) or block.get("host", ""))
-        host_path = environments.get("host_path", "") if isinstance(environments, dict) else ""
-        if host and host_path:
-            normalized_path = host_path if str(host_path).startswith("/") else "/" + str(host_path)
-            existing_path = urlsplit(host).path.rstrip("/")
-            if not existing_path.endswith(normalized_path.rstrip("/")):
-                host = host.rstrip("/") + normalized_path
+    def tier_addresses(self, tier, stand=""):
+        """Every asset's address on `tier`, `{stand}` resolved; an unresolved stand leaves it templated."""
+        block = self._tier_block(tier)
+        declared = block.get("addresses") if isinstance(block.get("addresses"), dict) else {}
+        return {
+            str(asset): str(address).replace(spec_models.STAND_PLACEHOLDER, stand) if stand else str(address)
+            for asset, address in declared.items()
+        }
+
+    def resolve_environment(self, stand, tier_override="", scope_hosts=(), rules_override=""):
+        """Resolve one tier for a run, confined to `scope_hosts` when the operator named hosts.
+
+        Confined by `host_scope.narrowed`: a named host keeps the assets it designates, a single named host on
+        a tier of one asset is that asset at another address — the stand an operator chose — and any other
+        named host is one of the run's `extra_hosts`, which no asset's floor is owed on.
+        """
+        tier = str(tier_override or self.default_tier())
+        block = self._tier_block(tier)
+        addresses = self.tier_addresses(tier, stand)
+        self.refuse_excluded_names(scope_hosts, addresses)
+        addresses, extra_hosts = host_scope_mod.narrowed(addresses, scope_hosts)
         return ResolvedEnvironment(
-            tier=str(tier or ""),
+            tier=tier,
             block=deepcopy(block),
-            host=str(host or ""),
+            addresses=addresses,
             rules=str(rules_override or block.get("rules", "") or ""),
+            extra_hosts=extra_hosts,
         )
+
+    def refuse_excluded_names(self, named, addresses):
+        """Refuse a named host the target excludes that none of `addresses` serves.
+
+        Naming a host arms it — beside the assets, or as the one asset at another place — and an armed host
+        outranks the target's exclusions, so a name would otherwise widen the engagement past them.
+        """
+        refused = [
+            f"{host} (excluded by {entry!r})"
+            for host in named or () if str(host).strip() and not host_scope_mod.served_by(host, addresses)
+            if (entry := host_scope_mod.excluded(host, self.exclude))
+        ]
+        if refused:
+            raise ExcludedHostNamed(f"the target excludes {', '.join(refused)}; a run cannot be armed with it")
+
+    def default_tier(self):
+        """The tier a run tests when none is named: the spec's `default_tier`, else `test`."""
+        return str((self.environments or {}).get("default_tier") or "test")
+
+    def _tier_block(self, tier):
+        environments = self.environments or {}
+        block = environments.get(tier) if tier not in _ENVIRONMENT_METADATA_KEYS else None
+        return block if isinstance(block, dict) else {}
+
+    def declared_addresses(self):
+        """Every concrete `(asset id, address)` on any tier and declared stand, in declaration order."""
+        pairs = []
+        for tier in self.environments or {}:
+            for stand in self.scannable_stand_ids(tier):
+                pairs.extend(self.tier_addresses(tier, stand).items())
+        return tuple(dict.fromkeys(pair for pair in pairs if pair[1]))
+
+    def asset_of(self, target):
+        """The asset whose address, on any tier, owns `target` (`host_scope.owning_key`); `""` for none.
+
+        The one answer to "which component is this", independent of the tier it was reached on, so a
+        finding recorded on a stand is the same asset as its production counterpart.
+        """
+        return host_scope_mod.owning_key(target, self.declared_addresses())
+
+    def asset_rows(self) -> tuple[spec_models.Asset, ...]:
+        """Every declared asset, typed, refused by name as `auth_accounts` is."""
+        return _declared_rows(self.assets, spec_models.Asset, "assets")
 
     def controlled_write_tiers(self):
         """Tier names that the target itself declares as production-capable."""
@@ -180,31 +262,37 @@ class TargetSpec:
         )
 
     def sanitized_auth_methods(self):
-        methods = []
-        for method in self.auth.get("methods") or []:
-            if not isinstance(method, dict):
-                continue
-            methods.append(
-                {
-                    key: value
-                    for key, value in method.items()
-                    if key in ("id", "type", "note", "token_url", "authorize_url", "client_id")
-                    and value not in (None, "")
-                }
-            )
-        return methods
+        """Each declared auth method's descriptor fields — never a credential — with blanks dropped."""
+        descriptor = {"id", "type", "note", "token_url", "authorize_url", "client_id", "asset"}
+        return [
+            {key: value for key, value in method.model_dump(include=descriptor).items() if value not in (None, "")}
+            for method in self.auth_method_rows()
+        ]
+
+    def auth_method_rows(self) -> tuple[spec_models.AuthMethod, ...]:
+        """Every declared `auth.methods` row, typed, refused by name as `auth_accounts` is."""
+        return _declared_rows(self.auth.get("methods") or [], spec_models.AuthMethod, "auth.methods")
 
     def auth_accounts(self) -> tuple[spec_models.AuthAccount, ...]:
         """Every declared `auth.accounts` row, typed; a row its model refuses raises `SpecDeclarationInvalid`."""
         return _declared_rows(self.auth.get("accounts") or [], spec_models.AuthAccount, "auth.accounts")
 
-    def required_check_rows(self) -> tuple[spec_models.RequiredCheck, ...]:
-        """Every declared `required_checks` row, typed, refused by name as `auth_accounts` is."""
+    def required_check_rows_at_target(self) -> tuple[spec_models.RequiredCheck, ...]:
+        """The target-level `required_checks` rows — the checks that name no host — typed."""
         return _declared_rows(self.required_checks, spec_models.RequiredCheck, "required_checks")
 
-    def explore_rows(self) -> tuple[spec_models.ExploreCheck, ...]:
-        """Every declared `explore` row, typed, refused by name as `auth_accounts` is."""
+    def explore_rows_at_target(self) -> tuple[spec_models.ExploreCheck, ...]:
+        """The target-level `explore` rows — the menu entries that name no host — typed."""
         return _declared_rows(self.explore, spec_models.ExploreCheck, "explore")
+
+    def required_check_rows(self) -> tuple[spec_models.RequiredCheck, ...]:
+        """Every declared floor row on any tier: target-level first, then each asset's, typed."""
+        return (*self.required_check_rows_at_target(), *(row for asset in self.asset_rows()
+                                                        for row in asset.required_checks))
+
+    def explore_rows(self) -> tuple[spec_models.ExploreCheck, ...]:
+        """Every declared exploration entry on any tier, in the same order as `required_check_rows`."""
+        return (*self.explore_rows_at_target(), *(row for asset in self.asset_rows() for row in asset.explore))
 
     def accounts_for_tier(self, tier):
         """The declared account rows a run of `tier` uses: those naming that tier, and those naming none."""
@@ -226,13 +314,13 @@ class TargetSpec:
             return ""
         return f"{ref}@{environment}"
 
-    def account_privileges(self, *, stand="", tier=""):
-        """Map environment-qualified credential keys to explicitly declared privileges."""
-        return {
-            key: str(account.privilege)
+    def resolved_accounts(self, *, stand="", tier=""):
+        """Each declared-privilege account of this tier as `{key, privilege, role, primary}`, keys only."""
+        return [
+            {"key": key, "privilege": str(account.privilege), "role": account.role or "", "primary": account.primary}
             for account in self.accounts_for_tier(tier)
             if account.privilege and (key := self.account_key(account, stand=stand, tier=tier))
-        }
+        ]
 
     def account_keys(self, *, stand="", tier=""):
         """Return resolvable credential keys in declaration order; unresolved environments yield none."""
@@ -268,22 +356,19 @@ class TargetSpec:
     def required_check_ids(self):
         return [row.id for row in self.required_check_rows() if row.id]
 
-    def explore_skills(self):
-        return [row.skill for row in self.explore_rows() if row.skill]
+    def explore_ids(self):
+        return [row.id for row in self.explore_rows() if row.id]
 
     def network_check_skills(self):
         return [row.get("skill") for row in self.network_checks if isinstance(row, dict) and row.get("skill")]
 
     def scannable_stand_ids(self, tier):
-        """Return declared stands, a singleton fixed-host tier, or no scannable environment."""
-        environments = self.environments or {}
-        block = environments.get(tier) if isinstance(environments.get(tier), dict) else {}
-        block = block or {}
-        declared = block.get("stands")
+        """The tier's declared stands; the tier itself when its addresses carry no `{stand}`; else none."""
+        declared = self._tier_block(tier).get("stands")
         if isinstance(declared, list) and declared:
             return [str(value) for value in declared if isinstance(value, str) and value]
-        template = str(block.get("host_template") or "")
-        if block.get("host") or (template and "{stand}" not in template):
+        addresses = self.tier_addresses(tier)
+        if addresses and not any(spec_models.STAND_PLACEHOLDER in address for address in addresses.values()):
             return [str(tier)]
         return []
 

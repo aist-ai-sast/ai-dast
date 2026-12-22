@@ -10,7 +10,6 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-from dastlib import kernel as kernel_mod
 from dastlib.domain import host_scope as host_scope_mod
 
 is_ip_or_cidr = host_scope_mod.is_ip_or_cidr
@@ -423,27 +422,3 @@ def network_floor_rows(assets, skills):
     return rows
 
 
-#: What may sit either side of an asset name without the match being that asset: the characters a host name is
-#: made of mean the match is part of a longer one. Both sides are needed and each drops its own class —
-#: `example.com` inside `maps.example.com` on the left, `10.0.0.1` inside `10.0.0.15` on the right. The optional `.`
-#: on the right admits one form and one only, the trailing-dot FQDN a resolver prints (`dig example.com.`),
-#: while still refusing a longer name that extends the asset by a label. `/` and `:` are outside the class, so
-#: `host/path` and `host:port` match regardless — which is also why the guards alone do not settle every pair.
-_LEFT_OF_ASSET = r"(?<![A-Za-z0-9.\-_])"
-_RIGHT_OF_ASSET = r"(?!\.?[A-Za-z0-9\-_])"
-
-
-def asset_matcher(names):
-    """Compile a case-insensitive whole-asset matcher, longest names first."""
-    wanted = sorted({str(name).strip() for name in names if str(name or "").strip()}, key=len, reverse=True)
-    if not wanted:
-        return None
-    alternatives = "|".join(re.escape(name) for name in wanted)
-    return re.compile(f"{_LEFT_OF_ASSET}({alternatives}){_RIGHT_OF_ASSET}", re.IGNORECASE)
-
-
-def matched_assets(text, matcher):
-    """The distinct asset names `matcher` finds in `text`, lower-cased, in first-seen order."""
-    if not (text and matcher):
-        return []
-    return kernel_mod.dedup_keep_order(match.group(1).lower() for match in matcher.finditer(text))

@@ -63,9 +63,9 @@ def _read_boundary(layout, run_id):
     from dastlib.registry import targets
     from dastlib.scenarios import registry
 
-    spec = targets.launch_spec(layout.runs_dir, run_id).to_dict()
     masked = (
-        *registry.resolve(registry.scenario_type_for(spec)).read_boundary(layout), layout.preparation_dir,
+        *registry.scenario_for(targets.launch_spec(layout.runs_dir, run_id)).read_boundary(layout),
+        layout.preparation_dir,
     )
     unusable = tuple(path for path in masked if not os.path.isabs(path))
     if unusable:
@@ -95,7 +95,7 @@ def execute(store, run_id, job_id, claim_token, *, attempt, layout, popen=subpro
         session=operation.operation_id, job_id=job_id, attempt=attempt, phase=phase,
         command=command, output=result.output, description=redactor(operation.request.description),
         redaction=redactor.status, exit_code=result.exit_code,
-        tool_use_id=operation.operation_id, source="host-operation",
+        tool_use_id=operation.operation_id, source=activity_writer.ActivitySource.HOST_OPERATION,
     )
     receipt = activity_writer.append(layout.runs_dir, run_id, record,
                                      evidence_text=f"$ {command}\n\n{result.output}\n{result.detail}")

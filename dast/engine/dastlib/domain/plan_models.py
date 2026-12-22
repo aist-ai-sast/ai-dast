@@ -112,16 +112,6 @@ if set(SECTION_PHASE) != set(PlanSection):
 #: Values, not members, for `PHASES`' reason: this is also argparse `choices`.
 PLAN_SECTIONS = tuple(section.value for section in PlanSection)
 
-#: An exploration row's id is its skill under this prefix, and a verdict recorded against the row carries
-#: that id — which is how history answers when a skill was last explored.
-EXPLORE_ROW_PREFIX = "XPL-"
-
-
-def explore_row_id(skill: str) -> str:
-    """The id of the exploration row, and of the verdicts recorded against it, for one skill."""
-    return EXPLORE_ROW_PREFIX + skill
-
-
 class PlanRowOrigin(StrEnum):
     """Where one plan row came from, persisted as the row's `from`.
 
@@ -377,6 +367,13 @@ class GateDegradation(ArtifactModel):
     recorded_at: Text = ""
 
 
+class CoverageUnit(StrEnum):
+    """What one counted piece of a run's surface is."""
+
+    ASSET = "asset"
+    ENDPOINT = "endpoint"
+
+
 class SurfaceCoverage(ArtifactModel):
     """How much of its surface a run analysed, as a scenario's `coverage()` produced it.
 
@@ -389,6 +386,7 @@ class SurfaceCoverage(ArtifactModel):
     #: state it just read.
     model_config = ConfigDict(frozen=False)
 
+    #: A `CoverageUnit` member as the scenario wrote it; read tolerantly like every field of the artifact.
     unit: Text = ""
     discovered: Count = 0
     reachable: Count = 0
@@ -466,9 +464,17 @@ class CheckPlan(ArtifactModel):
     regression: Rows[PlanRow] = []
     change_driven: Rows[PlanRow] = []
     updated_at: OmitWhenBlank[Text] = ""
+    #: When `plan-build` materialised this plan; blank for the placeholder a run is created with, whose empty
+    #: sections state no worklist at all.
+    built_at: OmitWhenBlank[Text] = ""
 
     def section_rows(self, section):
         return getattr(self, section)
+
+    def is_built(self):
+        """Whether `plan-build` materialised this plan: it says so, or it holds rows. The placeholder a run is
+        created with holds none and says nothing, so it states no worklist at all."""
+        return bool(self.built_at) or bool(self.all_rows())
 
     def all_rows(self):
         """Every row of this plan, every section, in section order.

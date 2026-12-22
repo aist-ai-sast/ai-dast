@@ -1906,8 +1906,8 @@ def test_a_refused_result_is_repaired_in_its_own_session_rather_than_re_run_from
     runner = _runner()
     _arm_the_run(tmp_path)
     store, claim, decision = _real_claimed_check(runner, tmp_path)
-    # `scope_relations` is not permitted by the check contract's registry entry, so the first result is
-    # refused for a reason only the model can settle.
+    # The relation cites a trail sequence the run does not hold, so the first result is refused for a
+    # reason only the model can settle.
     refused = terminal_event(
         _check_result(
             claim,
@@ -1917,7 +1917,7 @@ def test_a_refused_result_is_repaired_in_its_own_session_rather_than_re_run_from
                         "asset": "other.example.test",
                         "seed_asset": "qa.example.test",
                         "relation": "redirect-target",
-                        "evidence_seqs": [1],
+                        "evidence_seqs": [7],
                     }
                 ]
             },
@@ -1962,6 +1962,46 @@ def test_a_refused_result_is_repaired_in_its_own_session_rather_than_re_run_from
     )
     assert row.usage.output == 40, "the refused turn's spend was overwritten by its correction"
     assert row.usage.calls == 3
+
+
+def test_a_relation_the_engagement_refuses_costs_the_result_nothing(spool_root, tmp_path):
+    """A true relation the run may not take keeps its verdict: the job settles on its first attempt, the
+    verdict is recorded, and the relation is kept among the refused ones with its reason."""
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+    applied = terminal_event(
+        _check_result(
+            claim,
+            extra={
+                "scope_relations": [
+                    {
+                        "asset": "other.example.test",
+                        "seed_asset": "qa.example.test",
+                        "relation": "linked from the login page",
+                        "evidence_seqs": [1],
+                    }
+                ]
+            },
+        ),
+    )
+    launched = []
+
+    def popen(command, **_kwargs):
+        launched.append(list(command))
+        return _FakeProcess(output=applied)
+
+    _drive_job_session(runner, spool_root, tmp_path, decision, popen)
+
+    settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert settled.status == "completed"
+    assert len(launched) == 1, "a refused relation sent the result back for repair"
+    runs_dir = tmp_path / "dast" / "runtime" / "runs"
+    verdicts = json.loads((runs_dir / RUN_ID / "check_results.json").read_text(encoding="utf-8"))
+    assert [row["check_id"] for row in verdicts] == ["AUTH-1"]
+    stored = json.loads((runs_dir / RUN_ID / "work" / "scope-relations.json").read_text(encoding="utf-8"))
+    assert stored["relations"] == []
+    assert [row["asset"] for row in stored["refused"]] == ["other.example.test"]
 
 
 def test_a_repair_job_whose_result_is_refused_releases_its_claim(spool_root, tmp_path):

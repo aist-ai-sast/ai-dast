@@ -12,8 +12,12 @@ class VerdictCandidate:
     verdict_id: str
 
 
-def prodval_candidates(rows, *, production_asset=""):
-    """Return distinct vulnerable verdict items that require production validation."""
+def prodval_candidates(rows, *, production=None):
+    """Return distinct vulnerable verdict items that require production validation.
+
+    A verdict on a production address already is the production verdict, and one whose component
+    production does not carry has nothing there to validate (`ProductionSurface.owes_validation`).
+    """
     candidates = []
     seen = set()
     for row in rows.rows:
@@ -22,7 +26,7 @@ def prodval_candidates(rows, *, production_asset=""):
             check_id.strip()
             and row.status == VerdictStatus.VULN
             and not is_derived_check_id(check_id)
-            and (not production_asset or row.target != production_asset)
+            and not (production and not production.owes_validation(row.target))
         )
         candidate = VerdictCandidate(row.item, row.target, row.identity)
         if owes and row.item and candidate not in seen:

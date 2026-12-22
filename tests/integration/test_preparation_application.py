@@ -99,12 +99,14 @@ def test_run_prepares_uses_and_cleans_its_fixture_and_recovers_without_repeating
     (draft / "target.yaml").write_text(yaml.safe_dump({
         "name": "shop", "scenario_type": "blackbox", "component_type": "api-backend",
         "description": "Disposable fixture acceptance application", "product_family": "acceptance",
-        "environments": {"default_tier": "test", "test": {"host": "http://application:3000", "rules": "full"}},
+        "environments": {"default_tier": "test", "test": {
+            "addresses": {"shop": "http://application:3000"}, "rules": "full"}},
         "auth": {"methods": [{"id": "form-login", "type": "form"}], "setup": "setup.md", "accounts": [{
             "ref": "member", "credential_ref": "acceptance.member", "tier": "test", "role": "customer",
             "provisioning": "self-service",
         }]},
-        "schema_urls": {}, "required_checks": [{"id": "AUTH", "skill": "auth", "scope": "own basket"}],
+        "schema_urls": {},
+        "assets": [{"id": "shop", "required_checks": [{"id": "AUTH", "skill": "auth", "scope": "own basket"}]}],
         "build": {"setup": "setup.md"},
         "depends_on": [{"target": "fixture-service", "why": "Shared account and basket procedure",
                         "setup": "../fixture-service/setup.md"}],

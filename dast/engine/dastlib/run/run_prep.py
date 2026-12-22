@@ -58,10 +58,9 @@ def prepare(
 ):
     """Resolve launch facts or raise ``RunPrepRefused`` for an invalid target.
 
-    `target_scope` is the operator's `--hosts` as written. A scope naming one host resolves THROUGH the
-    spec rather than beside it, so the host this run falls back to carries the same declared path the
-    resolved target does; a scope naming an estate pins no host and leaves the declared one standing for
-    `host_scope.run_host` to rule on.
+    `target_scope` is the operator's `--hosts` as written. It resolves THROUGH the spec rather than beside
+    it: a named host that is an asset's address keeps that asset with its declared path, and a host no
+    asset owns joins the run without an asset's floor.
     """
     try:
         spec = load_valid_spec(target_name)
@@ -71,9 +70,12 @@ def prepare(
         raise RunPrepRefused(f"target {target_name!r} not found")
 
     scenario_type = scenarios_registry_mod.scenario_type_for(spec.to_dict())
-    resolved = spec.resolve_environment(
-        stand, tier_override=tier, host_override=host_scope_mod.environment_host(target_scope)
-    )
+    try:
+        resolved = spec.resolve_environment(
+            stand, tier_override=tier, scope_hosts=host_scope_mod.named_hosts(target_scope)
+        )
+    except targets_mod.ExcludedHostNamed as refused:
+        raise RunPrepRefused(str(refused)) from refused
     capabilities = spec.capabilities(resolved.tier, scenario_type=scenario_type).model_dump(
         by_alias=True, exclude_unset=True
     )
@@ -101,7 +103,9 @@ def prepare(
             "required operator-supplied accounts are unavailable: " + ", ".join(unavailable)
             + "; supply their credentials before launching the approved authenticated scope"
         )
-    floor_ids = [row.id for row in spec.required_check_rows()]
+    scenario = scenarios_registry_mod.resolve(scenario_type)
+    floor_ids = [planned.id for planned in scenario.declared_floor(spec, environment=resolved)]
+    explore_ids = [planned.id for planned in scenario.declared_menu(spec, environment=resolved)]
 
     payload = RunPreparation.model_validate(
         {
@@ -111,9 +115,11 @@ def prepare(
             "tier": resolved.tier,
             "env_rules": resolved.rules,
             "target_host": resolved.host,
+            "addresses": dict(resolved.addresses),
+            "extra_hosts": list(resolved.extra_hosts),
             "aws_profile": str(resolved.block.get("aws_profile") or ""),
-            # A menu the operator picks from, or one stand the tier fixes. Empty with a host that carries no
-            # `{stand}`: the host IS the stand, and there is nothing to choose.
+            # A menu the operator picks from, or the one stand the tier is: a tier whose addresses carry no
+            # `{stand}` is its own single stand, named after the tier (`scannable_stand_ids`).
             "stands": stands,
             "stand": prepared_stand,
             "run_type": decided_type,
@@ -121,7 +127,7 @@ def prepare(
             # A pool scenario's floor is one row per selected asset and skill, so it exists only after
             # `plan-build`. Saying `null` is the honest answer; a zero would read as "this target owes nothing".
             "floor": {"count": len(floor_ids) or None, "ids": floor_ids},
-            "explore": {"count": len(spec.explore_skills()), "skills": spec.explore_skills()},
+            "explore": {"count": len(explore_ids), "ids": explore_ids},
             "auth": {
                 "methods": spec.sanitized_auth_methods(),
                 "credentials_store": store_state,

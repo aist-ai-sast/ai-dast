@@ -87,7 +87,7 @@ def _integration_parameters(spec, block):
     return schema, defaults
 
 
-def target_capability(spec, *, requires_repository, requires_stands, operator_selects_worklist):
+def target_capability(spec, *, requires_repository, requires_stands):
     """Build the integration capability under explicit scenario requirements."""
     block = _declared(spec.integration_block)
     if block is None or not block.enabled:
@@ -110,8 +110,6 @@ def target_capability(spec, *, requires_repository, requires_stands, operator_se
         launch_requirements.append(LaunchRequirement.REPOSITORY_TRIGGER.value)
     if requires_stands:
         launch_requirements.append(LaunchRequirement.DECLARED_STANDS.value)
-    if operator_selects_worklist:
-        launch_requirements.append(LaunchRequirement.OPERATOR_SELECTS_WORKLIST.value)
     public = {
         "id": spec.name,
         "display_name": block.catalog_display_name(name=spec.name, description=spec.description),
@@ -158,7 +156,6 @@ def build_target_catalog(specs, *, allowed_target_ids, resolve_launch_requiremen
                 spec,
                 requires_repository=launch.requires_repository(),
                 requires_stands=launch.requires_declared_stands(),
-                operator_selects_worklist=launch.operator_selects_worklist(),
             )
         except TargetCapabilityError as refused:
             refusals.append(f"{spec.name}: {refused}")
@@ -230,7 +227,7 @@ def integration_dynamic_config(spec):
         if not stands:
             raise TargetCapabilityError(
                 f"deployed-stands resolver needs environments.{tier} to name what may be scanned: "
-                "either `stands` (for a {stand}-templated tier) or a single fixed `host`"
+                "either `stands` (for a tier whose addresses are templated on {stand}) or fixed `addresses`"
             )
         # Only a version-endpoint pin asks the stand itself; any other method answers the same commit
         # for every stand, which cannot tell a pool of them apart. Every declared entry is checked,

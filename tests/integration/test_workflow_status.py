@@ -11,7 +11,7 @@ import shutil
 
 import pytest
 from dastlib import kernel
-from dastlib.domain.workflow_models import AGENT_EXECUTION_VERSION, ScopeRelation, WorkflowJob
+from dastlib.domain.workflow_models import AGENT_EXECUTION_VERSION, ScopePublication, ScopeRelation, WorkflowJob
 from dastlib.recon import collector
 from dastlib.run import activity_writer
 from dastlib.secret_scrub import ProjectRedactor
@@ -31,17 +31,19 @@ component_type: spa-frontend
 product_family: workflow
 environments:
   default_tier: qa
-  qa: {{host: "{HOST}", rules: controlled-write}}
+  qa: {{rules: controlled-write, addresses: {{app: "{HOST}"}}}}
 auth:
   methods:
     - {{id: form-login, type: form}}
   accounts:
     - {{ref: workflow-user, role: "standard user"}}
 schema_urls: {{}}
-required_checks:
-  - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
-explore:
-  - {{skill: xss, scope: "reflected/stored in app inputs"}}
+assets:
+  - id: app
+    required_checks:
+      - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
+    explore:
+      - {{id: XPL-xss, skill: xss, scope: "reflected/stored in app inputs"}}
 """
 
 PLAN_ROWS = ("AUTHN", "XPL-xss")
@@ -922,7 +924,7 @@ def test_a_lead_proposed_before_plan_build_becomes_work_once_the_plan_is_built(i
     )
     retained = store.prepare_proposal(RUN, lead)
     assert isinstance(retained, RejectedProposal) and "plan-time values" in retained.reason
-    store.add_scope_relations_and_jobs(RUN, [], [], rejected=[retained])
+    store.add_scope_relations_and_jobs(RUN, ScopePublication(rejected=(retained,)))
 
     isolated_dast.run("plan-build", RUN)
 
@@ -991,7 +993,6 @@ def test_workflow_job_answers_with_the_work_order_and_the_claim_the_session_need
         "caveats",
         "claim_token",
         "concurrency_key",
-        "engagement_boundary",
         "env_rules",
         "error_ref",
         "executor",

@@ -15,15 +15,15 @@ from dastlib.stand_selection import (
 )
 
 
-def _candidate_for_host(spec, dynamic_cfg, stand_id, host, *, project_root, repos, token_file):
+def _candidate_for_stand(spec, dynamic_cfg, stand_id, addresses, *, project_root, repos, token_file):
     """One stand's commit per repository, as a `(StandCandidate | None, refusals)` pair.
 
-    Every declared pin entry is read against this host. An entry that resolved no commit — refused,
-    or answered nothing — is absent from the map and named in `refusals`, so a repository whose
-    endpoint was unreachable is told apart from one the stand does not run. The candidate is None
-    unless the configuration's own repository resolved.
+    Every declared pin entry is read against its asset's address on this stand. An entry that resolved
+    no commit — refused, or answered nothing — is absent from the map and named in `refusals`, so a
+    repository whose endpoint was unreachable is told apart from one the stand does not run. The
+    candidate is None unless the configuration's own repository resolved.
     """
-    if not host:
+    if not addresses:
         return None, ()
     commits, refusals = {}, []
     for entry in spec.source_pin_entries():
@@ -32,7 +32,7 @@ def _candidate_for_host(spec, dynamic_cfg, stand_id, host, *, project_root, repo
             continue
         try:
             pin = source_pin_mod.resolve_source_pin(
-                spec, host, project_root=project_root, repos=repos, token_file=token_file,
+                spec, addresses, project_root=project_root, repos=repos, token_file=token_file,
                 checkout=False, repo=repository,
             )
         except source_pin_mod.SourcePinError as refusal:
@@ -98,9 +98,9 @@ def resolve_live_candidates(spec, dynamic_cfg, *, project_root, repos, token_fil
         return [], ()
     candidates, refusals = [], []
     for stand in spec.scannable_stand_ids(dynamic_cfg.tier):
-        host = spec.resolve_environment(stand, tier_override=dynamic_cfg.tier).host
-        candidate, unread = _candidate_for_host(
-            spec, dynamic_cfg, stand, host, project_root=project_root, repos=repos, token_file=token_file
+        candidate, unread = _candidate_for_stand(
+            spec, dynamic_cfg, stand, spec.tier_addresses(dynamic_cfg.tier, stand),
+            project_root=project_root, repos=repos, token_file=token_file,
         )
         refusals.extend(unread)
         if candidate is not None:

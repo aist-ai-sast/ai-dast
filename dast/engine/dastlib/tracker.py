@@ -8,7 +8,6 @@ import os
 import re
 import sys
 from dataclasses import asdict, dataclass
-from urllib.parse import urlsplit
 
 from dastlib import (
     atlassian as atlassian_mod,
@@ -18,6 +17,7 @@ from dastlib import (
     run_folder,
     secret_scrub as secret_scrub_mod,
 )
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.artifact_models import TrackerSyncStatus as _SYNC
 from dastlib.domain.check_result_models import ResultAddress, VerdictStatus
 from dastlib.domain.workflow_models import RequiredOutput
@@ -65,7 +65,7 @@ class TrackerQueryOutcome:
 
 def _hostname(value: str) -> str:
     try:
-        return (urlsplit(value if "://" in value else f"//{value}").hostname or "").lower()
+        return (host_scope_mod.split_address(value).hostname or "").lower()
     except ValueError:
         return ""
 
@@ -96,10 +96,11 @@ def _asset_inputs(
 ) -> tuple[list[str], list[tuple[str, str]]]:
     assets = tracker.get("assets") if isinstance(tracker.get("assets"), dict) else {}
     bindings: list[tuple[str, str]] = []
-    if assets.get("include_resolved_host", True):
-        host = _hostname(str(resolved.get("target_host") or ""))
-        if host:
-            bindings.append((host, host))
+    if assets.get("include_resolved_hosts", True):
+        # Every host the run resolved: each asset's address on the tested tier, and the one host a run
+        # without declared addresses was given.
+        resolved_hosts = (*(resolved.get("addresses") or {}).values(), str(resolved.get("target_host") or ""))
+        bindings.extend((host, host) for host in kernel_mod.dedup_keep_order(map(_hostname, resolved_hosts)))
     if assets.get("include_selected_assets"):
         bindings.extend(
             (asset, asset)

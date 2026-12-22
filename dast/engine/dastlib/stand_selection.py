@@ -57,23 +57,44 @@ class RankedStand:
     distance: int | None
 
 
+class SelectionRule(StrEnum):
+    """Which rule chose a run's stand: ancestry against the triggering ref, or the spec's own priority."""
+
+    GIT_ANCESTRY = "git-ancestry"
+    DECLARED_PRIORITY = "declared-priority"
+
+
 @dataclass(frozen=True, slots=True)
 class StandSelection:
     winner: StandCandidate
-    relation: GitRelation
+    relation: GitRelation | None
     distance: int | None
     exclusions: tuple[CandidateExclusion, ...]
     trigger_resolution: DastTriggerResolution | None = None
     #: Which relaxation admitted this winner, or "" when it ranked at or behind the trigger.
     fallback: str = ""
+    rule: SelectionRule = SelectionRule.GIT_ANCESTRY
 
     def to_wire(self) -> dict[str, object]:
         return {
             "stand_id": self.winner.stand_id,
-            "relation": self.relation.value,
+            "relation": self.relation.value if self.relation else None,
             "distance": self.distance,
             "fallback": self.fallback,
+            "rule": self.rule.value,
         }
+
+    def drift(self, candidates, *, moment) -> str:
+        """Why the winner no longer stands among the target's current `candidates`, or `""` when it does.
+
+        The winner drifted when it left the inventory or now holds other deployed commits than it was
+        selected for. The one statement of both the rule and its wording, asked before launch and after
+        the scan; `moment` says which.
+        """
+        current = next((row for row in candidates if row.stand_id == self.winner.stand_id), None)
+        if current is not None and current.source_commits == self.winner.source_commits:
+            return ""
+        return f"the selected stand left the target's inventory or changed its deployed commits {moment}"
 
     @classmethod
     def from_wire(cls, record, *, source_commits, trigger_resolution=None) -> StandSelection:
@@ -83,22 +104,23 @@ class StandSelection:
         for a record that is not one `to_wire` wrote."""
         return cls(
             winner=StandCandidate(stand_id=str(record["stand_id"]), source_commits=dict(source_commits)),
-            relation=GitRelation(record["relation"]),
+            relation=GitRelation(record["relation"]) if record.get("relation") else None,
             distance=record.get("distance"),
             exclusions=(),
             trigger_resolution=trigger_resolution,
             fallback=record.get("fallback") or "",
+            rule=SelectionRule(record.get("rule") or SelectionRule.GIT_ANCESTRY),
         )
 
 
 #: The keys `StandSelection.to_wire` produces; a reader of a recorded selection projects exactly them.
-SELECTION_WIRE_KEYS = ("stand_id", "relation", "distance", "fallback")
+SELECTION_WIRE_KEYS = ("stand_id", "relation", "distance", "fallback", "rule")
 
 
 def ranked_selection(record) -> dict[str, object]:
     """A recorded selection projected to `SELECTION_WIRE_KEYS`, or `{}` when it states a mode rather
     than a ranking. The projection is what lets a consumer merge it over its own facts."""
-    if not isinstance(record, dict) or not record.get("relation"):
+    if not isinstance(record, dict) or not record.get("stand_id"):
         return {}
     return {key: record[key] for key in SELECTION_WIRE_KEYS if key in record}
 
@@ -184,6 +206,18 @@ def _freshest(shared: list[RankedStand], trigger: DastTrigger, history: GitHisto
         return (-(committed or 0), item.candidate.priority, item.candidate.stand_id)
 
     return sorted(shared, key=rank)[0]
+
+
+def select_declared_stand(*, candidates: list[StandCandidate], eligibility: StandEligibilityPolicy) -> StandSelection:
+    """The eligible stand the spec ranks first, for a run no commit caused: lowest priority, then id."""
+    safe_candidates, exclusions = filter_eligible_stands(candidates, eligibility)
+    if not safe_candidates:
+        raise StandSelectionError(CandidateExclusionCode.NO_ELIGIBLE_STAND, tuple(exclusions))
+    winner = min(safe_candidates, key=lambda candidate: (candidate.priority, candidate.stand_id))
+    return StandSelection(
+        winner=winner, relation=None, distance=None, exclusions=tuple(exclusions),
+        rule=SelectionRule.DECLARED_PRIORITY,
+    )
 
 
 def select_nearest_eligible_stand(

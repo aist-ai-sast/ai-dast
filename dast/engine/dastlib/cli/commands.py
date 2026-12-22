@@ -51,9 +51,10 @@ def cmd_pin_source(args, runtime):
     if not spec:
         print(f"target '{args.target}' not found/invalid")
         sys.exit(1)
+    entry = spec.source_pin_for(args.repo) if getattr(args, "repo", "") else spec.primary_source_pin()
     try:
         result = source_pin_mod.resolve_source_pin(
-            spec, args.host,
+            spec, {entry.asset: args.host} if entry is not None and entry.asset else {},
             project_root=runtime.layout.instance_root,
             repos=runtime.settings.repos,
             branch=getattr(args, "branch", ""),
@@ -188,8 +189,7 @@ def _targets_capabilities(args, runtime):
     if not spec:
         print(f"target '{args.name}' not found/invalid")
         sys.exit(1)
-    default_tier = spec.environments.get("default_tier") if isinstance(spec.environments, dict) else ""
-    tier = str(getattr(args, "tier", "") or default_tier or "")
+    tier = str(getattr(args, "tier", "") or spec.default_tier())
     scenario_type = scenarios_registry_mod.scenario_type_for(spec.to_dict())
     capabilities = spec.capabilities(tier, scenario_type=scenario_type).model_dump(
         by_alias=True, exclude_unset=True
@@ -249,11 +249,10 @@ def _targets_validate(args, runtime):
     # An unreadable AWS-profile block is an organisation-config error, and it is reported as one here
     # rather than reaching the operator as a traceback out of a command whose job is to report problems.
     try:
-        declared_aws_profiles = runtime.declared_aws_profiles
+        runtime.declared_aws_profiles  # noqa: B018 — read once so its refusal is reported here
     except org_config_mod.AwsProfilesInvalid as error:
         print(f"targets validate: {error}")
         sys.exit(2)
-    _skill_paths, duplicate_skills = runtime.skill_index()
     bad = 0
     for name in names:
         target_file = os.path.join(layout.target_specs_dir, name, "target.yaml")
@@ -265,16 +264,7 @@ def _targets_validate(args, runtime):
             bad += 1
             continue
         # One definition of "valid", shared with the run's load path and the test suite.
-        problems = targets_mod.validate_target_spec(
-            payload,
-            schema_path=layout.target_schema_path,
-            resolve_scenario_type=scenarios_registry_mod.scenario_type_for,
-            resolve_spec_model=scenarios_registry_mod.resolve_spec_model,
-            resolve_launch_requirements=scenarios_registry_mod.launch_requirements_for,
-            resolve_check_skill=runtime.check_skill,
-            duplicate_skill_names=tuple(duplicate_skills),
-            declared_aws_profiles=declared_aws_profiles,
-        )
+        problems = runtime.validate_spec_payload(payload)
         mark = "OK" if not problems else "FAIL"
         print(f"  [{mark}] {name}" + ("" if not problems else "\n      - " + "\n      - ".join(problems)))
         bad += bool(problems)

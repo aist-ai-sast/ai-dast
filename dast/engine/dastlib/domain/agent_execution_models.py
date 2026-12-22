@@ -14,6 +14,7 @@ from dastlib.domain import (
     artifact_models,
     check_result_models,
     finding_models,
+    host_scope as host_scope_mod,
     runbook_artifact_models,
     verify_artifact_models,
     workflow_models,
@@ -73,8 +74,29 @@ class AgentAssignment(_ClosedModel):
     result_slots: list[AgentResultSlot] = Field(default_factory=list)
 
 
+class AgentEngagementBoundary(_ClosedModel):
+    """Where this job may send traffic, stated to the agent before it acts.
+
+    `in_scope` is what the run was armed with and the related assets it accepted, plus — for a
+    production-validation job only — the production address that job re-tests a finding at. `production`
+    is every production address the run's findings are re-tested at: no job but the one validating there
+    tests one, and none is ever excluded. `excluded` is the target's `exclude` list, which no work of this
+    run targets (`.claude/commands/checks/.support/scope.md` states the contact it allows). An `in_scope` or
+    `production` host outranks any `excluded` entry.
+    """
+
+    in_scope: list[str] = Field(default_factory=list)
+    production: list[str] = Field(default_factory=list)
+    excluded: list[str] = Field(default_factory=list)
+
+    def exclusion_of(self, host) -> str:
+        """The `exclude` entry that puts `host` outside this engagement, or `""` — the one answer the
+        pre-tool guard, relation admission and agent-proposed work all ask."""
+        return host_scope_mod.excluded(host, self.excluded, in_scope=(*self.in_scope, *self.production))
+
+
 class AgentAuthority(_ClosedModel):
-    engagement_boundary: str = ""
+    engagement_boundary: AgentEngagementBoundary = Field(default_factory=AgentEngagementBoundary)
     #: Every tier a run may be armed against; `off-limits` is a tier no work order carries.
     env_rules: Literal[EnvRules.READ_ONLY, EnvRules.CONTROLLED_WRITE, EnvRules.FULL, ""] = ""
     degradation_caveats: list[str] = Field(default_factory=list)

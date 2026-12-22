@@ -35,8 +35,11 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     payload = {
         "name": "onboarded", "description": "Locally published target", "component_type": "api-backend",
         "product_family": "synthetic", "scenario_type": "blackbox",
-        "environments": {"default_tier": "local", "local": {"host_template": "https://example.test", "rules": "full"}},
-        "required_checks": [{"id": "AUTHN", "skill": "auth", "scope": "session handling"}],
+        "environments": {
+            "default_tier": "local",
+            "local": {"addresses": {"api": "https://example.test"}, "rules": "full"},
+        },
+        "assets": [{"id": "api", "required_checks": [{"id": "AUTHN", "skill": "auth", "scope": "session handling"}]}],
         "integration": {
             "enabled": True, "scenarios": ["autonomous"], "autonomous": {"enabled": False},
             "parameters": {"schema": {"$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -114,7 +117,7 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     assert "does not match" in refused.publication_error
     assert refused.published_bindings == []
     assert runtime.load_valid_spec("onboarded").bundle.revision == manifest.revision
-    payload["required_checks"][0]["skill"] = "not-a-real-check"
+    payload["assets"][0]["required_checks"][0]["skill"] = "not-a-real-check"
     (draft / "target.yaml").write_text(yaml.safe_dump(payload))
     with pytest.raises(BundleInvalid):
         publisher.bundles.prepare(draft)

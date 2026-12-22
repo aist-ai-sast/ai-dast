@@ -69,12 +69,14 @@ Deployment changes and those broader runtime dependencies need their own coordin
 | Section | What it fixes |
 |---|---|
 | Identity | the name, the kind of target, the product family |
-| Environments | the tiers, the stands within each tier, and what a run may write there |
+| Assets | the product's components, each with its own floor and menu |
+| Environments | the tiers, the stands within each tier, each asset's address on a tier, and what a run may write there |
+| Exclusions | the hosts this engagement keeps out, including whole zones by `*.domain` |
 | Authentication | which login methods to exercise, and which accounts — named, never spelled out |
 | Source and build | which repository, and how to pin the revision actually deployed |
 | Dependencies | what must be running before certain checks mean anything |
-| Required checks | the floor: an identifier, the technique, the scope |
-| Exploration menu | candidate surfaces worth working beyond the floor |
+| Required checks | the floor, per asset: an identifier, the technique, the scope |
+| Exploration menu | candidate surfaces worth working beyond the floor, per asset |
 
 ## Tiers, and what a run may do on each
 
@@ -100,6 +102,9 @@ backdoor or malware.
 
 **An operator picks**, and each candidate is shown with its deployed version and deployment date —
 marked unavailable where those cannot be read. Nothing is picked for them.
+
+**A run no commit caused** — a black-box target launched by its integrator — takes the eligible stand its
+inventory ranks first by `priority`.
 
 **An external trigger has nobody to ask**, so the system ranks the stands itself:
 
@@ -143,7 +148,7 @@ closed set.
 | Scenario | The target | What it adds |
 |---|---|---|
 | **Source-driven** | a known product with source and a pinnable build | pin the build and refuse to proceed silently if the pin fails; read the diff since the last run; re-test confirmed findings against production |
-| **Black box** | a deployed target described only by operator- or recon-supplied facts | no source, no build, no diff — version identification becomes fingerprinting, and the attack surface comes from reconnaissance |
+| **Black box** | a deployed target described only by operator- or recon-supplied facts — one URL or a set of hosts, subdomains and addresses per tier | no source, no build, no diff — version identification becomes fingerprinting, and the attack surface beyond the declared assets comes from reconnaissance |
 | **Network perimeter** | an organisation's internet-facing estate, not one product | discover the asset pool afresh, measure it from outside rather than from this machine, slice it by what has been covered least recently; the floor is generated from the selected assets |
 
 The perimeter scenario is also the one that **hides the target-source directory from its own
@@ -164,12 +169,15 @@ that is absolute, or that climbs out of that root, is refused rather than resolv
 
 ## The floor and the menu
 
-- **The floor** — every required check must end the run with a verdict. A missing one fails the run.
-  This is the only mandatory part of testing.
+- **The floor** — every required check the run was budgeted for must end it with a verdict; a missing one
+  fails the run. The budget outranks the floor (below). This is the only mandatory part of testing. It is
+  declared on each asset, so a run tests each address only with the checks that apply to that component; a
+  check that reads an artifact rather than a host is declared once for the whole target.
 - **The menu** — not audited, but not optional: a deep run works all of it, a light run a rotating
   slice, so coverage moves over time instead of repeating.
 
-Both exist to guarantee a minimum, and both are surpassed on a good run. The checks a target declares
+Rows past the run's check budget are deferred, and the next run starts with the ones tested least
+recently. Both exist to guarantee a minimum, and both are surpassed on a good run. The checks a target declares
 are the ones somebody already thought of; the interesting findings are usually the ones nobody listed.
 
 ## The specification is not a scratchpad

@@ -163,6 +163,20 @@ rules:
   paths:
   - dast/engine/activity_logger.py
   - dast/engine/activity_logger_subagent.py
+- part: engagement-boundary-guard
+  criticality:
+  - run-critical
+  - sensitive
+  reviewers:
+  - code
+  - reuse
+  - structure
+  - comment
+  - architecture
+  - security
+  - regression
+  paths:
+  - dast/engine/boundary_guard.py
 - part: findings-and-audit
   criticality:
   - run-critical

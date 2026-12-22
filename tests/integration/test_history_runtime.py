@@ -18,19 +18,21 @@ component_type: spa-frontend
 product_family: acme
 environments:
   default_tier: qa
-  qa: {{host: "{QA}", rules: full}}
-  prod: {{host: "{PROD}", rules: controlled-write}}
+  qa: {{rules: full, addresses: {{web: "{QA}"}}}}
+  prod: {{rules: controlled-write, addresses: {{web: "{PROD}"}}}}
 auth:
   methods:
     - {{id: form-login, type: form}}
   accounts:
     - {{ref: acme-user, role: "standard user"}}
 schema_urls: {{}}
-required_checks:
-  - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
-  - {{id: AUTHZ, skill: idor, scope: "object access across users"}}
-explore:
-  - {{skill: xss, scope: "reflected/stored in app inputs"}}
+assets:
+  - id: web
+    required_checks:
+      - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
+      - {{id: AUTHZ, skill: idor, scope: "object access across users"}}
+    explore:
+      - {{id: XPL-xss, skill: xss, scope: "reflected/stored in app inputs"}}
 """
 RUN_ID = "2026-08-20_qa_deep_acme-web"
 LEAD_JOB = "agent-lead-forged-role"

@@ -9,15 +9,17 @@ component_type: spa-frontend
 product_family: analysis
 environments:
   default_tier: prod
-  prod: {host: "https://analysis.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {app: "https://analysis.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: analysis-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 RUN_ID = "2026-08-20_prod_deep_analysis-web"

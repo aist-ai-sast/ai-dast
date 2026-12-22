@@ -21,7 +21,6 @@ from dastlib.run import lifecycle as lifecycle_mod
 from dastlib.run.run_state_store import (
     initial_run_state,
     load_run_state,
-    scenario_type,
 )
 from dastlib.scenarios import registry as scenarios_registry
 from dastlib.workflow import store as workflow_store_mod
@@ -215,13 +214,16 @@ def record_coverage(run_id, *, runs_dir, load_spec, operator_workspace_dir):
     target_spec = load_spec(target_name)
     if target_spec is None:
         return None
-    scenario = scenarios_registry.resolve(scenario_type(target_spec))
+    scenario = scenarios_registry.scenario_for(target_spec)
     # Imported here: `check_publication` imports `plan_state`, which re-exports this module.
     from dastlib.findings import check_publication
 
     # Refusing: what is measured here is written into the run state as this run's coverage.
     check_ids = check_publication.recorded_results(runs_dir, run_id).analysed_check_ids()
-    record = scenario.coverage(target_spec, workspace_dir=operator_workspace_dir, check_ids=check_ids)
+    plan = plan_models_mod.CheckPlan.model_validate(
+        lifecycle_mod.load_json(run_folder.check_plan_file(runs_dir, run_id), {})
+    )
+    record = scenario.coverage(target_spec, workspace_dir=operator_workspace_dir, check_ids=check_ids, plan=plan)
     state_path = run_folder.run_state_file(runs_dir, run_id)
     with lifecycle_mod.transaction(runs_dir, run_id):
         run_state = load_run_state(

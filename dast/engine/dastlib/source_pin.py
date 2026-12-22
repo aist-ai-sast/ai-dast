@@ -82,13 +82,13 @@ def _resolve_object_id_commit(repo_path, revision):
 
 
 def resolve_source_pin(
-    spec, host="", *, project_root, repos, branch="", token_file="", fetch=False, checkout=True, repo=""
+    spec, addresses=None, *, project_root, repos, branch="", token_file="", fetch=False, checkout=True, repo=""
 ):
     """Resolve (and optionally check out) a deployed commit for `spec`'s source_pin.
 
-    Returns a SourcePinResult; raises SourcePinError on any failure. `host` is the stand base URL
-    (required for the version-endpoint method). `repo` names which declared entry to resolve; the
-    primary one by default.
+    Returns a SourcePinResult; raises SourcePinError on any failure. `addresses` maps asset id to its
+    address on the stand being read; a version-endpoint entry reads the address of the asset it names.
+    `repo` names which declared entry to resolve; the primary one by default.
     """
     sp = spec.source_pin_for(repo) if repo else spec.primary_source_pin()
     if sp is None:
@@ -112,6 +112,7 @@ def resolve_source_pin(
 
     if method is SourcePinMethod.BRANCH_TIP:
         return _resolve_branch_tip(spec, sp, rp, repo, branch=branch, checkout=checkout)
+    host = str((addresses or {}).get(sp.asset or "") or "")
     return _resolve_version_endpoint(
         spec, sp, rp, repo, host=host, token_file=token_file, fetch=fetch, checkout=checkout,
     )
@@ -216,7 +217,9 @@ def _resolve_version_endpoint(spec, sp, rp, repo, *, host, token_file, fetch, ch
     if not endpoint:
         raise SourcePinError(f"source_pin method 'version-endpoint' needs 'endpoint' (got {endpoint!r})")
     if not host:
-        raise SourcePinError("version-endpoint method needs a stand host base URL")
+        raise SourcePinError(
+            f"version-endpoint entry for {repo!r} reads asset {sp.asset!r}, which has no address on this stand"
+        )
     url = _root_host(host).rstrip("/") + "/" + endpoint.lstrip("/")
     labels = sp.commit_labels()
 

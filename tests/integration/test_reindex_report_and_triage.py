@@ -22,18 +22,20 @@ component_type: api-backend
 product_family: {PROGRAM}
 environments:
   default_tier: prod
-  prod: {{host: "{HOST}", rules: read-only}}
+  prod: {{rules: read-only, addresses: {{api: "{HOST}"}}}}
 auth:
   methods:
     - {{id: form-login, type: form}}
   accounts:
     - {{ref: acme-user, role: "standard user"}}
 schema_urls: {{}}
-required_checks:
-  - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
-  - {{id: AUTHZ, skill: idor, scope: "object access across users"}}
-explore:
-  - {{skill: xss, scope: "reflected/stored in app inputs"}}
+assets:
+  - id: api
+    required_checks:
+      - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
+      - {{id: AUTHZ, skill: idor, scope: "object access across users"}}
+    explore:
+      - {{id: XPL-xss, skill: xss, scope: "reflected/stored in app inputs"}}
 """
 RUN = "2026-08-20_prod_deep_acme-api"
 OTHER_RUN = "2026-08-21_prod_deep_acme-api"

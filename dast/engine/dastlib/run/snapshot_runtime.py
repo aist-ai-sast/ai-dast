@@ -170,9 +170,9 @@ def describe_aws_stands(spec, stands):
             for name, block in environments.items()
             if isinstance(block, dict) and list(block.get("stands") or ()) == list(stands)
         ),
-        str(environments.get("default_tier") or ""),
+        spec.default_tier(),
     )
-    block = EnvironmentTier.model_validate(environments.get(tier) or {})
+    block = scenarios_registry_mod.spec_model_for(spec).tier_model().model_validate(environments.get(tier) or {})
     discovery = AwsDiscovery.model_validate(environments.get("aws_discovery") or {})
     aws_profile = block.aws_profile or ""
     if aws_profile and not snapshot_aws_mod.discover_aws_account_id(aws_profile):
@@ -225,7 +225,8 @@ def capture_target_context(
 def _target_context_from_resolved(target_spec, declared_target, resolved_environment, *, project_root, repos):
     """Project runtime-only observations around one already resolved declared target."""
     environment_map = target_spec.environments or {}
-    environment_config = EnvironmentTier.model_validate(resolved_environment.block)
+    tier_model = scenarios_registry_mod.spec_model_for(target_spec).tier_model()
+    environment_config = tier_model.model_validate(resolved_environment.block)
     aws_discovery = AwsDiscovery.model_validate(environment_map.get("aws_discovery") or {})
     aws_profile, aws_context = aws_context_for_target(
         declared_target.stand,
@@ -242,6 +243,7 @@ def _target_context_from_resolved(target_spec, declared_target, resolved_environ
             tier=declared_target.tier,
             stand=declared_target.stand,
             host=declared_target.target_host,
+            addresses=dict(declared_target.addresses),
             rules=declared_target.env_rules,
             aws_profile=aws_profile,
         ),
@@ -319,9 +321,6 @@ def resolve_arming(target_name, run_id, stand, run_type, *, load_spec, hosts="",
             target_scope=hosts or "",
             env_rules=env_rules or "",
         )
-    except host_scope_mod.ScopeNamesNoSingleHost as refusal:
-        print(f"snapshot REFUSED: {refusal}")
-        raise SystemExit(2) from refusal
     except Exception as error:
         return ArmedTarget(
             spec=armed_spec, resolved=resolved_target_models_mod.ResolvedTarget(), error=error

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.workflow_models import EventLevel, WorkflowOperation
 from dastlib.recon import internet_view as internet_view_mod
 
@@ -67,7 +68,7 @@ def _reported(result, message, event):
 
 def _host(value):
     text = str(value or "").strip()
-    parsed = urllib.parse.urlsplit(text if "://" in text else f"//{text}")
+    parsed = host_scope_mod.split_address(text)
     return str(parsed.hostname or "").rstrip(".").lower()
 
 

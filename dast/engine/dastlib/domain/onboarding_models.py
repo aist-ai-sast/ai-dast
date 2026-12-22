@@ -141,6 +141,9 @@ class ProposalCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     target: str
+    #: The asset the check is declared on, `""` for a check that names no host. Left out when empty, so a
+    #: target-level check's stored proposal and the digest approved over it carry no asset field.
+    asset: str = Field(default="", exclude_if=lambda asset: not asset)
     #: The plan section the check is proposed for. Members as a `Literal`, so the published proposal
     #: schema states the values inline.
     category: Literal[PlanSection.FLOOR, PlanSection.EXPLORE]

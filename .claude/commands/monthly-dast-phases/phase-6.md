@@ -41,8 +41,8 @@ the assigned row id. Each distinct beyond-plan lead is returned as separate boun
 
 **Channel 2 — Explore (the spec's `explore[]` menu, not optional).** **Deep run → the ENTIRE menu**;
 **light run → a rotating slice**, which `plan-build` already selected into the worklist (rows outside it are
-`deferred-rotation`). One job per worked item, recorded with **`--check-id XPL-<skill>`** (e.g.
-`XPL-race-condition`) so the Exploration score tracks menu coverage. Every worked item gets a real
+`deferred-rotation`). One job per worked item, recorded with **`--check-id <row id>`** — the id the menu
+entry declares, as the worklist row carries it — so the Exploration score tracks menu coverage. Every worked item gets a real
 evidence-cited verdict — `vuln`/`safe`/`inconclusive`/`not-tested`, never silently dropped — and the
 `safe`-proof discipline above applies here too. Truly-novel chains beyond the menu become separate child work.
 

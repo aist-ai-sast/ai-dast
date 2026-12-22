@@ -48,7 +48,7 @@ def cmd_verdict(args, *, runs_dir):
     record = wanted[0].verdict().model_dump(by_alias=True, exclude_unset=True)
     record.update(verdict_id=wanted[0].identity, result_revision=wanted[0].revision)
     try:
-        production_asset = targets_mod.production_asset_for_run(runs_dir, args.run_id)
+        production = targets_mod.production_surface_for_run(runs_dir, args.run_id)
     except targets_mod.ArmedSpecUnreadable as error:
         # A query answers with what it has. The reader was sent here by its contract to read a cited
         # result before reusing it; withholding the record, its evidence and its trace over one DERIVED
@@ -57,19 +57,19 @@ def cmd_verdict(args, *, runs_dir):
         print(f"verdict: {error}; no production verdict is derived for this record", file=sys.stderr)
         ambiguous = False
     else:
-        ambiguous = _add_production_answer(record, rows, wanted[0], production_asset)
+        ambiguous = _add_production_answer(record, rows, wanted[0], production)
     print(json.dumps(record, indent=2, ensure_ascii=False))
     # The record is printed either way; the code still says the run states no production answer for it.
     return 3 if ambiguous else None
 
 
-def _add_production_answer(record, rows, source, production_asset):
+def _add_production_answer(record, rows, source, production):
     """Put this run's production answer for `source` on the record; True when its rows contradict.
 
     Several rows at one address answer nothing, and that is a fact about the run rather than about this
     query, so it leaves by the code the command refuses by while the record still reaches its reader.
     """
-    speaking = check_result_models_mod.production_status_rows(rows, source, production_asset)
+    speaking = check_result_models_mod.production_status_rows(rows, source, production)
     # The cross-validations among them. `production_status_rows` answers either those or the source row
     # as a fallback, and the two mean different things on the record: only a cross-validation is a
     # `prod_validation` entry.
@@ -82,10 +82,13 @@ def _add_production_answer(record, rows, source, production_asset):
         )
         return True
     # One mechanical business answer, from the rule the store publishes by: a cross-validation row when
-    # the run recorded one, else the source verdict when its own asset is production.
-    prod_status = check_result_models_mod.prod_status_of_rows(speaking)
+    # the run recorded one, the source verdict when its own asset is production, prod-not-validated when
+    # production does not carry its component.
+    prod_status = check_result_models_mod.measured_prod_status(speaking, source, production)
     if prod_status:
         record["prod_status"] = prod_status
+    if not prod and production and (reason := production.unvalidated_reason(source.target)):
+        record["prod_status_reason"] = reason
     if prod:
         record["prod_validation"] = {
             "status": prod[0].status,

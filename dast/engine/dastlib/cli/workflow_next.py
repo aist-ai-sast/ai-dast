@@ -7,7 +7,7 @@ import json
 import os
 from collections.abc import Callable
 
-from dastlib import dispatch as dispatch_mod, secret_scrub as secret_scrub_mod
+from dastlib import secret_scrub as secret_scrub_mod
 from dastlib.domain.agent_execution_models import AgentOutcome
 from dastlib.domain.workflow_models import (
     AgentContractName,
@@ -150,14 +150,9 @@ class WorkflowNext:
 
     def _scenario(self, spec):
         try:
-            scenario = scenarios_registry_mod.resolve(scenarios_registry_mod.scenario_type_for(spec.to_dict()))
+            scenario = scenarios_registry_mod.scenario_for(spec)
         except scenarios_registry_mod.UnknownScenario as refusal:
             raise workflow_store_mod.WorkflowRunInvalid(str(refusal)) from refusal
-        mode_dispatch = dispatch_mod.mode_for_scenario(scenario, self.args.mode)
-        if not mode_dispatch.supported:
-            raise workflow_store_mod.WorkflowRunInvalid(
-                f"{scenario.scenario_type} does not support {self.args.mode}: {mode_dispatch.blocked_by}"
-            )
         return scenario
 
     def _prepare_agent(self, decision, prepared):

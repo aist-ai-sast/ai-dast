@@ -11,7 +11,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
-from dastlib.domain import host_scope as host_scope_mod
+from dastlib.domain import host_scope as host_scope_mod, launch_models as launch_models_mod
 from dastlib.domain.plan_models import PHASES, RunPhase, SurfaceCoverage
 from dastlib.domain.workflow_models import AgentContractName, DerivedQueueName, EventLevel, JobPurpose
 
@@ -137,8 +137,6 @@ class LaunchRequirement(StrEnum):
     REPOSITORY_TRIGGER = "repository-trigger"
     #: The target must declare scan stands.
     DECLARED_STANDS = "declared-stands"
-    #: A person selects the worklist, making the scenario attended-only.
-    OPERATOR_SELECTS_WORKLIST = "operator-selects-worklist"
 
 
 @dataclass(frozen=True)
@@ -164,9 +162,6 @@ class LaunchRequirements:
         """Whether the target must declare the stands a run may be scanned on."""
         return LaunchRequirement.DECLARED_STANDS in self.required
 
-    def operator_selects_worklist(self) -> bool:
-        """Whether a person decides what this run tests, which is what makes a scenario attended-only."""
-        return LaunchRequirement.OPERATOR_SELECTS_WORKLIST in self.required
 
 
 class ScenarioTakesNoAssets(ValueError):
@@ -188,6 +183,23 @@ class GateRequest(Exception):
 
 # Keep the long-standing public exception path used by callers and serialized diagnostics.
 GateRequest.__module__ = "dastlib.workflow.gates"
+
+
+@dataclass(frozen=True)
+class PlannedCheck:
+    """One declared check as a run of one tier owes it: the row, its asset, and that asset's address.
+
+    A target-level row names no asset and no address: its check reads an artifact, not a host.
+    """
+
+    row: object
+    asset: str = ""
+    address: str = ""
+
+    @property
+    def id(self):
+        """The plan row id this check is worked and remembered under."""
+        return self.row.id
 
 
 @dataclass(frozen=True)
@@ -289,6 +301,8 @@ class LaunchPreparation:
     """Mechanical scenario facts prepared before ``snapshot`` arms a run."""
 
     hosts: tuple[str, ...] = ()
+    #: Asset id -> address, for a scenario whose hosts are a deployed product's assets; empty otherwise.
+    addresses: Mapping[str, str] = field(default_factory=dict)
     scoped_assets_path: str = ""
     # The immutable authority pool may be wider than `hosts`: network selects a small seed/floor from
     # everything this run discovered, but an evidence-backed lead may still follow another owned endpoint
@@ -335,16 +349,20 @@ def host_is_within(asset, hosts):
     armed.discard("")
     if candidate in armed:
         return True, "an armed host of this run"
-    if any(candidate.endswith(f".{host}") for host in armed):
+    if any(host_scope_mod.is_at_or_below(candidate, host) for host in armed):
         return True, "below an armed host of this run"
     return False, "not an armed host of this run, so it belongs to another engagement"
+
+
+def scope_head(entry):
+    """The host a scope entry names: its first word, since an entry may carry a path or note after it."""
+    return next(iter(str(entry).split()), "")
 
 
 def asset_is_within(asset, permitted):
     """Check a scoped host/path entry against the permitted host or exact-entry set."""
     text = str(asset)
-    head = text.split()[0] if text.split() else ""
-    accepted, because = host_is_within(head, permitted)
+    accepted, because = host_is_within(scope_head(text), permitted)
     if accepted or text in permitted:
         return True, because if accepted else "named verbatim in this run's permitted set"
     return False, because
@@ -434,10 +452,8 @@ class Scenario(Protocol):
         spec,
         *,
         context: ScenarioCommandContext,
-        target_host="",
-        invocation_scope="",
-        scope_is_a_file=False,
-        limit=0,
+        prepared: launch_models_mod.RunPreparation,
+        invocation: launch_models_mod.LaunchInvocation,
     ) -> LaunchPreparation: ...
 
     def prepare_restored(
@@ -459,16 +475,24 @@ class Scenario(Protocol):
 
     def floor_rows(self, spec, *, assets=()) -> tuple[FloorRow, ...]: ...
 
+    def declared_floor(self, spec, *, environment) -> tuple[PlannedCheck, ...]: ...
+
+    def declared_menu(self, spec, *, environment) -> tuple[PlannedCheck, ...]: ...
+
     def audit_requirements(self) -> AuditRequirements: ...
 
     #: Decide whether a discovered asset is inside this scenario's armed engagement.
-    def accepts_related_asset(self, spec, *, asset, discovered=(), workspace_dir="") -> tuple[bool, str]: ...
+    def accepts_related_asset(self, spec, *, asset, discovered=()) -> tuple[bool, str]: ...
 
     #: Coverage of this run's verdicts over the scenario surface, or ``None`` when not enumerable.
-    def coverage(self, spec, *, workspace_dir, check_ids=()) -> SurfaceCoverage | None: ...
+    def coverage(self, spec, *, workspace_dir, check_ids=(), plan=None) -> SurfaceCoverage | None: ...
 
-    #: Place prior findings on scenario assets; blank entries remain eligible for re-test.
+    #: Place recorded verdicts on scenario assets for evidence: a verdict naming an asset is backed by any
+    #: probe of it, a blank one by its own agent's probes alone.
     def finding_assets(self, spec, *, workspace_dir, findings) -> tuple[str, ...]: ...
+
+    #: Place prior findings on scenario assets for their re-test; blank entries remain eligible for re-test.
+    def prior_finding_assets(self, spec, *, workspace_dir, findings) -> tuple[str, ...]: ...
 
     #: Place command text on scenario assets, preserving input order.
     def command_assets(self, spec, *, workspace_dir, command_texts) -> tuple[tuple[str, ...], ...]: ...

@@ -72,7 +72,7 @@ def ingest_transcript(layout, run_id, transcript_path, agent_id, agent_type=""):
     provenance = provenance or session_registry_mod.SessionRecord()
     redactor = secret_scrub_mod.project_redactor(layout.project_root, layout.database_path)
     try:
-        calls = transcript_reader_mod.bash_calls(transcript_path)
+        calls = transcript_reader_mod.shell_calls(transcript_path)
     except OSError as unreadable:
         # Recorded rather than returned as a bare zero, which the caller cannot tell from a transcript
         # holding no Bash call: the commands this session ran are then absent from the trail and the
@@ -105,8 +105,9 @@ def ingest_transcript(layout, run_id, transcript_path, agent_id, agent_type=""):
             output=output,
             redaction=redactor.status,
             exit_code=call.exit_code,
+            tool=call.tool,
             tool_use_id=call.tool_use_id,
-            source="transcript-reconciliation",
+            source=activity_writer_mod.ActivitySource.TRANSCRIPT_RECONCILIATION,
         )
         result = activity_writer_mod.append(
             runs_dir,

@@ -158,7 +158,8 @@ against the DEPLOYED tree.
 
 | Entry point | Owner | Notes |
 |---|---|---|
-| `PostToolUse` hook → `activity_logger.py` | C12 | product logging; ground-truth trail for verdict rejection |
+| `PreToolUse` hook → `boundary_guard.py` | C12 | refuses a shell, fetch or script-write call naming a host the run's engagement excludes; fails closed inside an armed run |
+| `PostToolUse` hook → `activity_logger.py` | C12 | product logging (shell calls: Bash, Monitor); ground-truth trail for verdict rejection |
 | `SubagentStop` hook → `activity_logger_subagent.py` | C12 | product logging — **out of scope for review triggers per I4** |
 | `/monthly-dast` | C13 | the orchestrator an operator runs; dispatches to a scenario contract |
 | 22 further top-level skills | C13 | |

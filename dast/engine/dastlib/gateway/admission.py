@@ -146,7 +146,6 @@ def _load_capability(runtime, command):
             spec,
             requires_repository=launch.requires_repository(),
             requires_stands=launch.requires_declared_stands(),
-            operator_selects_worklist=launch.operator_selects_worklist(),
         )
     except targets_mod.TargetCapabilityError as error:
         raise DastContractError(
@@ -159,11 +158,13 @@ def _load_capability(runtime, command):
             ContractErrorCode.CAPABILITY_REVISION_MISMATCH,
             "target capability revision changed; synchronize the catalog",
         )
-    # Every repository- or stand-resolved launch requires a trigger.
-    needs_trigger = launch.requires_repository() or targets_mod.enters_stand_selection(
-        spec, requires_declared_stands=launch.requires_declared_stands()
-    )
-    if needs_trigger and command.trigger is None:
+    # A trigger names the commit that caused a run, so exactly a repository-triggered scenario owes one; a
+    # stand pool of a scenario no commit causes is ranked on its declared priority instead.
+    if not launch.requires_repository() and command.trigger is not None:
+        raise DastContractError(
+            ContractErrorCode.INVALID_REQUEST, "this target is caused by no commit and takes no trigger"
+        )
+    if launch.requires_repository() and command.trigger is None:
         raise DastContractError(ContractErrorCode.INVALID_REQUEST, "trigger is required for this target")
     if launch.requires_repository() and command.trigger.repository_key not in capability.repository_keys:
         raise DastContractError(
@@ -402,7 +403,7 @@ def _trigger_resolution_from_json(value):
     # Dynamic runs store a marker ({"resolution": "dynamic", "trigger": {...}}) here, not a real
     # DastTriggerResolution — the stand is resolved live by the scan session, not gateway-side.
     # Treat anything without the resolution fields as "no gateway-side resolution" (None).
-    if "type" not in data or "resolved_commit" not in data:
+    if not isinstance(data, dict) or "type" not in data or "resolved_commit" not in data:
         return None
     return DastTriggerResolution(
         type=data["type"],
@@ -594,18 +595,10 @@ def _terminal_message(runtime, run_id, state, report, failure):
     return " — ".join(parts)
 
 
-#: What a run is told when the stand it was selected on stopped holding the commits it was selected for.
-#: One spelling, because a finished run refuses with it and a stopped run reports it while still delivering.
-_STAND_DRIFTED = "stand source changed during scan"
-
-
-def _stand_drifted(runtime, target_id, selection):
-    """Return whether the selected stand no longer holds its admitted source commits."""
-    current = {
-        candidate.stand_id: candidate
-        for candidate in targets_mod.integration_stand_candidates(runtime.load_spec(target_id))
-    }.get(selection.winner.stand_id)
-    return current is None or current.source_commits != selection.winner.source_commits
+def _stand_drift(runtime, target_id, selection):
+    """Why the selected stand drifted during the scan (`StandSelection.drift`), or `""`."""
+    return selection.drift(targets_mod.integration_stand_candidates(runtime.load_spec(target_id)),
+                           moment="during the scan")
 
 
 def _finalize_run(
@@ -678,9 +671,8 @@ def _project_terminal_result(request: FinalizationRequest) -> TerminalProjection
             StandResolution,
             TerminalProjection,
             _read_report,
-            _stand_drifted,
+            _stand_drift,
             ranked_selection,
-            _STAND_DRIFTED,
         ),
     )
 

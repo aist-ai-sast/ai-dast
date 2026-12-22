@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from dastlib import observability, org_config as org_config_mod, settings as settings_mod
+from dastlib import kernel as kernel_mod, observability, org_config as org_config_mod, settings as settings_mod
 from dastlib.gateway import admission as admission_mod
 from dastlib.kernel import now_utc_z
 from dastlib.registry import targets as targets_mod
@@ -65,6 +65,18 @@ def check_skill_resolver(layout):
     from dastlib.workflow import skill_arguments
 
     return lambda skill: skill_arguments.check_skill_path(layout.project_root, skill)
+
+
+def check_host_resolver(layout):
+    """Answers "is this check bound to a host" from the check's own `arguments:`; False for a non-check,
+    which `resolve_check_skill` already reports."""
+    from dastlib.workflow import skill_arguments
+
+    def names_host(skill):
+        path = skill_arguments.check_skill_path(layout.project_root, skill)
+        return bool(path) and skill_arguments.names_host(kernel_mod.read_text(path))
+
+    return names_host
 
 
 def read_skill_index(layout):
@@ -189,6 +201,7 @@ class EngineRuntime:
             resolve_spec_model=scenarios_registry_mod.resolve_spec_model,
             resolve_launch_requirements=scenarios_registry_mod.launch_requirements_for,
             resolve_check_skill=self.check_skill,
+            check_names_host=check_host_resolver(self.layout),
             duplicate_skill_names=tuple(duplicate_skills),
             declared_aws_profiles=self.declared_aws_profiles,
         )

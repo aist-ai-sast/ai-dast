@@ -16,15 +16,17 @@ component_type: spa-frontend
 product_family: report
 environments:
   default_tier: prod
-  prod: {host: "https://report.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {app: "https://report.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: report-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 _REPORT_RUN_ID = "2026-08-20_prod_deep_report-web"

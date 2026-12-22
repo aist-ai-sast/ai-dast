@@ -189,24 +189,24 @@ class RequiredOutputVerifier:
             results=results,
         )
 
-    def _production_validation_holds(self, _run_id, job, results):
-        return bool(job.inputs) and all(self._production_verdict_exists(item, job, results) for item in job.inputs)
+    def _production_validation_holds(self, run_id, job, results):
+        del run_id
+        return bool(job.inputs and job.validation_asset) and all(
+            self._production_verdict_exists(item, job, results) for item in job.inputs
+        )
 
     @staticmethod
     def _production_verdict_exists(item, job, results):
+        """Whether the PRODVAL row this job owes for `item` is recorded: at the production address the job
+        was minted with (`job.validation_asset`), under the source check's production-validation id."""
         identity = results.identity_of(check_result_models.ResultAddress(
             verdict_id=job.source_verdict_id, item=item, target=job.scope[0] if job.scope else "",
         ))
         source = results.select(verdict_id=identity) if identity else None
         if source is None or check_result_models.is_production_validation(source.check_id):
             return False
-        # A PRODVAL row, not merely a row that speaks for production: `production_status_rows` falls back
-        # to the source itself when the source's own asset IS the production asset, and a prodval job
-        # minted with no target resolves such a source — so the job would settle having recorded nothing.
-        return any(
-            check_result_models.is_production_validation(row.check_id)
-            for row in check_result_models.production_status_rows(results.rows, source, job.validation_asset)
-        )
+        address = check_result_models.production_answer_address(source.check_id, item, job.validation_asset)
+        return any((row.check_id, row.item, row.target) == address for row in results.rows)
 
     def _findings_hold(self, run_id, job, results):
         if not self.reports_dir:

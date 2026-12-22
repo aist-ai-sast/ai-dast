@@ -117,8 +117,10 @@ def test_running_gateway_discovers_and_refreshes_approved_instance_targets(isola
             (draft / "target.yaml").write_text(yaml.safe_dump({
                 "name": "application", "description": description, "scenario_type": "blackbox",
                 "component_type": "api-backend", "product_family": "example",
-                "environments": {"default_tier": "test", "test": {"host": "https://example.test", "rules": "full"}},
-                "required_checks": [{"id": "PUBLIC", "skill": "auth", "scope": "public endpoints"}],
+                "environments": {"default_tier": "test", "test": {
+                    "addresses": {"application": "https://example.test"}, "rules": "full"}},
+                "assets": [{"id": "application",
+                            "required_checks": [{"id": "PUBLIC", "skill": "auth", "scope": "public endpoints"}]}],
                 "integration": {
                     "enabled": True, "scenarios": ["autonomous"], "autonomous": {"enabled": False},
                     "parameters": {

@@ -49,8 +49,11 @@ def test_every_scenario_declares_complete_launch_mode_contracts():
         record = dispatch.for_scenario(scenario_type).to_dict()
 
         assert sorted(record["launch_modes"]) == ["attended", "unattended"], scenario_type
-        for mode in record["launch_modes"].values():
-            assert mode["supported"] or mode["blocked_by"], scenario_type
+        for mode_name, mode in record["launch_modes"].items():
+            # Every scenario runs in both modes, so the record carries no eligibility of its own to read.
+            assert "supported" not in mode and "blocked_by" not in mode, scenario_type
+            assert mode["mode"] == mode_name, scenario_type
+            assert mode["contract"], scenario_type
             assert mode["operator_input_gates_from"], scenario_type
             assert mode["run_parameters_from"], scenario_type
             assert mode["run_id_from"], scenario_type
@@ -148,23 +151,23 @@ def test_a_gate_the_engine_settles_carries_no_pre_authorised_answer():
         )
 
 
-def test_the_engine_decides_which_scenarios_the_unattended_mode_may_run():
-    """Dispatch refuses unattended scenarios whose worklist requires operator judgment."""
-    unattended = {
-        name: dispatch.for_scenario(name).to_dict()["launch_modes"]["unattended"] for name in registry.SCENARIOS
-    }
+def test_every_scenario_dispatches_in_both_launch_modes_to_the_mode_s_own_contract():
+    """Every scenario runs attended and unattended; the mode, not the scenario, picks the mode contract.
 
-    # Eligibility follows from what each scenario says it needs, never from a scenario declaring itself
-    # launchable. The perimeter scenario materialises its pool afresh every run and is still admitted:
-    # `perimeter-select` picks the slice under the spec's caps against the coverage ledger, with no person in
-    # that loop. Blackbox answers that a person chooses its worklist, and the refusal follows from that.
-    assert unattended["network"]["supported"] is True
-    assert unattended["source-driven"]["supported"] is True
-    assert unattended["blackbox"]["supported"] is False
-    assert "person chooses" in unattended["blackbox"]["blocked_by"]
-    assert all(
-        dispatch.for_scenario(name).to_dict()["launch_modes"]["attended"]["supported"] for name in registry.SCENARIOS
-    )
+    A scenario's worklist is its spec's declared floor, so nothing about any scenario needs a person in the
+    loop, and the dispatch record of every scenario names the same two mode contracts — the shared `MODES`
+    table, unaltered.
+    """
+    for name in registry.SCENARIOS:
+        modes = {mode.mode: mode for mode in dispatch.for_scenario(name).modes}
+
+        assert set(modes) == set(dispatch.MODES), name
+        for mode, declared in dispatch.MODES.items():
+            assert modes[mode] == declared, name
+
+    blackbox = dispatch.for_scenario("blackbox").to_dict()["launch_modes"]
+    assert blackbox["unattended"]["contract"] == ".claude/commands/scenario-autonomous.md"
+    assert blackbox["attended"]["contract"] == ".claude/commands/monthly-dast.md"
 
 
 def test_a_scenario_states_what_a_run_of_it_needs_before_admission_checks_it():
@@ -178,28 +181,26 @@ def test_a_scenario_states_what_a_run_of_it_needs_before_admission_checks_it():
     source_driven = registry.resolve("source-driven").launch_requirements()
     assert source_driven.requires_repository() is True
     assert source_driven.requires_declared_stands() is True
-    assert source_driven.operator_selects_worklist() is False
 
     perimeter = registry.resolve("network").launch_requirements()
     assert perimeter.requires_repository() is False
     assert perimeter.requires_declared_stands() is False
-    assert perimeter.operator_selects_worklist() is False
 
     blackbox = registry.resolve("blackbox").launch_requirements()
     assert blackbox.requires_repository() is False
-    # True, and not because blackbox runs unattended — it does not. It tests one declared deployment, so the
-    # stand is a fact its spec carries; what it lacks is a repository and a reproducible worklist.
+    # It tests one declared deployment, so the stand is a fact its spec carries; what it lacks is a
+    # repository. Its worklist is the spec's assets and floor, so a declared stand is all it requires.
     assert blackbox.requires_declared_stands() is True
-    assert blackbox.operator_selects_worklist() is True
+    assert blackbox.required == {base.LaunchRequirement.DECLARED_STANDS}
 
 
 def test_a_scenario_declares_only_the_requirements_it_has():
     """The set is what a scenario states, so silence about a requirement is not an answer of False.
 
-    `A155` records the cost the record of booleans carried: a fourth requirement was a field EVERY scenario
-    had to answer, including the ones it does not concern. Here a scenario names what applies to it, and the
-    perimeter scenario — which needs neither a repository, nor a declared stand, nor a person — declares an
-    empty set rather than three falses.
+    A record of booleans makes every requirement a field EVERY scenario has to answer, including the ones it
+    does not concern. Here a scenario names what applies to it, and the
+    perimeter scenario — which needs neither a repository nor a declared stand — declares an empty set rather
+    than two falses.
     """
     perimeter = registry.resolve("network").launch_requirements()
     assert perimeter.required == frozenset()
@@ -214,15 +215,18 @@ def test_a_scenario_declares_only_the_requirements_it_has():
 def test_a_requirement_outside_the_vocabulary_is_refused_at_construction():
     """A misspelled requirement is a predicate that silently answers False for what a scenario meant to say.
 
-    The coercion is what turns that into a refusal: `blackbox` declaring `"operator-selects-worklists"`
-    would otherwise construct, answer `operator_selects_worklist() is False`, and the unattended mode would
-    admit a scenario whose worklist nobody chooses.
+    The coercion is what turns that into a refusal: a scenario declaring `"declared-stand"` would otherwise
+    construct, answer `requires_declared_stands() is False`, and admission would launch it on a target that
+    names no stand. `"operator-selects-worklist"`, which is no requirement, is refused the same way rather
+    than silently ignored.
     """
     with pytest.raises(ValueError):
-        base.LaunchRequirements(frozenset({"operator-selects-worklists"}))
+        base.LaunchRequirements(frozenset({"declared-stand"}))
+    with pytest.raises(ValueError):
+        base.LaunchRequirements(frozenset({"operator-selects-worklist"}))
 
-    spelled_out = base.LaunchRequirements(frozenset({"operator-selects-worklist"}))
-    assert spelled_out.operator_selects_worklist() is True
+    spelled_out = base.LaunchRequirements(frozenset({"declared-stands"}))
+    assert spelled_out.requires_declared_stands() is True
 
 
 def test_dispatching_a_scenario_the_engine_does_not_implement_refuses():
@@ -247,8 +251,10 @@ def test_a_spec_naming_an_unimplemented_scenario_is_refused_readably_by_the_comm
         "component_type": "api-backend",
         "product_family": "catalog",
         "scenario_type": "pci",
-        "environments": {"default_tier": "test", "test": {"host": "https://test.invalid", "rules": "full"}},
-        "required_checks": [{"id": "AUTH", "skill": "auth"}],
+        "environments": {
+            "default_tier": "test", "test": {"addresses": {"app": "https://test.invalid"}, "rules": "full"},
+        },
+        "assets": [{"id": "app", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
     })
 
     result = isolated_dast.run("targets", "capabilities", "unimplemented-scenario", check=False)

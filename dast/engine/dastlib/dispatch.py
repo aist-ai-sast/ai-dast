@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from dastlib.domain.workflow_models import LaunchMode
 from dastlib.scenarios import base, registry
@@ -17,15 +17,11 @@ class ModeDispatch:
     operator_input_gates_from: str
     run_parameters_from: str
     run_id_from: str
-    supported: bool = True
-    blocked_by: str = ""
 
     def to_dict(self):
         return {
             "mode": str(self.mode),
             "contract": self.contract,
-            "supported": self.supported,
-            "blocked_by": self.blocked_by,
             "operator_input_gates_from": self.operator_input_gates_from,
             "run_parameters_from": self.run_parameters_from,
             "run_id_from": self.run_id_from,
@@ -78,35 +74,12 @@ class ScenarioDispatch:
         }
 
 
-#: Unattended mode cannot choose a worklist that requires operator judgment.
-_OPERATOR_SELECTED_HAS_NO_UNATTENDED_ANSWER = (
-    "a person chooses what this scenario tests, and the unattended mode auto-passes the confirmation gate "
-    "that would be that choice"
-)
-
-
-def mode_for_scenario(scenario, mode):
-    """One mode's dispatch for one scenario, with eligibility decided in one shared place.
-
-    Both the capability endpoint and the launch/continue application paths call this function.  Otherwise
-    an attended-only scenario can be advertised as blocked while a direct workflow command still starts it.
-    """
-    selected = LaunchMode(mode)
-    declared = MODES[selected]
-    # Eligibility is a CONSEQUENCE of what the scenario says it needs, never a separate claim it makes about
-    # itself. A scenario that declares its own launchability is one the engine believes on its word; this asks
-    # the question the answer actually follows from — is there a person in the loop choosing the worklist.
-    if selected is LaunchMode.UNATTENDED and scenario.launch_requirements().operator_selects_worklist():
-        return replace(declared, supported=False, blocked_by=_OPERATOR_SELECTED_HAS_NO_UNATTENDED_ANSWER)
-    return declared
-
-
 def for_scenario(scenario_type):
     """The dispatch record for one scenario, in every mode. Raises `UnknownScenario` for a type nothing implements."""
     scenario = registry.resolve(scenario_type)
     return ScenarioDispatch(
         scenario_type=scenario.scenario_type,
         scenario_contract=scenario.contract,
-        modes=tuple(mode_for_scenario(scenario, mode) for mode in LaunchMode),
+        modes=tuple(MODES[mode] for mode in LaunchMode),
         gates=tuple(gate.qualified(scenario_type) for gate in scenario.gates()),
     )

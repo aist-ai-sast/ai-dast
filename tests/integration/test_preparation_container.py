@@ -46,8 +46,10 @@ def test_run_builds_and_executes_approved_archive_without_a_git_checkout(isolate
         "name": "archive-build", "description": "Archive build acceptance", "product_family": "acceptance",
         "component_type": "api-backend", "scenario_type": "source-driven",
         "sources": [{"artifact": "application", "archive": identity.model_dump(), "path": ".", "role": "source"}],
-        "environments": {"default_tier": "test", "test": {"host": "https://application.example.test", "rules": "full"}},
-        "required_checks": [{"id": "SOURCE", "skill": "auth", "scope": "application"}],
+        "environments": {"default_tier": "test", "test": {
+            "addresses": {"application": "https://application.example.test"}, "rules": "full"}},
+        "assets": [{"id": "application",
+                    "required_checks": [{"id": "SOURCE", "skill": "auth", "scope": "application"}]}],
     })
     run_id = "archive-source-build"
     isolated_dast.bootstrap(run_id, "archive-build")
@@ -106,9 +108,11 @@ def test_run_builds_pinned_repositories_and_submodule_instead_of_changed_working
         "repos": {"application": "application", "library": "library"},
         "sources": [{"repo": "application", "path": ".", "role": "application"},
                     {"repo": "library", "path": ".", "role": "shared library"}],
-        "environments": {"default_tier": "test", "test": {"host": "https://application.example.test", "rules": "full"}},
+        "environments": {"default_tier": "test", "test": {
+            "addresses": {"application": "https://application.example.test"}, "rules": "full"}},
         "auth": {"methods": [], "accounts": []}, "schema_urls": {},
-        "required_checks": [{"id": "SOURCE", "skill": "auth", "scope": "application"}],
+        "assets": [{"id": "application",
+                    "required_checks": [{"id": "SOURCE", "skill": "auth", "scope": "application"}]}],
     })
     run_id = "pinned-source-build"
     isolated_dast.bootstrap(run_id, "source-build")

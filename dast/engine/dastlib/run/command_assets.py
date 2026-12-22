@@ -55,7 +55,7 @@ def annotate_run(run_id, *, runs_dir, load_spec, workspace_dir, target_spec=None
         target_spec = load_spec(target_name) if (load_spec and target_name) else None
     if target_spec is None:
         return 0, 0, ""
-    scenario = scenarios_registry.resolve(scenarios_registry.scenario_type_for(target_spec.to_dict()))
+    scenario = scenarios_registry.scenario_for(target_spec)
     try:
         return _derive(run_id, scenario, target_spec, runs_dir=runs_dir, workspace_dir=workspace_dir)
     except OSError as error:

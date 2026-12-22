@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 
 from dastlib import kernel as kernel_mod
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.recon import internet_view as internet_view_mod
 from dastlib.scenarios.base import ScenarioSubcommand
 from dastlib.scenarios.network import (
@@ -232,6 +233,7 @@ def _write_selection_artifacts(context, arguments, target_name, recon_dir, pool,
             "changed_exposure": list(pool.delta.changed),
             "vanished": list(pool.delta.vanished),
             "covered_by_other_targets": list(scope.covered_elsewhere),
+            "excluded_by_target": list(scope.excluded),
             "selected": list(scope.selected),
             "deferred": list(scope.deferred),
         },
@@ -266,6 +268,8 @@ def _render_selection(target_name, pool, scope, *, limit, scoped_path, ledger_pa
             f"  {len(scope.covered_elsewhere)} endpoint(s) left to their own target ({owners}) — this slice "
             "spends its slots on surface nobody else tests"
         )
+    if scope.excluded:
+        print(f"  {len(scope.excluded)} endpoint(s) the target excludes are never selected")
     if skipped_reasons := skipped_reasons_of(discovery_sources):
         print(f"  pool was built WITHOUT {', '.join(skipped_reasons)} — this slice is cut from a reduced pool")
     print(
@@ -291,10 +295,16 @@ def cmd_perimeter_select(a, context):
     pool = selection_mod.reconcile_pool(repository, endpoints, spec.network_check_skills(), run_date)
 
     claimed = _claimed_hosts(context, target_name)
+    excluded = {
+        endpoint.name: entry
+        for endpoint in pool.endpoints
+        if (entry := host_scope_mod.excluded(endpoint.name, spec.exclude))
+    }
     limit = a.limit if a.limit is not None else spec.network_scope_setting("default_limit", 10)
     scope = selection_mod.rank_scope(
         pool,
         claimed,
+        excluded,
         run_date=run_date,
         limit=limit,
         recheck_after_days=spec.network_scope_setting("recheck_after_days", 90),

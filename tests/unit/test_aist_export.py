@@ -239,10 +239,12 @@ component_type: api-backend
 product_family: twofamily
 environments:
   default_tier: test
-  test: {host: "https://qa.example.test", rules: full}
+  test: {rules: full, addresses: {app: "https://qa.example.test"}}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 
@@ -343,7 +345,7 @@ def test_the_envelope_names_the_stand_the_run_ranked_against_its_trigger(isolate
     assert metadata["source_commits"] == {"storefront": "d" * 40}
     assert metadata["stand_selection"] == {
         "stand_id": "test", "relation": "divergent", "distance": None,
-        "fallback": "default-branch-freshest",
+        "fallback": "default-branch-freshest", "rule": "git-ancestry",
     }
 
 

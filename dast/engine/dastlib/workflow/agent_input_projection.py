@@ -28,7 +28,7 @@ from dastlib.run import (
     repair as repair_mod,
     skill_updates as skill_updates_mod,
 )
-from dastlib.workflow import skill_arguments
+from dastlib.workflow import facts as facts_mod, skill_arguments
 from dastlib.workflow.agent_input_context import (
     _assert_readable,
     _auth_projection,
@@ -45,7 +45,7 @@ from dastlib.workflow.agent_input_context import (
     _prepared_runbooks,
     _readable_source_checkouts,
     _recon_facts,
-    _resolved_account_privileges,
+    _resolved_accounts,
     _resolved_auth_methods,
     _runbook_payload,
     _select_result,
@@ -255,7 +255,8 @@ def project_check(p, job):
                 operator=org_config_mod.operator_infrastructure(org),
                 oob=(org or {}).get("oob") or {},
                 fixtures=_fixtures_by_key(runbook),
-                account_privileges=_resolved_account_privileges(p),
+                accounts=_resolved_accounts(p),
+                excluded=facts_mod.engagement_boundary(p.runs_dir, p.run_id).excluded,
                 auth_methods=_resolved_auth_methods(p),
                 source_checkouts=_readable_source_checkouts(p, job_id=job.job_id),
                 repository=repository,

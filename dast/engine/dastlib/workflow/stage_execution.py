@@ -331,7 +331,7 @@ def _create_repair_job(
             objective=repair.objective,
             inputs=list(repair.inputs),
             required_outputs=list(repair.required_outputs),
-            **facts_mod.authority(store.runs_dir, run_id),
+            **facts_mod.authority(store.runs_dir, run_id).job_fields(),
         ),
     )
     claim = store.claim(run_id, ENGINE_CLAIMANT, job_id=job_id)

@@ -25,13 +25,17 @@ def _spec(stands=("alpha", "beta")):
         {
             "name": "probe-target",
             "repos": {"probe-repo": "probe-repo"},
-            "source_pin": [{"method": "version-endpoint", "endpoint": "GET /probe/version", "repo": "probe-repo"}],
+            "assets": [{"id": "app"}],
+            "source_pin": [{
+                "method": "version-endpoint", "endpoint": "GET /probe/version", "repo": "probe-repo",
+                "asset": "app",
+            }],
             "environments": {
                 "default_tier": "test",
                 "test": {
                     "aws_profile": "probe-profile",
                     "stands": list(stands),
-                    "host_template": "https://{stand}.example.test",
+                    "addresses": {"app": "https://{stand}.example.test"},
                 },
             },
         }
@@ -95,7 +99,7 @@ def test_candidates_are_the_declared_stands_with_each_commit_resolved(monkeypatc
     monkeypatch.setattr(
         stand_resolution.source_pin_mod,
         "resolve_source_pin",
-        lambda spec_, host, **kw: _pin(commits[host]),
+        lambda spec_, addresses, **kw: _pin(commits[addresses["app"]]),
     )
     out, _refusals = stand_resolution.resolve_live_candidates(_spec(), _cfg(), **_locations())
     assert [c.stand_id for c in out] == ["alpha", "beta"]
@@ -105,32 +109,47 @@ def test_candidates_are_the_declared_stands_with_each_commit_resolved(monkeypatc
 
 
 def _two_component_spec():
-    """A stand running two components, each publishing its own version endpoint."""
+    """A stand running two components, each its own asset publishing its own version endpoint."""
     return TargetSpec.from_mapping(
         {
             "name": "probe-target",
             "repos": {"portal": "portal", "backend": "backend"},
+            "assets": [{"id": "portal"}, {"id": "backend"}],
             "source_pin": [
-                {"method": "version-endpoint", "endpoint": "GET /static/version.txt", "repo": "portal"},
-                {"method": "version-endpoint", "endpoint": "GET /build/version", "repo": "backend"},
+                {
+                    "method": "version-endpoint", "endpoint": "GET /static/version.txt", "repo": "portal",
+                    "asset": "portal",
+                },
+                {
+                    "method": "version-endpoint", "endpoint": "GET /build/version", "repo": "backend",
+                    "asset": "backend",
+                },
             ],
             "environments": {
                 "default_tier": "test",
-                "test": {"stands": ["alpha"], "host_template": "https://{stand}.example.test"},
+                "test": {
+                    "stands": ["alpha"],
+                    "addresses": {
+                        "portal": "https://{stand}.example.test",
+                        "backend": "https://api.{stand}.example.test",
+                    },
+                },
             },
         }
     )
 
 
 def test_a_stand_running_two_components_is_selectable_by_either_component(monkeypatch):
-    """Each declared pin is read against the one host, so a trigger on the second component's
+    """Each declared pin is read against the stand's addresses, so a trigger on the second component's
     repository ranks that stand on that component's commit."""
     commits = {"portal": "a" * 40, "backend": "b" * 40}
-    monkeypatch.setattr(
-        stand_resolution.source_pin_mod,
-        "resolve_source_pin",
-        lambda spec_, host, *, repo="", **kw: _pin(commits[repo], repo=repo),
-    )
+    read = []
+
+    def fake(spec_, addresses, *, repo="", **kw):
+        read.append((repo, dict(addresses)))
+        return _pin(commits[repo], repo=repo)
+
+    monkeypatch.setattr(stand_resolution.source_pin_mod, "resolve_source_pin", fake)
     cfg = IntegrationDynamicConfig(
         tier="test", resolver=StandInventoryResolver.DEPLOYED_STANDS, commit_repo="portal",
         default_labels={"env": "test"},
@@ -141,6 +160,8 @@ def test_a_stand_running_two_components_is_selectable_by_either_component(monkey
 
     assert [c.stand_id for c in candidates] == ["alpha"]
     assert candidates[0].source_commits == {"portal": "a" * 40, "backend": "b" * 40}
+    stand_addresses = {"portal": "https://alpha.example.test", "backend": "https://api.alpha.example.test"}
+    assert read == [("portal", stand_addresses), ("backend", stand_addresses)]
 
     class _History:
         def resolve_trigger(self, trigger, *, resolved_at):
@@ -167,12 +188,12 @@ def test_a_stand_running_two_components_is_selectable_by_either_component(monkey
 
 
 def test_a_deployed_stand_the_tier_does_not_declare_never_becomes_a_candidate(monkeypatch):
-    # The bound on an unattended run: the pin resolver here succeeds for ANY host, so an undeclared
+    # The bound on an unattended run: the pin resolver here succeeds for ANY address, so an undeclared
     # stand would be selectable if the pool were discovered instead of declared.
     monkeypatch.setattr(
         stand_resolution.source_pin_mod,
         "resolve_source_pin",
-        lambda spec_, host, **kw: _pin("c" * 40),
+        lambda spec_, addresses, **kw: _pin("c" * 40),
     )
     out, _refusals = stand_resolution.resolve_live_candidates(
         _spec(stands=("alpha",)), _cfg(), **_locations())
@@ -189,7 +210,7 @@ def test_a_trigger_on_a_repository_no_stand_reported_is_refused_naming_that_repo
     monkeypatch.setattr(
         stand_resolution.source_pin_mod,
         "resolve_source_pin",
-        lambda spec_, host, *, repo="", **kw: (
+        lambda spec_, addresses, *, repo="", **kw: (
             _pin("a" * 40, repo=repo) if repo == "portal"
             else (_ for _ in ()).throw(source_pin_mod.SourcePinError("no endpoint"))
         ),
@@ -237,7 +258,7 @@ def test_a_pin_entry_that_could_not_be_read_is_named_rather_than_dropped(monkeyp
     Swallowing it makes an unreachable version endpoint indistinguishable from a stand that does not
     run that component, and the run is then attributed to a commit map missing a repository.
     """
-    def fake(spec_, host, *, repo="", **kw):
+    def fake(spec_, addresses, *, repo="", **kw):
         if repo == "backend":
             raise source_pin_mod.SourcePinError("could not GET /backend/version")
         return _pin("a" * 40, repo=repo)
@@ -279,8 +300,8 @@ def test_a_refusal_names_the_stand_whose_deployed_commit_could_not_be_read(monke
 
 
 def test_a_declared_stand_whose_commit_cannot_be_resolved_is_dropped(monkeypatch):
-    def fake(spec_, host, **kw):
-        if "beta" in host:
+    def fake(spec_, addresses, **kw):
+        if "beta" in addresses["app"]:
             raise source_pin_mod.SourcePinError("could not GET version")
         return _pin("d" * 40)
 
@@ -296,17 +317,21 @@ def test_a_tier_with_one_fixed_host_yields_exactly_that_host(monkeypatch):
         {
             "name": "probe-target",
             "repos": {"probe-repo": "probe-repo"},
-            "source_pin": [{"method": "version-endpoint", "endpoint": "GET /probe/version", "repo": "probe-repo"}],
+            "assets": [{"id": "app"}],
+            "source_pin": [{
+                "method": "version-endpoint", "endpoint": "GET /probe/version", "repo": "probe-repo",
+                "asset": "app",
+            }],
             "environments": {
                 "default_tier": "live",
-                "live": {"host": "https://only.example.test", "rules": "controlled-write"},
+                "live": {"addresses": {"app": "https://only.example.test"}, "rules": "controlled-write"},
             },
         }
     )
     seen = []
 
-    def fake(spec_, host, **kw):
-        seen.append(host)
+    def fake(spec_, addresses, **kw):
+        seen.append(addresses["app"])
         return _pin("f" * 40)
 
     monkeypatch.setattr(stand_resolution.source_pin_mod, "resolve_source_pin", fake)

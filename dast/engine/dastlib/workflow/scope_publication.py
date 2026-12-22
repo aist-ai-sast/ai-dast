@@ -46,12 +46,15 @@ class ScopePublisher:
         self.record_transition = record_transition
         self.write_ledger = write_ledger
 
-    def publish(self, run_id, ledger, relations, jobs, *, granted, rejected=()):
-        """Persist accepted relations and child jobs, rolling back the relation file on failure."""
+    def publish(self, run_id, ledger, publication, *, granted):
+        """Persist a `ScopePublication`'s accepted and refused relations and child jobs, rolling back the
+        relation file on failure."""
+        relations, jobs, refused = publication.relations, publication.jobs, publication.refused
         relation_path = run_folder.workflow_scope_relations_file(self.runs_dir, run_id)
         stored = ScopeRelations.model_validate(self.read_json(relation_path, {}) or {})
         stored.run_id = run_id
         added_relations, known_assets = self._add_relations(stored, relations)
+        added_refusals = self._add_refusals(stored, refused)
         # Deliberately not `permitted_assets`: that reads the persisted relations, and these jobs
         # may scope an asset this same publication is admitting, which is not on disk yet.
         admitted = (
@@ -59,7 +62,7 @@ class ScopePublisher:
             *known_assets,
         )
         added_jobs, budget_rejections = self._add_jobs(ledger, jobs, granted=granted, admitted=admitted)
-        rejected = (*rejected, *budget_rejections)
+        rejected = (*publication.rejected, *budget_rejections)
         known_rejections = {row.proposal.job_id for row in ledger.rejected_proposals}
         additions = [row for row in rejected if row.proposal.job_id not in known_rejections]
         for row in additions:
@@ -70,10 +73,37 @@ class ScopePublisher:
                 job_id=row.proposal.job_id, phase=row.proposal.phase,
                 message=self.short(self.redact(f"lead retained, not admitted: {row.reason}"), 900),
             ))
-        if not added_relations and not added_jobs and not additions:
+        if not added_relations and not added_refusals and not added_jobs and not additions:
             return
         self._record_relation_events(ledger, added_relations)
-        self._persist(run_id, ledger, stored, relation_path, added_relations=added_relations)
+        self._record_refusal_events(ledger, added_refusals)
+        self._persist(
+            run_id, ledger, stored, relation_path, relations_changed=bool(added_relations or added_refusals),
+        )
+
+    def _add_refusals(self, stored, refused):
+        known = {(row.asset, row.parent_job_id) for row in stored.refused}
+        added = []
+        for refusal in refused:
+            candidate = refusal.model_copy()
+            if (candidate.asset, candidate.parent_job_id) in known:
+                continue
+            candidate.recorded_at = self.now()
+            stored.refused.append(candidate)
+            known.add((candidate.asset, candidate.parent_job_id))
+            added.append(candidate)
+        return added
+
+    def _record_refusal_events(self, ledger, added_refusals):
+        for refusal in added_refusals:
+            ledger.events.append(WorkflowEvent(
+                event_id=uuid.uuid4().hex, timestamp=self.now(), level=EventLevel.WARN,
+                operation=WorkflowOperation.ADMISSION_REJECTED, job_id=refusal.parent_job_id,
+                message=self.short(self.redact(
+                    f"related asset kept outside the engagement: {refusal.asset} from seed "
+                    f"{refusal.seed_asset} — {refusal.refused_because}"
+                ), 900),
+            ))
 
     def _add_relations(self, stored, relations):
         known_assets = {row.asset for row in stored.relations}
@@ -144,14 +174,14 @@ class ScopePublisher:
                 )
             )
 
-    def _persist(self, run_id, ledger, stored, relation_path, *, added_relations):
+    def _persist(self, run_id, ledger, stored, relation_path, *, relations_changed):
         previous = None
         had_relation_file = os.path.exists(relation_path)
         if had_relation_file:
             with open(relation_path, encoding="utf-8") as handle:
                 previous = handle.read()
         try:
-            if added_relations:
+            if relations_changed:
                 stored.updated_at = self.now()
                 os.makedirs(os.path.dirname(relation_path), exist_ok=True)
                 relation_payload = stored.model_dump(by_alias=True, exclude_unset=False)
@@ -161,7 +191,7 @@ class ScopePublisher:
                 )
             self.write_ledger(run_id, ledger)
         except Exception:
-            if added_relations:
+            if relations_changed:
                 if had_relation_file:
                     kernel_mod.atomic_write(relation_path, previous)
                 elif os.path.exists(relation_path):

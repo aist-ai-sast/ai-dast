@@ -159,7 +159,7 @@ def transcript_reconciliation(runs_dir, run_id):
             unreadable.append(f"{os.path.basename(path)}: registered transcript is missing")
             continue
         try:
-            calls = transcript_reader_mod.bash_calls(path)
+            calls = transcript_reader_mod.shell_calls(path)
         except OSError as failure:
             # Named and carried on, not returned: one damaged file degrades the reconciliation rather
             # than cancelling it, so what the other transcripts show is still reported.

@@ -9,7 +9,7 @@ from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.store import WorkflowStore
 
 
-def _arm_tracker_run(isolated_dast, run_id="tracker-run"):
+def _arm_tracker_run(isolated_dast, run_id="tracker-run", resolved=None):
     run = isolated_dast.history_dir / "runs" / run_id
     snapshot = run / "snapshot"
     snapshot.mkdir(parents=True)
@@ -19,7 +19,7 @@ def _arm_tracker_run(isolated_dast, run_id="tracker-run"):
                 "name": "demo",
                 "tracker": {
                     "enabled": True,
-                    "assets": {"include_resolved_host": True, "aliases": ["Demo API"]},
+                    "assets": {"include_resolved_hosts": True, "aliases": ["Demo API"]},
                     "queries": [
                         {
                             "id": "open-security",
@@ -39,7 +39,7 @@ def _arm_tracker_run(isolated_dast, run_id="tracker-run"):
     )
     (snapshot / "resolved-target.json").write_text(
         json.dumps(
-            {
+            resolved or {
                 "target_name": "demo",
                 "target_host": "https://api.demo.example/v1",
             }
@@ -221,10 +221,10 @@ component_type: api-backend
 product_family: orbit
 environments:
   default_tier: test
-  test: {stands: [qa], host_template: "https://{stand}.orbit.example.test", rules: full}
+  test: {stands: [qa], addresses: {api: "https://{stand}.orbit.example.test"}, rules: full}
 tracker:
   enabled: true
-  assets: {include_resolved_host: true, aliases: [orbit-backend, orbit-portal-backend, partners-api]}
+  assets: {include_resolved_hosts: true, aliases: [orbit-backend, orbit-portal-backend, partners-api]}
   queries:
     - id: recent-target-mentions
       purposes: [dedup]
@@ -238,8 +238,10 @@ tracker:
         (issueType = "Security Issue" AND statusCategory != Done) AND ${asset_clause} ${key_clause}
         ORDER BY priority ASC, created ASC
 schema_urls: {}
-required_checks:
-  - {id: BOLA, skill: idor, scope: "cross-tenant object access"}
+assets:
+  - id: api
+    required_checks:
+      - {id: BOLA, skill: idor, scope: "cross-tenant object access"}
 """
 
 #: The same tracker shape on the network scenario, whose surface is a run-frozen asset selection
@@ -255,9 +257,9 @@ environments:
 scenario_type: network
 tracker:
   enabled: true
-  # `include_resolved_host: false` and `include_selected_assets: true` are the network shape: this
+  # `include_resolved_hosts: false` and `include_selected_assets: true` are the network shape: this
   # scenario resolves no host, and its surface is the run-frozen asset selection.
-  assets: {include_resolved_host: false, include_selected_assets: true, aliases: [external estate]}
+  assets: {include_resolved_hosts: false, include_selected_assets: true, aliases: [external estate]}
   queries:
     - id: recent-target-mentions
       purposes: [dedup]
@@ -309,6 +311,7 @@ def _arm_shipped_target_run(isolated_dast, target_name="orbit-backend", run_id="
                 "target_name": target_name,
                 "tier": "test",
                 "target_host": "https://api.demo.example/v1",
+                "addresses": {} if target_name == "estate" else {"api": "https://api.demo.example/v1"},
                 "env_rules": "full",
             }
         ),
@@ -376,6 +379,34 @@ def test_tracker_sync_renders_assets_normalises_and_stores_once(monkeypatch, iso
 
     assert command(Namespace(run_id="tracker-run", refresh=False)) == 0
     assert len(calls) == 2, "an ordinary resume must use the run's immutable tracker snapshot"
+
+
+def test_a_run_of_several_assets_matches_issues_on_every_assets_host(monkeypatch, isolated_dast):
+    """A run testing several assets has no single host; every asset's address is a term an issue binds to."""
+    _arm_tracker_run(isolated_dast, resolved={
+        "target_name": "demo", "target_host": "",
+        "addresses": {"site": "https://demo.example", "admin": "https://admin.demo.example/panel"},
+    })
+    calls = []
+
+    class FakeJira:
+        site_url = "https://tracker.example"
+
+        def jira_search(self, jql, **kwargs):
+            calls.append(jql)
+            return [{"key": "SEC-7", "fields": {
+                "summary": "admin.demo.example exposes another tenant's invoices",
+                "status": {"name": "Open", "statusCategory": {"name": "In Progress"}},
+                "priority": {"name": "High"}, "updated": "2026-08-20T10:00:00.000+0000",
+                "issuetype": {"name": "Security Issue"}, "project": {"key": "SEC"}, "labels": [],
+            }}]
+
+    monkeypatch.setattr(tracker_mod.atlassian_mod, "client_from_org", lambda org, service: FakeJira())
+    assert isolated_dast.load_command("tracker-sync")(Namespace(run_id="tracker-run", refresh=False)) == 0
+    assert 'text ~ "demo.example"' in calls[0] and 'text ~ "admin.demo.example"' in calls[0]
+    artifact = json.loads((isolated_dast.history_dir / "runs" / "tracker-run" / "artifacts"
+                           / "jira-known-issues.json").read_text())
+    assert "admin.demo.example" in artifact["issues"][0]["matched_assets"]
 
 
 def test_monthly_target_syncs_jira_then_plans_and_queries_the_regression(monkeypatch, isolated_dast, capsys):

@@ -75,11 +75,12 @@ component_type: api-backend
 product_family: portable
 environments:
   default_tier: test
-  test: {aws_profile: portable-test, stands: [qa, qa2], host_template: "https://{stand}.example.test", rules: full}
-  prod: {aws_profile: portable-prod, host: "https://live.example.test", rules: controlled-write}
+  test: {aws_profile: portable-test, stands: [qa, qa2], addresses: {api: "https://{stand}.example.test"}, rules: full}
+  prod: {aws_profile: portable-prod, addresses: {api: "https://live.example.test"}, rules: controlled-write}
 auth:
   methods:
-    - {id: password-grant, type: oauth2-password, token_url: "https://{host}/oauth2/token", client_id: "3rdParty"}
+    - {id: password-grant, type: oauth2-password, token_url: "https://{host}/oauth2/token", client_id: "3rdParty",
+       asset: api}
   accounts:
     - {ref: primary, privilege: high, tier: test, role: "account owner"}
     - {ref: secondary, privilege: low, tier: test, role: "second tenant for cross-tenant checks"}
@@ -90,9 +91,12 @@ source_pin:
     endpoint: "GET /maintenance/version"
     parse: "`revision` is the deployed build's short git SHA"
     repo: portable_service
+    asset: api
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: api
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 
@@ -103,6 +107,14 @@ def _resolves_every_skill(_skill):
     disable the check-reference rule for every caller that forgot it.
     """
     return "/checks/any.md"
+
+
+def _every_check_names_a_host(_skill):
+    """A placement resolver that says every check binds a host, so each row belongs on an asset.
+
+    Passed explicitly for the same reason as `_resolves_every_skill`: the validator takes no default.
+    """
+    return True
 
 
 def test_external_catalog_is_isolated_and_updates_without_a_process_restart(tmp_path):
@@ -220,6 +232,7 @@ def test_a_source_driven_spec_validates_on_a_tree_that_carries_no_schema_of_its_
             resolve_spec_model=resolve_spec_model,
             resolve_launch_requirements=launch_requirements_for,
             resolve_check_skill=_resolves_every_skill,
+            check_names_host=_every_check_names_a_host,
             declared_aws_profiles=declared_aws_profiles,
         )
         assert problems == [], f"the source-driven model rejected a shipped spec from {module}: {problems}"
@@ -254,8 +267,8 @@ def test_an_organisations_own_schema_accepts_and_rejects_by_its_extra_policy(tmp
         "description": "short",
         "component_type": "api-backend",
         "product_family": "cloud",
-        "environments": {},
-        "required_checks": [{"id": "AUTH", "skill": "auth"}],
+        "environments": {"default_tier": "test", "test": {"addresses": {"api": "https://portable.example.test"}}},
+        "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
     }
     problems = validate_target_spec(
         payload,
@@ -264,6 +277,7 @@ def test_an_organisations_own_schema_accepts_and_rejects_by_its_extra_policy(tmp
         resolve_spec_model=resolve_spec_model,
         resolve_launch_requirements=launch_requirements_for,
         resolve_check_skill=_resolves_every_skill,
+        check_names_host=_every_check_names_a_host,
     )
     assert problems, "the organisation's own schema was not applied, so its extra requirement is unenforced"
     assert any("description" in problem for problem in problems), problems
@@ -276,6 +290,7 @@ def test_an_organisations_own_schema_accepts_and_rejects_by_its_extra_policy(tmp
         resolve_spec_model=resolve_spec_model,
         resolve_launch_requirements=launch_requirements_for,
         resolve_check_skill=_resolves_every_skill,
+        check_names_host=_every_check_names_a_host,
     ) == []
 
 
@@ -287,8 +302,8 @@ def test_an_invalid_organisation_schema_refuses_validation_with_an_operator_faci
         "description": "catalog backend",
         "component_type": "api-backend",
         "product_family": "cloud",
-        "environments": {},
-        "required_checks": [{"id": "AUTH", "skill": "auth"}],
+        "environments": {"default_tier": "test", "test": {"addresses": {"api": "https://portable.example.test"}}},
+        "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
     }
 
     problems = validate_target_spec(
@@ -298,6 +313,7 @@ def test_an_invalid_organisation_schema_refuses_validation_with_an_operator_faci
         resolve_spec_model=resolve_spec_model,
         resolve_launch_requirements=launch_requirements_for,
         resolve_check_skill=_resolves_every_skill,
+        check_names_host=_every_check_names_a_host,
     )
 
     assert any("organisation schema file is invalid" in problem for problem in problems)

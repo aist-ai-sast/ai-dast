@@ -38,6 +38,7 @@ from dastlib.domain.workflow_models import (  # noqa: E402
     DerivedQueueName,
     JobPurpose,
     RequiredOutput,
+    ScopePublication,
 )
 from dastlib.integration_contract import DastRunState  # noqa: E402
 
@@ -151,22 +152,25 @@ def _write_run_state(runs_dir: Path, run_id: str, *, phase: str, lifecycle: Dast
 
 
 def _spec_facts(runtime, target_id):
-    """This target's spec, the stand and environment it resolves, and the floor rows it declares.
+    """This target's spec, the stand and environment it resolves, and the floor it plans there.
 
-    The environment comes from the spec's own `resolve_environment`, so an example is rendered
-    against the host the engine would use — `host_path` and a fixed-host tier included — rather
-    than against one this script worked out for itself.
+    The environment comes from the spec's own `resolve_environment` and the floor from its scenario's
+    `declared_floor`, so an example is rendered against the addresses the engine would use — each asset's
+    own, path included — rather than against ones this script worked out for itself.
     """
+    from dastlib.scenarios import registry as scenarios_registry
+
     spec = runtime.load_spec(target_id)
-    tier = (spec.environments or {}).get("default_tier") or "test"
-    stands = spec.scannable_stand_ids(tier)
+    stands = spec.scannable_stand_ids(spec.default_tier())
     stand = stands[0] if stands else ""
     environment = spec.resolve_environment(stand)
-    if not environment.host:
+    if not environment.addresses and not environment.extra_hosts:
         # A target whose default tier names no reachable host still gets an example; the queue this
         # renders is synthetic, and every row in it needs one asset to be about.
-        environment = dataclasses.replace(environment, host=f"https://{target_id}.example")
-    rows = [row for row in spec.required_check_rows() if row.id and row.skill]
+        environment = dataclasses.replace(environment, extra_hosts=(f"https://{target_id}.example",))
+    scenario = scenarios_registry.scenario_for(spec)
+    rows = [planned for planned in scenario.declared_floor(spec, environment=environment)
+            if planned.row.id and planned.row.skill]
     return spec, stand, environment, rows[:3]
 
 
@@ -195,9 +199,9 @@ def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment,
     plan = CheckPlan(
         run_id=run_id, target_name=spec.name, target_host=host, tier=tier,
         floor=[
-            PlanRow(id=row.id, item=row.scope or "", target=host, skill=row.skill,
-                    status=PlanRowStatus.PENDING, **{"from": PlanRowOrigin.REQUIRED})
-            for row in rows
+            PlanRow(id=planned.id, item=planned.row.scope or "", target=planned.address or host,
+                    skill=planned.row.skill, status=PlanRowStatus.PENDING, **{"from": PlanRowOrigin.REQUIRED})
+            for planned in rows
         ],
     )
     kernel_mod.jdump(run_folder.check_plan_file(runs, run_id),
@@ -230,7 +234,7 @@ def _populate(store, run_id, *, host, moment, rows):
     seventh branch inside one function.
     """
     name = moment.name
-    skill = rows[0].skill if rows else "idor"
+    skill = rows[0].row.skill if rows else "idor"
     _add_settled_work(store, run_id, host=host)
     if name in (MomentName.DEPTH, MomentName.DEPTH_HELD):
         _add_depth_leads(store, run_id, host=host, skill=skill)
@@ -300,12 +304,12 @@ def _add_depth_leads(store, run_id, *, host, skill):
     queued = _lead(store, objective="Check whether the session survives the tenant switch the same "
                    "response hinted at", skill=skill, host=host, item="recon-endpoint-12")
     store.add_scope_relations_and_jobs(
-        run_id, [], [store.prepare_proposal(run_id, row) for row in (lead, queued)],
+        run_id, ScopePublication(jobs=tuple(store.prepare_proposal(run_id, row) for row in (lead, queued))),
     )
     refused = _lead(store, objective="Follow the same boundary into a second service",
                     skill="no-such-check", host=host, item="recon-endpoint-19")
     store.add_scope_relations_and_jobs(
-        run_id, [], [], rejected=[store.prepare_proposal(run_id, refused)],
+        run_id, ScopePublication(rejected=(store.prepare_proposal(run_id, refused),)),
     )
     held = store.claim(run_id, "host-runner", job_id=lead.job_id)
     del held

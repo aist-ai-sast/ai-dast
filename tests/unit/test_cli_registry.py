@@ -202,24 +202,27 @@ def test_the_reindex_command_writes_through_the_runtime_it_was_given(isolated_da
 def test_a_scenario_whose_floor_is_static_refuses_a_spec_declaring_no_checks(isolated_dast):
     """A static-floor scenario refuses a spec with no checks; the per-run-floor scenario accepts one.
 
-    The deployed-product spec model requires a nonempty `required_checks[]`; the scenario
-    that materialises its floor per run does not. Removing the refusal,
+    The deployed-product spec model requires a floor row somewhere — on an asset or at target level;
+    the scenario that materialises its floor per run does not. Removing the refusal,
     or extending it to the per-run scenario, fails here.
     """
     static_floor_spec = _source_driven_spec()
-    static_floor_spec.pop("required_checks")
+    static_floor_spec["assets"][0].pop("required_checks")
 
     problems = _validate(static_floor_spec)
-    assert any("required_checks" in problem for problem in problems), (
+    assert any("a deployed product owes a floor" in problem for problem in problems), (
         f"a static-floor spec with no checks was accepted: {problems}"
     )
 
     materialised = _source_driven_spec()
-    materialised.pop("required_checks")
     materialised["scenario_type"] = "network"
     materialised.pop("sources", None)
+    # A perimeter spec addresses no assets: its tier carries rules only.
+    materialised.pop("assets")
+    materialised["environments"] = {"default_tier": "test", "test": {"rules": "full"}}
     materialised["network_checks"] = [{"skill": "crypto-tls", "id": "NET-TLS"}]
-    assert not any("required check" in problem for problem in _validate(materialised)), (
+    assert "required_checks" not in materialised
+    assert _validate(materialised) == [], (
         "a scenario that materialises its floor per run must still validate with no static checks"
     )
 
@@ -231,9 +234,11 @@ def _source_driven_spec():
         "component_type": "api-backend",
         "product_family": "probe",
         "scenario_type": "source-driven",
-        "environments": {"default_tier": "test", "test": {"host": "https://test.invalid", "rules": "full"}},
+        "environments": {
+            "default_tier": "test", "test": {"addresses": {"api": "https://test.invalid"}, "rules": "full"},
+        },
         "sources": [{"repo": "probe-repo", "path": ".", "role": "backend"}],
-        "required_checks": [{"id": "AUTH", "skill": "auth"}],
+        "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
     }
 
 
@@ -249,4 +254,6 @@ def _validate(payload):
         # These cases are about other spec rules; a resolver that answers "a check" for every name
         # keeps the check-reference rule from deciding them.
         resolve_check_skill=lambda _skill: "/checks/any.md",
+        # Every check here binds a host, so each row belongs on an asset.
+        check_names_host=lambda _skill: True,
     )

@@ -27,7 +27,7 @@ component_type: spa-frontend
 product_family: camstack
 environments:
   default_tier: test
-  test: {host: "https://admin.example.test", rules: full}
+  test: {addresses: {admin: "https://admin.example.test"}, rules: full}
 auth:
   methods:
     - {id: form-login, type: form}
@@ -35,8 +35,10 @@ auth:
     - {ref: primary, privilege: high, tier: test, role: "account owner"}
     - {ref: secondary, privilege: low, tier: test, role: "second tenant"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: admin
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 #: The network scenario's own shape: its floor is generated from `network_checks` and
@@ -144,7 +146,8 @@ def test_a_run_is_measured_against_the_spec_it_was_launched_with(isolated_dast):
 
     # An environment moving under a run in flight is the failure the gate exists for.
     moved = json.loads(json.dumps(launched))
-    moved["environments"] = {**moved.get("environments", {}), "test": {"host": "https://elsewhere.test"}}
+    moved["environments"] = {**moved.get("environments", {}),
+                             "test": {"addresses": {"admin": "https://elsewhere.test"}, "rules": "full"}}
     paths, status, detail = _gate_against(runtime, run_id, moved)
     assert (status, detail) == ("compared", "")
     assert paths and all(path.startswith("environments") for path in paths)
@@ -166,7 +169,8 @@ def test_a_hand_armed_run_is_measured_against_its_arming_copy(isolated_dast):
     (snapshot / "target-spec.armed.json").write_text(json.dumps(armed), encoding="utf-8")
 
     moved = json.loads(json.dumps(armed))
-    moved["environments"] = {**moved.get("environments", {}), "test": {"host": "https://elsewhere.test"}}
+    moved["environments"] = {**moved.get("environments", {}),
+                             "test": {"addresses": {"admin": "https://elsewhere.test"}, "rules": "full"}}
     paths, status, detail = _gate_against(runtime, run_id, moved)
     assert (status, detail) == ("compared", "")
     assert paths and all(path.startswith("environments") for path in paths)
@@ -205,7 +209,8 @@ def test_a_moved_environment_stops_a_run_mid_flight(isolated_dast):
     (run_dir / "work" / "target-spec.json").write_text(json.dumps(launched), encoding="utf-8")
 
     moved = json.loads(json.dumps(launched))
-    moved["environments"] = {**moved.get("environments", {}), "test": {"host": "https://elsewhere.test"}}
+    moved["environments"] = {**moved.get("environments", {}),
+                             "test": {"addresses": {"admin": "https://elsewhere.test"}, "rules": "full"}}
     replaced = dataclasses.replace(
         runtime, load_spec=lambda _name: targets_mod.TargetSpec.from_mapping(moved))
 
@@ -254,31 +259,34 @@ def test_every_scenario_answers_for_its_own_authorising_fields(isolated_dast):
     arrive with a case rather than with nothing.
     """
     runtime = _runtime_with_adminui(isolated_dast)
+    def deployed(scenario_type):
+        return {**runtime.load_spec("adminui").to_dict(), "scenario_type": scenario_type}
+
+    def move_floor(spec):
+        spec["assets"][0]["required_checks"][0]["skill"] = "idor"
+
     cases = {
         # network: the floor is generated from these, and `required_checks` is empty on this target.
-        "network": ("estate", "network_checks", lambda spec: spec["network_checks"].pop()),
-        # Neither of these adds a field the core does not already hold — `source_pin` and `build` are
-        # shared by both, `sources` decides which of them answers — so both declare none. Asserted
-        # rather than assumed, so a field arriving in either meets a case that demands one.
-        "source-driven": ("", "", None),
-        "blackbox": ("", "", None),
+        "network": (lambda: runtime.load_spec("estate").to_dict(), "network_checks",
+                    lambda spec: spec["network_checks"].pop()),
+        # Both deployed scenarios hold their floor on assets, which the core's `required_checks` does not
+        # reach, so each answers for it through `fixed_host`.
+        "source-driven": (lambda: deployed("source-driven"), "assets", move_floor),
+        "blackbox": (lambda: deployed("blackbox"), "assets", move_floor),
     }
 
     assert set(cases) == set(scenarios_registry_mod.SCENARIOS), "a scenario arrived with no case here"
-    for scenario_type, (target_name, field, move) in cases.items():
-        scenario_paths = scenarios_registry_mod.resolve(scenario_type).authorization_spec_paths()
-        if not target_name:
-            assert scenario_paths == (), (
-                f"{scenario_type} now declares {scenario_paths} and needs a case that moves one")
-            continue
-        launched = runtime.load_spec(target_name).to_dict()
+    for scenario_type, (launch, field, move) in cases.items():
+        launched = launch()
+        assert scenarios_registry_mod.authorization_spec_paths_for(launched) == (
+            scenarios_registry_mod.resolve(scenario_type).authorization_spec_paths())
         moved = json.loads(json.dumps(launched))
         move(moved)
         paths = targets_mod.authorization_facts_changed(
             launched, moved,
             scenario_paths=scenarios_registry_mod.authorization_spec_paths_for(launched))
         assert paths and all(path.startswith(field) for path in paths), (
-            f"{target_name}: {field} moved and the run did not stop — {paths}")
+            f"{scenario_type}: {field} moved and the run did not stop — {paths}")
 
 
 def test_a_run_recording_the_account_it_provisioned_is_carried_on(isolated_dast):
@@ -333,7 +341,8 @@ def test_an_edited_baseline_is_unusable_rather_than_a_clean_comparison(isolated_
         runtime.layout.runs_dir, run_id, launched, database_path=runtime.layout.database_path)
 
     moved = json.loads(json.dumps(launched))
-    moved["environments"] = {**moved.get("environments", {}), "test": {"host": "https://elsewhere.test"}}
+    moved["environments"] = {**moved.get("environments", {}),
+                             "test": {"addresses": {"admin": "https://elsewhere.test"}, "rules": "full"}}
     # The run rewrites its own baseline to match what it did to the registry.
     (run_dir / "work" / "target-spec.json").write_text(json.dumps(moved), encoding="utf-8")
 

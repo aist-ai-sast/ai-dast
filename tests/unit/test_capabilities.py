@@ -6,7 +6,7 @@ from dastlib.registry.targets import (
     build_target_catalog,
     hosts_claimed_by_autonomous_targets,
     integration_dynamic_config,
-    production_asset,
+    production_surface,
     resolved_target_from_spec,
 )
 from dastlib.scenarios import registry as scenarios_registry
@@ -23,7 +23,7 @@ def _spec(payload):
         "description": "d",
         "component_type": "server",
         "product_family": "fam",
-        "required_checks": [{"id": "X", "skill": "auth"}],
+        "assets": [{"id": "app", "required_checks": [{"id": "X", "skill": "auth"}]}],
     }
     base.update(payload)
     return TargetSpec.from_mapping(base)
@@ -34,8 +34,8 @@ def test_target_capabilities_follow_the_resolved_scenario_and_selected_tier():
         {
             "environments": {
                 "default_tier": "test",
-                "test": {"host_template": "https://<stand>.x", "rules": "full", "aws_profile": "probe-test"},
-                "prod": {"host_template": "https://p", "rules": "controlled-write", "aws_profile": "probe-prod"},
+                "test": {"addresses": {"app": "https://{stand}.x"}, "rules": "full", "aws_profile": "probe-test"},
+                "prod": {"addresses": {"app": "https://p"}, "rules": "controlled-write", "aws_profile": "probe-prod"},
             },
             "sources": [{"repo": "app", "path": "src", "role": "core"}],
             "source_pin": [{"method": "branch-tip", "repo": "app", "branch": "main"}],
@@ -55,7 +55,7 @@ def test_target_capabilities_follow_the_resolved_scenario_and_selected_tier():
         {
             "environments": {
                 "default_tier": "prod",
-                "prod": {"host": "https://acme.example.test", "rules": "read-only"},
+                "prod": {"addresses": {"app": "https://acme.example.test"}, "rules": "read-only"},
             },
         }
     )
@@ -71,7 +71,10 @@ def test_target_capabilities_follow_the_resolved_scenario_and_selected_tier():
     network = _spec(
         {
             "scenario_type": "network",
-            "environments": {"default_tier": "prod", "prod": {"host": "10.0.0.0/24", "rules": "read-only"}},
+            # A perimeter spec addresses no assets: its tier carries rules only.
+            "environments": {"default_tier": "prod", "prod": {"rules": "read-only"}},
+            "assets": [],
+            "network_checks": [{"skill": "network-services"}],
         }
     )
     assert network.capabilities("prod", scenario_type=_scenario_type(network)).scenario_type == "network"
@@ -80,8 +83,8 @@ def test_target_capabilities_follow_the_resolved_scenario_and_selected_tier():
         {
             "environments": {
                 "default_tier": "local",
-                "local": {"host": "https://127.0.0.1", "rules": "full"},
-                "test": {"host_template": "https://<stand>.x", "rules": "full", "aws_profile": "probe-test"},
+                "local": {"addresses": {"app": "https://127.0.0.1"}, "rules": "full"},
+                "test": {"addresses": {"app": "https://{stand}.x"}, "rules": "full", "aws_profile": "probe-test"},
             },
         }
     )
@@ -92,13 +95,17 @@ def test_target_capabilities_follow_the_resolved_scenario_and_selected_tier():
         {
             "environments": {
                 "default_tier": "test",
-                "test": {"host_template": "https://<stand>.x", "rules": "full"},
-                "live": {"host": "https://live.x", "rules": "controlled-write"},
+                "test": {"addresses": {"app": "https://{stand}.x"}, "rules": "full"},
+                "live": {"addresses": {"app": "https://live.x"}, "rules": "controlled-write"},
             },
         }
     )
     assert controlled_write.capabilities("test").has_prod_tier is True
-    assert production_asset(controlled_write) == "https://live.x"
+    # A single-asset target's production counterpart is its sole controlled-write address, whatever host
+    # the finding was recorded on.
+    surface = production_surface(controlled_write)
+    assert surface.addresses == {"app": "https://live.x"}
+    assert surface.counterpart("https://qa.x/api") == "https://live.x"
 
 
 def test_a_spec_whose_blocks_its_own_model_refuses_is_described_rather_than_raised():
@@ -129,7 +136,7 @@ def test_a_sibling_spec_its_own_model_refuses_costs_only_its_own_hosts(tmp_path)
     rather than the one target it is about.
     """
     for name, autonomous in (
-        ("healthy", "{enabled: true, inventory: {source: static, stands: [{id: test, "
+        ("healthy", "{enabled: true, inventory: {source: static, stands: [{id: prod, "
                     "labels: {autonomous: approved}, source_commits: {app: " + "a" * 40 + "}}]}}"),
         # `enabled` must be a bool, so `Autonomous` refuses this block.
         ("half-written", "{enabled: sort-of}"),
@@ -138,8 +145,9 @@ def test_a_sibling_spec_its_own_model_refuses_costs_only_its_own_hosts(tmp_path)
         spec_dir.mkdir()
         (spec_dir / "target.yaml").write_text(
             f"name: {name}\ndescription: d\ncomponent_type: api-backend\nproduct_family: p\n"
-            f"environments: {{default_tier: prod, prod: {{host: 'https://{name}.example', rules: read-only}}}}\n"
-            f"required_checks: [{{id: A, what: a, skill: auth}}]\n"
+            f"environments: {{default_tier: prod, prod: {{addresses: {{app: 'https://{name}.example'}}, "
+            f"rules: read-only}}}}\n"
+            f"assets: [{{id: app, required_checks: [{{id: A, what: a, skill: auth}}]}}]\n"
             f"integration: {{enabled: true, scenarios: [autonomous], autonomous: {autonomous}}}\n",
             encoding="utf-8",
         )
@@ -154,7 +162,7 @@ def test_resolved_target_carries_capabilities():
         {
             "environments": {
                 "default_tier": "test",
-                "test": {"host_template": "https://<stand>.x", "rules": "full", "aws_profile": "probe-test"},
+                "test": {"addresses": {"app": "https://{stand}.x"}, "rules": "full", "aws_profile": "probe-test"},
             },
             "sources": [{"repo": "app", "path": "src", "role": "core"}],
         }
@@ -167,6 +175,8 @@ def test_resolved_target_carries_capabilities():
     # this argument required because this file is what every later reader resolves the run's scenario from, and
     # a caller passing the declared-only value would write a blank scenario when the spec uses the default.
     assert resolved.capabilities.scenario_type == "source-driven"
+    # The stand resolves into the asset's address on the run's tier.
+    assert resolved.addresses == {"app": "https://s1.x"}
     payload = resolved.model_dump(by_alias=True, exclude_unset=True)
     # serialized as a plain dict on disk
     assert payload["capabilities"]["has_source"] is True
@@ -269,9 +279,10 @@ def _dynamic_spec(*, stands, pin_method, commit_repo="app", second_pin_method=No
     `second_pin_method` declares a pin for a SECOND repository, which is the shape the multi-stand
     rule exists for: every declared entry is rankable, so every one must read the stand itself.
     """
-    pins = [{"method": pin_method, "repo": "app", "endpoint": "GET /v", "branch": "main"}]
+    pins = [{"method": pin_method, "repo": "app", "endpoint": "GET /v", "branch": "main", "asset": "api"}]
     if second_pin_method is not None:
-        pins.append({"method": second_pin_method, "repo": "shared", "endpoint": "GET /s", "branch": "main"})
+        pins.append({"method": second_pin_method, "repo": "shared", "endpoint": "GET /s", "branch": "main",
+                     "asset": "api"})
     return TargetSpec.from_mapping(
         {
             "name": "probe-target",
@@ -281,11 +292,11 @@ def _dynamic_spec(*, stands, pin_method, commit_repo="app", second_pin_method=No
             "repos": {"app": "app", "shared": "shared"},
             "environments": {
                 "default_tier": "test",
-                "test": {"host_template": "https://{stand}.invalid", "rules": "full", "stands": list(stands)},
+                "test": {"addresses": {"api": "https://{stand}.invalid"}, "rules": "full", "stands": list(stands)},
             },
             "sources": [{"repo": "app", "path": ".", "role": "backend"}],
             "source_pin": pins,
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "assets": [{"id": "api", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
             "integration": {
                 "enabled": True,
                 "repository_keys": ["app"],

@@ -28,9 +28,11 @@ from dastlib.domain.workflow_models import (
     JobOrigin,
     JobStatus,
     RequiredOutput,
+    ScopePublication,
     WorkflowJob,
     is_agent_proposed_check,
 )
+from dastlib.run import plan_persistence as plan_persistence_mod
 
 
 class LeadOrigin(StrEnum):
@@ -101,9 +103,7 @@ def remaining_capacity(runs_dir, run_id, ledger, *, project_root="", spec=None, 
     if not budget:
         return None
     if plan is None:
-        plan = plan_models_mod.CheckPlan.model_validate(
-            kernel.json_file_or_default(run_folder.check_plan_file(runs_dir, run_id), {}),
-        )
+        plan = plan_persistence_mod.load_plan(runs_dir, run_id)
     populated = sum(row.status in (plan_models_mod.PlanRowStatus.PENDING, plan_models_mod.PlanRowStatus.DONE)
                     for section in BUDGET_SECTIONS for row in plan.section_rows(section))
     populated += sum(is_agent_proposed_check(job) for job in ledger.jobs)
@@ -385,7 +385,7 @@ def _take_up(conn, store, run_id, offer, *, target):
     if not _reserve(conn, target=target, key=offer.key, run_id=run_id):
         return
     if retained is not None:
-        store.add_scope_relations_and_jobs(run_id, [], [], rejected=[retained])
+        store.add_scope_relations_and_jobs(run_id, ScopePublication(rejected=(retained,)))
         return
     if existing is None and not _add_reserved_job(conn, store, run_id, candidate, offer, target=target):
         return
@@ -432,9 +432,9 @@ def _add_reserved_job(conn, store, run_id, candidate, offer, *, target):
     try:
         store.add_job(run_id, candidate)
     except (JobConflict, JobInvalid) as error:
-        store.add_scope_relations_and_jobs(run_id, [], [], rejected=[RejectedProposal(
+        store.add_scope_relations_and_jobs(run_id, ScopePublication(rejected=(RejectedProposal(
             proposal=candidate, reason=str(error), recorded_at=store.now(),
-        )])
+        ),)))
         _record_blocked(conn, target=target, key=offer.key,
                         reason="reserved work awaits admission correction in its receiving run")
         return False
@@ -473,7 +473,6 @@ def _carried_job(offer):
         "plan_section": "",
         "work_unit": "",
         "inputs": list(offer.work_order.inputs),
-        "engagement_boundary": "",
         "env_rules": "",
         "launch_mode": "",
         "deferred_from_run": offer.source_run,

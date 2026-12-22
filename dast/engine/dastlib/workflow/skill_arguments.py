@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 from dastlib import org_config
-from dastlib.domain import resolved_target_models
+from dastlib.domain import host_scope as host_scope_mod, resolved_target_models
 from dastlib.registry import spec_models as spec_models_mod
 
 #: Check-skill invocation namespace and repository root.
@@ -52,8 +52,10 @@ class RunValues:
     operator: Mapping = dataclasses.field(default_factory=dict)
     #: Setup-runbook outputs keyed by ``record_key``.
     fixtures: Mapping = dataclasses.field(default_factory=dict)
-    #: Resolved credential key -> explicitly declared privilege.
-    account_privileges: Mapping = dataclasses.field(default_factory=dict)
+    #: The run's declared-privilege identities, keys only.
+    accounts: tuple[resolved_target_models.ResolvedAccount, ...] = ()
+    #: The target's `exclude` entries: hosts, CIDRs and `*.domain` patterns this engagement keeps out.
+    excluded: tuple = ()
     #: Repository name -> checkout directory.
     source_checkouts: Mapping = dataclasses.field(default_factory=dict)
     #: The one source repository this job's plan rows name, or "" when they name none.
@@ -64,7 +66,7 @@ class RunValues:
     run_id: str = ""
     job_id: str = ""
     #: Resolved non-secret authentication descriptors.
-    auth_methods: tuple = ()
+    auth_methods: tuple[resolved_target_models.ResolvedTargetAuthMethod, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -80,6 +82,14 @@ class ArgumentSource:
     may_be_optional: bool = True
     #: A shared methodology may query this non-secret value through ``dast job``.
     job_queryable: bool = False
+    #: The value is the asset one job is about, so it is answered only for a job naming one asset.
+    names_target: bool = False
+    #: The value spans lines, so it is read with ``dast job <name>`` and never bound into the one-line
+    #: invocation.
+    query_only: bool = False
+    #: An empty value is an answer — the run holds none — which ``dast job`` prints, rather than a value the
+    #: run failed to supply, which it refuses.
+    empty_is_none: bool = False
 
 
 def _callback_host(values: RunValues) -> str:
@@ -119,22 +129,30 @@ def _operator_field(name: str):
 
 
 def _account_key(privilege: str):
-    """Build a reader for the unique credential key declaring ``privilege``; never return a secret."""
+    """Build a reader for the credential key `privilege` binds — its one account, else its primary."""
     wanted = str(privilege)
 
     def read(values: RunValues) -> str:
-        rows = values.account_privileges if isinstance(values.account_privileges, dict) else {}
-        matches = [str(key) for key, declared in rows.items() if str(declared) == wanted and str(key)]
+        matches = [row for row in values.accounts if row.privilege == wanted and row.key]
         if len(matches) > 1:
-            # Mapping order must not select a security principal.
+            matches = [row for row in matches if row.primary]
+        if len(matches) > 1:
+            # List order must not select a security principal; the spec validator refuses this shape.
             raise SkillArgumentError(
-                f"the target spec declares `privilege: {wanted}` on more than one account "
-                f"({', '.join(sorted(matches))}), so which principal a check probes as would be decided "
-                f"by list order; declare one account per privilege"
+                f"the target spec marks {len(matches)} `privilege: {wanted}` accounts primary "
+                f"({', '.join(sorted(row.key for row in matches))}); mark exactly one"
             )
-        return matches[0] if matches else ""
+        return matches[0].key if matches else ""
 
     return read
+
+
+def _accounts_table(accounts) -> str:
+    """The `accounts` value: one identity per line — key, privilege, role, `primary` — tab-separated."""
+    return "\n".join(
+        "\t".join((row.key, row.privilege, row.role.replace("\t", " "), "primary" if row.primary else ""))
+        for row in accounts
+    )
 
 
 def _source_root(values: RunValues) -> str:
@@ -185,6 +203,7 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         "the plan row's target",
         lambda values: target_shapes(values.target)[1],
         job_queryable=True,
+        names_target=True,
     ),
     "target_host": ArgumentSource(
         "the ASSET's bare name, for a `Host:` header, `openssl s_client -connect`, `dig`, `nmap`. Not "
@@ -193,6 +212,7 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         "the plan row's target",
         lambda values: target_shapes(values.target)[0],
         job_queryable=True,
+        names_target=True,
     ),
     "auth_methods": ArgumentSource(
         "how this product authenticates, as the run resolved it — one method per line, tab-separated: "
@@ -204,21 +224,12 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         "naming the account rather than a `safe`",
         "the run's resolved target",
         lambda values: "\n".join(
-            "\t".join(
-                (
-                    str(method.get("id") or method.get("identifier") or ""),
-                    str(method.get("type") or method.get("auth_type") or ""),
-                    str(method.get("token_url") or ""),
-                    str(method.get("authorize_url") or ""),
-                    str(method.get("note") or "").replace("\t", " "),
-                )
-            )
-            if isinstance(method, Mapping)
-            else str(method)
+            "\t".join((method.identifier, method.auth_type, method.token_url, method.authorize_url,
+                       method.note.replace("\t", " ")))
             for method in values.auth_methods
         ),
-        decided_at_plan=True,
         job_queryable=True,
+        query_only=True,
     ),
     "work_dir": ArgumentSource(
         "a directory that exists and this job may write to, for the files a technique produces — a "
@@ -333,6 +344,30 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         _account_key(spec_models_mod.AccountPrivilege.LOW),
         decided_at_plan=True,
     ),
+    "accounts": ArgumentSource(
+        "every identity this run holds — one per line, tab-separated: credentials-store key, privilege, "
+        "role, and `primary` for the one `account_low` / `account_high` bind. Keys, never secrets. What a "
+        "check needs when it compares principals of one privilege, such as two tenants for cross-tenant "
+        "access; empty means the run holds none",
+        "the target spec account rows declaring a `privilege`",
+        lambda values: _accounts_table(values.accounts),
+        job_queryable=True,
+        query_only=True,
+        empty_is_none=True,
+    ),
+    "excluded_hosts": ArgumentSource(
+        "the hosts this engagement keeps out, one per line — a host, a CIDR, or `*.domain` for every host "
+        "below that domain, each in its canonical spelling. What a check's scope helpers bind its exclusions "
+        "from; empty means the target excludes nothing",
+        "the target spec's `exclude`, as the run was launched with it",
+        # In the one spelling every reader compares (`host_scope.canonical_exclusion`), so a URL or a port in
+        # the spec's entry cannot make a check's own comparison miss it.
+        lambda values: "\n".join(dict.fromkeys(
+            filter(None, (host_scope_mod.canonical_exclusion(entry) for entry in values.excluded)))),
+        job_queryable=True,
+        query_only=True,
+        empty_is_none=True,
+    ),
     "account_high": ArgumentSource(
         "the credentials-store key of the most-privileged identity this run holds — the principal that "
         "legitimately owns the objects a lower one must not reach",
@@ -371,10 +406,26 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
 }
 
 
+def resolved_accounts(snapshot):
+    """The snapshot's declared-privilege identities as `RunValues.accounts` rows — keys, never secrets.
+
+    The one reader of them for plan, packet and `dast job`, read from the snapshot rather than re-derived:
+    Phase 0 already decided which stand and tier this run is on, and deciding it twice is how two answers
+    drift apart. A check that receives a key asks the shared credential mechanism for its value, which
+    keeps the secret out of the invocation line and the activity log.
+    """
+    resolved = resolved_target_models.ResolvedTarget.model_validate(snapshot if isinstance(snapshot, dict) else {})
+    return tuple(account for account in resolved.accounts if account.key)
+
+
 def resolved_auth_methods(snapshot):
-    """The snapshot's typed descriptors, shared by plan, packet and the methodology query."""
+    """The snapshot's typed descriptors on this run's tier, shared by plan, packet and the methodology query.
+
+    A `{host}` in a method's URLs becomes its asset's host on this run's tier; a method whose asset the
+    run does not address keeps the placeholder, which says the login is not on the tested tier.
+    """
     resolved = resolved_target_models.ResolvedTarget.model_validate(snapshot)
-    return tuple(method.model_dump(by_alias=True, exclude_unset=True) for method in resolved.auth_methods)
+    return tuple(method.on_tier(resolved.addresses) for method in resolved.auth_methods)
 
 
 def run_values(
@@ -385,7 +436,8 @@ def run_values(
     operator=None,
     oob=None,
     fixtures=None,
-    account_privileges=None,
+    accounts=(),
+    excluded=(),
     source_checkouts=None,
     repository="",
     project_root="",
@@ -404,7 +456,8 @@ def run_values(
         oob=oob if isinstance(oob, dict) else {},
         operator=operator if isinstance(operator, dict) else {},
         fixtures=fixtures if isinstance(fixtures, dict) else {},
-        account_privileges=(account_privileges if isinstance(account_privileges, dict) else {}),
+        accounts=tuple(resolved_target_models.ResolvedAccount.model_validate(row) for row in accounts or ()),
+        excluded=tuple(str(entry) for entry in excluded or () if str(entry).strip()),
         source_checkouts=(source_checkouts if isinstance(source_checkouts, dict) else {}),
         repository=str(repository or ""),
         project_root=str(project_root or ""),
@@ -554,6 +607,15 @@ def declared_arguments(skill_text: str) -> tuple[str, ...]:
     return _names(skill_text, "arguments")
 
 
+#: The arguments that bind a check to the host it tests; a check declaring neither reads an artifact.
+HOST_ARGUMENTS = frozenset(name for name, source in ARGUMENT_SOURCES.items() if source.names_target)
+
+
+def names_host(skill_text: str) -> bool:
+    """Whether a check is bound to the host it tests, which is what places it on a target's asset."""
+    return bool(HOST_ARGUMENTS & set(declared_arguments(skill_text)))
+
+
 def optional_arguments(skill_text: str) -> tuple[str, ...]:
     """Return declared arguments that may be bound to an empty value."""
     return _names(skill_text, "optional_arguments")
@@ -628,6 +690,11 @@ def invocation(skill: str, skill_text: str, values: RunValues) -> str:
             raise SkillArgumentError(
                 f"skill {name} declares the argument `{argument}`, for which this engine holds no "
                 f"source; the names it can bind are {', '.join(sorted(ARGUMENT_SOURCES))}"
+            )
+        if known.query_only:
+            raise SkillArgumentError(
+                f"skill {name} declares `{argument}` in `arguments:`, but that value spans lines and cannot "
+                f"be bound into a one-line invocation; read it in the body with `dast job {argument}`"
             )
         value = str(known.read(values) or "")
         if not value and argument not in optional:

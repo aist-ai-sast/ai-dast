@@ -16,6 +16,7 @@ from dastlib.scenarios.base import (
     GateTag,
     LaunchPreparation,
     LaunchRequirements,
+    PlannedCheck,
     ScenarioGate,
     ScenarioPhase,
     TargetResolution,
@@ -51,10 +52,10 @@ def resolve_targets(spec, *, recon_dir, invocation_scope="", scope_is_a_file=Fal
     )
 
 
-def prepare_launch(
-        spec, *, context, target_host="", invocation_scope="", scope_is_a_file=False, limit=0):
+def prepare_launch(spec, *, context, prepared, invocation):
     """Discover, externally measure, select, and freeze the perimeter scope in that order."""
-    del target_host
+    del prepared
+    invocation_scope, scope_is_a_file, limit = invocation.scope, invocation.scope_is_file, invocation.limit
     recon_dir = assets_mod.recon_dir(context.operator_workspace_dir)
     resolution = resolve_targets(
         spec, recon_dir=recon_dir, invocation_scope=invocation_scope,
@@ -71,6 +72,9 @@ def prepare_launch(
                 "\n".join(resolution.hosts) + ("\n" if resolution.hosts else ""),
             )
             names_files = [resolution.hosts_file]
+        # A host named for this run is armed, and an armed host outranks the target's exclusions: naming an
+        # excluded one is refused, as every scenario refuses it, before anything is measured.
+        spec.refuse_excluded_names(resolution.hosts or _read_names(names_files[0]), {})
     else:
         context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · perimeter asset discovery started")
         commands_mod.cmd_perimeter_discover(argparse.Namespace(), context)
@@ -91,28 +95,31 @@ def prepare_launch(
     if invocation_scope:
         scoped = assets_mod.merge_assets(resolution.hosts if resolution.hosts else _read_names(names_files[0]))
         kernel_mod.jdump(resolution.scoped_assets_path, scoped)
+        engagement_assets = _hosts_of(scoped)
     else:
         context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · coverage-aware asset selection started")
         commands_mod.cmd_perimeter_select(
             argparse.Namespace(target=spec.name, limit=limit or None, external_view="", out=""), context)
-        selected = kernel_mod.jload(resolution.scoped_assets_path, {}) or {}
+        scoped = kernel_mod.jload(resolution.scoped_assets_path, {}) or {}
         context.emit(
             WorkflowOperation.STAGE_COMPLETED,
-            f"Phase 0 · run asset slice selected: {len(selected.get('all') or [])} assets",
+            f"Phase 0 · run asset slice selected: {len(scoped.get('all') or [])} assets",
         )
-    scoped = kernel_mod.jload(resolution.scoped_assets_path, {}) or {}
-    if invocation_scope:
+        # The discovered pool is the engagement, less what the target excludes: the selection already left
+        # those hosts out of the slice, and a related asset that is one of them is never accepted.
         engagement_assets = tuple(
-            str(host) for host in scoped.get("all") or [] if str(host).strip())
-    else:
-        pool = kernel_mod.jload(assets_mod.pool_file(context.operator_workspace_dir), {}) or {}
-        engagement_assets = tuple(
-            str(host) for host in pool.get("all") or [] if str(host).strip())
+            host for host in _hosts_of(kernel_mod.jload(assets_mod.pool_file(context.operator_workspace_dir), {}) or {})
+            if not host_scope_mod.excluded(host, spec.exclude)
+        )
     return LaunchPreparation(
-        hosts=tuple(str(host) for host in scoped.get("all") or [] if str(host).strip()),
+        hosts=_hosts_of(scoped),
         scoped_assets_path=resolution.scoped_assets_path,
         engagement_assets=engagement_assets,
     )
+
+
+def _hosts_of(inventory):
+    return tuple(str(host) for host in inventory.get("all") or [] if str(host).strip())
 
 
 def prepare_restored(spec, *, context, launch):
@@ -209,6 +216,18 @@ def gates():
     )
 
 
+def declared_floor(spec, *, environment):
+    """The spec's own floor rows; the per-asset floor is `floor_rows`, built from the selected pool."""
+    del environment
+    return tuple(PlannedCheck(row=row) for row in spec.required_check_rows())
+
+
+def declared_menu(spec, *, environment):
+    """The spec's exploration menu, which names no asset of its own."""
+    del environment
+    return tuple(PlannedCheck(row=row) for row in spec.explore_rows())
+
+
 def floor_rows(spec, *, assets=()):
     """Build one deterministic floor row per selected asset and declared network skill."""
     return tuple(
@@ -224,9 +243,9 @@ def floor_rows(spec, *, assets=()):
 
 
 
-def accepts_related_asset(spec, *, asset, discovered=(), workspace_dir=""):
+def accepts_related_asset(spec, *, asset, discovered=()):
     """Accept only normalized hosts in this run's full discovered pool."""
-    del spec, workspace_dir
+    del spec
     names = list(discovered)
     candidate = base.normalised_host(asset)
     if not candidate:
@@ -254,6 +273,11 @@ def audit_requirements():
     )
 
 
+def prior_finding_assets(spec, *, workspace_dir, findings):
+    """A prior finding is re-tested on the pool asset its verdict was placed on (`finding_assets`)."""
+    return finding_assets(spec, workspace_dir=workspace_dir, findings=findings)
+
+
 def finding_assets(spec, *, workspace_dir, findings):
     """Place findings by recorded target, then by an unambiguous network check-id asset."""
     pool = kernel_mod.jload(assets_mod.pool_file(workspace_dir), {}) or {}
@@ -278,12 +302,13 @@ def finding_assets(spec, *, workspace_dir, findings):
 def command_assets(spec, *, workspace_dir, command_texts):
     """Match pooled assets in each command using one boundary-aware matcher per batch."""
     pool = kernel_mod.jload(assets_mod.pool_file(workspace_dir), {}) or {}
-    matcher = assets_mod.asset_matcher(pool.get("all") or [])
-    return tuple(tuple(assets_mod.matched_assets(text, matcher)) for text in command_texts)
+    matcher = host_scope_mod.asset_matcher(pool.get("all") or [])
+    return tuple(tuple(host_scope_mod.matched_assets(text, matcher)) for text in command_texts)
 
 
-def coverage(spec, *, workspace_dir, check_ids=()):
-    """Project stored pool, view, ledger, and verdict ids into perimeter coverage."""
+def coverage(spec, *, workspace_dir, check_ids=(), plan=None):
+    """Project stored pool, view, ledger, and verdict ids into perimeter coverage; the plan adds nothing."""
+    del plan
     pool = kernel_mod.jload(assets_mod.pool_file(workspace_dir), {}) or {}
     view = kernel_mod.jload(assets_mod.external_view_file(workspace_dir), {}) or {}
     ledger = kernel_mod.jload(assets_mod.coverage_ledger_file(workspace_dir), {}) or {}
@@ -295,7 +320,7 @@ def coverage(spec, *, workspace_dir, check_ids=()):
     analysed = assets_mod.assets_from_check_ids(check_ids, spec.network_check_skills())
 
     return plan_models_mod.SurfaceCoverage(
-        unit="endpoint",
+        unit=plan_models_mod.CoverageUnit.ENDPOINT,
         discovered=len(pool.get("all") or []),
         reachable=len(view.get("endpoints") or []),
         analysed=len(analysed),

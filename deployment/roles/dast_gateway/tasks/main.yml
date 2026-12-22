@@ -90,6 +90,59 @@
       sudo systemctl disable --now dast-gateway.service
     quiet: true
 
+# Job sessions run from the scan runner's checkout: its hooks guard the engagement and its corpus is the
+# methodology. The deploy entry point fingerprints the release where its repository is (`checkout_state.sh`);
+# the same script reads the runner's checkout here, so a checkout holding another revision, an edit of its own
+# or a local settings file (which can switch the hooks off) stops the release before anything changes.
+- name: Preflight — require the release fingerprint the deploy entry point computes
+  ansible.builtin.assert:
+    that: dast_release_fingerprint | default('') | length == 64
+    fail_msg: >-
+      No release fingerprint: run the gateway role through `deployment/deploy`, which computes it from the
+      repository it ships.
+    quiet: true
+
+- name: Preflight — fingerprint the scan runner's checkout
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.script:
+    cmd: checkout_state.sh fingerprint
+    chdir: "{{ dast_runner_project_root }}"
+    executable: /bin/bash
+  register: dast_gateway_checkout_fingerprint
+  changed_when: false
+
+- name: Preflight — read the edits the scan runner's checkout carries beyond its commits
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.script:
+    cmd: checkout_state.sh edits
+    chdir: "{{ dast_runner_project_root }}"
+    executable: /bin/bash
+  register: dast_gateway_checkout_edits
+  changed_when: false
+
+- name: Require the scan runner's checkout to hold the release, its check corpus included
+  ansible.builtin.assert:
+    that:
+      - dast_gateway_checkout_fingerprint.stdout | trim == dast_release_fingerprint
+      - dast_gateway_checkout_edits.stdout | trim | length == 0
+    fail_msg: >-
+      {{ dast_runner_project_root }} does not hold exactly the engine, contracts and check corpus this release
+      ships: check out the release there, its corpus submodule at the pinned commit, with no edits of its own
+      ({{ dast_gateway_checkout_edits.stdout | default('') | trim }}), and run the release again.
+    quiet: true
+
+# A spec shape the engine changes is migrated once, with no reader of the old shape left behind, so a release
+# whose engine cannot read the instance's targets stops here, before anything on the host has changed.
+- name: Preflight — validate every instance target with the engine this release runs
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv: ["python3", "{{ dast_runner_project_root }}/dast/engine/dast_engine.py", "targets", "validate"]
+  environment: "{{ {'HOME': dast_runner_home, 'PATH': dast_runner_path} | combine(dast_gateway_engine_locations) }}"
+  changed_when: false
+
 - name: Preflight — validate the scan runner's configured model backend
   become: true
   become_user: "{{ dast_runner_user }}"

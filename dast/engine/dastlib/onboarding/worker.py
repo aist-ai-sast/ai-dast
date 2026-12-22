@@ -48,6 +48,17 @@ class AcceptedResearch:
     proposal: OnboardingProposal | None = None
 
 
+def _proposal_checks(target, payload):
+    """Every check a drafted spec declares, target-level first and then each asset's, with its plan section."""
+    owners = [("", payload), *((str(asset.get("id") or ""), asset) for asset in payload.get("assets") or ())]
+    return [
+        ProposalCheck(target=target, asset=asset_id, category=section, configuration=check)
+        for asset_id, owner in owners
+        for section, spec_field in SECTION_FIELDS.items()
+        for check in owner.get(spec_field) or []
+    ]
+
+
 class OnboardingWorker:
     def __init__(self, runtime, *, session=None):
         self.runtime = runtime
@@ -259,15 +270,7 @@ class OnboardingWorker:
                     component_type=payload["component_type"],
                 )
             )
-            for section, spec_field in SECTION_FIELDS.items():
-                for check in payload.get(spec_field) or []:
-                    checks.append(
-                        ProposalCheck(
-                            target=manifest.target,
-                            category=section,
-                            configuration=check,
-                        )
-                    )
+            checks.extend(_proposal_checks(manifest.target, payload))
             connection = self.runtime.open_connection()
             try:
                 check_publication_access(

@@ -16,6 +16,7 @@ from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.plan_models import PHASES, PlanRow, RunPhase, RunState
 from dastlib.domain.workflow_models import (
     FailureCause,
+    GrantedAuthority,
     JobLedger,
     JobStatus,
     OutputKind,
@@ -81,8 +82,9 @@ def _runs(tmp_path, run_id="2026-08-20_qa_deep_dispatcher", *, armed=True, gates
             json.dumps(
                 {
                     "name": "qa-target",
+                    "assets": [{"id": "app"}],
                     "environments": {
-                        "prod": {"host": "https://prod.example.test", "rules": "controlled-write"},
+                        "prod": {"rules": "controlled-write", "addresses": {"app": "https://prod.example.test"}},
                     },
                 }
             ),
@@ -1469,7 +1471,6 @@ def test_an_operator_objective_becomes_handed_out_research_scoped_to_the_sealed_
     assert order.objective == "Reach the findings export"
     assert order.required_outputs == ["operator-objective-result"]
     assert order.scope == ["https://prod.example.test"]
-    assert order.engagement_boundary == "snapshot/resolved-target.json"
     assert order.env_rules == "controlled-write"
     assert order.required is True
 
@@ -2251,7 +2252,7 @@ def test_a_core_job_naming_what_nothing_declares_is_refused_where_it_is_written(
     restating = engine_jobs_mod.CoreJobRow(
         job_id="phase-1-x", phase="1", objective="o", env_rules="full")
     with pytest.raises(ValueError, match="env_rules"):
-        restating.as_work({"env_rules": "test", "engagement_boundary": "b", "launch_mode": "attended"})
+        restating.as_work(GrantedAuthority(env_rules="test", launch_mode="attended"))
 
 def test_a_run_that_did_not_opt_out_of_durable_publication_is_not_told_that_it_did(tmp_path):
     """`publish` exits non-zero when the snapshot did not land, so both branches of the postcondition
@@ -2433,8 +2434,9 @@ def test_a_scenario_step_whose_gate_the_policy_answered_enables_the_prod_queue(t
         {
             "name": "t",
             "sources": [{"repo": "r", "path": "."}],
+            "assets": [{"id": "app"}],
             "environments": {
-                "prod": {"host": "https://prod.example.test", "rules": "controlled-write"},
+                "prod": {"rules": "controlled-write", "addresses": {"app": "https://prod.example.test"}},
             },
         },
     )
@@ -2474,8 +2476,9 @@ def test_reachable_production_validates_the_finding_instead_of_holding_the_run_a
         {
             "name": "t",
             "sources": [{"repo": "r", "path": "."}],
+            "assets": [{"id": "app"}],
             "environments": {
-                "prod": {"host": "https://prod.example.test", "rules": "controlled-write"},
+                "prod": {"rules": "controlled-write", "addresses": {"app": "https://prod.example.test"}},
             },
         },
     )
@@ -2519,9 +2522,10 @@ def test_a_finding_recorded_on_the_production_asset_does_not_spawn_prodval(tmp_p
         {
             "name": "t",
             "sources": [{"repo": "r", "path": "."}],
+            "assets": [{"id": "app"}],
             "environments": {
                 "default_tier": "prod",
-                "prod": {"host": production_asset, "rules": "controlled-write"},
+                "prod": {"rules": "controlled-write", "addresses": {"app": production_asset}},
             },
         },
     )
@@ -2673,8 +2677,9 @@ def test_a_gate_the_policy_answered_is_recorded_as_a_degradation(tmp_path):
         {
             "name": "t",
             "sources": [{"repo": "r", "path": "."}],
+            "assets": [{"id": "app"}],
             "environments": {
-                "prod": {"host": "https://prod.example.test", "rules": "controlled-write"},
+                "prod": {"rules": "controlled-write", "addresses": {"app": "https://prod.example.test"}},
             },
         },
     )
@@ -2890,7 +2895,6 @@ def test_the_handed_out_decision_carries_the_claim_s_own_attempt(tmp_path):
         "concurrency_key",
         "deferred_from_run",
         "deferred_from_job",
-        "engagement_boundary",
         "env_rules",
         "executor",
         "inputs",
@@ -4198,11 +4202,7 @@ def test_a_check_job_minted_from_the_plan_carries_its_rows_into_the_agent_packet
     carry an address no minter produces, and the projection then passes on a shape that never reaches it.
     """
     rows = [PlanRow.model_validate(entry) for entry in floor]
-    authority = {
-        "env_rules": "read-only",
-        "engagement_boundary": "work/launch.json",
-        "launch_mode": "",
-    }
+    authority = GrantedAuthority(env_rules="read-only")
     minted = (
         engine_jobs_mod.plan_work_unit_job("floor", rows, authority)
         if rows[0].work_unit
@@ -4360,7 +4360,7 @@ def test_a_checks_declared_values_reach_its_payloads_through_the_invocation(tmp_
 
 
 def test_a_target_that_carries_a_base_path_keeps_it_in_the_url_the_payloads_build(tmp_path):
-    """A spec's `host_path` is part of the resolved target, so the API is the surface under test.
+    """A path in an asset's address is part of the resolved target, so the API is the surface under test.
 
     Reduced to an origin, `"$target_url/users"` would address the site root, and the 404 there would be
     recorded as a negative result about an endpoint that was never reached.
@@ -4441,12 +4441,12 @@ def test_the_two_principals_a_check_compares_are_the_ones_the_spec_declared(tmp_
     admin_first = skill_arguments_mod.run_values(
         target="https://qa.example.test",
         callback={},
-        account_privileges={"admin@qa": "high", "primary@qa": "low"},
+        accounts=[{"key": "admin@qa", "privilege": "high"}, {"key": "primary@qa", "privilege": "low"}],
     )
     low_first = skill_arguments_mod.run_values(
         target="https://qa.example.test",
         callback={},
-        account_privileges={"primary@qa": "low", "admin@qa": "high"},
+        accounts=[{"key": "primary@qa", "privilege": "low"}, {"key": "admin@qa", "privilege": "high"}],
     )
 
     expected = "/checks:bola https://qa.example.test primary@qa admin@qa"
@@ -4490,7 +4490,7 @@ def test_an_optional_name_reaches_the_body_because_it_is_declared_where_the_runt
         "---\nname: crypto-tls\narguments: [target_url, account_low]\n"
         'optional_arguments: [account_low]\n---\ncurl "$target_url"\n'
     )
-    no_identities = skill_arguments_mod.run_values(target="https://qa.example.test", callback={}, account_privileges={})
+    no_identities = skill_arguments_mod.run_values(target="https://qa.example.test", callback={}, accounts=())
     assert skill_arguments_mod.unsatisfiable_at_plan(optional_account, no_identities) == ""
     assert skill_arguments_mod.invocation("crypto-tls", optional_account, no_identities) == (
         '/checks:crypto-tls https://qa.example.test ""'
@@ -4576,17 +4576,25 @@ def test_a_mixed_check_may_mark_its_channel_optional_and_a_blind_one_still_settl
 def test_two_accounts_declaring_one_privilege_refuse_rather_than_let_order_decide(tmp_path):
     """Which principal a check probes as is the spec's statement, never a position.
 
-    Selecting the FIRST row that declares the privilege puts mapping order back in charge of exactly the
+    Selecting the FIRST row that declares the privilege puts list order back in charge of exactly the
     decision `privilege:` exists to take out of it — and a check that probes as the wrong principal
-    reads every legitimate access as a violation, or every violation as legitimate.
+    reads every legitimate access as a violation, or every violation as legitimate. Several accounts of
+    one privilege bind the one the spec marks `primary`, whatever their order; two marked primary refuse.
     """
     from dastlib.workflow import skill_arguments as skill_arguments_mod
 
     skill = (
         '---\nname: bola\narguments: [target_url, account_low]\n---\ncurl "$target_url/o/1" -H "Cookie: $account_low"\n'
     )
+    reader = {"key": "reader@qa", "privilege": "low", "primary": True}
+    restricted = {"key": "restricted@qa", "privilege": "low"}
+    for rows in ([reader, restricted], [restricted, reader]):
+        declared = skill_arguments_mod.run_values(target="https://qa.example.test", callback={}, accounts=rows)
+        assert skill_arguments_mod.invocation("bola", skill, declared) == \
+            "/checks:bola https://qa.example.test reader@qa"
+
     ambiguous = skill_arguments_mod.run_values(
-        target="https://qa.example.test", callback={}, account_privileges={"reader@qa": "low", "restricted@qa": "low"}
+        target="https://qa.example.test", callback={}, accounts=[reader, {**restricted, "primary": True}]
     )
 
     with pytest.raises(skill_arguments_mod.SkillArgumentError) as refusal:
@@ -4835,11 +4843,7 @@ def test_a_work_unit_job_carrying_several_skills_gets_one_invocation_for_each(tm
     minted = engine_jobs_mod.plan_work_unit_job(
         "floor",
         rows,
-        {
-            "env_rules": "read-only",
-            "engagement_boundary": "work/launch.json",
-            "launch_mode": "",
-        },
+        GrantedAuthority(env_rules="read-only"),
     )
     _channel_for(tmp_path, minted.job_id, _BOUND)
     claimed = minted.model_copy(update={"status": "running", "attempt": 1, "claim_token": "claim-1"})
@@ -4982,11 +4986,7 @@ def test_the_plan_settles_rows_this_run_cannot_perform_and_still_tests_the_rest(
     minted = engine_jobs_mod.plan_work_unit_job(
         "floor",
         still_pending,
-        {
-            "env_rules": "read-only",
-            "engagement_boundary": "work/launch.json",
-            "launch_mode": "",
-        },
+        GrantedAuthority(env_rules="read-only"),
     )
     # Neither unperformable row is in the job, which is what leaves the job buildable: a packet carrying
     # one would be refused whole, and the checks this run CAN perform would never run. The fixture row
@@ -5166,13 +5166,13 @@ def test_the_planner_and_spec_validation_ask_the_check_question_not_the_any_kind
         "description": "d",
         "component_type": "api-backend",
         "product_family": "p",
-        "environments": {"default_tier": "test", "test": {"host": "https://qa.example.test"}},
-        "required_checks": [{"id": "CVE-stack", "skill": non_check, "scope": "s"}],
+        "environments": {"default_tier": "test", "test": {"addresses": {"probe": "https://qa.example.test"}}},
+        "assets": [{"id": "probe", "required_checks": [{"id": "CVE-stack", "skill": non_check, "scope": "s"}]}],
         # The fourth place a spec names a check: a regression tracker query declares the check that
         # re-tests the issues it returns, and it is judged by the same resolver as the three sections.
         "tracker": {
             "enabled": True,
-            "assets": {"include_resolved_host": True},
+            "assets": {"include_resolved_hosts": True},
             "queries": [{
                 "id": "tracked-regressions",
                 "purposes": ["regression"],
@@ -5189,10 +5189,11 @@ def test_the_planner_and_spec_validation_ask_the_check_question_not_the_any_kind
         resolve_spec_model=scenarios_registry_mod.resolve_spec_model,
         resolve_launch_requirements=scenarios_registry_mod.launch_requirements_for,
         resolve_check_skill=resolve,
+        check_names_host=lambda _skill: True,
     )
 
     named = {problem.split(":", 1)[0] for problem in problems if non_check in problem and "not a check" in problem}
-    assert named == {"required_checks", "tracker.queries"}, problems
+    assert named == {"assets['probe'].required_checks", "tracker.queries"}, problems
 
 
 def test_a_skill_name_that_is_not_one_path_segment_resolves_to_no_check(tmp_path):
@@ -7188,10 +7189,11 @@ def test_the_operator_line_names_the_production_verdict_the_run_measured(tmp_pat
     runs_dir = pathlib.Path(layout.runs_dir)
     _armed(runs_dir, decision.run_id, {
         "name": "qa-target",
+        "assets": [{"id": "app"}],
         "environments": {
             "default_tier": "test",
-            "test": {"host": "https://stage.example.test", "rules": "full"},
-            "prod": {"host": "https://qa.example.test", "rules": "controlled-write"},
+            "test": {"rules": "full", "addresses": {"app": "https://stage.example.test"}},
+            "prod": {"rules": "controlled-write", "addresses": {"app": "https://qa.example.test"}},
         },
     })
     (runs_dir / decision.run_id / "check_results.json").write_text(
@@ -9064,12 +9066,13 @@ def test_a_specs_row_repository_reaches_the_bound_checkout_through_the_plan(tmp_
             {"repo": "app", "path": "api", "role": "backend"},
             {"repo": "ui", "path": "web", "role": "frontend"},
         ],
-        "required_checks": [{"id": "SRC-UI", "skill": "source-review", "repository": "ui"}],
+        "environments": {"default_tier": "test", "test": {"addresses": {"web": "https://qa.example.test"}}},
+        "assets": [{"id": "web", "required_checks": [{"id": "SRC-UI", "skill": "source-review", "repository": "ui"}]}],
     })
 
     # Joint one: the spec's declaration reaches the plan row the job is selected by.
-    planned = plan_state_mod._floor_rows(spec, {})
-    assert [(row.id, row.repository) for row in planned] == [("SRC-UI", "ui")]
+    planned = plan_state_mod._floor_rows(plan_state_mod._PlanInputs.of(spec, spec.resolve_environment("")))
+    assert [(row.id, row.repository, row.target) for row in planned] == [("SRC-UI", "ui", "https://qa.example.test")]
 
     # Joint two: plan build settles a row whose inputs this run can never supply, BEFORE any job is
     # minted. Reading `source_root` without the row's own repository refuses it on a two-repository

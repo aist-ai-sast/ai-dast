@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -30,7 +31,6 @@ from dastlib.workflow import (
 from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
     HeldAgentDecision,
-    PreparedCommonPublications,
     ResultApplicationContext,
 )
 from dastlib.workflow.agent_result_publication import prepared_close
@@ -242,10 +242,10 @@ class AgentResultApplication:
         if applied.status == JobStatus.PUBLICATION_PENDING:
             return applied.status
 
-        contract_jobs = tuple(getattr(prepared_contract, "jobs", ()))
-        common = PreparedCommonPublications(
-            common.relations, (*common.jobs, *contract_jobs),
-            (*common.rejected, *getattr(prepared_contract, "rejected", ())),
+        common = dataclasses.replace(
+            common,
+            jobs=(*common.jobs, *getattr(prepared_contract, "jobs", ())),
+            rejected=(*common.rejected, *getattr(prepared_contract, "rejected", ())),
         )
         self.services.apply_scope_and_jobs(context.store, context.run_id, common)
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)

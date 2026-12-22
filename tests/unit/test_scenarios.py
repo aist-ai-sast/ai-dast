@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from dastlib import layout as layout_mod, scenario_services
 from dastlib.domain import plan_models
+from dastlib.domain.launch_models import LaunchInvocation, RunPreparation
 from dastlib.domain.plan_models import PHASES
 from dastlib.registry import targets as targets_mod
 from dastlib.run import snapshot_sources
@@ -364,7 +365,8 @@ def test_network_preparation_returns_selected_floor_and_full_frozen_engagement_p
     monkeypatch.setattr(network_scenario.commands_mod, "cmd_perimeter_external_view", external)
     monkeypatch.setattr(network_scenario.commands_mod, "cmd_perimeter_select", select)
 
-    prepared = network_scenario.prepare_launch(_SpecStub(), context=context)
+    prepared = network_scenario.prepare_launch(
+        _SpecStub(), context=context, prepared=RunPreparation(), invocation=LaunchInvocation())
 
     assert prepared.hosts == ("selected.example",)
     assert prepared.engagement_assets == ("selected.example", "unselected-owned.example")
@@ -377,6 +379,7 @@ def test_explicit_network_scope_is_measured_and_frozen_without_discovery_or_sele
     those names, and never invokes the discovery/selection branch that could silently widen or replace them.
     """
     from dastlib import kernel
+    from dastlib.registry import targets as targets_mod
     from dastlib.scenarios.network import assets as network_assets, scenario as network_scenario
 
     supplied = ("one.example", "two.example")
@@ -426,10 +429,10 @@ def test_explicit_network_scope_is_measured_and_frozen_without_discovery_or_sele
             case_patch.setattr(network_scenario.commands_mod, "cmd_perimeter_external_view", external)
 
             prepared = network_scenario.prepare_launch(
-                SimpleNamespace(name="perimeter"),
+                targets_mod.TargetSpec.from_mapping({"name": "perimeter", "scenario_type": "network"}),
                 context=context,
-                invocation_scope=invocation_scope,
-                scope_is_a_file=scope_is_file,
+                prepared=RunPreparation(),
+                invocation=LaunchInvocation(scope=invocation_scope, scope_is_file=scope_is_file),
             )
 
             assert tuple(measured) == supplied, scope_is_file
@@ -822,9 +825,18 @@ class _SpecStub:
     """What a scenario's members ask a spec for. A real `TargetSpec` would work; this states the surface."""
 
     name = "a-target"
+    #: A fixed-host scenario refuses a related asset the target excludes, outranked by its own addresses.
+    exclude = ()
 
     def network_check_skills(self):
         return ["network-services"]
+
+    def declared_addresses(self):
+        """The fixed-host scenarios place findings and commands on the spec's assets, by id."""
+        return (("app", "https://a.example"),)
+
+    def asset_of(self, target):
+        return "app" if "a.example" in str(target) else ""
 
 
 def test_only_source_driven_sessions_can_read_the_target_source_tree():
@@ -944,3 +956,78 @@ def test_a_scenario_with_no_pool_yet_names_nothing_rather_than_failing(tmp_path)
     assert registry.resolve("network").command_assets(
         spec, workspace_dir=str(tmp_path), command_texts=["dig +short example.invalid"]
     ) == ((),)
+
+
+def test_a_host_the_target_excludes_is_left_out_before_the_slice_is_ranked():
+    """A never-tested host is never covered, so ranked it would head every slice and take a slot the run then
+    cannot spend: an excluded host is left out before ranking, and the slice is filled with the rest."""
+    import datetime
+
+    from dastlib.scenarios.network import selection
+
+    pool = selection.ReconciledPool(
+        endpoints=tuple(selection.SelectionCandidate(name=name, ips=["203.0.113.9"])
+                        for name in ("cdn.partner.example", "app.example", "api.example")),
+        coverage={},
+        delta=selection.PoolDelta((), (), ()),
+    )
+
+    scope = selection.rank_scope(
+        pool, {}, {"cdn.partner.example": "*.partner.example"}, run_date=datetime.date(2026, 12, 22), limit=2,
+        recheck_after_days=90, deep_recheck_after_days=180, per_role_cap=5,
+    )
+
+    assert sorted(entry["name"] for entry in scope.selected) == ["api.example", "app.example"]
+    assert scope.excluded == ({"name": "cdn.partner.example", "excluded_by": "*.partner.example"},)
+
+
+def test_a_discovered_host_the_target_excludes_is_outside_the_engagement(tmp_path, monkeypatch):
+    """The discovered pool is the engagement, less what the target excludes: an excluded host there is in no
+    job's `in_scope`, where a listing would outrank the exclusion."""
+    from dastlib import kernel
+    from dastlib.registry import targets as targets_mod
+    from dastlib.scenarios.network import assets as network_assets, scenario as network_scenario
+
+    workspace = tmp_path / "workspace"
+    context = SimpleNamespace(operator_workspace_dir=str(workspace), emit=lambda *_a, **_k: None)
+    spec = targets_mod.TargetSpec.from_mapping(
+        {"name": "perimeter", "scenario_type": "network", "exclude": ["*.partner.example"]})
+
+    def discover(*_args, **_kwargs):
+        kernel.jdump(network_assets.pool_file(str(workspace)), {"all": ["app.example", "cdn.partner.example"]})
+
+    def select(*_args, **_kwargs):
+        kernel.jdump(network_scenario.assets_mod.recon_dir(str(workspace)) + "/assets-scoped.json",
+                     {"all": ["app.example"]})
+
+    monkeypatch.setattr(network_scenario.commands_mod, "cmd_perimeter_discover", discover)
+    monkeypatch.setattr(network_scenario.commands_mod, "cmd_perimeter_external_view", lambda *_a, **_k: None)
+    monkeypatch.setattr(network_scenario.commands_mod, "cmd_perimeter_select", select)
+
+    prepared = network_scenario.prepare_launch(
+        spec, context=context, prepared=RunPreparation(), invocation=LaunchInvocation())
+
+    assert prepared.engagement_assets == ("app.example",)
+
+
+def test_a_host_named_for_a_perimeter_run_that_the_target_excludes_is_refused(tmp_path, monkeypatch):
+    """Naming a host arms it, and an armed host outranks the exclusions: the perimeter refuses the name, as
+    every scenario does, before anything is measured."""
+    from dastlib.registry import targets as targets_mod
+    from dastlib.scenarios.network import scenario as network_scenario
+
+    measured = []
+    monkeypatch.setattr(network_scenario.commands_mod, "cmd_perimeter_external_view",
+                        lambda *_args, **_kw: measured.append(True))
+    context = SimpleNamespace(operator_workspace_dir=str(tmp_path / "workspace"), emit=lambda *_a, **_k: None)
+    spec = targets_mod.TargetSpec.from_mapping(
+        {"name": "perimeter", "scenario_type": "network", "exclude": ["*.partner.example"]})
+
+    with pytest.raises(targets_mod.ExcludedHostNamed, match="cdn.partner.example"):
+        network_scenario.prepare_launch(spec, context=context, prepared=RunPreparation(),
+                                        invocation=LaunchInvocation(scope="app.example,cdn.partner.example"))
+    assert measured == []
+
+    prepared = network_scenario.prepare_launch(spec, context=context, prepared=RunPreparation(),
+                                               invocation=LaunchInvocation(scope="app.example"))
+    assert prepared.hosts == prepared.engagement_assets == ("app.example",)

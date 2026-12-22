@@ -296,8 +296,12 @@ fi
 # Facts about what we are shipping
 # ---------------------------------------------------------------------------
 working_revision="$(git -C "${REPOSITORY_ROOT}" rev-parse HEAD)"
+# One recipe for "what a checkout holds", shared with the gateway role, which reads the scan runner's
+# checkout with it and compares: the release is fingerprinted here, where its repository is.
+CHECKOUT_STATE="${SCRIPT_DIR}/roles/dast_gateway/files/checkout_state.sh"
+release_fingerprint="$(cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" fingerprint)"
 working_tree_dirty=false
-if [[ -n "$(git -C "${REPOSITORY_ROOT}" status --porcelain)" ]]; then
+if [[ -n "$(cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" edits)" ]]; then
     working_tree_dirty=true
 fi
 
@@ -533,6 +537,18 @@ refuse_if_this_would_move_the_host_backwards() {
 #
 # Every path the playbook touches is a mount named here, and the container is read-only otherwise.
 # ---------------------------------------------------------------------------
+refuse_a_dirty_tree() {
+    # What ships is the working tree; what the revision marker and the runner checkout are held to is the
+    # commit. A tree carrying anything beyond its commits — the corpus submodule's included — would ship one
+    # thing and record another.
+    if [[ "${working_tree_dirty}" == true ]]; then
+        echo "deploy: the working tree carries changes beyond its commits (submodules included); the revision" >&2
+        echo "marker would name a commit that is not what ships. Commit or stash first:" >&2
+        (cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" edits) | head -20 >&2
+        exit 1
+    fi
+}
+
 run_playbook() {
     # $1 is the tag selection, or empty for a syntax check.
     local tags="$1"
@@ -599,6 +615,7 @@ run_playbook() {
     # controller's git tree, and read back by `status` and by the next release's drift refusal.
     if [[ -n "${tags}" ]]; then
         ansible_args+=(--extra-vars "dast_deployed_revision=${working_revision}")
+        ansible_args+=(--extra-vars "dast_release_fingerprint=${release_fingerprint}")
     fi
 
     docker_run_args+=("${EXECUTION_IMAGE}" "${ansible_args[@]}")
@@ -649,15 +666,12 @@ case "${subcommand}" in
         fi
         ;;
     provision)
+        refuse_a_dirty_tree
         # `--only` narrows the selected stack while retaining this entrypoint's deployment guards.
         run_playbook "${only_stack:-os,gateway,triage,backup,logs}"
         ;;
     release)
-        if [[ "${working_tree_dirty}" == true ]]; then
-            echo "deploy: the working tree has uncommitted changes; the revision marker would name a" >&2
-            echo "commit that is not what ships. Commit or stash first." >&2
-            exit 1
-        fi
+        refuse_a_dirty_tree
         resolve_host_roots
         refuse_if_a_scan_is_in_flight
         set +e; deployed="$(deployed_revision)"; marker_status=$?; set -e

@@ -31,6 +31,7 @@ from dastlib.preparation.executor import operation_directory
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest, PreparationSettings
 from dastlib.registry.spec_models import SourcePin
 from dastlib.scenarios import registry as scenarios
+from dastlib.scenarios.blackbox.spec_models import BlackboxTargetSpec
 from dastlib.scenarios.source_driven.spec_models import SourceDrivenTargetSpec
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import agent_input_context, agent_input_projection, facts
@@ -46,7 +47,9 @@ def tmp_path():
 
 
 class Researcher:
-    def __init__(self, result, during=None, result_model=ResearchResult):
+    # The default draft is a blackbox target, so it is read under the blackbox contract: a deployed
+    # product's `assets` and per-tier `addresses` are not part of the scenario-neutral base model.
+    def __init__(self, result, during=None, result_model=ResearchResult[BlackboxTargetSpec]):
         self.result = result_model.model_validate(result)
         self.during = during
         self.packets = []
@@ -280,9 +283,11 @@ def _draft():
             "scenario_type": "blackbox",
             "environments": {
                 "default_tier": "test",
-                "test": {"host_template": "https://example.test", "rules": "full"},
+                "test": {"addresses": {"api": "https://example.test"}, "rules": "full"},
             },
-            "required_checks": [{"id": "AUTHN", "skill": "auth", "scope": "session identity"}],
+            "assets": [
+                {"id": "api", "required_checks": [{"id": "AUTHN", "skill": "auth", "scope": "session identity"}]},
+            ],
             "integration": {
                 "enabled": True,
                 "scenarios": ["autonomous"],
@@ -569,7 +574,7 @@ def test_unaccepted_draft_fails_without_activation(isolated_dast, defect):
     elif defect == "auth.setup":
         draft["target"]["auth"] = {"accounts": [{"ref": "customer", "role": "customer", "required": True}]}
     else:
-        draft["target"]["required_checks"][0]["skill"] = defect
+        draft["target"]["assets"][0]["required_checks"][0]["skill"] = defect
     worker, _task_value, _owner = _task(
         isolated_dast,
         Researcher(

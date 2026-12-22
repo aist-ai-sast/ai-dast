@@ -16,9 +16,9 @@ class FinalizationOperations:
     resolution_type: object
     projection_type: type
     read_report: Callable
-    stand_drifted: Callable
+    #: Why the selected stand drifted during the scan, or `""` (`StandSelection.drift`).
+    stand_drift: Callable
     ranked_selection: Callable
-    stand_drift_message: str
 
 
 def _terminal_outcome(runtime, run_id):
@@ -106,8 +106,9 @@ def project(request, operations: FinalizationOperations):
             gateway_selection=gateway_selection,
             operations=operations,
         )
-        if preselected and source_verified and operations.stand_drifted(runtime, request.target_id, selection):
-            raise DastContractError(ContractErrorCode.SOURCE_DRIFT, operations.stand_drift_message)
+        drift = operations.stand_drift(runtime, request.target_id, selection) if preselected and source_verified else ""
+        if drift:
+            raise DastContractError(ContractErrorCode.SOURCE_DRIFT, drift)
         if request.process_status not in {ProcessExit.FINISHED, ProcessExit.STOPPED}:
             failure = f"process ended as {request.process_status}; engine finalized the run as {state.value}"
     except DastContractError as error:

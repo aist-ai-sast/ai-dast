@@ -11,9 +11,11 @@ from dastlib.domain import (
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import (
     JobOrigin,
+    ScopePublication,
     ScopeRelation,
     ScopeRelations,
 )
+from dastlib.registry import targets as targets_mod
 from dastlib.scenarios import base as scenarios_base_mod
 from dastlib.workflow import facts as facts_mod, launch_authority
 from dastlib.workflow.errors import (
@@ -75,8 +77,9 @@ class WorkflowScopeMixin:
         """Refuse an AGENT-added job whose scope names an asset this run is not permitted to reach.
 
         The same question `workflow-add-scope` answers, asked where the work is created: an asset admitted
-        by neither the armed surface nor an accepted relation would otherwise reach an agent inside a work
-        order carrying this run's authority, which reads as authorised.
+        by neither the armed surface nor an accepted relation, or one the engagement excludes, would
+        otherwise reach an agent inside a work order carrying this run's authority, which reads as
+        authorised.
 
         `additional_scope` carries relations the active scenario accepted in the same terminal result
         and has not persisted yet, which a publication's own child jobs may already scope.
@@ -84,8 +87,18 @@ class WorkflowScopeMixin:
         if not job.scope or (not force and job.origin in self._ENGINE_ORIGINS):
             return
         permitted = (*self.permitted_assets(run_id), *(str(asset) for asset in additional_scope))
+        try:
+            boundary = facts_mod.engagement_boundary(self.runs_dir, run_id)
+        except targets_mod.EngagementSpecUnreadable as unreadable:
+            raise JobInvalid(
+                f"job {job.job_id!r} cannot be judged against this run's engagement: {unreadable}"
+            ) from unreadable
         for asset in job.scope:
-            accepted, because = scenarios_base_mod.asset_is_within(asset, permitted)
+            entry = boundary.exclusion_of(scenarios_base_mod.scope_head(asset))
+            accepted, because = (
+                (False, f"the target's exclude entry {entry!r} puts it outside this engagement")
+                if entry else scenarios_base_mod.asset_is_within(asset, permitted)
+            )
             if not accepted:
                 raise JobFieldInvalid(
                     f"job {job.job_id!r} scopes {asset!r}, which this run may not reach: {because}. "
@@ -97,9 +110,8 @@ class WorkflowScopeMixin:
     def add_scope_relation(self, run_id, relation, *, accepted_because):
         """Record one related asset through the same publication owner used by typed results."""
         candidate = relation if isinstance(relation, ScopeRelation) else ScopeRelation.model_validate(relation)
-        self.add_scope_relations_and_jobs(
-            run_id, (candidate.model_copy(update={"accepted_because": accepted_because}),), (),
-        )
+        self.add_scope_relations_and_jobs(run_id, ScopePublication(
+            relations=(candidate.model_copy(update={"accepted_because": accepted_because}),)))
         stored = ScopeRelations.model_validate(
             _json_if_present(run_folder.workflow_scope_relations_file(self.runs_dir, run_id), {}) or {}
         )
@@ -109,9 +121,10 @@ class WorkflowScopeMixin:
             if row.asset == candidate.asset
         )
 
-    def add_scope_relations_and_jobs(self, run_id, relations, jobs, *, rejected=()):
-        """Publish one result's admitted relations (`ScopeRelation`s, each saying why it was accepted) and
-        child work under the lifecycle lock.
+    def add_scope_relations_and_jobs(self, run_id, publication):
+        """Publish one `ScopePublication` — admitted relations (each saying why it was accepted), the relations
+        the engagement refused (each saying why), the proposals it did not admit and its child work — under the
+        lifecycle lock.
 
         The applicator has already validated the complete result. This owner repeats the ledger checks at
         the write boundary and writes one workflow revision, so a child on a newly admitted asset cannot
@@ -121,19 +134,12 @@ class WorkflowScopeMixin:
         # A relation-only publication is the existing operator admission path. It does not mint
         # executable work and therefore does not need the Phase-0 driver lease. Child jobs do: their
         # copied authority becomes part of the work order a session will execute.
-        if jobs and self._authority_validator is not None:
+        if publication.jobs and self._authority_validator is not None:
             self._authority_validator(run_id)
         granted = facts_mod.authority(self.runs_dir, run_id)
         with self._ledger_lock(run_id):
             ledger = self._load_ledger(run_id)
-            self._scope_publisher.publish(
-                run_id,
-                ledger,
-                relations,
-                jobs,
-                granted=granted,
-                rejected=rejected,
-            )
+            self._scope_publisher.publish(run_id, ledger, publication, granted=granted)
 
     def permitted_assets(self, run_id):
         """Every asset this run may reach: its armed surface plus the relations it has accepted.
@@ -145,10 +151,7 @@ class WorkflowScopeMixin:
 
     def scope_relations(self, run_id):
         """The related assets this run has accepted, as the addresses an agent may work."""
-        stored = ScopeRelations.model_validate(
-            _json_if_present(run_folder.workflow_scope_relations_file(self.runs_dir, run_id), {}) or {}
-        )
-        return tuple(row.asset for row in stored.relations if row.asset)
+        return facts_mod.accepted_relations(self.runs_dir, run_id)
 
     def require_run(self, run_id):
         """Refuse a run id that names no run folder, so a mistyped id cannot mint one."""

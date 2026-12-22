@@ -323,8 +323,9 @@ def test_prodval_accepts_only_the_armed_controlled_write_production_asset(isolat
         json.dumps({
             "name": "t",
             "environments": {
-                "prod": {"host": "https://prod.example.test", "rules": "controlled-write"},
+                "prod": {"addresses": {"app": "https://prod.example.test"}, "rules": "controlled-write"},
             },
+            "assets": [{"id": "app", "required_checks": [{"id": "AUTHZ", "skill": "idor"}]}],
         }),
         encoding="utf-8",
     )
@@ -362,8 +363,9 @@ def test_prodval_rejects_rechecking_a_source_verdict_already_on_production(isola
             "name": "t",
             "environments": {
                 "default_tier": "prod",
-                "prod": {"host": production_asset, "rules": "controlled-write"},
+                "prod": {"addresses": {"app": production_asset}, "rules": "controlled-write"},
             },
+            "assets": [{"id": "app", "required_checks": [{"id": "AUTHZ", "skill": "idor"}]}],
         }),
         encoding="utf-8",
     )
@@ -772,11 +774,13 @@ component_type: api-backend
 product_family: prodstand
 environments:
   default_tier: test
-  test: {host: "https://qa.example", rules: full}
-  prod: {host: "https://live.example", rules: controlled-write}
+  test: {rules: full, addresses: {backend: "https://qa.example"}}
+  prod: {rules: controlled-write, addresses: {backend: "https://live.example"}}
 schema_urls: {}
-required_checks:
-  - {id: XTENANT, skill: idor, scope: "cross-tenant reads"}
+assets:
+  - id: backend
+    required_checks:
+      - {id: XTENANT, skill: idor, scope: "cross-tenant reads"}
 """
 
 

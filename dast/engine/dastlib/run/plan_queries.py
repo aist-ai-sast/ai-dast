@@ -5,29 +5,27 @@ from pydantic import ValidationError
 from dastlib.domain import plan_models as plan_models_mod
 
 
-def ranked_explore(target, *, load_spec, history_db):
-    target_spec = load_spec(target)
-    if not target_spec:
-        return [], {}
-    exploration_skills = target_spec.explore_skills()
-    if not exploration_skills:
-        return [], {}
+def last_tested(target, check_ids, *, history_db):
+    """The date each of `check_ids` last carried a verdict in a run of `target`; absent means never."""
+    wanted = [str(check_id) for check_id in check_ids if check_id]
+    if not wanted:
+        return {}
     connection = history_db.connect()
     try:
         rows = connection.execute(
             "SELECT cr.check_id, MAX(r.run_date) FROM check_results cr JOIN runs r ON cr.run_id=r.run_id "
-            "WHERE r.target=? AND cr.check_id LIKE ? GROUP BY cr.check_id",
-            (target, plan_models_mod.EXPLORE_ROW_PREFIX + "%"),
+            f"WHERE r.target=? AND cr.check_id IN ({','.join('?' for _ in wanted)}) GROUP BY cr.check_id",
+            (target, *wanted),
         ).fetchall()
     finally:
         connection.close()
-    last_tested = {
-        check_id.removeprefix(plan_models_mod.EXPLORE_ROW_PREFIX): run_date for check_id, run_date in rows if check_id
-    }
-    return sorted(
-        exploration_skills,
-        key=lambda skill: (last_tested.get(skill, "0000-00-00"), skill),
-    ), last_tested
+    return {check_id: run_date for check_id, run_date in rows if check_id}
+
+
+def ranked_explore(target, rows, *, history_db):
+    """`rows` (each with an `id`) least-recently-tested first, and the last-tested date by row id."""
+    tested = last_tested(target, [row.id for row in rows], history_db=history_db)
+    return sorted(rows, key=lambda row: (tested.get(row.id, "0000-00-00"), row.id)), tested
 
 
 def plan_status_map(stored_plan):

@@ -14,6 +14,7 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.domain import (
+    host_scope as host_scope_mod,
     prod_access_models as prod_access_models_mod,
     verdict_queues as verdict_queues_mod,
 )
@@ -31,22 +32,23 @@ NOT_REQUIRED = prod_access_models_mod.NOT_REQUIRED
 _TIMEOUT_SECONDS = 25
 
 
-def _token_endpoint(auth_methods, host):
-    """Return a same-host HTTPS password grant, or a reason it cannot be driven safely."""
-    production = urllib.parse.urlsplit(host).netloc or host
-    for method in auth_methods or ():
-        if not isinstance(method, dict) or method.get("type") != "oauth2-password":
+def _token_endpoint(auth_methods, environment):
+    """Return an HTTPS password grant on a production host, or a reason it cannot be driven safely.
+
+    The grant's URL is read on the production tier (`AuthMethod.on_tier`), and it must sit on its asset's
+    production address — on any asset's, for a literal URL that names no asset.
+    """
+    for method in auth_methods:
+        if method.type != "oauth2-password" or not method.token_url:
             continue
-        url = str(method.get("token_url") or "").replace("{host}", production)
-        client = str(method.get("client_id") or "")
-        if not url:
-            continue
-        if not client:
-            return "", "", f"auth method {method.get('id') or '?'} names no client_id for the grant"
+        if not method.client_id:
+            return "", "", f"auth method {method.id or '?'} names no client_id for the grant"
+        url = method.on_tier(environment.addresses).token_url
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "https" or parsed.netloc != production:
+        hosts = [environment.address(method.asset)] if method.asset else list(environment.addresses.values())
+        if parsed.scheme != "https" or not any(host_scope_mod.same_origin(url, host) for host in hosts if host):
             return "", "", f"token endpoint {parsed.netloc or url!r} is not https on the production host"
-        return url, client, ""
+        return url, method.client_id, ""
     return "", "", "the spec declares no oauth2-password method this probe can drive"
 
 
@@ -102,24 +104,27 @@ class _ProductionReach:
     url: str
     client_id: str
     undrivable: str
-    production_asset: str
+    production: object
     unreadable: str
+    #: Asset id -> address on the production tier; what the probe can reach at all.
+    addresses: dict = dataclasses.field(default_factory=dict)
 
 
 def _gathered_reach(spec, *, runs_dir, run_id, creds_path):
     """Read the spec, the credentials store and the run's own armed spec; judge none of it."""
-    tier, host = targets_mod.production_environment(spec)
+    tier, environment = targets_mod.production_environment(spec)
+    host = environment.host if environment is not None else ""
     keys = spec.account_keys(tier=tier) if tier else []
     store = secret_scrub_mod.load_credentials_store(creds_path) if creds_path else None
     url, client_id, undrivable = (
-        _token_endpoint(spec.sanitized_auth_methods(), host)
-        if host
+        _token_endpoint(spec.auth_method_rows(), environment)
+        if environment is not None and environment.addresses
         else ("", "", "the spec identifies no production host")
     )
     try:
-        production_asset, unreadable = targets_mod.production_asset_for_run(runs_dir, run_id), ""
+        production, unreadable = targets_mod.production_surface_for_run(runs_dir, run_id), ""
     except targets_mod.ArmedSpecUnreadable as error:
-        production_asset, unreadable = "", str(error)
+        production, unreadable = None, str(error)
     return _ProductionReach(
         tier=tier,
         host=host,
@@ -129,8 +134,9 @@ def _gathered_reach(spec, *, runs_dir, run_id, creds_path):
         url=url,
         client_id=client_id,
         undrivable=undrivable,
-        production_asset=production_asset,
+        production=production,
         unreadable=unreadable,
+        addresses=dict(environment.addresses) if environment is not None else {},
     )
 
 
@@ -145,9 +151,9 @@ def _nothing_to_measure(reach, verdicts):
         # Phase 7b owes a measurement either way. Refusing before the write leaves no artifact, and the
         # completion gate reads an absent one as a run that never measured, which no later phase revisits.
         return UNKNOWN, reach.unreadable
-    if not verdict_queues_mod.prodval_candidates(verdicts, production_asset=reach.production_asset):
+    if not verdict_queues_mod.prodval_candidates(verdicts, production=reach.production):
         return NOT_REQUIRED, "no confirmed finding owed a production verdict when measured"
-    if not reach.tier or not reach.host:
+    if not reach.tier or not reach.addresses:
         return UNAVAILABLE, "the spec identifies no production tier to validate against"
     return None
 
@@ -182,6 +188,7 @@ def probe(spec, *, runs_dir, run_id, creds_path, event=None):
         "target": spec.name,
         "tier": reach.tier,
         "host": reach.host,
+        "addresses": dict(reach.addresses),
         "account_keys": list(reach.keys),
         "status": status,
         "detail": detail,

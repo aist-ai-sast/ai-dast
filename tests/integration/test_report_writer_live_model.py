@@ -35,11 +35,12 @@ def test_live_report_writes_its_own_lede_and_leaves_a_ceded_subject_to_its_owner
         "name": target, "scenario_type": "blackbox", "component_type": "api-backend",
         "description": "Disposable acceptance target with two overlapping crypto checks",
         "product_family": "acceptance",
-        "environments": {"default_tier": "test", "test": {"host": "http://application.invalid", "rules": "full"}},
-        "required_checks": [
+        "environments": {"default_tier": "test", "test": {
+            "addresses": {"application": "http://application.invalid"}, "rules": "full"}},
+        "assets": [{"id": "application", "required_checks": [
             {"id": "CRYPTO", "skill": "auth", "scope": "download credentials"},
             {"id": "RANDOM", "skill": "auth", "scope": "identifier randomness"},
-        ],
+        ]}],
     })
     run_id = "ceding-report-" + uuid.uuid4().hex[:8]
     isolated_dast.export_env(monkeypatch)

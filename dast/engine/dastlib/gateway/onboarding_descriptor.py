@@ -242,6 +242,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                     required=True,
                     columns={
                         "target": "Target",
+                        "asset": "Asset",
                         "category": "Floor / exploration",
                         "id": "Check",
                         "skill": "Method",

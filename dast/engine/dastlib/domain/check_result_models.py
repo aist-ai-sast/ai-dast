@@ -55,29 +55,45 @@ def prod_status_by_verdict(status) -> str:
     return PROD_STATUS_BY_VERDICT.get(str(status or "").strip().lower(), "")
 
 
-def production_answer_address(source_check_id, item, production_asset):
+def production_answer_address(source_check_id, item, production_address):
     """The `(check_id, item, target)` a production cross-validation of one check is recorded at.
 
     Three readers ask it — `dast verdict`, the audit's PROD-VALIDATION gate and a prodval job's
     required outputs — each holding the rows in a different shape, so the address is stated here and
     they cannot disagree about which row answers.
     """
-    return (production_validation_id(source_check_id), str(item or ""), str(production_asset or ""))
+    return (production_validation_id(source_check_id), str(item or ""), str(production_address or ""))
 
 
-def production_status_rows(rows, source, production_asset):
+def production_status_rows(rows, source, production):
     """The rows that answer for production about one finding: its cross-validations, then the source itself.
 
     One rule for every consumer. `dast verdict` tells a report writer the answer and the store publishes it,
-    so a second reading of "which row speaks for production" lets the body and the tag disagree.
+    so a second reading of "which row speaks for production" lets the body and the tag disagree. A
+    cross-validation is recorded at the production counterpart of the finding's own asset.
     """
-    if not production_asset:
+    if not production:
         return ()
-    address = production_answer_address(source.check_id, source.item, production_asset)
-    validations = tuple(row for row in rows if (row.check_id, row.item, row.target) == address)
-    if validations:
-        return validations
-    return (source,) if source.target == production_asset else ()
+    counterpart = production.counterpart(source.target)
+    if counterpart:
+        address = production_answer_address(source.check_id, source.item, counterpart)
+        validations = tuple(row for row in rows if (row.check_id, row.item, row.target) == address)
+        if validations:
+            return validations
+    return (source,) if production.holds(source.target) else ()
+
+
+def measured_prod_status(speaking, source, production) -> str:
+    """What this run measures about production for one finding, given `production_status_rows`' selection.
+
+    The rows' answer when they settle one. Otherwise a finding production has nothing to re-test on is
+    prod-not-validated, for the reason `ProductionSurface.unvalidated_reason` states, and any other finding
+    states nothing yet.
+    """
+    status = prod_status_of_rows(speaking)
+    if status or not production or not production.unvalidated_reason(source.target):
+        return status
+    return PROD_NOT_VALIDATED
 
 
 def production_rows_contradict(speaking) -> bool:

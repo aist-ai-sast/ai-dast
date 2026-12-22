@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from dastlib.domain.plan_models import PHASES
 from dastlib.domain.queue_control_models import QueueAction
-from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, WorkflowJob
+from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, ScopePublication, WorkflowJob
 from dastlib.integration_contract import DastRunState
 from dastlib.observability import token_usage
 from dastlib.run import check_backlog, session_registry
@@ -76,7 +76,8 @@ def arm(store, run_id, *, max_per_run):
     snapshot.mkdir(exist_ok=True)
     (snapshot / "target-spec.armed.json").write_text(json.dumps({
         "checks": {"max_per_run": max_per_run},
-        "environments": {"default_tier": "test", "test": {"host": ASSET, "rules": "full"}},
+        "assets": [{"id": "asset"}],
+        "environments": {"default_tier": "test", "test": {"rules": "full", "addresses": {"asset": ASSET}}},
     }))
     (snapshot / "resolved-target.json").write_text(json.dumps({"target_host": ASSET}))
 
@@ -91,8 +92,8 @@ def test_batch_child_admission_cannot_bypass_budget_or_lose_overflow(queue):
                           scope=[ASSET], inputs=["shared-account"], origin="agent", phase="6")
                 for number in range(2)]
     prepared = [store.prepare_proposal(run_id, child) for child in children]
-    store.add_scope_relations_and_jobs(run_id, [], prepared)
-    store.add_scope_relations_and_jobs(run_id, [], prepared)
+    store.add_scope_relations_and_jobs(run_id, ScopePublication(jobs=tuple(prepared)))
+    store.add_scope_relations_and_jobs(run_id, ScopePublication(jobs=tuple(prepared)))
     ledger = store.ledger(run_id)
     assert [job.job_id for job in ledger.jobs if job.purpose == "check"] == ["lead-0"]
     assert len(ledger.rejected_proposals) == 1
@@ -586,11 +587,10 @@ def affordances(queue, tmp_path):
                        inputs=["shared-account"], origin="agent", phase="6")
              for number in range(3)]
     prepared = [store.prepare_proposal(run_id, lead) for lead in leads]
-    store.add_scope_relations_and_jobs(
-        run_id, [],
-        [row for row in prepared if isinstance(row, WorkflowJob)],
-        rejected=[row for row in prepared if not isinstance(row, WorkflowJob)],
-    )
+    store.add_scope_relations_and_jobs(run_id, ScopePublication(
+        jobs=tuple(row for row in prepared if isinstance(row, WorkflowJob)),
+        rejected=tuple(row for row in prepared if not isinstance(row, WorkflowJob)),
+    ))
     hold = store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
     return store, run_id, hold.item_id
 
@@ -852,16 +852,18 @@ component_type: spa-frontend
 product_family: queuecli
 environments:
   default_tier: prod
-  prod: {host: "https://queuecli.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {app: "https://queuecli.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: queuecli-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
-  - {id: AUTHZ, skill: idor, scope: "object access across users"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
+      - {id: AUTHZ, skill: idor, scope: "object access across users"}
 """
 QUEUE_CLI_RUN = "2026-10-23_prod_deep_queuecli"
 

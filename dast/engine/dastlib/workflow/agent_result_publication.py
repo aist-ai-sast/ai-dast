@@ -19,7 +19,9 @@ from dastlib.domain.workflow_models import (
     EventLevel,
     JobSettlement,
     JobStatus,
+    RefusedScopeRelation,
     RejectedProposal,
+    ScopePublication,
     ScopeRelation,
     WorkflowOperation,
 )
@@ -33,11 +35,10 @@ from dastlib.run import (
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
-from dastlib.scenarios import base as scenarios_base_mod, registry as scenarios_registry_mod
 from dastlib.workflow import (
     agent_check_admission as agent_check_admission_mod,
     engine_jobs as engine_jobs_mod,
-    facts as workflow_facts_mod,
+    relation_admission as relation_admission_mod,
 )
 from dastlib.workflow.agent_result_evidence import (
     apply_checks,
@@ -57,7 +58,6 @@ from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
     AgentResultRejected,
     AppliedContractResult,
-    PreparedCommonPublications,
     PreparedRunbookPublication,
 )
 from dastlib.workflow.agent_tool_growth import evidence_sequences as _evidence_sequences
@@ -77,48 +77,55 @@ def _announce(context, operation, message, *, level=EventLevel.INFO):
 def prepare_scope_and_jobs(store, layout, run_id, job, result):
     """Admit the relations this result proved, then the child jobs they let it address.
 
-    The permitted set is ordered: the frozen engagement this run was armed with, then the relations the
-    ledger already accepted, then the relations prepared earlier in THIS result. Without the frozen
-    engagement in it the first relation of a run has no admissible seed, because the ledger it would be
-    proved from is empty until a relation is accepted.
-
-    Relations are validated before child jobs so a job in the same result can address an asset this
-    result just proved.
+    Relations are judged before child jobs so a job in the same result can address an asset this result
+    just proved.
     """
-    if result.scope_relations:
-        # Only a relation is judged by the scenario, and a run with no frozen spec has no scenario to
-        # judge it by: an empty spec reads as a blackbox target and would accept by the wrong rules.
-        try:
-            spec = targets_mod.launch_spec(layout.runs_dir, run_id)
-        except targets_mod.LaunchSpecUnavailable as refusal:
-            raise AgentResultInvalid(f"related assets cannot be judged: {refusal}") from refusal
-        scenario = scenarios_registry_mod.resolve(scenarios_registry_mod.scenario_type_for(spec.to_dict()))
-    permitted = (
-        *workflow_facts_mod.engagement_assets(layout.runs_dir, run_id),
-        *store.scope_relations(run_id),
-    )
+    relations, refused = _judged_relations(store, layout, run_id, job, result)
+    rejected = [*_retained_rejections(store, job, result)]
+    jobs = []
+    for declared in result.new_jobs:
+        candidate = agent_check_admission_mod.proposed_check(
+            store, parent_job_id=job.job_id, objective=declared.objective, skill=declared.skill,
+            scope=declared.scope, inputs=declared.inputs, repository=declared.repository,
+        )
+        # Only what this result proved. The store adds the armed surface and the accepted relations for
+        # itself; handing it the whole engagement pool would let a child job scope a pool host for which
+        # no relation was ever proved or recorded.
+        admitted = store.prepare_proposal(run_id, candidate, additional_scope=tuple(row.asset for row in relations))
+        (rejected if isinstance(admitted, RejectedProposal) else jobs).append(admitted)
+    return ScopePublication(
+        relations=tuple(relations), jobs=tuple(jobs), rejected=tuple(rejected), refused=tuple(refused))
+
+
+def _judged_relations(store, layout, run_id, job, result):
+    """`(accepted, refused)` for the result's scope relations, each judged by `relation_admission`, which
+    also admits the relations accepted earlier in this same result: a later relation may be seeded from one.
+    """
     available_evidence = _evidence_sequences(layout.runs_dir, run_id)
-    relations = []
+    accepted_rows, refused_rows = [], []
     for relation in result.scope_relations:
         cited = set(relation.evidence_seqs)
+        # Integrity, not scope: a relation citing evidence the trail does not hold is a false statement,
+        # so the whole result is refused. A true relation the engagement does not admit is kept as a fact.
         if not cited or not cited <= available_evidence:
             raise AgentResultInvalid(f"related asset {relation.asset!r} needs existing PostToolUse evidence sequences")
-        seed = str(relation.seed_asset or "")
-        seeded, why = scenarios_base_mod.asset_is_within(seed, permitted)
-        if not seeded:
-            raise AgentResultInvalid(
-                f"related asset {relation.asset!r} is seeded from {seed!r}, which this run has not admitted: {why}"
+        try:
+            accepted, because = relation_admission_mod.judge_related_asset(
+                layout.runs_dir, run_id, asset=relation.asset, seed=str(relation.seed_asset or ""),
+                also_admitted=tuple(row.asset for row in accepted_rows),
             )
-        accepted, because = scenario.accepts_related_asset(
-            spec, asset=relation.asset, discovered=permitted, workspace_dir=layout.operator_workspace_dir
-        )
+        except (relation_admission_mod.RelationUnjudgeable, targets_mod.EngagementSpecUnreadable) as refusal:
+            raise AgentResultInvalid(f"related assets cannot be judged: {refusal}") from refusal
+        row = {**relation.model_dump(mode="json"), "parent_job_id": job.job_id}
         if not accepted:
-            raise AgentResultInvalid(f"related asset {relation.asset!r} was refused: {because}")
-        relations.append(ScopeRelation.model_validate({
-            **relation.model_dump(mode="json"), "parent_job_id": job.job_id, "accepted_because": because,
-        }))
-        permitted = (*permitted, relation.asset)
-    jobs, rejected = [], []
+            refused_rows.append(RefusedScopeRelation.model_validate({**row, "refused_because": because}))
+            continue
+        accepted_rows.append(ScopeRelation.model_validate({**row, "accepted_because": because}))
+    return accepted_rows, refused_rows
+
+
+def _retained_rejections(store, job, result):
+    """The child proposals the result's own validation already refused, retained for the operator."""
     for raw, reason in result.rejected_new_jobs:
         authored = raw if isinstance(raw, dict) else {}
         texts = {key: value for key in ("objective", "skill", "repository")
@@ -132,28 +139,11 @@ def prepare_scope_and_jobs(store, layout, run_id, job, result):
             repository=texts.get("repository", ""),
         )
         candidate.job_id = store.agent_job_id({"parent_job_id": job.job_id, "raw_proposal": raw})
-        rejected.append(RejectedProposal(proposal=candidate, reason=reason, raw_proposal=raw,
-                                         recorded_at=store.now()))
-    for declared in result.new_jobs:
-        candidate = agent_check_admission_mod.proposed_check(
-            store, parent_job_id=job.job_id, objective=declared.objective, skill=declared.skill,
-            scope=declared.scope, inputs=declared.inputs, repository=declared.repository,
-        )
-        # Only what this result proved. The store adds the armed surface and the accepted relations for
-        # itself; handing it the whole engagement pool would let a child job scope a pool host for which
-        # no relation was ever proved or recorded.
-        admitted = store.prepare_proposal(
-            run_id, candidate, additional_scope=tuple(row.asset for row in relations),
-        )
-        if isinstance(admitted, RejectedProposal):
-            rejected.append(admitted)
-        else:
-            jobs.append(admitted)
-    return PreparedCommonPublications(tuple(relations), tuple(jobs), tuple(rejected))
+        yield RejectedProposal(proposal=candidate, reason=reason, raw_proposal=raw, recorded_at=store.now())
 
 
 def apply_scope_and_jobs(store, run_id, prepared):
-    store.add_scope_relations_and_jobs(run_id, prepared.relations, prepared.jobs, rejected=prepared.rejected)
+    store.add_scope_relations_and_jobs(run_id, prepared)
 
 
 def _merge_runbook_rows(current, update, key, *, preserve_current=False):

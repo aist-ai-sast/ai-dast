@@ -1,5 +1,7 @@
+import dataclasses
 import json
 
+from dastlib.domain.production_surface import ProductionSurface
 from dastlib.findings import run_insights as run_insights_mod
 
 from tests.conftest import network_services_spec, write_asset_pool
@@ -36,6 +38,12 @@ def _write_discovery_artifact(run_dir, payload):
     (artifacts_dir / "discovery.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _index(**fields):
+    """An agent index holding exactly `fields`, everything else empty."""
+    return run_insights_mod.AgentIndex(
+        **{"seq_agent": {}, "agent_probes": {}, "asset_probes": {}, "checkcalls": [], "has_agent": False, **fields})
+
+
 def test_cve_swept_and_evidenced_true_with_populated_sweep(isolated_dast):
     isolated_dast.run("init")
     run_id = "insights-cve-populated"
@@ -55,14 +63,12 @@ def test_cve_swept_and_evidenced_true_with_populated_sweep(isolated_dast):
     runtime = isolated_dast.load_runtime()
     connection = runtime.open_connection()
     try:
-        metrics = run_insights_mod.exploration_metrics(
-            connection, run_id, None, runs_dir=runtime.layout.runs_dir, load_spec=runtime.load_spec
-        )
+        metrics = run_insights_mod.exploration_metrics(connection, run_id, runs_dir=runtime.layout.runs_dir)
     finally:
         connection.close()
 
-    assert metrics["cve_swept"] is True
-    assert metrics["cve_research_evidenced"] is True
+    assert metrics.cve_swept is True
+    assert metrics.cve_research_evidenced is True
 
 
 def test_a_discovery_lead_is_counted_once_as_the_check_it_became(isolated_dast):
@@ -92,15 +98,13 @@ def test_a_discovery_lead_is_counted_once_as_the_check_it_became(isolated_dast):
     runtime = isolated_dast.load_runtime()
     connection = runtime.open_connection()
     try:
-        metrics = run_insights_mod.exploration_metrics(
-            connection, run_id, None, runs_dir=runtime.layout.runs_dir, load_spec=runtime.load_spec
-        )
+        metrics = run_insights_mod.exploration_metrics(connection, run_id, runs_dir=runtime.layout.runs_dir)
     finally:
         connection.close()
 
-    assert "candidate_findings" not in metrics, (
+    assert "candidate_findings" not in metrics.model_dump(), (
         "the run report still publishes a lead count no run can produce")
-    assert metrics["novel"] == 0, "an unworked lead was counted as a novel check before it was tested"
+    assert metrics.novel == 0, "an unworked lead was counted as a novel check before it was tested"
 
 
 def test_exploration_metrics_report_no_discovery_evidence_when_the_artifact_is_absent(isolated_dast):
@@ -115,40 +119,14 @@ def test_exploration_metrics_report_no_discovery_evidence_when_the_artifact_is_a
     runtime = isolated_dast.load_runtime()
     connection = runtime.open_connection()
     try:
-        metrics = run_insights_mod.exploration_metrics(
-            connection, run_id, None, runs_dir=runtime.layout.runs_dir, load_spec=runtime.load_spec
-        )
+        metrics = run_insights_mod.exploration_metrics(connection, run_id, runs_dir=runtime.layout.runs_dir)
     finally:
         connection.close()
 
-    assert metrics["cve_swept"] is False
-    assert metrics["cve_research_evidenced"] is False
-
-
-def test_cve_swept_true_via_manual_xpl_verdict_fallback_but_not_evidenced(isolated_dast):
-    """The lenient informational signal (cve_swept) keeps the old manual-explore-menu fallback
-    (an XPL-searchsploit/XPL-cve-quick-reference verdict) so pre-existing runs still count; the
-    stricter audit-gate signal (cve_research_evidenced) requires the discovery.json artifact
-    itself, so a manual verdict alone does not satisfy the hard gate."""
-    isolated_dast.run("init")
-    run_id = "insights-cve-xpl-fallback"
-    _write_check_results_fixture(
-        isolated_dast,
-        run_id,
-        [{"target": "twostand", "item": "CVE sweep", "status": "safe", "check_id": "XPL-searchsploit"}],
-    )
-    isolated_dast.run("reindex")
-    runtime = isolated_dast.load_runtime()
-    connection = runtime.open_connection()
-    try:
-        metrics = run_insights_mod.exploration_metrics(
-            connection, run_id, None, runs_dir=runtime.layout.runs_dir, load_spec=runtime.load_spec
-        )
-    finally:
-        connection.close()
-
-    assert metrics["cve_swept"] is True
-    assert metrics["cve_research_evidenced"] is False
+    assert metrics.cve_swept is False
+    assert metrics.cve_research_evidenced is False
+    # No plan was built, so the floor the run owed is unknown rather than an empty one it met.
+    assert metrics.floor.planned is False
 
 
 def test_prod_validation_counts_each_answer_its_rows_settle(isolated_dast):
@@ -191,8 +169,10 @@ def test_prod_validation_counts_each_answer_its_rows_settle(isolated_dast):
     runtime = isolated_dast.load_runtime()
     connection = runtime.open_connection()
     try:
+        # The run tested the `api` asset on qa; production carries it at its own address.
         prod_validation = run_insights_mod.prod_validation(
-            connection, run_id, production_asset="prod.api.example")
+            connection, run_id,
+            production=ProductionSurface(addresses={"api": "prod.api.example"}, tested={"api": "qa.api.example"}))
     finally:
         connection.close()
 
@@ -254,10 +234,10 @@ def test_agent_index_labels_and_verdict_resolution_use_recording_agent(isolated_
         ]
     )
 
-    assert agent_index["has_agent"] is True
-    assert agent_index["seq_agent"][1] == "agent-a"
-    assert agent_index["agent_probes"]["agent-a"] == [1]
-    assert 2 not in agent_index["agent_probes"]["agent-a"]
+    assert agent_index.has_agent is True
+    assert agent_index.seq_agent[1] == "agent-a"
+    assert agent_index.agent_probes["agent-a"] == [1]
+    assert 2 not in agent_index.agent_probes["agent-a"]
     assert labels == {"agent-a": "AUTHN", "agent-b": "XPL-searchsploit"}
     assert authn_sequences == [1]
     assert agent_summary == [
@@ -267,11 +247,11 @@ def test_agent_index_labels_and_verdict_resolution_use_recording_agent(isolated_
 
 
 def test_a_check_option_without_a_value_does_not_create_a_false_match():
-    payload = {
-        "has_agent": True,
-        "checkcalls": [("agent-a", "dast check --check-id")],
-        "agent_probes": {"agent-a": [1]},
-    }
+    payload = _index(
+        has_agent=True,
+        checkcalls=[("agent-a", "dast check --check-id")],
+        agent_probes={"agent-a": [1]},
+    )
 
     assert run_insights_mod.verdict_agent_seqs("different item", "AUTHN", payload) == []
 
@@ -301,18 +281,18 @@ def test_a_mentioned_check_command_is_not_recorded_as_execution(isolated_dast):
 
     index = run_insights_mod.agent_index(runtime.layout.runs_dir, run_id)
 
-    assert index["checkcalls"] == [
+    assert index.checkcalls == [
         ("agent-a", "dast snapshot run-1 && dast check --check-id AUTHN --item 'Broken auth'")
     ]
-    assert index["agent_probes"]["agent-a"] == [1, 2]
+    assert index.agent_probes["agent-a"] == [1, 2]
 
 
 def test_option_equals_item_matches_the_recording_agent():
-    payload = {
-        "has_agent": True,
-        "checkcalls": [("agent-a", "dast check --check-id=AUTHN '--item=Broken auth chain'")],
-        "agent_probes": {"agent-a": [3, 4]},
-    }
+    payload = _index(
+        has_agent=True,
+        checkcalls=[("agent-a", "dast check --check-id=AUTHN '--item=Broken auth chain'")],
+        agent_probes={"agent-a": [3, 4]},
+    )
 
     assert run_insights_mod.verdict_agent_seqs("Broken auth chain", "", payload) == [3, 4]
 
@@ -343,12 +323,12 @@ def test_the_asset_probe_is_preferred_to_the_recording_agents_probes():
     The second call is the case that keeps the agent branch: a verdict whose subject is not one of the target's
     assets — every non-network scenario — has no annotation to read and still has to resolve its evidence.
     """
-    payload = {
-        "has_agent": True,
-        "checkcalls": [("recorder", 'dast check --item "Reachable both ways" --status safe')],
-        "agent_probes": {"recorder": [2]},
-        "asset_probes": {"alias.example.invalid": [1]},
-    }
+    payload = _index(
+        has_agent=True,
+        checkcalls=[("recorder", 'dast check --item "Reachable both ways" --status safe')],
+        agent_probes={"recorder": [2]},
+        asset_probes={"alias.example.invalid": [1]},
+    )
 
     assert run_insights_mod.verdict_evidence_seqs("alias.example.invalid", "Reachable both ways", None, payload) == [1]
     assert run_insights_mod.verdict_evidence_seqs("", "Reachable both ways", None, payload) == [2]
@@ -406,7 +386,7 @@ def test_only_an_annotated_probe_backs_its_asset(isolated_dast):
 
     index = run_insights_mod.agent_index(runtime.layout.runs_dir, run_id)
 
-    assert index["asset_probes"] == {"alias.example.invalid": [1, 4]}
+    assert index.asset_probes == {"alias.example.invalid": [1, 4]}
     assert run_insights_mod.verdict_asset_seqs("alias.example.invalid", index) == [1, 4]
 
 
@@ -416,12 +396,12 @@ def test_the_recording_agent_is_read_from_the_check_call_and_is_blank_for_an_uns
     Answering the second case with a name would be worse than answering with nothing: every verdict in such a
     run would be credited to the same arbitrary agent.
     """
-    stamped = {
-        "has_agent": True,
-        "checkcalls": [("recorder", 'dast check --check-id AUTHN --item "Broken auth chain" --status safe')],
-        "agent_probes": {},
-    }
-    unstamped = dict(stamped, has_agent=False)
+    stamped = _index(
+        has_agent=True,
+        checkcalls=[("recorder", 'dast check --check-id AUTHN --item "Broken auth chain" --status safe')],
+        agent_probes={},
+    )
+    unstamped = dataclasses.replace(stamped, has_agent=False)
 
     assert run_insights_mod.verdict_recording_agent("Broken auth chain", "", stamped) == "recorder"
     assert run_insights_mod.verdict_recording_agent("A verdict nobody recorded", "", stamped) == ""
@@ -434,17 +414,17 @@ def test_a_label_counts_every_check_id_in_one_batched_command():
     Reading only the first left an agent that batched a whole asset's verdicts labelled by whichever check
     happened to come first, so run insights named it for one of the checks it ran and hid the rest.
     """
-    payload = {
-        "has_agent": True,
-        "checkcalls": [
+    payload = _index(
+        has_agent=True,
+        checkcalls=[
             (
                 "agent-a",
                 'dast check --check-id AUTHN --item "Broken auth chain" --status safe\n'
                 'dast check --check-id CORS --item "Reflected origin" --status safe',
             )
         ],
-        "agent_probes": {"agent-a": [1]},
-    }
+        agent_probes={"agent-a": [1]},
+    )
 
     assert run_insights_mod.agent_labels(payload) == {"agent-a": "AUTHN +1"}
 
@@ -477,7 +457,7 @@ def test_agent_index_classifies_pre_rename_historical_commands(isolated_dast):
 
     agent_index = run_insights_mod.agent_index(runtime.layout.runs_dir, run_id)
 
-    assert agent_index["checkcalls"] == [
+    assert agent_index.checkcalls == [
         ("agent-a", "python3 dast/engine/legacy_dast.py check --check-id AUTHN --item 'Broken auth chain'")
     ]
-    assert agent_index["agent_probes"].get("agent-a", []) == [1]  # only the curl probe, not the check call
+    assert agent_index.agent_probes.get("agent-a", []) == [1]  # only the curl probe, not the check call

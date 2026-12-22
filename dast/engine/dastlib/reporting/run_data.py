@@ -20,6 +20,7 @@ from dastlib.findings import check_publication, run_insights as run_insights_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.reporting import evidence as evidence_mod, hub_projection as hub_projection_mod
 from dastlib.reporting.command_display import describe_step
+from dastlib.run import activity_writer as activity_writer_mod
 from dastlib.store import history_runtime as history_runtime_mod
 
 
@@ -102,7 +103,7 @@ def _build_activity_entries(runs_dir, run_id, activity_rows):
     activities = []
     for seq, timestamp, command, exit_code, output_sha1, output_bytes, evidence_file in activity_rows:
         label, clean_command = describe_step(command or "")
-        agent_id = agent_index["seq_agent"].get(seq, "")
+        agent_id = agent_index.seq_agent.get(seq, "")
         activity = report_models_mod.ActivityEntry(
             seq=seq,
             ts=timestamp,
@@ -470,17 +471,23 @@ def _finding_status_links(verdicts):
     ]
 
 
+def executed_activity_rows(db_connection, run_id):
+    """The run's command log as the report shows it: every call that ran, in sequence — a call the pre-tool
+    guard refused ran nothing and has no place in it."""
+    return db_connection.execute(
+        "SELECT seq,ts,command,exit_code,out_sha1,out_bytes,evidence_file FROM activity "
+        f"WHERE run_id=? AND {activity_writer_mod.EXECUTED_SQL} ORDER BY CAST(seq AS INTEGER)",
+        (run_id,),
+    ).fetchall()
+
+
 def build_run_data(db_connection, run_id, *, settings, load_spec):
     """Everything one run's report shows, as a payload the run template renders."""
     layout = settings.layout
     runs_dir = layout.runs_dir
     reports_dir = layout.reports_dir
     meta = run_folder.meta(runs_dir, run_id)
-    activity_rows = db_connection.execute(
-        "SELECT seq,ts,command,exit_code,out_sha1,out_bytes,evidence_file FROM activity "
-        "WHERE run_id=? ORDER BY CAST(seq AS INTEGER)",
-        (run_id,),
-    ).fetchall()
+    activity_rows = executed_activity_rows(db_connection, run_id)
     agent_index, agent_label, activities_by_seq, activities = _build_activity_entries(runs_dir, run_id, activity_rows)
     decisions = analysis_models_mod.DecisionTraceSet.from_dict(
         check_publication.load_decisions(runs_dir, run_id)
@@ -534,15 +541,13 @@ def build_run_data(db_connection, run_id, *, settings, load_spec):
         date=meta.get("run_date", ""),
         source_heads=meta.get("source_heads", {}),
         status=run_status,
-        exploration=run_insights_mod.exploration_metrics(
-            db_connection, run_id, meta.get("target"), runs_dir=runs_dir, load_spec=load_spec
-        ),
+        exploration=run_insights_mod.exploration_metrics(db_connection, run_id, runs_dir=runs_dir),
         # Dumped here and only here: the page's payload is JSON, and the panel is a declared model
         # everywhere above it.
         prod_validation=run_insights_mod.prod_validation(
             db_connection,
             run_id,
-            production_asset=targets_mod.production_asset_for_run(runs_dir, run_id),
+            production=targets_mod.production_surface_for_run(runs_dir, run_id),
         ).model_dump(mode="json"),
         agents=run_insights_mod.agent_summary([activity.model_dump(mode="json") for activity in activities]),
         changed=changed,

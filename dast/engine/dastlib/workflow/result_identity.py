@@ -10,10 +10,10 @@ from enum import StrEnum
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
     check_result_models,
-    plan_models as plan_models_mod,
     workflow_models as workflow_models_mod,
 )
 from dastlib.domain.workflow_models import VERDICT_AUTHORING_CONTRACTS, AgentContractName, JobStatus
+from dastlib.run import plan_persistence as plan_persistence_mod
 
 
 def _recorded_results(runs_dir, run_id):
@@ -72,7 +72,7 @@ def registered_check_source(runs_dir, run_id, check_id, *, load_json=None):
     if not source_id:
         return None
     read = load_json or kernel_mod.json_file_or_default
-    plan = plan_models_mod.CheckPlan.model_validate(read(run_folder.check_plan_file(runs_dir, run_id), {}))
+    plan = plan_persistence_mod.load_plan(runs_dir, run_id, read=read)
     matches = []
     for row in plan.all_rows():
         if row.id == source_id and str(row.origin or "").strip():

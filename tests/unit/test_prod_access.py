@@ -22,18 +22,19 @@ RUN_ID = "2026-09-03_sandbox_light_probe"
 
 
 def _spec(*, prod=True, client_id="toy-reader", token_url="https://{host}/toy/identity/token"):
-    method = {"id": "password-grant", "type": "oauth2-password", "token_url": token_url}
+    method = {"id": "password-grant", "type": "oauth2-password", "token_url": token_url, "asset": "app"}
     if client_id:
         method["client_id"] = client_id
     environments = {
         "default_tier": "test",
-        "test": {"stands": ["sandbox"], "host_template": "https://{stand}.example.test", "rules": "full"},
+        "test": {"stands": ["sandbox"], "addresses": {"app": "https://{stand}.example.test"}, "rules": "full"},
     }
     if prod:
-        environments["prod"] = {"host": "https://prod.example.test", "rules": "controlled-write"}
+        environments["prod"] = {"addresses": {"app": "https://prod.example.test"}, "rules": "controlled-write"}
     return TargetSpec.from_mapping({
         "name": "probe-target",
         "environments": environments,
+        "assets": [{"id": "app", "required_checks": [{"id": "AUTHZ", "skill": "idor"}]}],
         "auth": {
             "methods": [method],
             "accounts": [
@@ -184,6 +185,7 @@ def test_production_accepting_the_credential_leaves_no_gate_to_raise(tmp_path, m
 
     assert payload["status"] == prod_access_mod.AVAILABLE
     assert payload["host"] == "https://prod.example.test"
+    assert payload["addresses"] == {"app": "https://prod.example.test"}
     assert facts_mod.prod_access_unproven(runs_dir, RUN_ID) is False
 
 

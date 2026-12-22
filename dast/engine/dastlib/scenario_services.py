@@ -111,3 +111,23 @@ def build() -> scenarios_base_mod.ScenarioRuntimeServices:
         probe_prod_access=_probe_prod_access,
         hosts_claimed_by_autonomous_targets=_hosts_claimed_by_autonomous_targets,
     )
+
+
+def command_context(runtime, *, run_id="", integration_context=None, event=None):
+    """The record a scenario's own command or hook is handed, built from the composition root — the one
+    place it is assembled, so the CLI and the workflow hand a scenario the same facts."""
+    return scenarios_base_mod.ScenarioCommandContext(
+        operator_workspace_dir=runtime.layout.operator_workspace_dir,
+        org=runtime.settings.org,
+        load_spec=runtime.load_spec,
+        open_db=runtime.open_connection,
+        project_root=runtime.layout.instance_root,
+        database_path=runtime.layout.database_path,
+        target_specs_dir=runtime.layout.target_specs_dir,
+        repos=runtime.settings.repos,
+        runs_dir=runtime.layout.runs_dir,
+        run_id=run_id,
+        integration_context=integration_context or {},
+        event=event,
+        services=build(),
+    )

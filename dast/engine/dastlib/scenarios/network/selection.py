@@ -34,6 +34,7 @@ class RankedScope:
     selected: tuple[dict[str, Any], ...]
     deferred: tuple[dict[str, Any], ...]
     covered_elsewhere: tuple[dict[str, str], ...]
+    excluded: tuple[dict[str, str], ...]
 
 
 class PerimeterAssetRepository:
@@ -119,6 +120,7 @@ def reconcile_pool(repository, endpoints, skills, run_date) -> ReconciledPool:
 def rank_scope(
     pool,
     claimed,
+    excluded,
     *,
     run_date,
     limit,
@@ -126,16 +128,26 @@ def rank_scope(
     deep_recheck_after_days,
     per_role_cap,
 ):
-    """Exclude separately owned hosts, rank the rest, and select the bounded scope."""
+    """Leave out hosts another target owns and hosts this target excludes, rank the rest, and select the
+    bounded scope.
+
+    Both are left out before ranking: a host that is never tested is never covered, so ranked it would head
+    every slice and take a slot the run then cannot spend.
+    """
     covered_elsewhere = tuple(
         {"name": endpoint.name, "covered_by": claimed[endpoint.name]}
         for endpoint in pool.endpoints
         if endpoint.name in claimed
     )
+    kept_out = tuple(
+        {"name": endpoint.name, "excluded_by": excluded[endpoint.name]}
+        for endpoint in pool.endpoints
+        if endpoint.name in excluded and endpoint.name not in claimed
+    )
     candidates = [
         endpoint.model_dump(by_alias=True, exclude_unset=True)
         for endpoint in pool.endpoints
-        if endpoint.name not in claimed
+        if endpoint.name not in claimed and endpoint.name not in excluded
     ]
     ranked = assets_mod.rank_by_coverage(
         candidates,
@@ -145,4 +157,4 @@ def rank_scope(
         deep_recheck_after_days=deep_recheck_after_days,
     )
     selected, deferred = assets_mod.select_scope(ranked, limit, per_role_cap=per_role_cap)
-    return RankedScope(tuple(ranked), tuple(selected), tuple(deferred), covered_elsewhere)
+    return RankedScope(tuple(ranked), tuple(selected), tuple(deferred), covered_elsewhere, kept_out)

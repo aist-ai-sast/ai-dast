@@ -11,8 +11,7 @@ import json
 import os
 import uuid
 
-from dastlib import kernel as kernel_mod, run_folder
-from dastlib.domain import plan_models
+from dastlib import run_folder
 from dastlib.domain.queue_control_models import (
     HoldKind,
     QueueAction,
@@ -36,6 +35,7 @@ from dastlib.domain.workflow_models import (
     WorkflowJob,
     WorkflowOperation,
 )
+from dastlib.run import plan_persistence as plan_persistence_mod
 from dastlib.workflow import (
     engine_jobs,
     facts,
@@ -346,14 +346,12 @@ class WorkflowControlMixin:
         from dastlib.scenarios import registry
         from dastlib.workflow import handlers, scenario_steps, stage_execution
 
-        plan = plan_models.CheckPlan.model_validate(
-            kernel_mod.json_file_or_default(run_folder.check_plan_file(self.runs_dir, run_id), {}),
-        )
+        plan = plan_persistence_mod.load_plan(self.runs_dir, run_id)
         declared = {row.job_id for row in ledger.jobs}
         authority = facts.authority(self.runs_dir, run_id)
         armed = self._armed_spec(run_id)
         spec = TargetSpec.from_mapping(armed) if armed else None
-        scenario = registry.resolve(registry.scenario_type_for(armed)) if armed else None
+        scenario = registry.scenario_for(spec) if spec else None
         # Seeded through the one owner, so this projection answers every question the dispatcher
         # answers: a stage's `applies` may read any fact, and a half-filled structure does not fail —
         # the predicate reads a default, answers no, and the stage is simply missing from the queue.

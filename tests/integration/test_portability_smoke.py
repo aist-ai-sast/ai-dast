@@ -34,19 +34,21 @@ component_type: spa-frontend
 product_family: acme
 environments:
   default_tier: prod
-  prod: {host: "https://acme.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {app: "https://acme.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: acme-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
-  - {id: AUTHZ, skill: idor, scope: "object access across users"}
-explore:
-  - {skill: xss, scope: "reflected/stored in app inputs"}
-  - {skill: open-redirect, scope: "redirect parameters"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
+      - {id: AUTHZ, skill: idor, scope: "object access across users"}
+    explore:
+      - {id: XPL-xss, skill: xss, scope: "reflected/stored in app inputs"}
+      - {id: XPL-open-redirect, skill: open-redirect, scope: "redirect parameters"}
 history: {last_image: null, last_commit: null}
 notes: |
   Standalone fixture with no source repositories, AWS profiles or source pin;

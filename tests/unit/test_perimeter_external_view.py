@@ -90,8 +90,9 @@ def test_external_view_records_a_failed_lookup_instead_of_reading_it_as_no_expos
 class _SpecDouble:
     """Only what `cmd_perimeter_select` asks a spec for."""
 
-    def __init__(self, skills):
+    def __init__(self, skills, exclude=()):
         self._skills = skills
+        self.exclude = list(exclude)
 
     def network_check_skills(self):
         return list(self._skills)
@@ -162,6 +163,33 @@ def test_select_writes_the_run_s_scope_where_the_rest_of_the_pipeline_reads_it(m
     ]
 
 
+def test_select_never_spends_a_slot_on_a_host_the_target_excludes(isolated_dast):
+    """An excluded host is never tested, so it is never covered: ranked with the rest it would head every slice
+    and take the slot. The selection reads the exclusions from the target's own spec and leaves the host out
+    of the slice, the scoped list and the ledger's selection, recording why."""
+    isolated_dast.run("init")
+    runtime = dataclasses.replace(
+        isolated_dast.load_runtime(), load_spec=lambda name: _SpecDouble(["tls"], exclude=["*.partner.example"]))
+    recon_dir = isolated_dast.root / "dast" / "operator-workspace" / "perimeter" / "recon"
+    recon_dir.mkdir(parents=True, exist_ok=True)
+
+    def endpoint(name, score):
+        return {"name": name, "ips": ["45.60.71.10"], "ports": [443], "non_web_ports": [], "vulns": [], "cpes": [],
+                "role": name, "score": score, "aliases": []}
+
+    # The excluded host scores highest, so without the exclusion it is the one the single slot goes to.
+    (recon_dir / "external-view.json").write_text(json.dumps({"endpoints": [
+        endpoint("cdn.partner.example", 99), endpoint("app.example.com", 1)]}), encoding="utf-8")
+
+    assert isolated_dast.load_command("perimeter-select", runtime)(
+        Namespace(target="perimeter", external_view=None, out=None, limit=1)) == 0
+
+    assert json.loads((recon_dir / "assets-scoped.json").read_text(encoding="utf-8"))["all"] == ["app.example.com"]
+    ledger = json.loads((recon_dir / "coverage-ledger.json").read_text(encoding="utf-8"))
+    assert [row["name"] for row in ledger["selected"]] == ["app.example.com"]
+    assert ledger["excluded_by_target"] == [{"name": "cdn.partner.example", "excluded_by": "*.partner.example"}]
+
+
 def test_reachable_exits_2_when_the_external_service_cannot_answer(monkeypatch, isolated_dast):
     """`perimeter-reachable`'s exit code IS its verdict, so a caller gates on it — and the one
     outcome a caller must never read as "closed" is the service failing us. 2 means undetermined.
@@ -185,13 +213,18 @@ def test_reachable_exits_2_when_the_external_service_cannot_answer(monkeypatch, 
 def _fixed_host_spec_file(targets_dir, name, integration_block, *, prod_host=""):
     spec_dir = targets_dir / name
     spec_dir.mkdir(parents=True)
-    prod = f'  prod: {{host: "{prod_host}", rules: controlled-write}}\n' if prod_host else ""
+    # One asset, `app`, addressed on test and (when given) on prod.
+    prod = f'  prod: {{rules: controlled-write, addresses: {{app: "{prod_host}"}}}}\n' if prod_host else ""
     (spec_dir / "target.yaml").write_text(
         f"name: {name}\n"
         "environments:\n"
         "  default_tier: test\n"
-        f'  test: {{host: "https://{name}.example.com", rules: full}}\n'
+        f'  test: {{rules: full, addresses: {{app: "https://{name}.example.com"}}}}\n'
         f"{prod}"
+        "assets:\n"
+        "  - id: app\n"
+        "    required_checks:\n"
+        "      - {id: AUTHN, skill: auth, scope: \"login/session handling\"}\n"
         f"integration: {integration_block}\n",
         encoding="utf-8",
     )

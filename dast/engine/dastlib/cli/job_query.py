@@ -6,6 +6,7 @@ import sys
 
 from dastlib import current_run as current_run_mod, kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
+from dastlib.registry import targets as targets_mod
 from dastlib.workflow import (
     agent_input as agent_input_mod,
     skill_arguments as skill_arguments_mod,
@@ -13,15 +14,15 @@ from dastlib.workflow import (
 )
 
 
+def queryable_values():
+    """The values `dast job` answers, sorted: the argument sources a shared methodology may query."""
+    return sorted(name for name, source in skill_arguments_mod.ARGUMENT_SOURCES.items() if source.job_queryable)
+
+
 def configure_job(parser):
-    queryable = sorted(
-        name
-        for name, source in skill_arguments_mod.ARGUMENT_SOURCES.items()
-        if source.job_queryable
-    )
     parser.add_argument(
         "what",
-        choices=queryable,
+        choices=queryable_values(),
         help=(
             "what this job's own values are, for a shared methodology that cannot be handed them; "
             "auth_methods prints descriptors only and never a credential"
@@ -60,9 +61,13 @@ def run_job(args, runtime, *, workflow_store):
     job = _load_job(runtime, run_id, job_id, workflow_store)
     if isinstance(job, int):
         return job
-    target = _single_target(layout, run_id, job_id, job)
-    if isinstance(target, int):
-        return target
+    # Only a value about the job's asset needs the job to name one; the run's accounts, exclusions and
+    # auth methods are the same for every job of it.
+    target = ""
+    if skill_arguments_mod.ARGUMENT_SOURCES[args.what].names_target:
+        target = _single_target(layout, run_id, job_id, job)
+        if isinstance(target, int):
+            return target
     return _print_value(args.what, layout, run_id, job_id, target)
 
 
@@ -138,33 +143,30 @@ def _single_target(layout, run_id, job_id, job):
 
 
 def _print_value(what, layout, run_id, job_id, target):
-    auth_methods = ()
-    if what == "auth_methods":
-        try:
-            auth_methods = skill_arguments_mod.resolved_auth_methods(
-                kernel_mod.jload(
-                    run_folder.resolved_target_file(layout.runs_dir, run_id), {}
-                )
-            )
-        except ValueError as error:
-            print(f"cannot resolve auth_methods: {error}", file=sys.stderr)
-            return 4
-    values = skill_arguments_mod.run_values(
-        target=target,
-        callback={},
-        work_dir=run_folder.check_work_dir(layout.runs_dir, run_id, job_id),
-        project_root=layout.project_root,
-        run_id=run_id,
-        job_id=job_id,
-        auth_methods=auth_methods,
-    )
     source = skill_arguments_mod.ARGUMENT_SOURCES[what]
+    try:
+        snapshot = kernel_mod.jload(run_folder.resolved_target_file(layout.runs_dir, run_id), {})
+        values = skill_arguments_mod.run_values(
+            target=target,
+            callback={},
+            work_dir=run_folder.check_work_dir(layout.runs_dir, run_id, job_id),
+            project_root=layout.project_root,
+            run_id=run_id,
+            job_id=job_id,
+            auth_methods=skill_arguments_mod.resolved_auth_methods(snapshot),
+            accounts=skill_arguments_mod.resolved_accounts(snapshot),
+            excluded=targets_mod.engagement_exclusions(layout.runs_dir, run_id),
+        )
+    except ValueError as error:
+        print(f"cannot resolve {what} for run {run_id!r}: {error}", file=sys.stderr)
+        return 4
     value = str(source.read(values) or "")
-    if not value:
+    if not value and not source.empty_is_none:
         print(
             f"job {job_id!r} has no {what}; its source is {source.source}",
             file=sys.stderr,
         )
         return 4
+    # An empty answer that means "none" — no accounts, no exclusions — is printed as such.
     print(value)
     return None

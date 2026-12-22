@@ -165,7 +165,7 @@ def agent_job_for_step(step, authority):
             phase=step.phase,
             required=True,
             concurrency_key=step.concurrency_key,
-            **authority,
+            **authority.job_fields(),
     )
 
 

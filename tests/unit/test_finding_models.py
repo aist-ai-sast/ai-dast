@@ -9,15 +9,17 @@ component_type: spa-frontend
 product_family: finding
 environments:
   default_tier: prod
-  prod: {host: "https://finding.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {app: "https://finding.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: finding-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: app
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 
@@ -331,7 +333,8 @@ def test_an_inconclusive_report_states_its_production_verdict_on_the_page(isolat
 
     # The renderer reads logged commands for each cited step; this finding cites none.
     connection = sqlite3.connect(":memory:")
-    connection.execute("CREATE TABLE activity (run_id TEXT, seq INTEGER, command TEXT, evidence_file TEXT)")
+    connection.execute(
+        "CREATE TABLE activity (run_id TEXT, seq INTEGER, command TEXT, evidence_file TEXT, source TEXT)")
 
     rendered = finding_reports_mod.render_inconclusive_finding(
         connection,

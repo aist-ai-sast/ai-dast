@@ -12,11 +12,11 @@ Docs: https://code.claude.com/docs/en/hooks.md (SubagentStop),
       https://code.claude.com/docs/en/sub-agents.md (transcript location).
 Never raises; always exit 0.
 """
-import json
 import sys
 
 from dastlib import current_run as current_run_mod, run_folder
 from dastlib.findings import agent_ingest as agent_ingest_mod
+from dastlib.hook_payload import HookEvent, HookPayload
 from dastlib.layout import resolve_project_layout
 from dastlib.run import session_registry as session_registry_mod
 
@@ -34,46 +34,38 @@ def current_run(session_id=""):
 
 
 def main():
-    try:
-        data = json.load(sys.stdin)
-    except (ValueError, OSError, AttributeError):
-        # A payload this hook cannot read names no run, so there is nothing to attribute a report to.
-        # Narrow rather than blind: anything else reaches the trailer below, which says so on stderr.
+    # A payload this hook cannot read names no run, so there is nothing to attribute a report to.
+    data = HookPayload.read(sys.stdin)
+    if data is None or data.hook_event_name not in ("", HookEvent.SUBAGENT_STOP):
         return
-    if data.get("hook_event_name") not in (None, "", "SubagentStop"):
-        return
-    run_id = current_run(data.get("session_id") or "")
+    run_id = current_run(data.session_id)
     if not run_id:
         return  # no active DAST run
-    transcript_path = data.get("agent_transcript_path")
-    agent_id = data.get("agent_id") or ""
-    agent_type = data.get("agent_type") or ""
+    transcript_path = data.agent_transcript_path
     # Fallback: compose the child's path from the parent transcript the payload carries plus `agent_id`.
     # Whether the derived path names a file is `session_registry.register`'s to decide, like any other
     # path this hook reports.
-    if not transcript_path and agent_id and data.get("transcript_path"):
-        base = data["transcript_path"]
-        if base.endswith(run_folder.TRANSCRIPT_SUFFIX):
-            transcript_path = run_folder.subagent_transcript(base, agent_id)
+    if not transcript_path and data.agent_id and data.transcript_path.endswith(run_folder.TRANSCRIPT_SUFFIX):
+        transcript_path = run_folder.subagent_transcript(data.transcript_path, data.agent_id)
     if transcript_path:
-        session_id = data.get("session_id") or current_run_mod.session_id()
+        session_id = data.session_id or current_run_mod.session_id()
         attribution = session_registry_mod.attribution(
             _LAYOUT.runs_dir, run_id, session_id=session_id)
         session_registry_mod.register(
             _LAYOUT.runs_dir,
             run_id,
             session_id=session_id,
-            agent_id=agent_id,
+            agent_id=data.agent_id,
             facts=session_registry_mod.SessionUpdate(
-                agent_type=agent_type,
+                agent_type=data.agent_type,
                 transcript=transcript_path,
                 job_id=attribution.job_id,
                 attempt=attribution.attempt,
                 phase=attribution.phase,
-                task=data.get("task_description") or "",
+                task=data.task_description,
             ),
         )
-        agent_ingest_mod.ingest_transcript(_LAYOUT, run_id, transcript_path, agent_id, agent_type)
+        agent_ingest_mod.ingest_transcript(_LAYOUT, run_id, transcript_path, data.agent_id, data.agent_type)
 
 
 if __name__ == "__main__":

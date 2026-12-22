@@ -30,10 +30,12 @@ component_type: spa-frontend
 product_family: camstack
 environments:
   default_tier: test
-  test: {host: "https://admin.example.test", rules: full}
+  test: {rules: full, addresses: {adminui: "https://admin.example.test"}}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "the login gate"}
+assets:
+  - id: adminui
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "the login gate"}
 """
 
 
@@ -213,9 +215,11 @@ def test_pin_source_exits_non_zero_when_the_pin_cannot_be_resolved(isolated_dast
             "description": "d",
             "component_type": "api-backend",
             "product_family": "probe",
-            "environments": {"default_tier": "test", "test": {"host": "https://test.invalid", "rules": "full"}},
+            "environments": {
+                "default_tier": "test", "test": {"addresses": {"app": "https://test.invalid"}, "rules": "full"},
+            },
             "source_pin": [{"method": "branch-tip", "repo": "a-repo-that-is-not-checked-out", "branch": "main"}],
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "assets": [{"id": "app", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
         }
     )
     runtime = dataclasses.replace(isolated_dast.load_runtime(), load_spec=lambda name: spec)
@@ -244,9 +248,11 @@ def test_pin_source_prints_the_resolved_pin_when_it_succeeds(isolated_dast, tmp_
             "description": "d",
             "component_type": "api-backend",
             "product_family": "probe",
-            "environments": {"default_tier": "test", "test": {"host": "https://test.invalid", "rules": "full"}},
+            "environments": {
+                "default_tier": "test", "test": {"addresses": {"app": "https://test.invalid"}, "rules": "full"},
+            },
             "source_pin": [{"method": "branch-tip", "repo": "probe", "branch": "main"}],
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "assets": [{"id": "app", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
         }
     )
     runtime = _with_repo(
@@ -288,9 +294,9 @@ def test_resolve_stand_fails_closed_and_names_why_each_stand_lost(isolated_dast,
             "product_family": "probe",
             "environments": {
                 "default_tier": "test",
-                "test": {"host_template": "https://{stand}.invalid", "rules": "full", "stands": ["qa-shared"]},
+                "test": {"addresses": {"app": "https://{stand}.invalid"}, "rules": "full", "stands": ["qa-shared"]},
             },
-            "required_checks": [{"id": "AUTH", "skill": "auth"}],
+            "assets": [{"id": "app", "required_checks": [{"id": "AUTH", "skill": "auth"}]}],
             "sources": [{"repo": "probe", "path": ".", "role": "backend"}],
             "source_pin": [{"method": "branch-tip", "repo": "probe", "branch": "main"}],
             "integration": {
@@ -344,16 +350,18 @@ component_type: spa-frontend
 product_family: acme
 environments:
   default_tier: prod
-  prod: {host: "https://acme.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {web: "https://acme.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: acme-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
-  - {id: AUTHZ, skill: idor, scope: "object access across users"}
+assets:
+  - id: web
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
+      - {id: AUTHZ, skill: idor, scope: "object access across users"}
 """
 ACME_RUN = "2026-08-20_prod_deep_acme"
 

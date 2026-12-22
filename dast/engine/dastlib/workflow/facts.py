@@ -9,15 +9,18 @@ from dastlib.domain import (
     plan_models as plan_models_mod,
     prod_access_models as prod_access_models_mod,
     verdict_queues as verdict_queues_mod,
+    workflow_models as workflow_models_mod,
 )
+from dastlib.domain.agent_execution_models import AgentEngagementBoundary
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import VerdictStatus, is_derived_check_id
 from dastlib.domain.target_context_models import EnvRules
-from dastlib.domain.workflow_models import DerivedQueueName, LaunchMode
+from dastlib.domain.workflow_models import DerivedQueueName, LaunchMode, ScopeRelations
 from dastlib.findings import run_insights as run_insights_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
+    plan_persistence as plan_persistence_mod,
     run_state_store as run_state_store_mod,
     runner_host as runner_host_mod,
 )
@@ -175,9 +178,7 @@ def record_plan_rows(facts, runs_dir, run_id):
     is named by the caller like every other reader here, so a default-constructed structure cannot
     make this read an empty path and record a plan of nothing.
     """
-    plan = plan_models_mod.CheckPlan.model_validate(
-        kernel_mod.jload(run_folder.check_plan_file(runs_dir, run_id), {})
-    )
+    plan = plan_persistence_mod.load_plan(runs_dir, run_id)
     facts.plan_rows = len(plan.all_rows())
     facts.floor_rows = len(plan.section_rows(plan_models_mod.PlanSection.FLOOR))
 
@@ -206,47 +207,33 @@ def step_applies(scenario, step, *, spec):
     return not step.applies_when or requirement_met(scenario, step.applies_when, spec=spec)
 
 
-#: Immutable run artifact referenced as the engagement boundary.
-ENGAGEMENT_BOUNDARY = "snapshot/resolved-target.json"
-LAUNCH_ENGAGEMENT_BOUNDARY = "work/launch.json"
-
-
 def authority(runs_dir, run_id):
-    """Return the run's tier rules, immutable boundary reference, and launch mode."""
+    """Return the run's tier rules and launch mode, stamped onto every job it adds.
+
+    Where the run may send traffic is not stamped: `engagement_boundary` states it, read fresh each time,
+    because the related assets a run accepts widen it while the run works.
+    """
     path = run_folder.resolved_target_file(runs_dir, run_id)
     if not os.path.exists(path):
         # Phase 0 uses its immutable launch record before the Phase 2 snapshot exists.
         launch = _launch(runs_dir, run_id)
         # `prepared` always validates to a `RunPreparation`, so testing the object for truth would
         # answer yes for a launch that carries no preparation at all. `says_anything` asks whether
-        # the payload carried any key under it — slightly narrower than the `isinstance` check it
-        # replaces, which also admitted `"prepared": {}`, and narrower is the safe direction here.
-        if launch.phase_0_prepared and launch.prepared.says_anything():
-            return {
-                "env_rules": launch.prepared.env_rules,
-                "engagement_boundary": LAUNCH_ENGAGEMENT_BOUNDARY,
-                "launch_mode": str(launch_mode(runs_dir, run_id) or ""),
-            }
-        # Blank authority narrows what an unresolved launch may do.
-        return {
-            "env_rules": "",
-            "engagement_boundary": ENGAGEMENT_BOUNDARY,
-            "launch_mode": str(launch_mode(runs_dir, run_id) or ""),
-        }
+        # the payload carried any key under it.
+        prepared = launch.phase_0_prepared and launch.prepared.says_anything()
+        # Blank rules narrow what an unresolved launch may do.
+        return workflow_models_mod.GrantedAuthority(
+            env_rules=launch.prepared.env_rules if prepared else "",
+            launch_mode=str(launch_mode(runs_dir, run_id) or ""),
+        )
     resolved = kernel_mod.json_file_or_default(path, None)
     if not isinstance(resolved, dict):
         # A present but unreadable authority artifact must fail closed.
         raise UnreadableAuthority(f"cannot read this run's resolved target from {path}")
-    durable_boundary = (
-        LAUNCH_ENGAGEMENT_BOUNDARY
-        if _launch(runs_dir, run_id).engagement_assets
-        else ENGAGEMENT_BOUNDARY
+    return workflow_models_mod.GrantedAuthority(
+        env_rules=str(resolved.get("env_rules") or ""),
+        launch_mode=str(launch_mode(runs_dir, run_id) or ""),
     )
-    return {
-        "env_rules": str(resolved.get("env_rules") or ""),
-        "engagement_boundary": durable_boundary,
-        "launch_mode": str(launch_mode(runs_dir, run_id) or ""),
-    }
 
 
 def launch_mode(runs_dir, run_id) -> LaunchMode | None:
@@ -289,6 +276,31 @@ def armed_assets(runs_dir, run_id):
     return (host,)
 
 
+def accepted_relations(runs_dir, run_id):
+    """The related assets this run has accepted, as the addresses an agent may work."""
+    payload = kernel_mod.json_file_or_default(run_folder.workflow_scope_relations_file(runs_dir, run_id), {})
+    stored = ScopeRelations.model_validate(payload if isinstance(payload, dict) else {})
+    return tuple(row.asset for row in stored.relations if row.asset)
+
+
+def engagement_boundary(runs_dir, run_id, *, validation_asset=""):
+    """The one statement of where this run may send traffic. Every job's authority carries it, the pre-tool
+    guard enforces it, and relation admission and agent-proposed work ask its `exclusion_of`.
+
+    `in_scope` is what the run was armed with and the related assets it accepted, plus the production
+    `validation_asset` of the production-validation job it is stated to. `production` is every production
+    address the run's findings are re-tested at (`ProductionSurface.counterparts`). `excluded` is what the
+    spec authorising the engagement excludes (`targets.engagement_exclusions`), which raises when that spec
+    exists and cannot be read.
+    """
+    in_scope = (*engagement_assets(runs_dir, run_id), *accepted_relations(runs_dir, run_id), validation_asset)
+    return AgentEngagementBoundary(
+        in_scope=list(kernel_mod.dedup_keep_order(in_scope)),
+        production=list(targets_mod.projected_production_surface(runs_dir, run_id).counterparts()),
+        excluded=list(targets_mod.engagement_exclusions(runs_dir, run_id)),
+    )
+
+
 def engagement_assets(runs_dir, run_id):
     """Return the immutable authority pool, which may exceed the selected floor."""
     rows = _launch(runs_dir, run_id).engagement_assets
@@ -322,10 +334,10 @@ def step_gate_required(runs_dir, run_id, step):
     return bool(GATE_CONDITIONS[step.requires_gate_when](runs_dir, run_id))
 
 
-def queue_candidates(queue_name, rows, *, production_asset=""):
+def queue_candidates(queue_name, rows, *, production=None):
     """Return distinct assigned verdicts owing the named derived queue."""
     if queue_name == DerivedQueueName.PRODVAL:
-        return verdict_queues_mod.prodval_candidates(rows, production_asset=production_asset)
+        return verdict_queues_mod.prodval_candidates(rows, production=production)
     candidates = []
     seen = set()
     for row in rows.rows:
@@ -346,14 +358,14 @@ def queue_candidates(queue_name, rows, *, production_asset=""):
 
 
 def queue_candidates_for_run(runs_dir, run_id, queue_name, rows):
-    """Resolve queue candidates against the run's immutable production asset.
+    """Resolve queue candidates against the run's immutable production surface.
 
     Reads the armed spec tolerantly, because this projects what a run still owes, and a status must stay
     readable for a run interrupted mid-write; the dispatcher refuses a torn run before it drives any
     phase. Minting durable work from it refuses for itself in `queue_updates._validation_asset`, where
     the asset is stamped into the job.
     """
-    production_asset = ""
+    production = None
     if queue_name == DerivedQueueName.PRODVAL:
-        production_asset = targets_mod.projected_production_asset(runs_dir, run_id)
-    return queue_candidates(queue_name, rows, production_asset=production_asset)
+        production = targets_mod.projected_production_surface(runs_dir, run_id)
+    return queue_candidates(queue_name, rows, production=production)

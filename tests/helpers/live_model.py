@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from dastlib import model_acceptance
+from dastlib.domain.claude_models import ModelProvider
 from dastlib.gateway import integrators
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.run import runner_operation
@@ -15,8 +16,12 @@ from dastlib.workflow import agent_input, engine, operations
 
 from deployment.gateway import dast_runner
 
-#: Read at import: the suite clears every `DAST_*` variable before each test runs.
+#: Read at import: the suite clears every `DAST_*` variable before each test runs, so a read inside a test
+#: sees none of them.
 ACCEPTANCE_DIR = os.environ.get("DAST_LIVE_ACCEPTANCE_DIR", "")
+LIVE_MODEL = os.environ.get("DAST_LIVE_MODEL", "")
+LIVE_PROVIDER = ModelProvider(os.environ.get("DAST_LIVE_MODEL_PROVIDER") or ModelProvider.OLLAMA)
+LIVE_AUTH_TOKEN_ENV = os.environ.get("DAST_LIVE_AUTH_TOKEN_ENV", "")
 
 
 def _carry_acceptance(isolated_dast):
@@ -44,9 +49,9 @@ def live_worker(isolated_dast, *, preparation=None):
             "backends": {"acceptance": {
                 "auth_directory": str(auth_directory) if not os.environ.get("ANTHROPIC_BASE_URL") else "",
                 "base_url": os.environ.get("ANTHROPIC_BASE_URL") or None,
-                "model": os.environ["DAST_LIVE_MODEL"],
-                "provider": os.environ.get("DAST_LIVE_MODEL_PROVIDER", "ollama"),
-                "auth_token_env": os.environ.get("DAST_LIVE_AUTH_TOKEN_ENV", ""),
+                "model": LIVE_MODEL,
+                "provider": LIVE_PROVIDER.value,
+                "auth_token_env": LIVE_AUTH_TOKEN_ENV,
             }},
         },
     }

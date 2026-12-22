@@ -1,5 +1,6 @@
 """The installed PostToolUse entry point reaches the canonical activity writer."""
 
+import dataclasses
 import io
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import activity_logger
 import pytest
+from dastlib.run import hook_activity as hook_activity_mod, session_registry as session_registry_mod
 from dastlib.secret_scrub import ProjectRedactor
 
 
@@ -21,12 +23,13 @@ def hook_run(tmp_path, monkeypatch):
 
     def drive(run_id, payload):
         (runs_dir / run_id).mkdir(parents=True, exist_ok=True)
-        monkeypatch.setattr(activity_logger, "RUNS", str(runs_dir))
-        monkeypatch.setattr(activity_logger, "PROJ", str(tmp_path))
-        monkeypatch.setattr(activity_logger, "DB", str(tmp_path / "history.db"))
+        monkeypatch.setattr(activity_logger, "_LAYOUT", dataclasses.replace(
+            activity_logger._LAYOUT, runs_dir=str(runs_dir), project_root=str(tmp_path),
+            database_path=str(tmp_path / "history.db"),
+        ))
         monkeypatch.setattr(activity_logger, "current_run", lambda _session_id="": run_id)
         monkeypatch.setattr(
-            activity_logger.secret_scrub_mod,
+            hook_activity_mod.secret_scrub_mod,
             "project_redactor",
             lambda *_args: ProjectRedactor((), ()),
         )
@@ -40,7 +43,7 @@ def hook_run(tmp_path, monkeypatch):
 def _provenance(monkeypatch, record):
     """What the hook reads back about the session it is logging for."""
     monkeypatch.setattr(
-        activity_logger.session_registry_mod, "lookup", lambda *_args, **_kwargs: record)
+        session_registry_mod, "lookup", lambda *_args, **_kwargs: record)
 
 
 def test_main_records_session_job_attempt_and_tool_identity(hook_run, monkeypatch, capsys):
@@ -52,7 +55,7 @@ def test_main_records_session_job_attempt_and_tool_identity(hook_run, monkeypatc
         "tool_input": {"command": "printf safe", "description": "probe"},
         "tool_response": {"stdout": "safe", "exit_code": 0},
     }
-    _provenance(monkeypatch, activity_logger.session_registry_mod.SessionRecord(
+    _provenance(monkeypatch, session_registry_mod.SessionRecord(
         job_id="job-3", attempt=2, phase="6"))
 
     run_dir = hook_run(run_id, payload)
@@ -106,7 +109,7 @@ def test_the_hook_registers_the_transcript_and_the_subagent_it_attributes_the_co
 
     run_dir = hook_run(run_id, payload)
 
-    registry = activity_logger.session_registry_mod
+    registry = session_registry_mod
     runs_dir = str(run_dir.parent)
     assert registry.lookup(
         runs_dir, run_id, session_id="session-9", agent_id="").transcript == transcript
@@ -132,7 +135,7 @@ def test_a_tool_that_never_ran_is_marked_in_the_row_and_told_to_the_agent(hook_r
         "tool_input": {"command": "amass enum -passive -d example.com", "description": "subdomains"},
         "tool_response": {"stdout": "sudo: libpostal_data: command not found\n"},
     }
-    _provenance(monkeypatch, activity_logger.session_registry_mod.SessionRecord())
+    _provenance(monkeypatch, session_registry_mod.SessionRecord())
 
     run_dir = hook_run(run_id, payload)
 
@@ -154,7 +157,7 @@ def test_a_clean_command_carries_no_failure_signature(hook_run, monkeypatch, cap
         "tool_input": {"command": "httpx -silent -u https://example.com", "description": "probe"},
         "tool_response": {"stdout": "https://example.com [200] [nginx]\n", "exit_code": 0},
     }
-    _provenance(monkeypatch, activity_logger.session_registry_mod.SessionRecord())
+    _provenance(monkeypatch, session_registry_mod.SessionRecord())
 
     run_dir = hook_run(run_id, payload)
 
@@ -171,9 +174,9 @@ def test_concurrent_appends_return_unique_evidence_context(tmp_path):
     (runs_dir / run_id).mkdir(parents=True)
 
     def append(index):
-        result = activity_logger.activity_writer_mod.append(
+        result = hook_activity_mod.activity_writer_mod.append(
             str(runs_dir), run_id,
-            activity_logger.activity_writer_mod.ActivityRow(command=f"probe-{index}"),
+            hook_activity_mod.activity_writer_mod.ActivityRow(command=f"probe-{index}"),
             evidence_text=f"output-{index}")
         return activity_logger.hook_response(result)["hookSpecificOutput"]["additionalContext"]
 

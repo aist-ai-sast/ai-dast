@@ -7,29 +7,6 @@ from dastlib.registry import targets as targets_mod
 from dastlib.scenarios import registry as scenarios_registry
 
 
-def resolve_target_env(target_spec_or_mapping, stand, tier_override="", host_override="", rules_override=""):
-    """The environment block this run runs against, as tier, block, host and rules."""
-    target_spec = (
-        target_spec_or_mapping
-        if isinstance(target_spec_or_mapping, targets_mod.TargetSpec)
-        else targets_mod.TargetSpec.from_mapping(target_spec_or_mapping or {})
-    )
-    if not target_spec:
-        return {"tier": "", "block": {}, "host": "", "rules": ""}
-    resolved_environment = target_spec.resolve_environment(
-        stand,
-        tier_override=tier_override,
-        host_override=host_override,
-        rules_override=rules_override,
-    )
-    return {
-        "tier": resolved_environment.tier,
-        "block": resolved_environment.block,
-        "host": resolved_environment.host,
-        "rules": resolved_environment.rules,
-    }
-
-
 def resolved_target_payload(
     target_name,
     run_id,

@@ -23,7 +23,7 @@ component_type: spa-frontend
 product_family: shop
 environments:
   default_tier: prod
-  prod: {{host: "https://shop.example.test", rules: read-only}}
+  prod: {{rules: read-only, addresses: {{shop: "https://shop.example.test"}}}}
 auth:
   methods:
     - {{id: form-login, type: form}}
@@ -33,8 +33,10 @@ schema_urls: {{}}
 sources:
   - {{repo: app, path: api, role: "public API"}}
   - {{repo: app, path: lib, role: "shared library"}}
-{source_pin}required_checks:
-  - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
+{source_pin}assets:
+  - id: shop
+    required_checks:
+      - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
 """
 
 
@@ -45,15 +47,17 @@ component_type: spa-frontend
 product_family: other
 environments:
   default_tier: prod
-  prod: {host: "https://other.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {other: "https://other.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: other-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHN, skill: auth, scope: "login/session handling"}
+assets:
+  - id: other
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
 """
 
 

@@ -18,8 +18,10 @@ from dastlib.integration_contract import (
 from dastlib.registry import targets as targets_mod
 from dastlib.stand_selection import (
     CandidateExclusionCode,
+    StandSelection,
     StandSelectionError,
     filter_eligible_stands,
+    select_declared_stand,
     select_nearest_eligible_stand,
 )
 
@@ -36,6 +38,81 @@ class ExecutionOperations:
     record_stream_event: Callable
     terminal_callback: Callable
     fail_run: Callable
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectedStand:
+    """How a run's stand was chosen, as the SELECTING event and the started run record it.
+
+    `selection` is what finalisation drift-checks: the ranked `StandSelection` of a declared inventory, or the
+    record of a run that selects no stand (none declared, or one the session resolves live), which is also
+    its wire form. `wire` and `trigger_resolution` are the stored JSON forms.
+    """
+
+    selection: StandSelection | dict[str, str]
+    wire: dict
+    trigger_resolution: dict | None
+    code: RunEventCode
+    message: str
+    source_commits_before: dict[str, str]
+
+
+def _select_stand(request, operations, stand_resolution) -> _SelectedStand:
+    """Choose the run's stand the way its stand resolution says: none, live by the session, or ranked from
+    the declared inventory."""
+    command = request.command
+    if stand_resolution is operations.resolution_type.NONE:
+        selection = operations.standless_selection()
+        return _SelectedStand(
+            selection, selection,
+            {"resolution": str(operations.resolution_type.NONE), "trigger": optional_trigger_wire(command.trigger)},
+            RunEventCode.STAND_SELECTION_NOT_APPLICABLE,
+            "the scenario declares no stands, so no stand is selected", {},
+        )
+    if stand_resolution is operations.resolution_type.RESOLVED_LIVE:
+        selection = operations.dynamic_selection(targets_mod.integration_dynamic_config(request.spec))
+        return _SelectedStand(
+            selection, selection,
+            {"resolution": targets_mod.StandInventorySource.DYNAMIC.value,
+             "trigger": optional_trigger_wire(command.trigger)},
+            RunEventCode.STAND_RESOLVED_LIVE,
+            "stand resolved live by the scan session against the trigger ref", {},
+        )
+    return _select_declared_inventory(request, operations)
+
+
+def _select_declared_inventory(request, operations) -> _SelectedStand:
+    """Rank the declared inventory's eligible stands, and refuse a winner that drifted before launch."""
+    runtime, command, spec = request.runtime, request.command, request.spec
+    eligibility = targets_mod.integration_eligibility_policy(spec)
+    # Refused before anything else is read: a target with no eligible stand never reaches its git history,
+    # which a stand that may not be tested gives no reason to fetch.
+    candidates, exclusions = filter_eligible_stands(targets_mod.integration_stand_candidates(spec), eligibility)
+    if not candidates:
+        raise StandSelectionError(CandidateExclusionCode.NO_ELIGIBLE_STAND, exclusions)
+    # Admission admits a trigger exactly when the scenario requires a repository, so its presence is that
+    # one rule.
+    selection = (
+        select_nearest_eligible_stand(
+            candidates=candidates,
+            trigger=command.trigger,
+            eligibility=eligibility,
+            history=operations.history_for_spec(runtime, spec),
+            resolved_at=runtime.now(),
+        )
+        if command.trigger is not None
+        else select_declared_stand(candidates=candidates, eligibility=eligibility)
+    )
+    drift = selection.drift(
+        targets_mod.integration_stand_candidates(runtime.load_spec(command.target_id)), moment="before launch",
+    )
+    if drift:
+        raise DastContractError(ContractErrorCode.SOURCE_DRIFT, drift)
+    return _SelectedStand(
+        selection, selection.to_wire(),
+        selection.trigger_resolution.to_wire() if selection.trigger_resolution else None,
+        RunEventCode.STAND_SELECTED, "eligible stand selected", dict(selection.winner.source_commits),
+    )
 
 
 def execute(request, operations: ExecutionOperations):
@@ -60,75 +137,20 @@ def execute(request, operations: ExecutionOperations):
     )
     try:
         stand_resolution = operations.stand_resolution_for(spec)
-        if stand_resolution is operations.resolution_type.NONE:
-            selection = operations.standless_selection()
-            selection_wire = selection
-            trigger_resolution_wire = {
-                "resolution": str(operations.resolution_type.NONE),
-                "trigger": optional_trigger_wire(command.trigger),
-            }
-            operations.set_state(
-                runtime,
-                run_id,
-                command.correlation_id,
-                DastRunState.SELECTING,
-                code=RunEventCode.STAND_SELECTION_NOT_APPLICABLE,
-                message="the scenario declares no stands, so no stand is selected",
-                selection_json=json.dumps(selection_wire, sort_keys=True),
-                trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
-                source_commits_before_json="{}",
-            )
-        elif stand_resolution is operations.resolution_type.RESOLVED_LIVE:
-            selection = operations.dynamic_selection(targets_mod.integration_dynamic_config(spec))
-            selection_wire = selection
-            trigger_resolution_wire = {
-                "resolution": targets_mod.StandInventorySource.DYNAMIC.value,
-                "trigger": optional_trigger_wire(command.trigger),
-            }
-            operations.set_state(
-                runtime,
-                run_id,
-                command.correlation_id,
-                DastRunState.SELECTING,
-                code=RunEventCode.STAND_RESOLVED_LIVE,
-                message="stand resolved live by the scan session against the trigger ref",
-                selection_json=json.dumps(selection_wire, sort_keys=True),
-                trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
-                source_commits_before_json="{}",
-            )
-        else:
-            candidates = targets_mod.integration_stand_candidates(spec)
-            eligibility = targets_mod.integration_eligibility_policy(spec)
-            safe_candidates, exclusions = filter_eligible_stands(candidates, eligibility)
-            if not safe_candidates:
-                raise StandSelectionError(CandidateExclusionCode.NO_ELIGIBLE_STAND, exclusions)
-            selection = select_nearest_eligible_stand(
-                candidates=safe_candidates,
-                trigger=command.trigger,
-                eligibility=eligibility,
-                history=operations.history_for_spec(runtime, spec),
-                resolved_at=runtime.now(),
-            )
-            refreshed = {
-                candidate.stand_id: candidate
-                for candidate in targets_mod.integration_stand_candidates(runtime.load_spec(command.target_id))
-            }
-            preflight = refreshed.get(selection.winner.stand_id)
-            if preflight is None or preflight.source_commits != selection.winner.source_commits:
-                raise DastContractError(ContractErrorCode.SOURCE_DRIFT, "stand source changed before launch")
-            selection_wire = selection.to_wire()
-            trigger_resolution_wire = selection.trigger_resolution.to_wire()
-            operations.set_state(
-                runtime,
-                run_id,
-                command.correlation_id,
-                DastRunState.SELECTING,
-                code=RunEventCode.STAND_SELECTED,
-                message="eligible stand selected",
-                selection_json=json.dumps(selection_wire, sort_keys=True),
-                trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
-                source_commits_before_json=json.dumps(selection.winner.source_commits, sort_keys=True),
-            )
+        selected = _select_stand(request, operations, stand_resolution)
+        selection, selection_wire, trigger_resolution_wire = (
+            selected.selection, selected.wire, selected.trigger_resolution)
+        operations.set_state(
+            runtime,
+            run_id,
+            command.correlation_id,
+            DastRunState.SELECTING,
+            code=selected.code,
+            message=selected.message,
+            selection_json=json.dumps(selection_wire, sort_keys=True),
+            trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
+            source_commits_before_json=json.dumps(selected.source_commits_before, sort_keys=True),
+        )
         if DastRunState(operations.run_snapshot(runtime, run_id)["status"]).terminal:
             return
         run_policy, assumed_policy_fields = integrators_mod.policy_for_run(integrator["autonomous_policy"])

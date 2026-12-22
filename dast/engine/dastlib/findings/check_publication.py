@@ -95,19 +95,23 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
     expected_assets = None
     recorded_results = check_result_models_mod.RecordedCheckResults.from_list(load_json(check_results_path, []))
     if check_result_models_mod.is_production_validation(check_id):
-        production_asset = targets_mod.production_asset_for_run(runs_dir, run_id)
-        if not production_asset:
+        production = targets_mod.production_surface_for_run(runs_dir, run_id)
+        if not production:
             raise ValueError("PRODVAL requires a controlled-write production asset")
         source_assets = tuple(str(value or "") for value in source.assets)
-        source_is_already_production = production_asset in source_assets or any(
+        source_is_already_production = any(production.holds(asset) for asset in source_assets) or any(
             row.item == check_record.item
-            and row.target == production_asset
+            and production.holds(row.target)
             and not check_result_models_mod.is_derived_check_id(row.check_id)
             for row in recorded_results.rows
         )
         if source_is_already_production:
             raise ValueError("PRODVAL source verdict is already on the production asset")
-        expected_assets = (production_asset,)
+        expected_assets = tuple(kernel_mod.dedup_keep_order(
+            production.counterpart(asset) for asset in (source_assets or ("",))
+        ))
+        if not expected_assets:
+            raise ValueError("PRODVAL source asset has no address on the controlled-write tier")
     mismatch = result_identity_mod.registered_check_mismatch(
         source,
         asset=check_record.target,

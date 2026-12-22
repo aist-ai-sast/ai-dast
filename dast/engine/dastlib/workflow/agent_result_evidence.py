@@ -17,7 +17,6 @@ from dastlib.domain import (
     artifact_models,
     check_result_models,
     finding_models as finding_models_mod,
-    plan_models as plan_models_mod,
 )
 from dastlib.domain.artifact_models import LeadStatus
 from dastlib.domain.check_result_models import VerdictStatus
@@ -29,6 +28,7 @@ from dastlib.registry import targets as targets_mod
 from dastlib.reporting import findings as finding_reports_mod
 from dastlib.run import (
     check_backlog as check_backlog_mod,
+    plan_persistence as plan_persistence_mod,
 )
 from dastlib.store import history_store as history_store_mod
 from dastlib.workflow import (
@@ -266,7 +266,7 @@ def prepare_discovery(store, layout, run_id, job, discovery, redactor, *, additi
     # result the misplaced row rather than costing the run the attempt.
     dropped = tuple(field for field in _discovery_withheld_fields() if payload.pop(field, None))
     runs_dir = layout.runs_dir
-    plan = plan_models_mod.CheckPlan.model_validate(kernel_mod.jload(run_folder.check_plan_file(runs_dir, run_id), {}))
+    plan = plan_persistence_mod.load_plan(runs_dir, run_id)
     target_name = plan.target_name
     spec = targets_mod.load_target_spec(layout.target_specs_dir, target_name) if target_name else None
     # `None` means "no cap this call": with no target or no spec the budget cannot be resolved and there

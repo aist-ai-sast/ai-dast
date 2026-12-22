@@ -13,9 +13,10 @@ from dastlib import aist_export, kernel, run_folder, secret_scrub, source_pin, s
 from dastlib.cli import stage_callables
 from dastlib.domain import plan_models, workflow_models
 from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.registry.target_spec import TargetSpec
 from dastlib.run import snapshot_runtime, snapshot_sources
 from dastlib.run.connection import ConnectionChange
-from dastlib.scenarios import base as scenario_base
+from dastlib.scenarios import base as scenario_base, fixed_host
 from dastlib.stand_selection import CandidateExclusion, CandidateExclusionCode
 from dastlib.store import sync_restore
 from dastlib.workflow import (
@@ -89,6 +90,10 @@ class _Scenario:
     def launch_requirements(self):
         return scenario_base.LaunchRequirements.of()
 
+    # A deployed-product shape: its floor is the one the spec declares for the tier.
+    declared_floor = staticmethod(fixed_host.declared_floor)
+    declared_menu = staticmethod(fixed_host.declared_menu)
+
 
 def _runtime(tmp_path):
     layout = instance_layout(tmp_path)
@@ -114,13 +119,14 @@ def _prepared():
         "tier": "test",
         "env_rules": "full",
         "target_host": "fixed.example",
+        "addresses": {"site": "fixed.example"},
         "aws_profile": "",
         "stands": [],
         "stand": "",
         "run_type": "deep",
         "run_type_basis": "override",
         "floor": {"count": 1, "ids": ["FIXED"]},
-        "explore": {"count": 0, "skills": []},
+        "explore": {"count": 0, "ids": []},
         "auth": {"methods": [], "credentials_store": "read", "missing_account_refs": []},
         "operator_gates": [],
     }
@@ -131,13 +137,15 @@ def test_attended_stand_menu_recommends_the_freshest_deployed_candidate(monkeypa
     one repository's latest image or an arbitrary list order."""
     from dastlib.run import snapshot_aws, snapshot_runtime
 
-    spec = SimpleNamespace(
-        environments={
+    spec = TargetSpec.from_mapping({
+        "name": "probe",
+        "scenario_type": "blackbox",
+        "environments": {
             "default_tier": "test",
             "test": {"aws_profile": "probe-test", "stands": ["qa", "qa2"]},
             "aws_discovery": {"regions": ["us-east-1"], "version_service": "api"},
-        }
-    )
+        },
+    })
     contexts = {
         "qa": snapshot_runtime.target_context_models_mod.AwsDeploymentContext(
             version="1.8.0", started_at="2026-08-20T10:00:00Z",
@@ -173,6 +181,7 @@ def test_aws_backed_blackbox_waits_for_its_session_gate_before_showing_stands(tm
             "aws_discovery": {"regions": ["us-east-1"], "version_service": "api"},
         },
         to_dict=lambda: {"name": "fixed", "scenario_type": "blackbox"},
+        default_tier=lambda: "test",
         capabilities=lambda *_args, **_kwargs: SimpleNamespace(has_prod_tier=False),
     )
     runtime.load_spec = lambda _name: spec
@@ -222,6 +231,7 @@ def test_an_attended_run_s_connection_answer_is_credited_to_its_operator_not_its
     spec = SimpleNamespace(
         environments={"default_tier": "test", "test": {"stands": ["qa"]}},
         to_dict=lambda: {"name": "fixed", "scenario_type": "blackbox"},
+        default_tier=lambda: "test",
         capabilities=lambda *_args, **_kwargs: SimpleNamespace(has_prod_tier=False),
     )
     runtime.load_spec = lambda _name: spec
@@ -422,9 +432,12 @@ _REGISTERED_SCENARIO_SPEC = {
     "scenario_type": "blackbox",
     "environments": {
         "default_tier": "live",
-        "live": {"host": "https://fixed.example", "rules": "read-only"},
+        "live": {"rules": "read-only", "addresses": {"site": "https://fixed.example"}},
     },
-    "required_checks": [{"id": "BASELINE", "skill": "web-vuln-hunter", "scope": "the deployed site"}],
+    "assets": [
+        {"id": "site",
+         "required_checks": [{"id": "BASELINE", "skill": "web-vuln-hunter", "scope": "the deployed site"}]},
+    ],
 }
 
 
@@ -847,28 +860,6 @@ def test_bootstrap_refuses_to_change_the_run_launch_mode_after_a_gate(tmp_path, 
         )
 
 
-def test_unattended_bootstrap_refuses_a_scenario_whose_worklist_needs_a_person(tmp_path, monkeypatch):
-    runtime = _runtime(tmp_path)
-    scenario = _Scenario()
-    scenario.launch_requirements = lambda: scenario_base.LaunchRequirements.of(
-        scenario_base.LaunchRequirement.OPERATOR_SELECTS_WORKLIST
-    )
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
-    monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
-
-    with pytest.raises(application.BootstrapRefused, match="does not support unattended"):
-        application.bootstrap(
-            runtime,
-            application.BootstrapRequest(
-                target="fixed",
-                mode="unattended",
-                connection="direct",
-            ),
-        )
-
-    assert not Path(runtime.layout.runs_dir).exists()
-
-
 def test_attended_free_form_intent_survives_a_gate_and_becomes_mandatory_work(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
@@ -1075,7 +1066,7 @@ def test_interactive_resume_keeps_every_invocation_fact_supplied_before_the_conn
     def prepare_launch(spec, **kwargs):
         del spec
         received.append(kwargs)
-        return scenario_base.LaunchPreparation(hosts=(kwargs["target_host"],))
+        return scenario_base.LaunchPreparation(hosts=tuple(kwargs["prepared"].addresses.values()))
 
     scenario.prepare_launch = prepare_launch
     monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
@@ -1107,10 +1098,10 @@ def test_interactive_resume_keeps_every_invocation_fact_supplied_before_the_conn
     assert ready.kind == "READY"
     # The host the scenario is handed is the prepared one. Which host an operator scope resolves to is
     # `run_prep`'s rule, substituted away here and pinned end to end by the two cases below it.
-    assert received[0]["target_host"] == "fixed.example"
-    assert received[0]["invocation_scope"] == "approved-scope.txt"
-    assert received[0]["scope_is_a_file"] is True
-    assert received[0]["limit"] == 17
+    assert received[0]["prepared"].addresses == {"site": "fixed.example"}
+    assert received[0]["invocation"].scope == "approved-scope.txt"
+    assert received[0]["invocation"].scope_is_file is True
+    assert received[0]["invocation"].limit == 17
     launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, ready.run_id), {})
     assert launch["prepared"]["env_rules"] == "read-only"
     assert launch["note"] == "operator note"
@@ -1177,18 +1168,38 @@ def test_a_scope_naming_one_host_is_the_host_every_job_of_the_run_falls_back_to(
     assert launch["prepared"]["target_host"] == "https://named.example"
 
 
-def test_a_scope_naming_several_hosts_refuses_the_launch_of_a_single_host_target(tmp_path, monkeypatch):
-    """An estate scope pins no single host, and this target resolves to exactly one.
+def test_a_scope_naming_several_hosts_narrows_the_run_to_what_it_named(tmp_path, monkeypatch):
+    """A scope naming several hosts confines the run to them rather than refusing it.
 
-    Carrying the declared host through would hand every job an asset the scope never named — testing
-    outside the authorised engagement — so the launch is refused instead, with nothing prepared.
+    A named host that is an asset's address keeps that asset and the floor owed to it; any other named host
+    joins the run as an extra host that no asset's floor is owed on. No single host stands for the run, so
+    no job falls back to one — carrying the declared host through would hand every job an asset the scope
+    may never have named.
     """
-    with pytest.raises(application.BootstrapRefused) as refusal:
-        _scoped_launch(tmp_path, monkeypatch, "a.example,b.example")
+    runtime, ready = _scoped_launch(tmp_path, monkeypatch, "https://fixed.example,https://other.example")
 
-    assert refusal.value.exit_code == 3
-    assert "a.example, b.example" in str(refusal.value)
-    assert "https://fixed.example" in str(refusal.value)
+    assert ready.kind == "READY"
+    assert ready.preparation["addresses"] == {"site": "https://fixed.example"}
+    assert ready.preparation["target_host"] == ""
+    assert ready.preparation["floor"]["ids"] == ["BASELINE"]
+    launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, ready.run_id), {})
+    assert launch["prepared"]["addresses"] == {"site": "https://fixed.example"}
+    assert launch["prepared"]["target_host"] == ""
+
+
+def test_a_scope_naming_only_hosts_no_asset_owns_owes_no_asset_floor(tmp_path, monkeypatch):
+    """Several named hosts none of which is a declared address are extra hosts: the run keeps no asset.
+
+    The declared asset is outside the scope, so neither its address nor its floor reaches the launch.
+    """
+    runtime, ready = _scoped_launch(tmp_path, monkeypatch, "a.example,b.example")
+
+    assert ready.kind == "READY"
+    assert ready.preparation["addresses"] == {}
+    assert ready.preparation["target_host"] == ""
+    assert ready.preparation["floor"]["ids"] == []
+    launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, ready.run_id), {})
+    assert "https://fixed.example" not in json.dumps(launch["prepared"])
 
 
 def test_bootstrap_refuses_to_change_durable_invocation_scope_on_resume(tmp_path, monkeypatch):
@@ -1521,9 +1532,12 @@ _SOURCE_DRIVEN_SPEC = {
     "scenario_type": "source-driven",
     "environments": {
         "default_tier": "test",
-        "test": {"host": "https://qa.example", "rules": "full"},
+        "test": {"rules": "full", "addresses": {"service": "https://qa.example"}},
     },
-    "required_checks": [{"id": "BASELINE", "skill": "web-vuln-hunter", "scope": "the deployed service"}],
+    "assets": [
+        {"id": "service",
+         "required_checks": [{"id": "BASELINE", "skill": "web-vuln-hunter", "scope": "the deployed service"}]},
+    ],
     "repos": {"source": "source-repo"},
     "sources": [{"repo": "source", "path": "service", "role": "app"}],
     # A source-driven target declares the pin its findings are attributed to; without one Phase 1
@@ -2325,7 +2339,7 @@ def test_the_teardown_stage_verifies_the_closing_attempt_that_actually_closed_th
     artifacts = runs_dir / run_id / "artifacts"
     closer = engine.SKILL_GROWTH_JOB
     kernel.jdump(run_folder.resolved_target_file(str(runs_dir), run_id),
-                 {"target_id": "fixed", "env_rules": "full", "engagement_boundary": "spec"})
+                 {"target_id": "fixed", "env_rules": "full"})
 
     # The closer settled on its SECOND attempt, and its evidence says so.
     store = application.workflow_store_mod.WorkflowStore(

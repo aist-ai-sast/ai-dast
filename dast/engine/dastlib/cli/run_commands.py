@@ -53,7 +53,9 @@ def _configure_assert_synced(parser):
 def _configure_pin_source(parser):
     parser.add_argument("--target", required=True)
     parser.add_argument(
-        "--host", default="", help="base URL of the stand (version-endpoint method); unused for branch-tip"
+        "--host", default="",
+        help="address, on the stand being read, of the asset the source_pin entry names (version-endpoint "
+        "method); unused for branch-tip"
     )
     parser.add_argument(
         "--branch", default="", help="branch to pin for a branch-tip entry (default: the entry's branch, or main)"

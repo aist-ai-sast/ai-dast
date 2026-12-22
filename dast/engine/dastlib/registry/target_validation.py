@@ -65,6 +65,11 @@ def _skill_reference_problems(payload, resolve_check_skill):
         (name, payload.get(name) or [], True)
         for name in (*spec_models.SECTION_FIELDS.values(), "network_checks")
     ]
+    sections.extend(
+        (f"assets[{asset.get('id')!r}].{name}", asset.get(name) or [], True)
+        for asset in _declared_assets(payload)
+        for name in spec_models.SECTION_FIELDS.values()
+    )
     # A `tracker:` that is not a mapping is a spec defect the model reports; reading it for queries here
     # would raise instead, and this function runs on the raw payload whether or not the model validated.
     tracker = payload.get("tracker")
@@ -90,14 +95,19 @@ def _skill_reference_problems(payload, resolve_check_skill):
     return problems
 
 
-def _duplicate_check_problems(payload):
-    check_ids = [
-        entry.get("id")
-        for entry in (payload.get("required_checks") or [])
-        if isinstance(entry, dict) and entry.get("id")
-    ]
-    duplicates = sorted({value for value in check_ids if check_ids.count(value) > 1})
-    return ["duplicate required_check ids: " + ", ".join(duplicates)] if duplicates else []
+def _declared_assets(payload):
+    """The `assets` rows that are mappings; a malformed block is the model's to report."""
+    assets = payload.get("assets")
+    return [asset for asset in assets if isinstance(asset, dict)] if isinstance(assets, list) else []
+
+
+def _check_placement_problems(payload, resolve_scenario_type, resolve_spec_model, check_names_host):
+    """Whether every check sits where the scenario's spec shape says it can bind (`placement_problems`)."""
+    try:
+        model = resolve_spec_model(resolve_scenario_type(payload))
+    except KeyError:
+        return []
+    return model.placement_problems(payload, check_names_host)
 
 
 def _aws_profile_problems(payload, declared_aws_profiles):
@@ -126,7 +136,6 @@ def _aws_profile_problems(payload, declared_aws_profiles):
 _RETIRED_SPEC_KEYS = (
     ("sources", "branch", "the ref a run synchronises comes from the trigger, else the mirror's own origin/HEAD"),
 )
-
 
 def _retired_spec_key_problems(payload):
     """A declaration the engine dropped, refused rather than ignored."""
@@ -197,13 +206,11 @@ def _repository_key_problems(payload, prior_problems):
                 "integration: `repository_keys` declares " + ", ".join(unresolvable) + ", which no "
                 "`sources[]` or `source_pin` entry names, so its section would carry no revision"
             )
-    for entry in payload.get("required_checks") or []:
-        if not isinstance(entry, dict):
-            continue
-        repository = str(entry.get("repository") or "")
+    for entry in spec.required_check_rows():
+        repository = str(entry.repository or "")
         if not repository:
             continue
-        label = entry.get("id") or repository
+        label = entry.id or repository
         # Checked against what `_source_root` binds from, which is `sources[]` alone — a row naming the
         # `source_pin` repository would pass a laxer gate here and then fail at job build.
         if repository not in bindable:
@@ -217,6 +224,37 @@ def _repository_key_problems(payload, prior_problems):
                 f"`integration.repository_keys` does not declare, so its findings have no section"
             )
     return problems
+
+
+def _inventory_problems(spec, inventory, launch):
+    """What makes an autonomous inventory unable to name a stand an unattended run can test.
+
+    An unattended run tests `default_tier`, so every inventory stand is one of its scannable stands; how
+    the stands are ranked follows from whether a commit causes the run — by deployed commit when one does,
+    by declared priority when none does.
+    """
+    if inventory is None:
+        return []
+    default_tier = spec.default_tier()
+    scannable = set(spec.scannable_stand_ids(default_tier))
+    foreign = [stand.id for stand in inventory.stands or () if stand.id not in scannable]
+    if foreign:
+        return [
+            f"integration: an autonomous run tests default_tier {default_tier!r}, whose scannable stands are "
+            f"{', '.join(sorted(scannable)) or 'none'}; the inventory names " + ", ".join(foreign)
+        ]
+    if launch.requires_repository():
+        bare = [stand.id for stand in inventory.stands or () if not stand.source_commits]
+        return [
+            "integration: a commit-triggered target ranks its stands on their deployed commits, so every "
+            "static stand declares source_commits — missing on: " + ", ".join(bare)
+        ] if bare else []
+    if inventory.dynamic is not None:
+        return [
+            "integration: dynamic inventory resolves stands against a triggering commit, which a target no "
+            "commit causes never receives; declare a static inventory ranked by priority"
+        ]
+    return []
 
 
 def _integration_capability_problems(payload, prior_problems, resolve_launch_requirements):
@@ -244,14 +282,14 @@ def _integration_capability_problems(payload, prior_problems, resolve_launch_req
         and not (autonomous.inventory and autonomous.eligibility)
     ):
         return ["integration: enabled autonomous integration requires inventory and eligibility"]
-    if not integration.enabled:
-        return []
+    inventory_problems = _inventory_problems(spec, autonomous.inventory if autonomous else None, launch)
+    if inventory_problems or not integration.enabled:
+        return inventory_problems
     try:
         target_catalog_mod.target_capability(
             spec,
             requires_repository=launch.requires_repository(),
             requires_stands=launch.requires_declared_stands(),
-            operator_selects_worklist=launch.operator_selects_worklist(),
         )
     except target_catalog_mod.TargetCapabilityError as error:
         return [f"integration: {error}"]
@@ -266,6 +304,7 @@ def validate_target_spec(
     resolve_spec_model,
     resolve_launch_requirements,
     resolve_check_skill,
+    check_names_host,
     duplicate_skill_names=(),
     declared_aws_profiles=(),
 ):
@@ -280,10 +319,10 @@ def validate_target_spec(
             "skill basenames must be unique across the skill tree — duplicated: " + ", ".join(duplicate_skill_names),
         )
     problems.extend(_skill_reference_problems(payload, resolve_check_skill))
+    problems.extend(_check_placement_problems(payload, resolve_scenario_type, resolve_spec_model, check_names_host))
     problems.extend(_aws_profile_problems(payload, declared_aws_profiles))
     problems.extend(_account_tier_problems(payload))
     problems.extend(_retired_spec_key_problems(payload))
-    problems.extend(_duplicate_check_problems(payload))
     problems.extend(_integration_capability_problems(payload, problems, resolve_launch_requirements))
     problems.extend(_repository_key_problems(payload, problems))
     return problems

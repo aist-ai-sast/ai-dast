@@ -26,8 +26,9 @@ def test_backup_excludes_private_intake_but_keeps_published_targets_and_reports(
     (draft / "target.yaml").write_text(yaml.safe_dump({
         "name": "public-api", "description": "Reviewed public API",
         "component_type": "api-backend", "product_family": "example", "scenario_type": "blackbox",
-        "environments": {"default_tier": "test", "test": {"host": "https://example.test", "rules": "full"}},
-        "required_checks": [{"id": "PUBLIC", "skill": "auth", "scope": "public endpoints"}],
+        "environments": {"default_tier": "test", "test": {
+            "addresses": {"api": "https://example.test"}, "rules": "full"}},
+        "assets": [{"id": "api", "required_checks": [{"id": "PUBLIC", "skill": "auth", "scope": "public endpoints"}]}],
     }))
     bundles = publisher_for_runtime(runtime).bundles
     host_state = Path(runtime.layout.onboarding_host_dir) / "preparation" / "secrets.json"

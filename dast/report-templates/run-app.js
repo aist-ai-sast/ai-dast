@@ -157,7 +157,7 @@ function FindingsChecks() {
   const metric=(label,val,c)=>html`<div><div className=muted>${label}</div><b style=${{fontSize:"1.15rem",color:c||"inherit"}}>${val}</b></div>`;
   return html`<div>
     ${x ? html`<div className=m style=${{marginBottom:".8rem"}}><div style=${{display:"flex",gap:"1.8rem",flexWrap:"wrap",alignItems:"center"}}>
-      ${metric("floor", `${x.floor.done}/${x.floor.total}`, x.floor.done<x.floor.total?"var(--vuln)":"var(--safe)")}
+      ${metric("floor", x.floor.planned ? `${x.floor.done}/${x.floor.total}` : "unplanned", !x.floor.planned || x.floor.done<x.floor.total?"var(--vuln)":"var(--safe)")}
       ${metric("explore", `${x.explore.done}/${x.explore.total}`, "")}
       ${metric("novel approaches", `${x.novel}`, x.novel?"var(--safe)":"")}
       ${metric("CVE sweep", x.cve_swept?"yes":"NO", x.cve_swept?"var(--safe)":"var(--vuln)")}
@@ -241,7 +241,7 @@ function Coverage() {
     ${x ? html`<div className=m style=${{marginBottom:"1rem"}}>
       <h3 style=${{marginTop:0}}><${Icon} n=compass s=17/> Exploration <span className=sub>— the floor is the floor of shame, not the goal</span></h3>
       <div style=${{display:"flex",gap:"2rem",flexWrap:"wrap"}}>
-        ${metric("floor (audited)", `${x.floor.done}/${x.floor.total}`, x.floor.done<x.floor.total?"var(--vuln)":"var(--safe)")}
+        ${metric("floor (audited)", x.floor.planned ? `${x.floor.done}/${x.floor.total}` : "unplanned — the run never built its plan", !x.floor.planned || x.floor.done<x.floor.total?"var(--vuln)":"var(--safe)")}
         ${metric("explore menu", `${x.explore.done}/${x.explore.total}`, x.explore.done?"var(--safe)":"var(--vuln)")}
         ${metric("novel chains", x.novel, x.novel?"var(--safe)":"var(--nt)")}
         ${metric("CVE sweep", x.cve_swept?"yes":"NO", x.cve_swept?"var(--safe)":"var(--vuln)")}
@@ -328,7 +328,7 @@ function Overview() {
           .map((a,i) => html`${i?" · ":""}<b key=${a} style=${{color:prodColour(a)}}>${(D.prod_validation.counts||{})[a]||0} ${a==="pending"?"pending validation":a}</b>`)}</p>
       <table className=t><tr><th>Confirmed finding</th><th>Prod status</th></tr>
         ${D.prod_validation.items.map((x,i)=>{const col=prodColour(x.prod);
-          return html`<tr key=${i}><td>${x.finding}</td><td style=${{color:col,fontWeight:600}}>${x.prod}</td></tr>`})}</table>`:""}
+          return html`<tr key=${i}><td>${x.finding}</td><td style=${{color:col,fontWeight:600}}>${x.prod}${x.reason ? html`<div className=sub style=${{fontWeight:400}}>${x.reason}</div>` : ""}</td></tr>`})}</table>`:""}
     <h3>Artifacts</h3>
     <p className=sub><a href="activity.jsonl">raw activity.jsonl</a> (captured responses are inline per step above) · <a href=${D.hub_href||"../../index.html"}>← reports hub</a></p>
   </div>`;

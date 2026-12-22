@@ -39,7 +39,7 @@ from dastlib.domain.workflow_models import (
 )
 from dastlib.findings import check_publication
 from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod
+from dastlib.run import lifecycle as lifecycle_mod, plan_persistence as plan_persistence_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
     engine_jobs as engine_jobs_mod,
@@ -662,7 +662,7 @@ def _wave_repair(store, run_id, wave, missing):
         repair_destinations=["decisions.json"],
         repair_decision_keys=[dataclasses.asdict(row) for row in missing],
         concurrency_key=f"repair:{run_id}",
-        **facts_mod.authority(store.runs_dir, run_id),
+        **facts_mod.authority(store.runs_dir, run_id).job_fields(),
     )
     store.add_job(run_id, job)
     return _claim_decision(store, run_id, job, wave=wave)
@@ -1039,9 +1039,7 @@ def _mint_plan_jobs(store, run_id, phase):
     sections = [section for section in plan_models_mod.PLAN_SECTIONS if plan_models_mod.SECTION_PHASE[section] == phase]
     if not sections:
         return
-    plan = plan_models_mod.CheckPlan.model_validate(
-        kernel_mod.jload(run_folder.check_plan_file(store.runs_dir, run_id), {})
-    )
+    plan = plan_persistence_mod.load_plan(store.runs_dir, run_id)
     declared = {job.job_id for job in store.ledger(run_id).jobs}
     for job in engine_jobs_mod.planned_jobs(plan, facts_mod.authority(store.runs_dir, run_id), phase=phase):
         if job.job_id not in declared:

@@ -18,14 +18,15 @@ from dastlib.domain.workflow_models import (
     JobSettlement,
     JobStatus,
 )
+from dastlib.registry import targets as targets_mod
 from dastlib.run import repair as repair_mod
-from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
     agent_check_admission as agent_check_admission_mod,
     agent_result as agent_result_mod,
     engine as workflow_engine_mod,
     engine_models as workflow_engine_models_mod,
     facts as workflow_facts_mod,
+    relation_admission as relation_admission_mod,
     store as workflow_store_mod,
 )
 
@@ -292,7 +293,9 @@ def run_workflow_add_job(args, runtime, *, services):
 def configure_workflow_add_scope(parser):
     parser.add_argument("run_id")
     parser.add_argument("--parent", default="", help="the job this asset was found while working")
-    parser.add_argument("--file", required=True, help="path to the relation: asset, seed, evidence")
+    parser.add_argument(
+        "--file", required=True,
+        help="path to the relation (a `scope_relations` row): asset, seed_asset, evidence_seqs")
 
 
 def run_workflow_add_scope(args, runtime, *, services):
@@ -310,27 +313,19 @@ def run_workflow_add_scope(args, runtime, *, services):
     if args.parent:
         payload["parent_job_id"] = args.parent
     try:
-        status = store.status(args.run_id)
+        store.status(args.run_id)
     except services.refusal_types as error:
         return services.workflow_refusal("workflow-add-scope", args.run_id, error)
-    if not status.scenario_type:
-        print(
-            f"workflow-add-scope: run {args.run_id!r} resolves to no scenario, so nothing can judge "
-            "whether the asset is inside its engagement",
-            file=sys.stderr,
-        )
-        return 4
     try:
-        scenario = scenarios_registry_mod.resolve(status.scenario_type)
-    except scenarios_registry_mod.UnknownScenario as unknown:
-        print(f"workflow-add-scope: {unknown}", file=sys.stderr)
-        return 3
-    accepted, because = scenario.accepts_related_asset(
-        runtime.load_spec(status.target_name) if status.target_name else None,
-        asset=payload["asset"],
-        discovered=workflow_facts_mod.engagement_assets(layout.runs_dir, args.run_id),
-        workspace_dir="",
-    )
+        accepted, because = relation_admission_mod.judge_related_asset(
+            layout.runs_dir,
+            args.run_id,
+            asset=payload["asset"],
+            seed=str(payload["seed_asset"]) if payload.get("seed_asset") else None,
+        )
+    except (relation_admission_mod.RelationUnjudgeable, targets_mod.EngagementSpecUnreadable) as refusal:
+        print(f"workflow-add-scope: {refusal}", file=sys.stderr)
+        return 4
     if not accepted:
         print(
             f"workflow-add-scope: {payload['asset']} is outside this run's engagement — {because}",

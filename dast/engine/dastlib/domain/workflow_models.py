@@ -175,6 +175,19 @@ class LaunchMode(StrEnum):
     UNATTENDED = "unattended"
 
 
+@dataclass(frozen=True, slots=True)
+class GrantedAuthority:
+    """What a run grants every job it adds: its tier rules and the mode that admitted it. A job is stamped
+    with these fields, and one declaring either differently is refused."""
+
+    env_rules: str = ""
+    launch_mode: str = ""
+
+    def job_fields(self) -> dict[str, str]:
+        """The job fields this authority sets, as a job is constructed with them."""
+        return {"env_rules": self.env_rules, "launch_mode": self.launch_mode}
+
+
 class AgentContractName(StrEnum):
     RECON = "recon"
     ACCOUNT_PROVISION = "account-provision"
@@ -916,7 +929,6 @@ class WorkflowJob(ArtifactModel):
     #: because that field continues to own the source finding on its original asset. It is not a catalog
     #: target id, finding identity or alternate lookup selector.
     validation_asset: Identifier[Text] = ""
-    engagement_boundary: Identifier[Text] = ""
     env_rules: Text = ""
     launch_mode: Identifier[Text] = ""
     #: Owner-addressed inputs: plan-row ids for an engine plan check, one exact ``item`` for an agent-authored
@@ -1186,8 +1198,26 @@ class ScopeRelation(ArtifactModel):
     recorded_at: Text = ""
 
 
+class RefusedScopeRelation(ArtifactModel):
+    """A related asset an agent reported that the engagement does not admit, kept as a fact.
+
+    Not authority: nothing is scheduled on it. It records what the run saw outside its boundary and why
+    it stayed outside, so the host can be weighed when the target's scope is next reviewed.
+    """
+
+    model_config = ConfigDict(frozen=False, extra="allow", populate_by_name=True)
+
+    asset: Text = ""
+    seed_asset: Text = ""
+    relation: Text = ""
+    evidence_seqs: EvidenceSeqs = []
+    refused_because: Text = ""
+    parent_job_id: Text = ""
+    recorded_at: Text = ""
+
+
 class ScopeRelations(ArtifactModel):
-    """The run's accepted related assets. One writer, and the run folder is where it lives."""
+    """The run's accepted related assets, and the ones it refused. One writer, in the run folder."""
 
     #: Mutable, against the base's default: the store appends a relation and re-stamps the file, the way
     #: `RunState` is updated in place by `state-set`.
@@ -1197,6 +1227,18 @@ class ScopeRelations(ArtifactModel):
     run_id: Text = ""
     updated_at: Text = ""
     relations: Rows[ScopeRelation] = []
+    refused: Rows[RefusedScopeRelation] = []
+
+
+@dataclass(frozen=True, slots=True)
+class ScopePublication:
+    """What one publication adds to a run's scope ledger in one revision: the relations it accepted and refused,
+    the child jobs they let it add, and the proposals it did not admit — any of them empty."""
+
+    relations: tuple[ScopeRelation, ...] = ()
+    jobs: tuple[WorkflowJob, ...] = ()
+    rejected: tuple[RejectedProposal, ...] = ()
+    refused: tuple[RefusedScopeRelation, ...] = ()
 
 
 class WorkflowProgress(StrEnum):

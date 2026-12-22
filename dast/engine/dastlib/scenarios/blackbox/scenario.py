@@ -21,6 +21,8 @@ scenario_type = "blackbox"
 
 resolve_targets = fixed_host_mod.resolve_targets
 prepare_launch = fixed_host_mod.prepare_launch
+declared_floor = fixed_host_mod.declared_floor
+declared_menu = fixed_host_mod.declared_menu
 
 
 def describe_stands(spec, *, prepared, context):
@@ -83,8 +85,8 @@ def handlers():
 
 
 def authorization_spec_paths():
-    """Return no scenario-specific launch-authority paths."""
-    return ()
+    """Return the deployed-product paths that bind a run's authority, which `fixed_host` states once."""
+    return fixed_host_mod.authorization_spec_paths()
 
 
 def gates():
@@ -108,9 +110,7 @@ def floor_rows(spec, *, assets=()):
     return fixed_host_mod.floor_rows(scenario_type, spec, assets=assets)
 
 
-def accepts_related_asset(spec, *, asset, discovered=(), workspace_dir=""):
-    """Accept an asset only when it is within this run's armed host set."""
-    return fixed_host_mod.accepts_related_asset(spec, asset=asset, discovered=discovered, workspace_dir=workspace_dir)
+accepts_related_asset = fixed_host_mod.accepts_related_asset
 
 
 def audit_requirements():
@@ -127,19 +127,18 @@ def audit_requirements():
     )
 
 
-def finding_assets(spec, *, workspace_dir, findings):
-    """Keep every finding in the target-wide regression set."""
-    return fixed_host_mod.finding_assets(spec, workspace_dir=workspace_dir, findings=findings)
+finding_assets = fixed_host_mod.finding_assets
+prior_finding_assets = fixed_host_mod.prior_finding_assets
 
 
 def command_assets(spec, *, workspace_dir, command_texts):
-    """Associate target-wide commands with no narrower asset."""
+    """The assets, by id, each command names."""
     return fixed_host_mod.command_assets(spec, workspace_dir=workspace_dir, command_texts=command_texts)
 
 
-def coverage(spec, *, workspace_dir, check_ids=()):
-    """Return no coverage fraction for a non-enumerable surface."""
-    return fixed_host_mod.coverage(spec, workspace_dir=workspace_dir, check_ids=check_ids)
+def coverage(spec, *, workspace_dir, check_ids=(), plan=None):
+    """Coverage of the assets this run's plan addressed."""
+    return fixed_host_mod.coverage(spec, workspace_dir=workspace_dir, check_ids=check_ids, plan=plan)
 
 
 def read_boundary(layout):
@@ -148,11 +147,8 @@ def read_boundary(layout):
 
 
 def launch_requirements(payload=None):
-    """Declare the stand and operator-selected worklist required by black-box scans."""
-    return LaunchRequirements.of(
-        LaunchRequirement.DECLARED_STANDS,
-        LaunchRequirement.OPERATOR_SELECTS_WORKLIST,
-    )
+    """Declare the stands a black-box run is armed on; what it tests is the spec's assets and floor."""
+    return LaunchRequirements.of(LaunchRequirement.DECLARED_STANDS)
 
 
 def subcommands():

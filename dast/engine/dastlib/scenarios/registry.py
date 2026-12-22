@@ -129,3 +129,13 @@ def scenario_type_for(payload):
     if declared:
         return declared
     return source_driven_scenario.scenario_type if "sources" in (payload or {}) else blackbox_scenario.scenario_type
+
+
+def scenario_for(spec):
+    """The scenario a target spec declares (`scenario_type_for`); raises `UnknownScenario` like `resolve`."""
+    return resolve(scenario_type_for(spec.to_dict()))
+
+
+def spec_model_for(spec):
+    """The spec model of the scenario a target spec declares; raises `UnknownScenario` like `resolve`."""
+    return resolve_spec_model(scenario_type_for(spec.to_dict()))

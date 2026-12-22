@@ -25,7 +25,7 @@ from dastlib.domain.workflow_models import (
 )
 from dastlib.preparation.models import PreparationSettings
 from dastlib.run import lifecycle, run_prep as run_prep_mod
-from dastlib.workflow import result_identity
+from dastlib.workflow import facts, result_identity
 from dastlib.workflow.agent_input_context import is_unread
 from dastlib.workflow.agent_input_models import (
     AgentInputBuildError,
@@ -331,7 +331,9 @@ class AgentInvocationBuilder:
                 ],
             ),
             authority=execution_models.AgentAuthority(
-                engagement_boundary=self.job.engagement_boundary,
+                engagement_boundary=facts.engagement_boundary(
+                    self.runs_dir, self.decision.run_id, validation_asset=self.job.validation_asset,
+                ),
                 env_rules=self.job.env_rules,
                 degradation_caveats=[
                     *list(getattr(self.decision.work_order, "caveats", ()) or ()),

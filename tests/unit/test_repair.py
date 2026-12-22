@@ -517,15 +517,17 @@ component_type: spa-frontend
 product_family: cams
 environments:
   default_tier: prod
-  prod: {host: "https://cams.example.test", rules: read-only}
+  prod: {rules: read-only, addresses: {cams: "https://cams.example.test"}}
 auth:
   methods:
     - {id: form-login, type: form}
   accounts:
     - {ref: cams-user, role: "standard user"}
 schema_urls: {}
-required_checks:
-  - {id: AUTHZ, skill: idor, scope: "bookmark ownership"}
+assets:
+  - id: cams
+    required_checks:
+      - {id: AUTHZ, skill: idor, scope: "bookmark ownership"}
 """
 
 

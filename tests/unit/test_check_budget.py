@@ -116,6 +116,7 @@ def test_floor_check_ids_excludes_budget_deferred_floor(tmp_path):
     (plan_dir / "check-plan.json").write_text(
         json.dumps(
             {
+                "built_at": "2026-08-20T00:00:00Z",
                 "floor": [
                     {"id": "F-1", "status": "pending"},
                     {"id": "F-2", "status": "done"},
@@ -125,9 +126,9 @@ def test_floor_check_ids_excludes_budget_deferred_floor(tmp_path):
             }
         )
     )
-    accountable = run_insights_mod.floor_check_ids(str(runs_dir), run_id, "any-target", load_spec=lambda _name: None)
+    accountable = run_insights_mod.floor_check_ids(str(runs_dir), run_id)
     # The run is held to what it ran or will run, never to the rows the budget/scenario settled away.
-    assert accountable == ["F-1", "F-2"]
+    assert accountable == ("F-1", "F-2")
 
 
 # ---- the durable backlog ----------------------------------------------------

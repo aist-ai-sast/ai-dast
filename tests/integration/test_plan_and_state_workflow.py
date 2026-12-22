@@ -17,24 +17,26 @@ component_type: spa-frontend
 product_family: acme
 environments:
   default_tier: qa
-  qa: {{host: "{QA}", rules: full}}
-  prod: {{host: "{PROD}", rules: controlled-write}}
+  qa: {{rules: full, addresses: {{web: "{QA}"}}}}
+  prod: {{rules: controlled-write, addresses: {{web: "{PROD}"}}}}
 auth:
   methods:
     - {{id: form-login, type: form}}
   accounts:
     - {{ref: acme-user, role: "standard user"}}
 schema_urls: {{}}
-required_checks:
-  - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
-  - {{id: AUTHZ, skill: idor, scope: "object access across users"}}
-  - {{id: CSRF, skill: csrf, scope: "state-changing actions"}}
-explore:
-  - {{skill: xss, scope: "reflected/stored in app inputs"}}
-  - {{skill: prototype, scope: "client-side merge of query parameters"}}
-  - {{skill: csp-bypass, scope: "script sources the policy allows"}}
-  - {{skill: open-redirect, scope: "redirect parameters"}}
-  - {{skill: cors, scope: "credentialed cross-origin reads"}}
+assets:
+  - id: web
+    required_checks:
+      - {{id: AUTHN, skill: auth, scope: "login/session handling"}}
+      - {{id: AUTHZ, skill: idor, scope: "object access across users"}}
+      - {{id: CSRF, skill: csrf, scope: "state-changing actions"}}
+    explore:
+      - {{id: XPL-xss, skill: xss, scope: "reflected/stored in app inputs"}}
+      - {{id: XPL-prototype, skill: prototype, scope: "client-side merge of query parameters"}}
+      - {{id: XPL-csp-bypass, skill: csp-bypass, scope: "script sources the policy allows"}}
+      - {{id: XPL-open-redirect, skill: open-redirect, scope: "redirect parameters"}}
+      - {{id: XPL-cors, skill: cors, scope: "credentialed cross-origin reads"}}
 """
 RUN_ID = "2026-08-20_qa_deep_acme-web"
 
@@ -148,14 +150,17 @@ def test_explore_plan_offers_the_least_recently_tested_slice_first(isolated_dast
 
     slice_line = next(line for line in result.stdout.splitlines() if "rotation slice" in line)
     recommended = [name.strip() for name in slice_line.split(":", 1)[1].split(",")]
-    assert sorted(recommended) == ["cors", "open-redirect", "xss"], result.stdout
+    assert sorted(recommended) == ["XPL-cors", "XPL-open-redirect", "XPL-xss"], result.stdout
     # The two that were tested rank last, and the listing carries the date they were tested on rather than
-    # `never` — which is the join this ranking rests on. The run was armed today.
+    # `never` — which is the join this ranking rests on. The run was armed today. Each line is
+    # `<last tested> <row id> (<skill>)`: the menu is keyed by the row id the spec declares.
     listed = [line.split() for line in result.stdout.splitlines() if line.startswith("  ")]
-    tested = {parts[1]: parts[0] for parts in listed if len(parts) == 2}
+    tested = {parts[1]: (parts[0], parts[2]) for parts in listed if len(parts) == 3}
     today = datetime.date.today().isoformat()
-    assert tested["prototype"] == today
-    assert tested["csp-bypass"] == today
+    assert tested["XPL-prototype"] == (today, "(prototype)")
+    assert tested["XPL-csp-bypass"] == (today, "(csp-bypass)")
+    assert len(tested) == 5, result.stdout
+    assert set(list(tested)[-2:]) == {"XPL-prototype", "XPL-csp-bypass"}, result.stdout
 
 
 @pytest.mark.integration

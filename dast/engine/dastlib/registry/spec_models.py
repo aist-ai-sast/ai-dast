@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, get_args, get_type_hints
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.file_models import FileName
 from dastlib.domain.git_ref import valid_git_ref
 from dastlib.domain.plan_models import PlanSection
@@ -148,13 +158,12 @@ class AwsDiscovery(OpenSpecModel):
     image_repo: str | None = None
 
 
-class EnvironmentTier(OpenSpecModel):
+class EnvironmentTier(StrictClosedSpecModel):
     aws_profile: str | None = None
     stands: list[str] | None = None
-    host_template: str | None = None
-    host: str | None = None
     #: Lax for the reason `SourcePin.method` states: the spec carries the YAML string `EnvRules` names.
     rules: EnvRules | None = Field(default=None, strict=False)
+    note: str | None = None
 
     @field_validator("stands")
     @classmethod
@@ -173,7 +182,52 @@ class Environments(OpenSpecModel):
 
     default_tier: str | None = None
     aws_discovery: AwsDiscovery | None = None
-    host_path: str | None = None
+
+    @classmethod
+    def tier_model(cls):
+        """The model each declared tier is, read from this class's own declaration of its tiers."""
+        return get_args(get_type_hints(cls)["__pydantic_extra__"])[1]
+
+    def tiers(self) -> dict:
+        """Every declared tier by name, metadata keys excluded."""
+        return dict(self.__pydantic_extra__ or {})
+
+
+#: The one placeholder an address may carry: the stand a run of a multi-stand tier resolves.
+STAND_PLACEHOLDER = "{stand}"
+def _names_a_host(value: str) -> bool:
+    """Whether a declared value is unpadded and names a host — the test every host-bearing field shares."""
+    return bool(value.strip()) and value == value.strip() and host_scope_mod.normalize_host(value) is not None
+
+
+def _valid_address(value: str, *, label: str) -> str:
+    """An address is a URL, a host name or an IP/CIDR, optionally templated on `{stand}`."""
+    probe = value.replace(STAND_PLACEHOLDER, "stand")
+    if "{" in probe or "}" in probe or not _names_a_host(probe):
+        raise ValueError(f"{label} {value!r} is not an address (a URL, host or IP; `{STAND_PLACEHOLDER}` only)")
+    return value
+
+
+class DeployedEnvironmentTier(EnvironmentTier):
+    """A tier of a deployed product: where each of the target's assets lives on it, and its rules.
+
+    An asset with no address here is not part of this tier, so a run of the tier neither tests it nor
+    holds it inside its boundary.
+    """
+
+    addresses: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("addresses")
+    @classmethod
+    def _valid_addresses(cls, value: dict[str, str]) -> dict[str, str]:
+        for asset, address in value.items():
+            _identifier(asset, label="addresses asset id")
+            _valid_address(address, label=f"addresses.{asset}")
+        return value
+
+
+class DeployedEnvironments(Environments):
+    __pydantic_extra__: dict[str, DeployedEnvironmentTier] = Field(init=False)
 
 
 class AuthMethod(OpenSpecModel):
@@ -184,7 +238,18 @@ class AuthMethod(OpenSpecModel):
     token_url: str | None = None
     authorize_url: str | None = None
     client_id: str | None = None
+    #: The asset whose address a `{host}` in `token_url` / `authorize_url` stands for on the tested tier.
+    asset: str | None = None
     note: str | None = None
+
+    def names_host(self) -> bool:
+        """Whether this method's URLs are templated on the tested asset's host."""
+        return any(host_scope_mod.HOST_PLACEHOLDER in str(getattr(self, name) or "")
+                   for name in host_scope_mod.AUTH_URL_FIELDS)
+
+    def on_tier(self, addresses) -> AuthMethod:
+        """This method on a tier whose asset addresses are `addresses` (`host_scope.auth_urls_on_host`)."""
+        return self.model_copy(update=host_scope_mod.auth_urls_on_host(self, addresses))
 
 
 class AccountPrivilege(StrEnum):
@@ -244,6 +309,9 @@ class AuthAccount(OpenSpecModel):
     provisioned: dict | None = None
     tier: str | None = None
     scope: Literal[AccountScope.ENVIRONMENT, AccountScope.TARGET] | None = None
+    #: Where a tier holds several accounts of one `privilege` (two tenants for a cross-tenant check), the
+    #: one `account_low` / `account_high` bind; every account still reaches a check through `accounts`.
+    primary: bool = False
 
 
 class Auth(OpenSpecModel):
@@ -288,6 +356,8 @@ class SourcePin(OpenSpecModel):
     method: SourcePinMethod | None = Field(default=None, strict=False)
     repo: str | None = None
     endpoint: str | None = None
+    #: The asset whose address on the tested tier a version endpoint hangs off.
+    asset: str | None = None
     #: The name the endpoint's body carries the deployed commit under; the engine's own precedence
     #: list serves an entry that declares none.
     commit_label: str | None = None
@@ -347,7 +417,7 @@ class IntegrationParameters(StrictClosedSpecModel):
 class StaticStand(StrictClosedSpecModel):
     id: str
     labels: dict[str, str]
-    source_commits: dict[str, str]
+    source_commits: dict[str, str] = Field(default_factory=dict)
     priority: int = Field(default=DEFAULT_STAND_PRIORITY, ge=0, le=100000)
 
     @field_validator("id")
@@ -358,8 +428,8 @@ class StaticStand(StrictClosedSpecModel):
     @field_validator("source_commits")
     @classmethod
     def _valid_commits(cls, value: dict[str, str]) -> dict[str, str]:
-        if not value:
-            raise ValueError("source_commits must not be empty")
+        # Whether a stand owes commits depends on whether its scenario is triggered by one, which
+        # `target_validation` knows and this field does not.
         hexadecimal = set("0123456789abcdef")
         invalid = [commit for commit in value.values() if len(commit) != 40 or set(commit) - hexadecimal]
         if invalid:
@@ -499,8 +569,36 @@ class RequiredCheck(OpenSpecModel):
 
 
 class ExploreCheck(StrictClosedSpecModel):
+    #: The plan row id this menu entry is worked under, stable across runs because the rotation and the
+    #: verdict history are keyed on it.
+    id: str = Field(min_length=1)
     skill: Annotated[str, check_name("explore skill")]
     scope: str
+
+
+class Asset(StrictClosedSpecModel):
+    """One component of a deployed product, and the checks owed to it on whichever tier it is tested.
+
+    Its address belongs to the tier (`environments.<tier>.addresses`); what is tested on it does not, so
+    the floor of a component deployed on several tiers is declared once.
+    """
+
+    id: str
+    required_checks: list[RequiredCheck] = Field(default_factory=list)
+    explore: list[ExploreCheck] = Field(default_factory=list)
+    note: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _valid_id(cls, value: str) -> str:
+        return _identifier(value, label="asset id")
+
+
+def _valid_exclusion(value: str) -> str:
+    """An excluded host, IP/CIDR, or `*.domain` naming every host below that domain."""
+    if not _names_a_host(value):
+        raise ValueError(f"exclude {value!r} is not a host, IP/CIDR or `*.domain` pattern")
+    return value
 
 
 class History(OpenSpecModel):
@@ -550,7 +648,7 @@ class Checks(StrictClosedSpecModel):
 class TrackerAssets(StrictClosedSpecModel):
     """Names a target's Jira queries use to bind issues to the tested surface."""
 
-    include_resolved_host: bool = True
+    include_resolved_hosts: bool = True
     include_selected_assets: bool = False
     aliases: list[str] = Field(default_factory=list)
 
@@ -635,12 +733,12 @@ class TargetTracker(StrictClosedSpecModel):
     def _enabled_tracker_has_an_asset_source(self):
         if (
             self.enabled
-            and not self.assets.include_resolved_host
+            and not self.assets.include_resolved_hosts
             and not self.assets.include_selected_assets
             and not self.assets.aliases
         ):
             raise ValueError(
-                "an enabled tracker must resolve asset terms from the target host, selected assets, or aliases"
+                "an enabled tracker must resolve asset terms from the run's resolved hosts, selected assets, or aliases"
             )
         return self
 
@@ -666,7 +764,27 @@ class BaseTargetSpec(StrictClosedSpecModel):
     checks: Checks = Field(default_factory=Checks)
     tracker: TargetTracker | None = None
     explore: list[ExploreCheck] = Field(default_factory=list)
+    #: Hosts outside this engagement, whatever any run of it finds; a host the run is armed with, and the
+    #: production address a finding is re-tested at, outrank any entry (`AgentEngagementBoundary`).
+    exclude: list[Annotated[str, AfterValidator(_valid_exclusion)]] = Field(default_factory=list)
     notes: str = ""
+
+    #: What `scaffold` writes for a new spec of this shape: fields the tier block starts with, and the
+    #: authored check fields.
+    SKELETON_TIER: ClassVar[dict] = {}
+    SKELETON_CHECKS: ClassVar[dict] = {"required_checks": [], "explore": []}
+
+    @classmethod
+    def tier_model(cls):
+        """The model one of this shape's tiers is."""
+        return cls.model_fields["environments"].annotation.tier_model()
+
+    @classmethod
+    def placement_problems(cls, payload, check_names_host) -> list[str]:
+        """Checks declared where they cannot bind; none for a shape that binds each check to the hosts its
+        scenario selects when the plan is built."""
+        del payload, check_names_host
+        return []
 
     @field_validator("name")
     @classmethod
@@ -678,6 +796,32 @@ class BaseTargetSpec(StrictClosedSpecModel):
     def _valid_product_family(cls, value: str) -> str:
         return _identifier(value, label="product_family")
 
+    @model_validator(mode="after")
+    def _shared_privileges_name_their_primary(self):
+        """A tier holding several accounts of one privilege marks exactly one primary, so which principal
+        `account_low` / `account_high` binds is declared rather than decided by list order."""
+        for tier in self.environments.tiers():
+            usable = [account for account in self.auth.accounts if (account.tier or "") in ("", tier)]
+            for privilege in AccountPrivilege:
+                sharing = [account for account in usable if account.privilege == privilege]
+                primaries = [account.ref for account in sharing if account.primary]
+                if len(sharing) > 1 and len(primaries) != 1:
+                    raise ValueError(
+                        f"tier {tier!r} holds {len(sharing)} `privilege: {privilege}` accounts "
+                        f"({', '.join(account.ref for account in sharing)}); mark exactly one `primary: true`"
+                    )
+        return self
+
+    def authored_rows(self) -> list:
+        """Every check row the spec's author declared, wherever this shape lets them be declared."""
+        return [*self.required_checks, *self.explore]
+
+    @model_validator(mode="after")
+    def _check_ids_are_unique(self):
+        """A plan row id names one row: the rotation and the verdict history are keyed on it."""
+        _unique([row.id for row in self.authored_rows()], label="check ids across required_checks and explore")
+        return self
+
 
 #: The spec field that declares each plan section a spec author writes checks for.
 SECTION_FIELDS = {PlanSection.FLOOR: "required_checks", PlanSection.EXPLORE: "explore"}
@@ -686,13 +830,106 @@ if not set(SECTION_FIELDS.values()) <= set(BaseTargetSpec.model_fields):
 
 
 class DeployedProductTargetSpec(BaseTargetSpec):
-    """The shape of a spec for one deployed product: a revision to pin to, and how it is built.
+    """The shape of a spec for one deployed product: its assets, where each lives on every tier, the
+    revision to pin to, and how it is built.
 
-    Shared by every scenario that tests a product at a fixed host, rather than owned by one of them, so that a
+    Shared by every scenario that tests a deployed product, rather than owned by one of them, so that a
     second such scenario inherits the fields instead of restating two declarations that must stay identical.
     """
 
-    required_checks: list[RequiredCheck] = Field(min_length=1)
+    SKELETON_TIER: ClassVar[dict] = {"addresses": {"app": "https://REPLACE-ME.example"}}
+    SKELETON_CHECKS: ClassVar[dict] = {"assets": [{"id": "app", "required_checks": [], "explore": []}]}
+
+    @classmethod
+    def placement_problems(cls, payload, check_names_host) -> list[str]:
+        """Every check sits where its own `arguments:` say it can bind.
+
+        A check bound to a host (`target_url` / `target_host`) is owed to the asset whose address it tests; at
+        target level it would be handed no host. A check that names none reads an artifact, so on an asset
+        it would be tied to an address it never uses. One legal place per check keeps the floor unambiguous.
+        A spec this model refuses is reported by that refusal, so nothing is placed for it here.
+        """
+        try:
+            spec = cls.model_validate(payload)
+        except ValidationError:
+            return []
+        placed = [(section, row, None) for section in SECTION_FIELDS.values() for row in getattr(spec, section)]
+        placed += [(section, row, asset.id) for asset in spec.assets
+                   for section in SECTION_FIELDS.values() for row in getattr(asset, section)]
+        problems = []
+        for section, row, asset in placed:
+            if not row.skill:
+                continue
+            if asset is None and check_names_host(row.skill):
+                problems.append(f"{section}: '{row.id}' -> check '{row.skill}' is bound to a host, so it is declared "
+                                "on the asset it tests")
+            elif asset is not None and not check_names_host(row.skill):
+                problems.append(f"assets[{asset!r}].{section}: '{row.id}' -> check '{row.skill}' takes no host, so it "
+                                "is declared at target level")
+        return problems
+
+    environments: DeployedEnvironments
+    #: The product's components. Every check that needs a host is declared on one of them; the
+    #: target-level `required_checks` / `explore` hold only checks that name no host.
+    assets: list[Asset] = Field(default_factory=list)
     #: One entry per repository whose deployed commit this target reads, primary first.
     source_pin: list[SourcePin] = Field(default_factory=list)
     build: Build = Field(default_factory=Build)
+
+    def authored_rows(self) -> list:
+        return [*super().authored_rows(), *(row for asset in self.assets for row in (*asset.required_checks,
+                                                                                   *asset.explore))]
+
+    @model_validator(mode="after")
+    def _every_asset_is_declared_once_and_addressed(self):
+        """An address names a declared asset, and a declared asset has an address on some tier."""
+        known = set(_unique([asset.id for asset in self.assets], label="asset ids"))
+        addressed = set()
+        for tier, block in self.environments.tiers().items():
+            unknown = sorted(set(block.addresses) - known)
+            if unknown:
+                raise ValueError(f"environments.{tier}.addresses names undeclared asset(s): {', '.join(unknown)}")
+            addressed.update(block.addresses)
+        unaddressed = sorted(known - addressed)
+        if unaddressed:
+            raise ValueError(f"asset(s) with no address on any tier: {', '.join(unaddressed)}")
+        return self
+
+    @model_validator(mode="after")
+    def _no_address_range_holds_an_exclusion(self):
+        """An address range overlapping an exclusion is refused: armed, the whole range outranks the
+        exclusion and every address in it is scanned. Onboarding declares the ranges around it instead."""
+        for tier, block in self.environments.tiers().items():
+            for asset, address in block.addresses.items():
+                if not host_scope_mod.is_address_range(address):
+                    continue
+                if entry := host_scope_mod.excluded(address, self.exclude):
+                    raise ValueError(
+                        f"environments.{tier}.addresses.{asset} {address!r} holds addresses the target excludes "
+                        f"({entry!r}); declare the ranges around them instead")
+        return self
+
+    @model_validator(mode="after")
+    def _a_floor_is_declared(self):
+        if not self.required_checks and not any(asset.required_checks for asset in self.assets):
+            raise ValueError("a deployed product owes a floor: declare required_checks on an asset")
+        return self
+
+    @model_validator(mode="after")
+    def _host_references_name_their_asset(self):
+        """A `{host}` login URL and a version endpoint each name the asset whose address they resolve on."""
+        known = {asset.id for asset in self.assets}
+        for method in self.auth.methods:
+            if method.names_host() or method.asset:
+                _require_asset(method.asset, known, label=f"auth.methods[{method.id!r}].asset")
+        for entry in self.source_pin:
+            if entry.resolution_method() is SourcePinMethod.VERSION_ENDPOINT:
+                _require_asset(entry.asset, known, label=f"source_pin[{entry.repo!r}].asset")
+        return self
+
+
+def _require_asset(asset, known, *, label):
+    if not asset:
+        raise ValueError(f"{label} must name the asset whose address it resolves against")
+    if asset not in known:
+        raise ValueError(f"{label} names undeclared asset {asset!r}")

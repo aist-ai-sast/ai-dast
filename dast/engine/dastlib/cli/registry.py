@@ -19,9 +19,11 @@ from dastlib import (
 from dastlib.cli import (
     admin_commands as admin_commands_mod,
     commands as cli_commands,
+    job_query as job_query_mod,
     plan_commands as plan_commands_mod,
     report_adapters as report_adapters_mod,
     run_commands as run_commands_mod,
+    scope_query as scope_query_mod,
 )
 from dastlib.cli.audit_commands import (
     configure_activity as _configure_activity,
@@ -131,7 +133,7 @@ from dastlib.run import (
     repair as repair_mod,
     skill_updates as _skill_updates_mod,
 )
-from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry_mod
+from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
     application as workflow_application_mod,
     engine as workflow_engine_mod,
@@ -646,6 +648,11 @@ def _oob_settings(runtime):
     return org_config_mod.oob_server(org), org_config_mod.oob_token(org, org.get("creds_path"))
 
 
+def _run_scope(args, runtime):
+    """Apply the engagement's exclusions to what a check found."""
+    return scope_query_mod.run_scope(args, runtime)
+
+
 def _run_job(args, runtime):
     """Print one non-secret value for the check job in this session."""
     return run_job(
@@ -913,11 +920,19 @@ CORE_SUBCOMMANDS = (
         "arrived. Refuses 3 when nothing arrived and 4 when the channel is unusable.",
     ),
     Subcommand(
+        "scope",
+        _run_scope,
+        scope_query_mod.configure_scope,
+        help="apply the engagement's exclusions to a URL list a check is about to send to (filter), or print "
+        "the pattern a crawler's out-of-scope option takes (crawler-pattern). Refuses 4 when no boundary "
+        "can be read.",
+    ),
+    Subcommand(
         "job",
         _run_job,
         _configure_job,
-        help="print the requested job value: work_dir, target_url, target_host or auth_methods; "
-        "shared methodologies use this required selector to obtain the engine's values.",
+        help=f"print one of this job's values ({', '.join(job_query_mod.queryable_values())}); shared "
+        "methodologies use this required selector to obtain the engine's values.",
     ),
     Subcommand("run-files", _run_run_files, _configure_run_files),
     Subcommand("schema", _run_schema, _configure_schema),
@@ -1032,25 +1047,10 @@ CORE_SUBCOMMANDS = (
 )
 
 
-def _scenario_context(
-    runtime, *, run_id="", integration_context=None, event=None
-) -> scenarios_base.ScenarioCommandContext:
-    """The record a scenario's own command is handed, built from the composition root."""
-    return scenarios_base.ScenarioCommandContext(
-        operator_workspace_dir=runtime.layout.operator_workspace_dir,
-        org=runtime.settings.org,
-        load_spec=runtime.load_spec,
-        open_db=runtime.open_connection,
-        project_root=runtime.layout.instance_root,
-        database_path=runtime.layout.database_path,
-        target_specs_dir=runtime.layout.target_specs_dir,
-        repos=runtime.settings.repos,
-        runs_dir=runtime.layout.runs_dir,
-        run_id=run_id,
-        integration_context=integration_context or {},
-        event=event,
-        services=scenario_services_mod.build(),
-    )
+def _scenario_context(runtime, *, run_id="", integration_context=None, event=None):
+    """The record a scenario's own command is handed (`scenario_services.command_context`)."""
+    return scenario_services_mod.command_context(
+        runtime, run_id=run_id, integration_context=integration_context, event=event)
 
 
 def _adapt(scenario_row):

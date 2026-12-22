@@ -24,7 +24,11 @@ from dastlib.domain import (
     spend_models as spend_models_mod,
     workflow_models as workflow_models_mod,
 )
-from dastlib.run import lifecycle as lifecycle_mod, session_registry as session_registry_mod
+from dastlib.run import (
+    lifecycle as lifecycle_mod,
+    plan_persistence as plan_persistence_mod,
+    session_registry as session_registry_mod,
+)
 
 #: The four figures the platform reports per call; priced separately, so kept separate.
 TOKEN_KINDS = ("input", "output", "cache_read", "cache_creation")
@@ -308,8 +312,7 @@ def session_outcomes(job, rows, *, run_over=False):
 def _job_spend(runs_dir, run_id, agents, jobs, buckets):
     """`job id -> JobSpend` for every job a session spent on, joined with the job ledger and the plan; each
     session is charged to the bucket `_session_buckets` gave it."""
-    plan = plan_models_mod.CheckPlan.model_validate(
-        kernel_mod.json_file_or_default(run_folder.check_plan_file(runs_dir, run_id), {}))
+    plan = plan_persistence_mod.load_plan(runs_dir, run_id)
     skills = {row.id: row.skill for row in plan.all_rows() if row.skill}
     usage = collections.defaultdict(session_registry_mod.SessionUsage)
     for row in agents:

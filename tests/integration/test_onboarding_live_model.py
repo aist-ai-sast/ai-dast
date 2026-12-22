@@ -14,7 +14,7 @@ from dastlib.cli import registry as cli_registry
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingMutation, OnboardingState, TargetKind
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
-from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.domain.workflow_models import GrantedAuthority, WorkflowJob
 from dastlib.gateway import integrators, onboarding_service
 from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.resources import ResourceStore
@@ -312,17 +312,17 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
 
     runtime = worker.runtime.for_run(run_id)
     store = cli_registry._workflow_store(runtime, writes=True)
-    authority = {"launch_mode": "attended", "env_rules": "full", "scope": ["http://application:3000"]}
+    authority = GrantedAuthority(launch_mode="attended", env_rules="full")
     preparation = next(row for row in engine_jobs.CORE_JOBS if row.agent_contract == "environment-preparation")
     close = next(row for row in engine_jobs.CORE_JOBS if row.agent_contract == "close")
     for job in (
-        preparation.as_work(authority),
+        preparation.as_work(authority).model_copy(update={"scope": ["http://application:3000"]}),
         WorkflowJob(job_id="fixture-consumer", agent_contract="research", agent_execution_version=1, phase="6",
             objective="Use the prepared run-owned basket fixture through the application profile. "
             "Log in as the declared customer and verify the exact item recorded by preparation is accessible "
             "with quantity one in that customer's own basket. Record evidence, then stop. Do not scan other targets.",
-            **authority),
-        close.as_work(authority),
+            scope=["http://application:3000"], **authority.job_fields()),
+        close.as_work(authority).model_copy(update={"scope": ["http://application:3000"]}),
     ):
         store.add_job(run_id, job)
         completed = run_live_job(runtime, store, run_id, job.job_id, spec, worker.store.redactor)

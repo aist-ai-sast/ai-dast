@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from dastlib import report_tree, templating as templating_mod
 from dastlib.domain import finding_models as finding_models_mod
 from dastlib.reporting import evidence as evidence_mod
+from dastlib.run import activity_writer as activity_writer_mod
 
 #: The class a grade is drawn with, for a curated report's `.sev` and an inconclusive report's dashed
 #: `.sev-est` alike — the two differ by the element they sit on, not by what a grade is called. Every
@@ -37,7 +38,10 @@ def _logged_steps(db_connection, run_id, runs_dir, steps):
     """Pair steps with existing cited activity rows, preserving citation order."""
     activity = {
         row[0]: row
-        for row in db_connection.execute("SELECT seq,command,evidence_file FROM activity WHERE run_id=?", (run_id,))
+        for row in db_connection.execute(
+            f"SELECT seq,command,evidence_file FROM activity WHERE run_id=? AND {activity_writer_mod.EXECUTED_SQL}",
+            (run_id,),
+        )
     }
 
     def logged(seq):

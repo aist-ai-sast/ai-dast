@@ -29,11 +29,10 @@ from dastlib.domain import (
     artifact_models as artifact_models_mod,
     check_result_models as check_result_models_mod,
     finding_models as finding_models_mod,
-    plan_models as plan_models_mod,
 )
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod
+from dastlib.run import lifecycle as lifecycle_mod, plan_persistence as plan_persistence_mod
 from dastlib.triage import board as triage_mod
 
 
@@ -41,9 +40,7 @@ def _finding_output_components(layout, run_id, finding_payload, load_spec):
     reports_dir = layout.reports_dir
     # The run's own plan names the target ahead of the finding's `target`, which on a pool scenario
     # names the asset the finding is ON rather than the program it belongs to.
-    plan = plan_models_mod.CheckPlan.model_validate(
-        kernel_mod.jload(run_folder.check_plan_file(layout.runs_dir, run_id), {})
-    )
+    plan = plan_persistence_mod.load_plan(layout.runs_dir, run_id)
     product_family = targets_mod.program_for_run(
         run_id,
         load_spec=load_spec,
@@ -83,7 +80,7 @@ def projected_source_verdict(results, *, source_verdict_id, source_item, asset, 
     """`source_verdict` for a scan, where a label two checks share is skipped rather than refused.
 
     The tolerant half of one rule, declared beside the refusing one as
-    `targets.projected_production_asset` is beside `production_asset_for_run`. A scan over candidates
+    `targets.projected_production_surface` is beside `production_surface_for_run`. A scan over candidates
     answers about every one of them, so an ambiguous label costs that candidate its answer; a
     publication writes under the name it resolves, so there the same label must refuse.
     """
@@ -132,10 +129,9 @@ def _settled_prod_status(runs_dir, run_id, results, source, authored):
     answer and the two name one fact. A disagreement is returned rather than said, because who hears it
     differs: an operator at a command, the run's own event stream for an agent's result.
     """
-    speaking = check_result_models_mod.production_status_rows(
-        results.rows, source, targets_mod.production_asset_for_run(runs_dir, run_id)
-    )
-    measured = check_result_models_mod.prod_status_of_rows(speaking)
+    production = targets_mod.production_surface_for_run(runs_dir, run_id)
+    speaking = check_result_models_mod.production_status_rows(results.rows, source, production)
+    measured = check_result_models_mod.measured_prod_status(speaking, source, production)
     traced = _trace_prod_status(source)
     disputes = []
     if authored and traced and authored != traced:

@@ -71,8 +71,9 @@ def _runs(tmp_path, run_id="run-step-2", *, host="api.example.test", env_rules="
     (runs_dir / run_id / "snapshot" / "target-spec.armed.json").write_text(
         json.dumps({
             "name": "t",
+            "assets": [{"id": "api"}],
             "environments": {
-                "prod": {"host": "https://prod.example.test", "rules": "controlled-write"},
+                "prod": {"rules": "controlled-write", "addresses": {"api": "https://prod.example.test"}},
             },
         }),
         encoding="utf-8",

@@ -15,7 +15,12 @@ from dastlib.domain import (
     check_result_models,
     verify_artifact_models,
 )
-from dastlib.domain.workflow_models import JobSettlement, JobStatus, RejectedProposal, ScopeRelation, WorkflowJob
+from dastlib.domain.workflow_models import (
+    JobSettlement,
+    JobStatus,
+    RejectedProposal,
+    WorkflowJob,
+)
 from dastlib.run import check_backlog as check_backlog_mod
 
 
@@ -42,13 +47,6 @@ class HeldAgentDecision(BaseModel):
     def input_digest(self):
         """Bind publication to the exact retained handout, including legacy packets."""
         return hashlib.sha256(self.agent_input.encode("utf-8")).hexdigest()
-
-
-@dataclass(frozen=True)
-class PreparedCommonPublications:
-    relations: tuple[ScopeRelation, ...] = ()
-    jobs: tuple[WorkflowJob, ...] = ()
-    rejected: tuple[RejectedProposal, ...] = ()
 
 
 @dataclass(frozen=True)
