@@ -108,6 +108,15 @@
     label: "{{ item.path }} {{ item.cap }}"
   when: grant_rawsocket_caps | default(false) | bool
 
+# The check below enters the wireshark group with `sg`, which current util-linux ships in util-linux-extra
+# (it left `login`); a host whose upgrade did not pull that package in has no `sg` at all.
+- name: Install the group switch the capture check runs under
+  ansible.builtin.apt:
+    name: util-linux-extra
+    state: present
+    install_recommends: false
+  when: grant_rawsocket_caps | default(false) | bool
+
 - name: Verify the tools user can use the raw-socket grants
   ansible.builtin.shell: |
     work=$(mktemp -d) || exit 1
@@ -135,4 +144,4 @@
     - >-
       test -x /usr/bin/masscan && out=$(timeout 30 /usr/bin/masscan 127.0.0.1 -p 9 --rate 10 --wait 0 2>&1 || true)
       && ! grep -qiE 'operation not permitted|permission denied' <<< "$out"
-    - "sg wireshark -c 'dumpcap -D' 2>&1 | grep -qw lo"
+    - "/usr/bin/sg wireshark -c 'dumpcap -D' 2>&1 | grep -qw lo"
