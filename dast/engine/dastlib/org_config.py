@@ -20,6 +20,10 @@ except Exception:  # pragma: no cover - yaml is a hard dep in practice
 AWS_PROFILE_SOURCES = ("sso", "roles-anywhere", "access-key")
 
 
+class OrgConfigUnreadable(ValueError):
+    """The organisation file exists, but this process cannot read it as a mapping."""
+
+
 class AwsProfilesInvalid(Exception):
     """The `aws.profiles` block cannot be read as written."""
 
@@ -228,12 +232,31 @@ def org_config_path(project_root, env=None):
 
 def load_org_config(project_root, env=None):
     """Return the org config dict, or {} when the file is absent/unreadable/invalid."""
+    try:
+        return require_org_config(project_root, env)
+    except OrgConfigUnreadable:
+        return {}
+
+
+def require_org_config(project_root, env=None):
+    """The org config dict, refusing a file that is there and cannot be used; absent or empty is {}.
+
+    The gateway and the scan runner ask this once, as they start: read as {}, such a file would drop the
+    organisation's check cap and nothing would say so.
+    """
     path = org_config_path(project_root, env)
     if not path or yaml is None or not os.path.exists(path):
         return {}
     try:
         with open(path, encoding="utf-8") as fh:
             data = yaml.safe_load(fh)
+    except OSError as error:
+        raise OrgConfigUnreadable(f"organisation config {path} cannot be read: {error.strerror}") from error
     except Exception:
+        # The parser's own message quotes the line it stopped on, so it is not repeated.
+        raise OrgConfigUnreadable(f"organisation config {path} is not valid YAML") from None
+    if data is None:
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise OrgConfigUnreadable(f"organisation config {path} must be a mapping")
+    return data

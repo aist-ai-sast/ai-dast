@@ -341,6 +341,7 @@
 - name: Install base host prerequisites
   ansible.builtin.apt:
     name:
+      - acl
       - ca-certificates
       - curl
     state: present
@@ -784,6 +785,18 @@
 - name: Prepare instance storage for the runner and gateway
   ansible.builtin.include_tasks: instance_storage.yml
 
+# The file belongs to the operator and is usually 0600, while the container runs as its own uid. One
+# read-only ACL entry leaves the owner, the group and everyone else as they are.
+- name: Grant the gateway account read access to the organisation config
+  ansible.posix.acl:
+    path: "{{ dast_gateway_org_config }}"
+    etype: user
+    entity: "{{ dast_gateway_service_uid }}"
+    permissions: r
+    state: present
+    follow: false
+  register: dast_gateway_org_config_access
+
 # The compose file is rendered by `dast_compose`, not here. One template, because two are how the
 # four `external` volume names come to disagree — and an orphaned caddy volume is lost TLS material.
 - name: Render the one compose file with the gateway profile included
@@ -805,6 +818,34 @@
       - dast-gateway
   register: dast_gateway_image_build
   changed_when: "'writing image' in (dast_gateway_image_build.stderr | lower)"
+
+# Run as the service account through the real mounts, because host-side modes do not say what that
+# account can read. Before the migration, so a refusal leaves the database as it was.
+- name: Require every configuration source the gateway mounts to be readable by its account
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['docker', 'compose', '--project-directory', dast_gateway_deployment_root,
+         'run', '--rm', '--no-deps', '-T', 'dast-gateway', 'sh', '-c',
+         'status=0; for path; do [ -r "$path" ] || { echo "$path"; status=1; }; done; exit $status', '--',
+         dast_gateway_container_org_config,
+         dast_gateway_container_policy,
+         dast_gateway_container_app_root,
+         dast_gateway_container_credential_state_root]
+        + (dast_gateway_instance_paths.target_mounts | map(attribute='target') | list)
+      }}
+  register: dast_gateway_readable_sources
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a release whose gateway cannot read its configuration
+  ansible.builtin.assert:
+    that: dast_gateway_readable_sources.rc == 0
+    fail_msg: >-
+      The gateway account (uid {{ dast_gateway_service_uid }}) cannot read these mounted paths:
+      {{ dast_gateway_readable_sources.stdout_lines | join(', ') }}
+      {{ dast_gateway_readable_sources.stderr }}
+    quiet: true
 
 - name: Validate the provided certificate inside the gateway image
   ansible.builtin.command:
@@ -937,7 +978,9 @@
 # the container's app root), not baked into a fresh image per release, so `up` does not recreate the
 # container when only the code changed and the long-lived gunicorn master keeps the previously
 # imported modules. Restart it whenever something it reads at start changed in this run: the code tree,
-# the requirement files, the autonomous policy, or the database schema. A run that changed none of those
+# the requirement files, the autonomous policy, access to the organisation config, or the database schema.
+# A replaced organisation file carries no grant, so granting it again is what shows the running container
+# still holds the previous file. A run that changed none of those
 # leaves the running gateway alone.
 - name: Reload the gateway so the freshly installed reviewed code takes effect
   community.docker.docker_compose_v2:
@@ -950,6 +993,7 @@
   when: >-
     dast_gateway_app_sync is changed or dast_gateway_app_retired is changed
     or dast_gateway_requirement_files is changed or dast_gateway_policy_written is changed
+    or dast_gateway_org_config_access is changed
     or dast_gateway_migration is changed
 
 - name: Check for a newly issued credential

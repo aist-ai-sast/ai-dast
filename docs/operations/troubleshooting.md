@@ -18,6 +18,10 @@ fully qualified name, with `--resolve` if DNS does not point there yet.
 **The gateway returns 401.** That is the door working. An unauthenticated request is supposed to be
 refused; a connection error is the bad outcome, not this.
 
+**The gateway keeps restarting and its log says `organisation config … cannot be read`.** The file was
+replaced or its mode changed, which removed the gateway account's access. Run the release again: it restores
+the access and restarts the gateway. [What the file is](../deployment/configuration.md#the-organisation-configuration).
+
 **`docker compose logs` returns nothing.** The containers log through the journal driver, so Compose
 has nothing to show. Read the journal instead, or `docker logs` against the container name — see
 [Logs and metrics](telemetry.md#reading-the-records).

@@ -196,6 +196,10 @@ def _refuse_to_serve_invalid_targets():
     deployment, as a broken release. Raising during import fails the worker, so `docker compose up
     --wait` and the release script's health gate both refuse the release.
     """
+    try:
+        org_config_mod.require_org_config(RUNTIME.layout.project_root)
+    except org_config_mod.OrgConfigUnreadable as error:
+        raise RuntimeError(f"refusing to start: {error}") from error
     # The organisation's own declarations first: a mistyped key under `integration:` would
     # otherwise surface as an internal error on every queue read of every run.
     try:

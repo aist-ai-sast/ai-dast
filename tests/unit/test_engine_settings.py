@@ -14,10 +14,12 @@ The exclusion list is deliberately not asserted here. Its consequence is the syn
 `tests/integration/test_sync_restore_reset.py` already drives that refusal through the sync itself.
 """
 
+import os
 import sqlite3
 from pathlib import Path
 
-from dastlib import settings as settings_mod
+import pytest
+from dastlib import org_config, settings as settings_mod
 
 from tests.conftest import TEST_ORG_CONFIG
 
@@ -43,6 +45,25 @@ def test_instance_config_is_used_without_inheriting_engine_or_ambient_config(tmp
         "DAST_PROJ": str(engine), "DAST_INSTANCE_ROOT": str(empty_instance),
     })
     assert empty.org == {}
+
+
+@pytest.mark.parametrize("body", ["checks: [unclosed\n", "- checks\n"], ids=["bad-yaml", "a-list"])
+def test_a_service_refuses_to_start_on_an_organisation_file_it_cannot_use(tmp_path, body):
+    """Read as empty, it would lift the organisation's check cap and nothing would say so."""
+    config = tmp_path / "org.yaml"
+    config.write_text(body)
+    with pytest.raises(org_config.OrgConfigUnreadable, match="org.yaml"):
+        org_config.require_org_config(str(tmp_path), {"DAST_ORG_CONFIG": str(config)})
+
+
+def test_a_service_refuses_to_start_on_an_organisation_file_its_account_may_not_read(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    config = tmp_path / "org.yaml"
+    config.write_text("checks: {max_per_run: 50}\n")
+    config.chmod(0)
+    with pytest.raises(org_config.OrgConfigUnreadable, match="Permission denied"):
+        org_config.require_org_config(str(tmp_path), {"DAST_ORG_CONFIG": str(config)})
 
 
 def _env(runtime_root: Path, **overrides):

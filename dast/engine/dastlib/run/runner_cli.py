@@ -12,6 +12,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from dastlib import org_config as org_config_mod
+
 
 class RunnerCommand(StrEnum):
     """The host runner's subcommands; the parser declares one subparser per member."""
@@ -68,6 +70,11 @@ def main(
     if args.command == RunnerCommand.CHECK_IN_FLIGHT:
         return _check_in_flight(args, services.runs_in_flight)
 
+    try:
+        org_config_mod.require_org_config(args.project_root, env)
+    except org_config_mod.OrgConfigUnreadable as error:
+        logging.getLogger("dast-runner").error("Refusing to serve: %s", error)
+        return 78
     settings = services.resolve_settings(env)
     services.configure_observability(
         service="dast-runner",

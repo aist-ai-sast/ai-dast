@@ -60,6 +60,11 @@ Three settings deserve to be read twice:
 This is what makes the system portable: everything specific to an organisation, nothing specific to a
 target, in one file. A different organisation edits this file rather than the product.
 
+An absent or empty file means defaults. The gateway and the scan runner refuse to start on a file that
+exists but cannot be read, or is not a valid YAML mapping, and name it. The deployment gives the gateway
+account read access to this one file. After replacing the file or changing its mode, run a provision or
+release: it restores that access.
+
 What it declares:
 
 - which local directories hold which source repositories
