@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from dastlib import kernel as kernel_mod, observability, org_config as org_config_mod, settings as settings_mod
+from dastlib import observability, org_config as org_config_mod, settings as settings_mod
 from dastlib.gateway import admission as admission_mod
 from dastlib.kernel import now_utc_z
 from dastlib.registry import targets as targets_mod
@@ -69,12 +69,20 @@ def check_skill_resolver(layout):
 
 def check_host_resolver(layout):
     """Answers "is this check bound to a host" from the check's own `arguments:`; False for a non-check,
-    which `resolve_check_skill` already reports."""
+    which `resolve_check_skill` already reports. A check whose file or front matter cannot be read raises
+    `CheckUnreadable`, which the placement rule reports against the row that names it."""
+    from dastlib.registry.spec_models import CheckUnreadable
     from dastlib.workflow import skill_arguments
 
     def names_host(skill):
         path = skill_arguments.check_skill_path(layout.project_root, skill)
-        return bool(path) and skill_arguments.names_host(kernel_mod.read_text(path))
+        if not path:
+            return False
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return skill_arguments.names_host(handle.read())
+        except (OSError, UnicodeDecodeError, skill_arguments.SkillArgumentError) as error:
+            raise CheckUnreadable(f"{path}: {error}") from error
 
     return names_host
 
@@ -181,8 +189,7 @@ class EngineRuntime:
         if spec is None:
             raise targets_mod.TargetSpecInvalid(name, ["no target.yaml found"])
         # An unreadable AWS-profile block reaches every caller of this loader as the same refusal a bad
-        # spec does, so the run path and the gateway's startup check both report it rather than one of
-        # them stopping on a traceback.
+        # spec does, so the run path reports it rather than stopping on a traceback.
         try:
             problems = self.validate_spec_payload(spec.to_dict())
         except org_config_mod.AwsProfilesInvalid as error:
@@ -205,6 +212,27 @@ class EngineRuntime:
             duplicate_skill_names=tuple(duplicate_skills),
             declared_aws_profiles=self.declared_aws_profiles,
         )
+
+    def target_file_problems(self, names) -> dict[str, list[str]]:
+        """Each named target's `target.yaml` as published, judged by `validate_spec_payload`: its problems, in
+        the order given, empty when it is valid.
+
+        The one reader `dast targets validate` and the gateway's startup check share. A file that cannot be
+        read or parsed is a problem of that target, never an exception. An unreadable AWS-profile block is the
+        organisation's, not any target's, so it raises `AwsProfilesInvalid` before any file is read, also
+        when there is no target at all.
+        """
+        self.declared_aws_profiles  # noqa: B018 — read for its refusal alone
+        problems = {}
+        for name in names:
+            target_file = targets_mod.target_file_path(self.layout.target_specs_dir, name)
+            try:
+                payload = targets_mod.read_target_payload(target_file)
+            except targets_mod.TARGET_FILE_ERRORS as error:
+                problems[name] = [f"cannot read {target_file}: {error}"]
+                continue
+            problems[name] = self.validate_spec_payload(payload)
+        return problems
 
     def history_db(self) -> history_store_mod.HistoryDatabase:
         """The history database as one value: where it is, and how to open it.

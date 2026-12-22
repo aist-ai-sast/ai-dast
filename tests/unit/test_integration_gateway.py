@@ -1138,6 +1138,90 @@ def test_an_unusable_cadence_declaration_stops_the_deployment_rather_than_each_r
         gateway._refuse_to_serve_invalid_targets()
 
 
+_STARTUP_TARGET = """\
+name: startup-web
+description: A deployed web target the gateway's startup check reads.
+component_type: spa-frontend
+product_family: startup
+environments:
+  default_tier: prod
+  prod: {rules: read-only, addresses: {web: "https://startup.example.test"}}
+auth:
+  methods:
+    - {id: form-login, type: form}
+  accounts:
+    - {ref: startup-user, role: "standard user"}
+schema_urls: {}
+assets:
+  - id: web
+    required_checks:
+      - {id: AUTHN, skill: auth, scope: "login/session handling"}
+"""
+
+
+def test_the_gateway_starts_on_a_valid_target_and_refuses_what_the_run_loader_refuses(isolated_dast):
+    """The startup check applies the judgement `dast targets validate` and the run loader apply, so a valid
+    target starts the gateway, and one the loader refuses stops it, naming the target and the rule."""
+    from dastlib.registry import targets as targets_mod
+
+    isolated_dast.add_target("startup-web", _STARTUP_TARGET)
+    gateway = isolated_dast.load_gateway_module()
+    gateway._refuse_to_serve_invalid_targets()
+
+    misplaced = _STARTUP_TARGET.replace(
+        "assets:\n", "required_checks:\n  - {id: AUTHN-T, skill: auth, scope: \"x\"}\nassets:\n",
+    )
+    isolated_dast.add_target("startup-web", misplaced)
+    with pytest.raises(RuntimeError, match="refusing to start: 1 target spec.*startup-web.*bound to a host"):
+        gateway._refuse_to_serve_invalid_targets()
+    with pytest.raises(targets_mod.TargetSpecInvalid, match="bound to a host"):
+        gateway.RUNTIME.load_valid_spec("startup-web")
+
+
+def test_an_unreadable_target_file_or_check_refuses_the_gateway_by_name_and_never_as_a_traceback(isolated_dast):
+    """A target.yaml that is not YAML, and a check whose front matter cannot be read, are problems of the target
+    that names them: the worker refuses to start saying which, as `dast targets validate` reports them."""
+    targets_dir = isolated_dast.own_project()
+    (targets_dir.parents[1] / ".claude" / "commands" / "checks" / "broken-fence.md").write_text(
+        "---\narguments: [target_url]\nno closing fence\n", encoding="utf-8",
+    )
+    isolated_dast.add_target(
+        "startup-web", _STARTUP_TARGET.replace("skill: auth,", "skill: broken-fence,"),
+    )
+    with pytest.raises(
+        RuntimeError, match=r"startup-web: assets\['web'\]\.required_checks: 'AUTHN' -> check 'broken-fence' "
+                            r"cannot be placed: .*never closed",
+    ):
+        isolated_dast.load_gateway_module()
+
+    # A check file that is not UTF-8 is as unreadable as one with a broken fence.
+    (targets_dir.parents[1] / ".claude" / "commands" / "checks" / "broken-fence.md").write_bytes(
+        b"---\narguments: [\xff]\n---\n",
+    )
+    with pytest.raises(RuntimeError, match="check 'broken-fence' cannot be placed: .*codec can't decode"):
+        isolated_dast.load_gateway_module()
+
+    (targets_dir / "startup-web" / "target.yaml").write_text("name: [unclosed\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="startup-web: cannot read .*target.yaml"):
+        isolated_dast.load_gateway_module()
+
+    # The operator's command reports the same file as a failed target, not a traceback.
+    result = isolated_dast.run("targets", "validate", check=False)
+    assert result.returncode == 1
+    assert "[FAIL] startup-web" in result.stdout
+    assert "cannot read" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_an_unreadable_aws_profile_block_stops_the_gateway_with_no_target_at_all(isolated_dast):
+    """The block belongs to the organisation, so it is refused before any target is read — an instance with
+    no target yet must not start on a configuration that every later run would fail on."""
+    isolated_dast.own_project()
+    isolated_dast.overlay_org(aws={"profiles": "not-a-mapping"})
+    with pytest.raises(RuntimeError, match="refusing to start: aws.profiles must be a mapping"):
+        isolated_dast.load_gateway_module()
+
+
 def test_the_request_schema_admits_every_trigger_type_the_engine_declares():
     """The door admits exactly `DastTriggerType`.
 

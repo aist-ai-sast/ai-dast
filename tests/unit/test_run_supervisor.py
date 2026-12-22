@@ -1019,7 +1019,8 @@ def test_a_published_run_settles_from_the_exit_status_the_runner_records(isolate
         log_file.write(json.dumps({"type": "result", "subtype": "success"}) + "\n")
     spool.write_exit_status(runtime.layout.runs_dir, RUN_ONE, 0)
 
-    _wait_until(lambda: run_supervisor.get_status(RUN_ONE) != "running", "settled the run")
+    # Terminal, not merely "not running": a run just started can still read `accepted`/`selecting`.
+    _wait_until(lambda: DastRunState(run_supervisor.get_status(RUN_ONE)).terminal, "settled the run")
 
     assert run_supervisor.get_status(RUN_ONE) == DastRunState.SUCCEEDED
     lines, cursor = run_supervisor.get_logs(RUN_ONE)
@@ -1335,7 +1336,7 @@ def test_reconcile_on_startup_resumes_a_still_running_run_and_blocks_concurrency
     # The runner records a non-zero exit with no "session finished" line ever logged: an
     # unexplained exit reads as an error, never a silently-assumed success.
     spool.write_exit_status(runtime.layout.runs_dir, ORPHAN_ALIVE, 1)
-    _wait_until(lambda: run_supervisor.get_status(ORPHAN_ALIVE) != "running", "settled the run")
+    _wait_until(lambda: DastRunState(run_supervisor.get_status(ORPHAN_ALIVE)).terminal, "settled the run")
     assert run_supervisor.get_status(ORPHAN_ALIVE) == DastRunState.FAILED
     assert run_supervisor.has_active_run() is False
 

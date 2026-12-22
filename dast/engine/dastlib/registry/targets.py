@@ -254,12 +254,27 @@ integration_stand_candidates = _catalog_mod.integration_stand_candidates
 integration_eligibility_policy = _catalog_mod.integration_eligibility_policy
 
 
+TARGET_FILE = "target.yaml"
+#: What reading a published target file can raise: the file, its encoding, or its YAML.
+TARGET_FILE_ERRORS = (OSError, UnicodeDecodeError) + ((yaml.YAMLError,) if yaml is not None else ())
+
+
+def target_file_path(targets_dir, name):
+    """Where target `name`'s published spec lives under `targets_dir`."""
+    return os.path.join(targets_dir, name, TARGET_FILE)
+
+
+def read_target_payload(target_file):
+    """A published target file's raw mapping, as written; raises one of `TARGET_FILE_ERRORS` when it cannot
+    be read or parsed."""
+    with open(target_file, encoding="utf-8") as spec_file:
+        return yaml.safe_load(spec_file)
+
+
 @functools.lru_cache(maxsize=256)
 def _parse_target_spec(target_file, _stat_key):
     # Resolved bundle identity and nanosecond metadata invalidate both activations and local edits.
-    with open(target_file, encoding="utf-8") as spec_file:
-        payload = yaml.safe_load(spec_file.read())
-    return TargetSpec.from_mapping(payload)
+    return TargetSpec.from_mapping(read_target_payload(target_file))
 
 
 class TargetSpecInvalid(ValueError):
@@ -273,7 +288,7 @@ class TargetSpecInvalid(ValueError):
 
 def load_target_spec(targets_dir, name):
     """Load a spec without enforcing validity for read-only history consumers."""
-    target_file = os.path.realpath(os.path.join(targets_dir, name, "target.yaml"))
+    target_file = os.path.realpath(target_file_path(targets_dir, name))
     if not os.path.exists(target_file) or yaml is None:
         return None
     stat = os.stat(target_file)
@@ -360,7 +375,7 @@ def list_target_names(targets_dir):
     if not os.path.isdir(targets_dir):
         return []
     return sorted(
-        name for name in os.listdir(targets_dir) if os.path.exists(os.path.join(targets_dir, name, "target.yaml"))
+        name for name in os.listdir(targets_dir) if os.path.exists(target_file_path(targets_dir, name))
     )
 
 

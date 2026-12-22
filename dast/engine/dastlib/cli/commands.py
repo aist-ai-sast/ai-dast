@@ -249,26 +249,14 @@ def _targets_validate(args, runtime):
     # An unreadable AWS-profile block is an organisation-config error, and it is reported as one here
     # rather than reaching the operator as a traceback out of a command whose job is to report problems.
     try:
-        runtime.declared_aws_profiles  # noqa: B018 — read once so its refusal is reported here
+        judged = runtime.target_file_problems(names)
     except org_config_mod.AwsProfilesInvalid as error:
         print(f"targets validate: {error}")
         sys.exit(2)
-    bad = 0
-    for name in names:
-        target_file = os.path.join(layout.target_specs_dir, name, "target.yaml")
-        try:
-            with open(target_file, encoding="utf-8") as spec_file:
-                payload = yaml.safe_load(spec_file.read())
-        except OSError as error:
-            print(f"  [FAIL] {name}\n      - cannot read {target_file}: {error}")
-            bad += 1
-            continue
-        # One definition of "valid", shared with the run's load path and the test suite.
-        problems = runtime.validate_spec_payload(payload)
+    for name, problems in judged.items():
         mark = "OK" if not problems else "FAIL"
         print(f"  [{mark}] {name}" + ("" if not problems else "\n      - " + "\n      - ".join(problems)))
-        bad += bool(problems)
-    sys.exit(1 if bad else 0)
+    sys.exit(1 if any(judged.values()) else 0)
 
 
 def _targets_skill_path(args, runtime):

@@ -25,6 +25,14 @@ from dastlib.domain.target_context_models import EnvRules
 from dastlib.source_archives import SourceArchive
 
 
+class CheckUnreadable(ValueError):
+    """A check whose own declaration cannot be read, so where it may be placed cannot be answered.
+
+    Raised by the `check_names_host` resolver a caller supplies; `placement_problems` reports it as a
+    problem naming the check, because a validator answers problems and never stops on one.
+    """
+
+
 def model_problems(error, label):
     """A pydantic refusal as `label: location: message` rows — the one shape a spec author reads.
 
@@ -860,12 +868,18 @@ class DeployedProductTargetSpec(BaseTargetSpec):
         for section, row, asset in placed:
             if not row.skill:
                 continue
-            if asset is None and check_names_host(row.skill):
-                problems.append(f"{section}: '{row.id}' -> check '{row.skill}' is bound to a host, so it is declared "
+            where = section if asset is None else f"assets[{asset!r}].{section}"
+            try:
+                bound_to_host = check_names_host(row.skill)
+            except CheckUnreadable as error:
+                problems.append(f"{where}: '{row.id}' -> check '{row.skill}' cannot be placed: {error}")
+                continue
+            if asset is None and bound_to_host:
+                problems.append(f"{where}: '{row.id}' -> check '{row.skill}' is bound to a host, so it is declared "
                                 "on the asset it tests")
-            elif asset is not None and not check_names_host(row.skill):
-                problems.append(f"assets[{asset!r}].{section}: '{row.id}' -> check '{row.skill}' takes no host, so it "
-                                "is declared at target level")
+            elif asset is not None and not bound_to_host:
+                problems.append(f"{where}: '{row.id}' -> check '{row.skill}' takes no host, so it is declared at "
+                                "target level")
         return problems
 
     environments: DeployedEnvironments

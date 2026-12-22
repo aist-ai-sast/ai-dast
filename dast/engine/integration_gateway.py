@@ -53,7 +53,6 @@ import sys
 from functools import wraps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import yaml
 from apiflask import APIFlask
 
 # The composition root, the admission service, the run registry and the integrator table, each imported
@@ -203,34 +202,15 @@ def _refuse_to_serve_invalid_targets():
         org_config_mod.integration_policy(RUNTIME.settings.org)
     except ValueError as error:
         raise RuntimeError(f"refusing to start: org.yaml `integration:` is not valid — {error}") from error
-    _skill_paths, duplicate_skills = RUNTIME.skill_index()
-    broken = {}
+    # The same reader and `validate_spec_payload` judgement as `dast targets validate`; the run loader applies
+    # that judgement to the spec it loads.
     try:
-        declared_aws_profiles = RUNTIME.declared_aws_profiles
+        judged = RUNTIME.target_file_problems(targets_mod.list_target_names(RUNTIME.layout.target_specs_dir))
     except org_config_mod.AwsProfilesInvalid as error:
         # The same refusal shape as a broken spec: this worker does not start, and the message names the
         # configuration line rather than arriving as a traceback out of an import.
         raise RuntimeError(f"refusing to start: {error}") from error
-    for name in targets_mod.list_target_names(RUNTIME.layout.target_specs_dir):
-        target_file = os.path.join(RUNTIME.layout.target_specs_dir, name, "target.yaml")
-        try:
-            with open(target_file, encoding="utf-8") as spec_file:
-                payload = yaml.safe_load(spec_file.read())
-        except OSError as error:
-            broken[name] = [f"cannot read {target_file}: {error}"]
-            continue
-        problems = targets_mod.validate_target_spec(
-            payload,
-            schema_path=RUNTIME.layout.target_schema_path,
-            resolve_scenario_type=scenarios_registry_mod.scenario_type_for,
-            resolve_spec_model=scenarios_registry_mod.resolve_spec_model,
-            resolve_launch_requirements=scenarios_registry_mod.launch_requirements_for,
-            resolve_check_skill=RUNTIME.check_skill,
-            duplicate_skill_names=tuple(duplicate_skills),
-            declared_aws_profiles=declared_aws_profiles,
-        )
-        if problems:
-            broken[name] = problems
+    broken = {name: problems for name, problems in judged.items() if problems}
     if broken:
         detail = "; ".join(f"{name}: {', '.join(problems)}" for name, problems in sorted(broken.items()))
         raise RuntimeError(
