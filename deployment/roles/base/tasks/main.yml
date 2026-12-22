@@ -120,9 +120,11 @@
 - name: Install model metadata support for provisioning and stack releases
   tags: [os, base, apt, gateway, triage, backup, logs]
   block:
-    - name: Install the host package installer for provider clients
+    # Debian supplies everything the pinned client depends on, so the same packages back it on an
+    # upgraded host and on a fresh one, and pip below never has to fetch or replace a dependency.
+    - name: Install the host package installer and the provider client's dependencies
       ansible.builtin.apt:
-        name: python3-pip
+        name: [python3-pip, python3-httpx, python3-pydantic]
         state: present
         install_recommends: false
 
@@ -134,11 +136,51 @@
         group: root
         mode: "0644"
 
-    - name: Install the pinned model metadata client
+    # pip cannot uninstall a package Debian owns (no RECORD file), so when Debian's python3-httpx is at
+    # another version than the pin a plain install fails. The two pins are therefore written to /usr/local
+    # without consulting what is installed (`--ignore-installed --no-deps`); /usr/local precedes /usr/lib
+    # on sys.path, so every program run by /usr/bin/python3 — the host engine and the Kali tools alike —
+    # imports the pinned httpx. Only the pins are written there: the rest of the client's dependencies stay
+    # Debian's, which the next task proves without reaching an index.
+    - name: Place the pinned model metadata client in /usr/local
       ansible.builtin.pip:
         requirements: /opt/dast-model-requirements.txt
         state: present
-        extra_args: --break-system-packages
+        extra_args: --break-system-packages --ignore-installed --no-deps
+
+    - name: Require Debian's packages to satisfy the pinned client's other dependencies
+      ansible.builtin.pip:
+        requirements: /opt/dast-model-requirements.txt
+        state: present
+        extra_args: --break-system-packages --no-index
+
+    - name: Verify the host imports the pinned model metadata client
+      ansible.builtin.command:
+        cmd: >-
+          /usr/bin/python3 -c "import httpx, ollama, importlib.metadata as m;
+          assert httpx.__file__.startswith('/usr/local/'), httpx.__file__;
+          assert m.version('httpx') == httpx.__version__, (m.version('httpx'), httpx.__version__);
+          print(httpx.__version__, m.version('ollama'))"
+        chdir: /
+      environment:
+        HOME: "{{ tools_home }}"
+      become: true
+      become_user: "{{ tools_user }}"
+      changed_when: false
+      register: base_model_client_import
+
+    - name: Require the imported client to be the pinned one
+      ansible.builtin.assert:
+        that:
+          - >-
+            (base_model_client_import.stdout | trim).split() ==
+            (lookup('ansible.builtin.file', playbook_dir ~ '/model-requirements.txt').splitlines()
+             | select('match', '^(httpx|ollama)==') | sort
+             | map('regex_replace', '^[^=]+==', '') | list)
+        fail_msg: >-
+          The host imports httpx/ollama {{ base_model_client_import.stdout | trim }}, not the versions
+          model-requirements.txt pins.
+        quiet: true
 
 - name: Install the session-boundary prerequisite
   ansible.builtin.apt:
