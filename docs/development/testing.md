@@ -326,9 +326,20 @@ working API transport can still fail the onboarding task; both facts matter.
 
 Methodology-specific evaluations live in the private corpus under
 `.claude/commands/checks/tests/`. They reuse `tests/helpers/live_model.py`, the
-production CLI/backend and the same Compose stack. The engine's ordinary suite
-and onboarding evaluations do not collect them. See the corpus README for its
+production CLI/backend and the same Compose stack. The engine's own suites and
+onboarding evaluations do not collect them; `./run-dast-unit-tests.sh` runs the corpus
+directory with `-m 'not live_model'`, which deselects them. See the corpus README for its
 Compose override and invocation. No enterprise content is needed by public CI.
+
+The same directory holds the corpus's deterministic tests, which hold corpus content
+to engine rules (the scope-helpers block answers as `host_scope`'s exclusion rule).
+In a recursive checkout `./run-dast-unit-tests.sh` with no arguments runs them after
+the engine suites, with the corpus CI's own command
+(`python -m pytest -q -p tests.conftest -m 'not live_model' .claude/commands/checks/tests`)
+plus the cache relocation the read-only mount needs. Engine CI has no corpus, so an engine
+change to such a rule is proved by that local run, or by dispatching the corpus workflow
+with `engine_ref` set to the candidate's ref in the public engine repository; the corpus
+workflow also runs daily against engine `main`.
 
 To add model scenarios, reuse the shared `live_worker` and `run_live_job` helpers
 and the existing application fixtures. The helpers drive the production

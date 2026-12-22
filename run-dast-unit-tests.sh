@@ -21,14 +21,40 @@ if [[ "${1:-}" == "--inside-container" ]]; then
         --requirements-file deployment/requirements.yml \
         --collections-path /tmp/collections
     export ANSIBLE_COLLECTIONS_PATH=/tmp/collections
+    corpus_tests=""
     if [[ "$#" -eq 0 ]]; then
         # Both suites: `tests/integration` holds the only machine proof of some engine contracts, so
         # a default of `tests/unit` alone reports green while they are broken.
         set -- tests/unit tests/integration
+        # A recursive checkout also runs the selected corpus's deterministic tests against this engine:
+        # they hold the corpus to engine rules (e.g. the exclusion rule), and engine CI has no corpus.
+        if [[ -d .claude/commands/checks/tests ]]; then
+            corpus_tests=.claude/commands/checks/tests
+        else
+            echo "corpus tests not run: .claude/commands/checks/tests is absent" >&2
+        fi
     fi
     # Distributed over the box's cores. `DAST_TEST_JOBS` names a worker count for a box where `auto` is
     # wrong; the distribution MODE is `pytest.ini`'s, so no invocation can drop it.
-    exec pytest -q -o cache_dir=/tmp/pytest-cache -n "${DAST_TEST_JOBS:-auto}" "$@"
+    if [[ -z "${corpus_tests}" ]]; then
+        exec pytest -q -o cache_dir=/tmp/pytest-cache -n "${DAST_TEST_JOBS:-auto}" "$@"
+    fi
+    status=0
+    interrupted=""
+    trap 'interrupted=1' INT
+    pytest -q -o cache_dir=/tmp/pytest-cache -n "${DAST_TEST_JOBS:-auto}" "$@" || status=$?
+    # An interrupt (SIGINT reached this shell) stops here rather than starting the next suite. Not pytest's
+    # exit code 2, which a collection error returns too and would silently drop the corpus suite.
+    if [[ -n "${interrupted}" ]]; then
+        echo "corpus tests not run: the engine suite was interrupted" >&2
+        exit 130
+    fi
+    trap - INT
+    # The corpus CI's command, plus the cache relocation the read-only mount needs: the engine's fixtures as
+    # a plugin, model-driven evaluations left to their documented live environment.
+    python -m pytest -q -o cache_dir=/tmp/pytest-cache -p tests.conftest -m 'not live_model' \
+        "${corpus_tests}" || status=$?
+    exit "${status}"
 fi
 
 # Keep the checkout read-only: the CI lane needs source and fixtures, while pytest's cache and every
@@ -42,7 +68,10 @@ fi
 # disabled on a read-only tree, every spawn recompiled the whole engine and cached nothing. The prefix
 # keeps the bytecode out of the checkout just as effectively and lets the second spawn reuse the
 # first's compiled modules.
+# `TINI_KILL_PROCESS_GROUP`: when the corpus suite follows the engine's, pytest is a child of the script's
+# shell rather than the init's direct child, so the init signals the whole group or Ctrl-C reaches no pytest.
 docker run --rm --init \
+    --env TINI_KILL_PROCESS_GROUP=1 \
     --mount "type=bind,src=${project_root},dst=/workspace,readonly" \
     --mount "type=volume,src=dast-unit-pip-cache,dst=/root/.cache/pip" \
     --workdir /workspace \
