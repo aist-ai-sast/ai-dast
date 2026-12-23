@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.domain.workflow_models import EventLevel
-from dastlib.workflow import facts as facts_mod, gates as gates_mod
-from dastlib.workflow.engine_models import Decision, DecisionKind, StageFailed
+from dastlib.workflow import gates as gates_mod
+from dastlib.workflow.engine_models import Decision, DecisionKind
 
 
 def universal_gates(store, run_id, phase, *, mode, load_spec):
@@ -42,11 +42,6 @@ def settle_step_gate(store, run_id, step, phase, *, detail, mode, load_spec):
     """Resolve one scenario step gate or return the decision that holds it."""
     if not step.requires_gate:
         return None
-    try:
-        if not facts_mod.step_gate_required(store.runs_dir, run_id, step):
-            return None
-    except ValueError as undeclared:
-        raise StageFailed(step.id, str(undeclared)) from undeclared
     try:
         gates_mod.settle(
             store.runs_dir,

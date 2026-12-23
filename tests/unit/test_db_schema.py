@@ -1,10 +1,13 @@
 import sqlite3
+from pathlib import Path
 
 import pytest
 from dastlib.store import (
     db_schema as db_schema_mod,
     indexing as indexing_mod,
 )
+
+ENGINE_ROOT = str(Path(__file__).resolve().parents[2])
 
 
 def test_db_applies_external_schema_migrations_to_legacy_database(isolated_dast):
@@ -123,3 +126,25 @@ def test_index_run_records_every_repo_head_for_any_org(isolated_dast):
     conn.close()
 
     assert rows == {"acme_api": "aaaa1111", "acme_ui": "bbbb2222"}
+
+
+def test_a_process_that_waited_while_another_applied_the_migrations_opens_the_database(tmp_path):
+    """Two services open the shared database at once after an upgrade; neither may fail on the other's work."""
+    database = tmp_path / "shared.db"
+    other = sqlite3.connect(database)
+
+    class Waiting(sqlite3.Connection):
+        overtaken = False
+
+        def execute(self, sql, *args):
+            if sql == "BEGIN IMMEDIATE" and not self.overtaken:
+                self.overtaken = True
+                db_schema_mod.apply_schema(other, project_root=ENGINE_ROOT)
+            return super().execute(sql, *args)
+
+    waiting = sqlite3.connect(database, factory=Waiting)
+    db_schema_mod.apply_schema(waiting, project_root=ENGINE_ROOT)
+
+    assert waiting.overtaken
+    recorded = waiting.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+    assert recorded == len(db_schema_mod.migration_paths(ENGINE_ROOT))

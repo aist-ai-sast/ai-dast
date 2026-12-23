@@ -19,6 +19,7 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
+from dastlib import run_folder
 from dastlib.store import sync_runtime as sync_runtime_mod
 
 #: Registered by the case that lists it, so the listing's own answer is what is asserted and an edit to
@@ -1101,6 +1102,8 @@ def test_oob_poll_exits_zero_and_names_what_arrived_without_reprinting_the_bodie
     printed = capsys.readouterr().out
     assert status is None
     assert "1 interaction(s)" in printed
+    # The whole path: a check opens the file without knowing how a run folder is laid out.
+    assert f"records in {oob_mod.interactions_file(str(isolated_dast.history_dir / 'runs'), run_id, _JOB)}\n" in printed
     assert "akia." in printed
     assert "secret" not in printed
 
@@ -1160,7 +1163,33 @@ def test_oob_bind_reports_the_channel_it_registered_and_its_status(isolated_dast
     assert json.loads(capsys.readouterr().out)["status"] == "unavailable"
 
 
-def test_oob_refuses_every_action_that_names_no_job(isolated_dast, capsys):
+def test_a_check_reads_its_own_channel_without_naming_the_run_or_the_job(isolated_dast, monkeypatch, capsys):
+    """The run this session was armed for and the one job working its target answer for both."""
+    from dastlib import current_run
+    from dastlib.domain.workflow_models import JobLedger, WorkflowJob
+
+    run_id = "2026-06-22_qa_light"
+    runs_dir = _run_with_channel(isolated_dast, run_id, _JOB, _BOUND_CHANNEL)
+    ledger = Path(run_folder.workflow_jobs_file(str(runs_dir), run_id))
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(JobLedger(run_id=run_id, jobs=[
+        WorkflowJob(job_id=_JOB, status="running", agent_contract="check"),
+        WorkflowJob(job_id="report", status="running", agent_contract="report"),
+    ]).model_dump_json(), encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "check-session")
+    current_run.write_session(str(isolated_dast.history_dir), run_id, session="check-session")
+
+    assert _oob(isolated_dast, isolated_dast.load_runtime(), "host", "", job="") is None
+    assert capsys.readouterr().out.strip() == _BOUND_CHANNEL["domain"]
+
+
+@pytest.mark.parametrize("action", ["bind", "unstage"])
+def test_a_host_action_never_guesses_its_run(isolated_dast, capsys, action):
+    assert _oob(isolated_dast, isolated_dast.load_runtime(), action, "", job="") == 4
+    assert "must name its run" in capsys.readouterr().err
+
+
+def test_oob_refuses_an_action_when_no_job_is_working_the_target(isolated_dast, capsys):
     """A channel belongs to one job; without one there is nothing to answer for."""
     run_id = "2026-06-22_qa_light"
     _run_with_channel(isolated_dast, run_id, _JOB, _BOUND_CHANNEL)
@@ -1169,7 +1198,7 @@ def test_oob_refuses_every_action_that_names_no_job(isolated_dast, capsys):
     status = _oob(isolated_dast, runtime, "status", run_id, job="")
 
     assert status == 4
-    assert "--job is required" in capsys.readouterr().err
+    assert "Name it with --job" in capsys.readouterr().err
 
 
 def test_oob_status_exits_4_on_an_unusable_channel_and_zero_on_a_usable_one(isolated_dast, capsys):

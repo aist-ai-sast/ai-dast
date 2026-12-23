@@ -2,17 +2,22 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain.agent_execution_models import ClosePayload
 from dastlib.domain.operation_models import OwnedOperation
 from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.preparation.models import PreparationRequest
 from dastlib.run import connection as connection_mod, teardown as teardown_mod
 from dastlib.secret_scrub import ProjectRedactor
+from dastlib.workflow.agent_input_context import _Projection
+from dastlib.workflow.agent_input_projection import project_close
 
 from tests.conftest import (
     PHASE_NINE_CLOSER,
+    write_activity,
     write_closer_evidence,
     write_closing_run,
     write_unreachable_object_run,
@@ -43,14 +48,18 @@ def test_phase_nine_ingestion_redacts_both_operator_artifacts_before_the_run_can
     configured_secret = "operator-configured-secret"
     jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz1234567890"
     scratch.write_text(json.dumps({
-        "cleanup": {
-            "version": 1, "run_id": run_id, "job_id": CLOSER["job_id"], "attempt": 2,
-            "resources": [], "detail": configured_secret,
-        },
+        "cleanup": {"resources": [{"resource": "server", "outcome": "failed", "detail": configured_secret}]},
         "skill_growth": {
-            "version": 1, "run_id": run_id, "proposals": [], "operator_note": jwt,
+            "version": 1, "run_id": run_id,
+            "proposals": [{"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": f"Send {jwt}"}],
         },
     }), encoding="utf-8")
+    skill = tmp_path / ".claude" / "commands" / "idor.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Compare two accounts\n", encoding="utf-8")
+    (runs_dir / run_id / "check_results.json").write_text(json.dumps(
+        [{"target": "https://qa.example.test", "item": "AUTHZ", "check_id": "AUTHZ", "status": "vuln"}],
+    ), encoding="utf-8")
 
     teardown_mod.record_agent_artifacts(
         runs_dir=str(runs_dir), project_root=str(tmp_path), run_id=run_id,
@@ -65,6 +74,21 @@ def test_phase_nine_ingestion_redacts_both_operator_artifacts_before_the_run_can
     assert configured_secret not in stored
     assert jwt not in stored
     assert not scratch.exists()
+
+
+def test_a_refused_close_leaves_the_caller_its_only_copy(tmp_path):
+    runs_dir = tmp_path / "runs"
+    (runs_dir / RUN_ID).mkdir(parents=True)
+    scratch = tmp_path / "phase9.json"
+    scratch.write_text(json.dumps({"cleanup": {"resources": []}}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="skill_growth"):
+        teardown_mod.record_agent_artifacts(
+            runs_dir=str(runs_dir), project_root=str(tmp_path), run_id=RUN_ID, job_id=CLOSER["job_id"], attempt=1,
+            input_path=str(scratch), redactor=ProjectRedactor((), ()),
+        )
+
+    assert scratch.exists()
 
 
 def test_a_missing_tool_is_a_failure_a_caller_can_act_on(monkeypatch):
@@ -90,12 +114,12 @@ def _run(tmp_path, *, mode, runbook=None, cleanup=None, env_rules=""):
 def test_non_full_teardown_verifies_left_standing_and_drops_connection(tmp_path):
     runs_dir, run_id = _run(
         tmp_path, mode="direct", env_rules="controlled-write",
-        runbook={"created_resources": [{
-            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "fixture",
+        runbook={"resources": [{"status": "ready",
+            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "object",
             "created_this_run": True, "ownership_marker": "gjjh-tester",
         }]},
         cleanup={"resources": [{
-            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "fixture",
+            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "object",
             "created_this_run": True, "outcome": "left-standing", "detail": "policy",
         }]},
     )
@@ -149,7 +173,7 @@ def test_full_teardown_refuses_success_when_agent_cleanup_is_missing(tmp_path, m
         tmp_path,
         mode="direct",
         env_rules="full",
-        runbook={"created_resources": [{
+        runbook={"resources": [{"status": "ready",
             "resource": "dependency:server", "resource_id": "server-1", "kind": "dependency",
             "created_this_run": True, "ownership_marker": "run-marker",
         }]},
@@ -175,7 +199,7 @@ def test_full_teardown_rejects_evidence_from_another_job_attempt(tmp_path, monke
         tmp_path,
         mode="direct",
         env_rules="full",
-        runbook={"created_resources": [{
+        runbook={"resources": [{"status": "ready",
             "resource": "dependency:server", "resource_id": "server-1", "kind": "dependency",
             "created_this_run": True, "ownership_marker": "run-marker",
         }]},
@@ -198,6 +222,28 @@ def test_full_teardown_rejects_evidence_from_another_job_attempt(tmp_path, monke
     assert result.left_standing == ["dependency:server"]
     assert "not from this Phase 9 job attempt" in next(
         row.detail for row in result.cleanup if row.resource == "dependency:server")
+
+
+def test_a_removal_proved_by_this_attempt_may_also_cite_what_preparation_recorded(tmp_path):
+    runs_dir, run_id = _run(
+        tmp_path,
+        mode="direct",
+        env_rules="full",
+        runbook={"resources": [{
+            "resource": "tenant", "resource_id": "tenant-1", "kind": "object", "status": "ready",
+            "created_this_run": True, "ownership_marker": "run-marker", "evidence_seqs": [1],
+        }]},
+        cleanup={"resources": [{
+            "resource": "tenant", "ownership_verified": True, "outcome": "cleaned", "evidence_seqs": [1, 2],
+        }]},
+    )
+    write_activity(runs_dir, run_id, seq=1, job_id="prepare", phase="3")
+    write_closer_evidence(runs_dir, run_id, seq=2)
+
+    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+
+    assert (result.ok, result.cleanup_verified) == (True, True), result
+    assert result.left_standing == []
 
 
 def test_full_teardown_holds_a_resource_it_could_not_reach_and_hands_it_to_a_person(tmp_path):
@@ -261,7 +307,7 @@ def test_full_teardown_accepts_only_owned_cleanup_with_logged_evidence(tmp_path,
         tmp_path,
         mode="direct",
         env_rules="full",
-        runbook={"created_resources": [{
+        runbook={"resources": [{"status": "ready",
             "resource": "dependency:server", "resource_id": "server-1", "kind": "dependency",
             "created_this_run": True, "ownership_marker": "run-marker",
         }]},
@@ -297,12 +343,12 @@ def test_non_full_teardown_rejects_an_agent_claim_that_it_deleted_a_resource(tmp
         tmp_path,
         mode="direct",
         env_rules="controlled-write",
-        runbook={"created_resources": [{
-            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "fixture",
+        runbook={"resources": [{"status": "ready",
+            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "object",
             "created_this_run": True, "ownership_marker": "run-marker",
         }]},
         cleanup={"resources": [{
-            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "fixture",
+            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "object",
             "created_this_run": True, "ownership_verified": True, "outcome": "cleaned",
             "evidence_seqs": [1],
         }]},
@@ -324,7 +370,7 @@ def test_a_cleanup_record_naming_one_resource_twice_is_refused_rather_than_read_
              "created_this_run": True}
     runs_dir, run_id = _run(
         tmp_path, mode="direct", env_rules="full",
-        runbook={"created_resources": [{**owned, "ownership_marker": "run-marker"}]},
+        runbook={"resources": [{"status": "ready", **owned, "ownership_marker": "run-marker"}]},
         cleanup={"resources": [
             {**owned, "ownership_verified": True, "outcome": "failed", "detail": "the delete call returned 500",
              "evidence_seqs": [1]},
@@ -347,12 +393,12 @@ def test_a_cleanup_record_naming_its_attempt_as_text_is_not_taken_for_this_attem
     hand-written record would release the connection as though this session had verified it."""
     runs_dir, run_id = _run(
         tmp_path, mode="direct", env_rules="controlled-write",
-        runbook={"created_resources": [{
-            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "fixture",
+        runbook={"resources": [{"status": "ready",
+            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "object",
             "created_this_run": True, "ownership_marker": "gjjh-tester",
         }]},
         cleanup={"attempt": str(CLOSER["attempt"]), "resources": [{
-            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "fixture",
+            "resource": "fixture:tenant", "resource_id": "t-42", "kind": "object",
             "created_this_run": True, "outcome": "left-standing", "detail": "policy",
         }]},
     )
@@ -361,3 +407,105 @@ def test_a_cleanup_record_naming_its_attempt_as_text_is_not_taken_for_this_attem
 
     assert (result.ok, result.cleanup_verified) == (False, False)
     assert any("is not a cleanup record" in row.detail for row in result.cleanup), result.cleanup
+
+
+def _closing_context(runs_dir, run_id, env_rules, root, attempt=CLOSER["attempt"]):
+    job = WorkflowJob(job_id=CLOSER["job_id"], attempt=attempt, phase="9", env_rules=env_rules)
+    return SimpleNamespace(
+        layout=SimpleNamespace(runs_dir=runs_dir, project_root=str(root)), run_id=run_id, job_id=job.job_id, job=job,
+        redactor=ProjectRedactor((), ()),
+    )
+
+
+def _close_payload(run_id, *resources):
+    return ClosePayload.model_validate({
+        "cleanup": {"resources": list(resources)},
+        "skill_growth": {"version": 1, "run_id": run_id, "proposals": []},
+    })
+
+
+@pytest.mark.parametrize(("env_rules", "asked", "outcomes"), [
+    ("full", ["server"], {"server": "cleaned", "tenant": "not-created"}),
+    ("controlled-write", [], {"server": "left-standing", "tenant": "not-created"}),
+])
+def test_the_closer_is_asked_only_what_it_may_remove_and_the_host_records_the_rest(
+        tmp_path, env_rules, asked, outcomes):
+    """The closer is not asked for facts the host holds, because a differing copy would refuse a correct close."""
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules=env_rules, runbook={"resources": [
+        {"resource": "server", "kind": "dependency", "status": "ready", "resource_id": "server-1",
+         "created_this_run": True, "ownership_marker": "run-marker"},
+        {"resource": "tenant", "kind": "object", "status": "ready", "resource_id": "t-42"},
+    ]})
+    write_closer_evidence(runs_dir, run_id)
+    context = _closing_context(runs_dir, run_id, env_rules, tmp_path)
+    projection = _Projection(runs_dir=runs_dir, run_id=run_id, project_root=str(tmp_path), reports_dir="",
+                             boundary=(), target_spec=None)
+
+    assert [row.resource for row in project_close(projection, context.job).context.resources] == asked
+
+    payload = _close_payload(run_id, *(
+        {"resource": name, "outcome": "cleaned", "ownership_verified": True, "evidence_seqs": [1]} for name in asked
+    ))
+    teardown_mod.store_close_result(context, teardown_mod.validate_close_result(context, payload))
+
+    stored = json.loads(Path(run_folder.cleanup_file(runs_dir, run_id)).read_text(encoding="utf-8"))
+    assert {row["resource"]: row["outcome"] for row in stored["resources"]} == outcomes
+    assert teardown_mod.close_down(runs_dir, run_id, **CLOSER).ok is True
+
+
+def test_a_created_resource_the_closer_did_not_answer_for_is_refused(tmp_path):
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": [
+        {"resource": "server", "kind": "dependency", "status": "ready", "resource_id": "server-1",
+         "created_this_run": True, "ownership_marker": "run-marker"},
+    ]})
+
+    with pytest.raises(ValueError, match="server: run-created resource has no cleanup outcome"):
+        teardown_mod.validate_close_result(
+            _closing_context(runs_dir, run_id, "full", tmp_path), _close_payload(run_id))
+
+
+def _created(resource, kind, resource_id, **fields):
+    return {"resource": resource, "kind": kind, "status": "ready", "resource_id": resource_id,
+            "created_this_run": True, "ownership_marker": "run-marker", **fields}
+
+
+def _close_attempt(tmp_path, runs_dir, run_id, attempt, outcomes):
+    """Run one closing attempt that answers `outcomes`, and return the resources it was asked about."""
+    seq = 10 * attempt
+    write_closer_evidence(runs_dir, run_id, attempt=attempt, seq=seq)
+    context = _closing_context(runs_dir, run_id, "full", tmp_path, attempt)
+    projection = _Projection(runs_dir=runs_dir, run_id=run_id, project_root=str(tmp_path), reports_dir="",
+                             boundary=(), target_spec=None)
+    asked = [row.resource for row in project_close(projection, context.job).context.resources]
+    payload = _close_payload(run_id, *(
+        {"resource": name, "outcome": outcome, "ownership_verified": True, "evidence_seqs": [seq]}
+        for name, outcome in outcomes.items()))
+    teardown_mod.store_close_result(context, teardown_mod.validate_close_result(context, payload))
+    return asked
+
+
+def test_a_repeated_close_is_not_asked_about_what_the_first_one_removed(tmp_path):
+    """A second attempt cannot sign in as an account the first one removed, so it is not asked to prove that."""
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": [
+        _created("customer@test", "account", "c-1"), _created("upload", "object", "u-1")]})
+
+    def close(attempt, outcomes):
+        return _close_attempt(tmp_path, runs_dir, run_id, attempt, outcomes)
+
+    assert close(1, {"customer@test": "cleaned", "upload": "failed"}) == ["customer@test", "upload"]
+    assert close(2, {"upload": "failed"}) == ["upload"]
+    assert close(3, {"upload": "cleaned"}) == ["upload"]
+    assert teardown_mod.removed_accounts(runs_dir, run_id, job_id=CLOSER["job_id"]) == ("customer@test",)
+    record = teardown_mod.close_down(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=3)
+    assert (record.ok, record.left_standing) == (True, [])
+    assert not any(row.owes_operator for row in record.cleanup)
+
+
+def test_a_removal_does_not_count_for_another_resource_under_its_key(tmp_path):
+    """Counted as removed, it would stay on the target with nobody told."""
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": [
+        _created("upload", "object", "u-1"), _created("server", "dependency", "s-1")]})
+    _close_attempt(tmp_path, runs_dir, run_id, 1, {"upload": "cleaned", "server": "failed"})
+    kernel_mod.jdump(run_folder.runbook_file(runs_dir, run_id), {"resources": [_created("upload", "object", "u-2")]})
+
+    assert _close_attempt(tmp_path, runs_dir, run_id, 2, {"upload": "cleaned"}) == ["upload"]

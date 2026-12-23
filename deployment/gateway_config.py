@@ -22,6 +22,7 @@ if str(_ENGINE_SOURCE_ROOT) not in sys.path:
 from dastlib.domain.policy import (  # noqa: E402
     DEFAULT_POLICY as _ENGINE_DEFAULT_POLICY,
     INTEGRATION_CAPABILITIES as _INTEGRATION_CAPABILITIES,
+    without_retired_keys as _without_retired_policy_keys,
 )
 
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.IGNORECASE)
@@ -483,6 +484,7 @@ class _GatewayConfigParser:
         policy = self.payload["dast_gateway_autonomous_policy"]
         if not isinstance(policy, dict):
             raise DeploymentConfigError("dast_gateway_autonomous_policy must be an object")
+        policy = _without_retired_policy_keys(policy)
         retired = sorted(set(policy) - set(DEFAULT_AUTONOMOUS_POLICY))
         for key, fields in policy.items():
             known = DEFAULT_AUTONOMOUS_POLICY.get(key)

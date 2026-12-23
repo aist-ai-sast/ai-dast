@@ -256,7 +256,7 @@ def test_fresh_fixture_snapshot_reaches_the_next_agent_packet_without_target_los
     run_dir = isolated_dast.history_dir / "runs" / run_id
     runbook = run_dir / "artifacts" / "runbook.json"
     runbook.parent.mkdir(parents=True, exist_ok=True)
-    runbook.write_text(json.dumps({"fixture_ids": [], "dependency_ids": {}}), encoding="utf-8")
+    runbook.write_text(json.dumps({"resources": []}), encoding="utf-8")
     launch = {
         "run_id": run_id,
         "target": "probe-target",
@@ -322,7 +322,7 @@ def test_fresh_fixture_snapshot_reaches_the_next_agent_packet_without_target_los
     assert target["resolved"]["source_pin"]["repo"] == "probe-repo"
     assert any(
         "fixture-reader@stand01" in caveat and "operator-supplied key absent" in caveat
-        for caveat in packet["authority"]["degradation_caveats"]
+        for caveat in packet["target"]["account_gaps"]
     )
 
 

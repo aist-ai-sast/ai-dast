@@ -6,6 +6,8 @@ import fcntl
 import json
 import os
 import stat
+from collections.abc import Callable
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -28,6 +30,11 @@ def has_credential_material(record) -> bool:
         else str(key).lower() in CREDENTIAL_FIELDS and isinstance(value, str) and bool(value.strip())
         for key, value in record.items()
     )
+
+
+#: Where the records of removed accounts are kept: under store metadata no reference can name, so the key is
+#: free for the next account while the redactor, which walks every record, still knows the old secret.
+_RETIRED = "_retired"
 
 
 class CredentialConflict(ValueError):
@@ -59,6 +66,13 @@ class CredentialChanges(BaseModel):
         return self
 
 
+class CredentialsStoreState(StrEnum):
+    """Whether the store answered. An unreadable one says nothing about which credentials exist."""
+
+    READ = "read"
+    UNREADABLE = "unreadable"
+
+
 def load_credentials_store(creds_path):
     """Return the credential mapping, or ``None`` when it is absent, unreadable, or invalid."""
     try:
@@ -67,6 +81,29 @@ def load_credentials_store(creds_path):
     except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def absent_credentials(keys, creds_path) -> tuple[tuple[str, ...], CredentialsStoreState]:
+    """Which of `keys` the store holds no credential for: every one of them when it cannot be read."""
+    store = load_credentials_store(creds_path) if creds_path else None
+    if store is None:
+        return tuple(keys), CredentialsStoreState.UNREADABLE
+    return tuple(key for key in keys if not has_credential_material(store.get(key))), CredentialsStoreState.READ
+
+
+def stored_records(refs, creds_path) -> dict:
+    """The record of every one of `refs`. An unreadable store and an absent record are refused as what they are.
+
+    A caller that needs none is answered without a store: the first registered account is what creates it.
+    """
+    if not refs:
+        return {}
+    store = load_credentials_store(creds_path)
+    if store is None:
+        raise CredentialsUnavailable("the credentials store cannot be read")
+    if missing := sorted(set(refs) - store.keys()):
+        raise CredentialsUnavailable(f"the credentials store holds no record for {', '.join(missing)}")
+    return {ref: store[ref] for ref in refs}
 
 
 def _read_for_update(path: Path) -> dict:
@@ -83,17 +120,14 @@ def _read_for_update(path: Path) -> dict:
         raise CredentialsUnavailable("credential store is unreadable or invalid; it was not replaced") from error
 
 
-def apply_credentials(creds_path, changes: CredentialChanges) -> int:
-    """Merge authorized records and return their changed count without returning any secrets.
+def _update(creds_path, change: Callable[[dict], int]) -> int:
+    """Run `change` on the stored records under the store's lock and save them when it changed any.
 
-    Authorization belongs to the caller: this is a host storage operation, not an API grant.
-    A new reference is create-only; replacing a record requires its exact expected old value.
-    Repeating an identical create is harmless. All writers must use this lock; direct file
-    edits do not participate. Resolve a configured symlink once so readers keep its identity.
+    Every writer goes through here; direct file edits do not take the lock. A configured symlink is resolved
+    once so readers keep its identity.
     """
     if not str(creds_path or "").strip():
         raise CredentialsUnavailable("credential store is not configured")
-    changes = CredentialChanges.model_validate(changes.model_dump())
     try:
         path = Path(creds_path).expanduser().resolve()
         descriptor = os.open(str(path) + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -103,18 +137,55 @@ def apply_credentials(creds_path, changes: CredentialChanges) -> int:
             os.fchmod(lock.fileno(), 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX)
             payload = _read_for_update(path)
-            for ref, value in changes.updates.items():
-                if ref in changes.expected:
-                    if ref not in payload or payload[ref] != changes.expected[ref]:
-                        raise CredentialConflict("credential changed; reload the authorized record before updating")
-                elif ref in payload and payload[ref] != value:
-                    raise CredentialConflict("credential reference already exists; an expected value is required")
-            changed = sum(ref not in payload or payload[ref] != value for ref, value in changes.updates.items())
+            changed = change(payload)
             if changed:
-                payload.update(changes.updates)
                 kernel.atomic_jdump(str(path), payload, mode=0o600, durable=True)
             return changed
     except OSError as error:
         raise CredentialsUnavailable(
             "credential storage operation failed; reconcile the stored result before retrying",
         ) from error
+
+
+def apply_credentials(creds_path, changes: CredentialChanges) -> int:
+    """Merge authorized records and return their changed count without returning any secrets.
+
+    Authorization belongs to the caller: this is a host storage operation, not an API grant.
+    A new reference is create-only; replacing a record requires its exact expected old value.
+    Repeating an identical create is harmless.
+    """
+    changes = CredentialChanges.model_validate(changes.model_dump())
+
+    def merge(payload):
+        for ref, value in changes.updates.items():
+            if ref in changes.expected:
+                if ref not in payload or payload[ref] != changes.expected[ref]:
+                    raise CredentialConflict("credential changed; reload the authorized record before updating")
+            elif ref in payload and payload[ref] != value:
+                raise CredentialConflict("credential reference already exists; an expected value is required")
+        changed = sum(ref not in payload or payload[ref] != value for ref, value in changes.updates.items())
+        payload.update(changes.updates)
+        return changed
+
+    return _update(creds_path, merge)
+
+
+def retire_credentials(creds_path, refs, *, run_id) -> int:
+    """Set aside the records of accounts `run_id` created and removed, and return how many it moved.
+
+    Once per run and reference: a close that runs again must not take the record a later run stored.
+    """
+
+    def set_aside(payload):
+        retired = payload.get(_RETIRED, {})
+        if not isinstance(retired, dict):
+            raise CredentialsUnavailable(f"`{_RETIRED}` in the credentials store is not an object")
+        moved = {f"{ref}@{run_id}": payload[ref] for ref in refs if ref in payload and f"{ref}@{run_id}" not in retired}
+        for ref in refs:
+            if f"{ref}@{run_id}" in moved:
+                del payload[ref]
+        if moved:
+            payload[_RETIRED] = {**retired, **moved}
+        return len(moved)
+
+    return _update(creds_path, set_aside)

@@ -22,10 +22,17 @@ from dastlib.workflow import (
 from dastlib.workflow.engine_models import StageFailed
 from dastlib.workflow.gate_resolution import settle_step_gate
 
+#: What every scenario step's job is named by, before the step's own id.
+_STEP_JOB_PREFIX = "step-"
+
+
+def _step_job_id(step):
+    return f"{_STEP_JOB_PREFIX}{step.id.replace(':', '-')}"
+
 
 def run_scenario_handler(store, run_id, step, handler_callable, performed):
     """Run one scenario callable under the durable mechanical-job protocol."""
-    job_id = f"step-{step.id.replace(':', '-')}"
+    job_id = _step_job_id(step)
     row = stage_execution_mod.prepare_mechanical_job(
         store,
         run_id,
@@ -101,6 +108,11 @@ def scenario_steps(
     if not status.scenario_type:
         return None
     scenario = scenarios_registry_mod.resolve(status.scenario_type)
+    # A run an earlier engine started may hold a mechanical step this scenario no longer has. Nothing here
+    # would ever perform it, and the run would wait on it for good.
+    store.withdraw_steps(
+        run_id, phase, prefix=_STEP_JOB_PREFIX, declared={_step_job_id(step) for step in scenario.steps()},
+    )
     spec = load_spec(status.target_name) if load_spec is not None else None
     steps = [
         step
@@ -144,7 +156,7 @@ def _step_is_settled(store, run_id, step):
 
 
 def _seed_agent_job(store, run_id, phase, step):
-    job_id = f"step-{step.id.replace(':', '-')}"
+    job_id = _step_job_id(step)
     if any(job.job_id == job_id for job in store.ledger(run_id).jobs):
         return
     store.add_job(run_id, agent_job_for_step(step, facts_mod.authority(store.runs_dir, run_id)))
@@ -153,7 +165,7 @@ def _seed_agent_job(store, run_id, phase, step):
 def agent_job_for_step(step, authority):
     """A scenario assignment before materialization; the queue and dispatcher share its identity."""
     return WorkflowJob(
-            job_id=f"step-{step.id.replace(':', '-')}",
+            job_id=_step_job_id(step),
             agent_contract=step.agent_contract,
             agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
             purpose=step.seed_agent_job,

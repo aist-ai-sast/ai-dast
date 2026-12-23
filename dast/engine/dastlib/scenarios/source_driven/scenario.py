@@ -316,7 +316,7 @@ def steps():
             completion=OutputKind.ARTIFACT.of("change-analysis.json"),
             requires_stages=(workflow_handlers.PHASE_4_CHANGESET,),
         ),
-        *fixed_host_mod.prod_validation_steps(scenario_type, gate=_gate("prod-cross-validation-access").name),
+        *fixed_host_mod.prod_validation_steps(scenario_type),
     )
 
 
@@ -357,12 +357,6 @@ def gates():
             why="Resolving a tier's deployed stands needs a live AWS session, and whether one can be obtained "
             "without a person depends on how the tier's profile gets its credentials — the gate contract "
             "branches on that. Continuing without one costs the AWS-derived stand facts, not the run.",
-        ),
-        fixed_host_mod.prod_cross_validation_gate(
-            why="Doctrine requires a production verdict for every confirmed finding when the spec declares a "
-            "controlled-write prod tier, and reaching prod needs credentials only a person can supply. "
-            "Continuing records each missing verdict as not-tested with its reason, which the audit accepts "
-            "where silence it does not.",
         ),
     )
 

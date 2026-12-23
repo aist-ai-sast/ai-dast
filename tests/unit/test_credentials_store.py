@@ -130,3 +130,35 @@ def test_host_cli_uses_configured_store_and_never_echoes_secret_input(isolated_d
     invalid = invoke(json.dumps({"updates": {"member@test": secret}}))
     assert invalid.returncode == 2
     assert json.loads(invalid.stderr) == {"error": "invalid_credential_input"}
+
+
+def test_a_removed_account_frees_its_key_once_and_its_secret_stays_redacted(tmp_path):
+    """The next run provisions under the same key with a plain create, while a report still quoting the old
+    secret is redacted. A close that runs again leaves the newer account alone."""
+    path = tmp_path / "credentials.json"
+    path.write_text(json.dumps({"viewer@test": {"email": "v@example.test", "secret": "first-secret"}}))
+
+    assert credentials_store.retire_credentials(path, ("viewer@test", "never-stored"), run_id="run-1") == 1
+    assert credentials_store.absent_credentials(["viewer@test"], path)[0] == ("viewer@test",)
+    apply_credentials(path, CredentialChanges(updates={"viewer@test": {"secret": "second-secret"}}))
+    assert credentials_store.retire_credentials(path, ("viewer@test",), run_id="run-1") == 0
+
+    assert load_credentials_store(path)["viewer@test"] == {"secret": "second-secret"}
+    assert {value for value, _ref in secret_scrub.load_credential_secrets(path)} == {"first-secret", "second-secret"}
+
+
+@pytest.mark.parametrize(("content", "reason"), [
+    ("{", "cannot be read"), (json.dumps({"other": {"secret": "s"}}), "holds no record for viewer@test"),
+], ids=["unreadable-store", "absent-record"])
+def test_a_missing_record_and_an_unreadable_store_are_refused_as_what_they_are(tmp_path, content, reason):
+    """Told that an account is missing, a person creates it again; the fault may be the store itself."""
+    path = tmp_path / "credentials.json"
+    path.write_text(content)
+
+    with pytest.raises(credentials_store.CredentialsUnavailable, match=reason):
+        credentials_store.stored_records(["viewer@test"], path)
+
+
+def test_a_recipe_that_needs_no_account_runs_before_the_store_exists(tmp_path):
+    """The first registration is such a recipe, and saving its account is what creates the store."""
+    assert credentials_store.stored_records((), tmp_path / "credentials.json") == {}

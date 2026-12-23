@@ -9,6 +9,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict
 
 from dastlib.domain.onboarding_models import ProposedTarget
+from dastlib.layout import SHARED_RUNBOOKS
 from dastlib.onboarding.git_descriptions import GitDescriptions
 from dastlib.onboarding.publication import OnboardingPublisher
 from dastlib.onboarding.store import OnboardingStore
@@ -89,7 +90,7 @@ def publisher_for_runtime(runtime) -> OnboardingPublisher:
         layout.target_bundles_dir,
         active=layout.target_specs_dir,
         validate=runtime.validate_spec_payload,
-        shared_runbooks=Path(layout.project_root) / "dast" / "runbooks",
+        shared_runbooks=Path(layout.project_root) / SHARED_RUNBOOKS,
         materialize=configuration.storage == PublicationStorage.GIT,
     )
     persistence = GitDescriptions() if configuration.storage == PublicationStorage.GIT else None

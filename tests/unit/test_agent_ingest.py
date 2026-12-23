@@ -50,7 +50,7 @@ def _armed_run(isolated_dast) -> Path:
     return isolated_dast.arm(RUN_ID, "ingest-web")
 
 
-def _subagent_transcript(directory: Path, agent: str, command: str, output: str) -> Path:
+def _subagent_transcript(directory: Path, agent: str, command: str, output: str, **result) -> Path:
     """A subagent transcript in the shape the parser reads: a `tool_use` Bash call and its `tool_result`."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"agent-{agent}.jsonl"
@@ -68,7 +68,7 @@ def _subagent_transcript(directory: Path, agent: str, command: str, output: str)
             "timestamp": "2026-06-22T10:00:01",
             "message": {
                 "content": [
-                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": output}
+                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": output, **result}
                 ]
             },
         },
@@ -257,7 +257,8 @@ def test_a_subagents_commands_reach_the_run_they_were_issued_for(isolated_dast, 
             phase="6",
         ),
     )
-    _subagent_transcript(subagents_dir, "abc", "curl -sS https://fixture.example.invalid/health", "HTTP/1.1 200 OK")
+    _subagent_transcript(subagents_dir, "abc", "curl -sS https://fixture.example.invalid/health",
+                         "HTTP/1.1 200 OK", is_error=True)
 
     before = len(_activity_records(run_dir))
     result = isolated_dast.run("ingest-agents", RUN_ID)
@@ -273,6 +274,7 @@ def test_a_subagents_commands_reach_the_run_they_were_issued_for(isolated_dast, 
     assert (appended["session"], appended["job_id"], appended["attempt"], appended["phase"]) == (
         "session", "row-floor-auth", 2, "6")
     assert "fixture.example.invalid/health" in appended["command"]
+    assert appended["failed"] is True, "the platform marked the call as failed and the row does not say so"
     evidence = run_dir / appended["evidence_file"]
     assert evidence.is_file(), (
         f"the log points at {appended['evidence_file']}, which was not written"

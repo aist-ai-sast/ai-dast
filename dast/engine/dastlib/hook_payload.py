@@ -17,6 +17,8 @@ class HookEvent(str, Enum):  # noqa: UP042 - StrEnum needs 3.11; this module loa
 
     PRE_TOOL_USE = "PreToolUse"
     POST_TOOL_USE = "PostToolUse"
+    #: A call that ran and failed: a non-zero exit, a timeout. `PostToolUse` does not fire for it.
+    POST_TOOL_USE_FAILURE = "PostToolUseFailure"
     SUBAGENT_STOP = "SubagentStop"
 
 
@@ -40,6 +42,8 @@ class HookPayload:
     tool_use_id: str = ""
     tool_input: dict = field(default_factory=dict)
     tool_response: Any = None
+    #: What came back from a call that failed (`PostToolUseFailure`), in place of `tool_response`.
+    error: str = ""
 
     @classmethod
     def read(cls, stream):
@@ -62,4 +66,5 @@ class HookPayload:
             tool_use_id=_text(data.get("tool_use_id")),
             tool_input=data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {},
             tool_response=data.get("tool_response"),
+            error=_text(data.get("error")),
         )

@@ -263,8 +263,8 @@ def _insert_activity_rows(runs_dir, c, run_id):
             continue
         c.execute(
             "INSERT OR REPLACE INTO activity "
-            "(run_id, seq, ts, tool, command, exit_code, out_bytes, out_sha1, evidence_file, source) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "(run_id, seq, ts, tool, command, exit_code, out_bytes, out_sha1, evidence_file, source, failed) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (
                 run_id,
                 activity_row.get("seq"),
@@ -276,6 +276,7 @@ def _insert_activity_rows(runs_dir, c, run_id):
                 activity_row.get("out_sha1"),
                 activity_row.get("evidence_file"),
                 str(activity_row.get("source") or ""),
+                int(bool(activity_row.get("failed"))),
             ),
         )
 

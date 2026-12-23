@@ -6,9 +6,11 @@ from pathlib import Path
 
 from dastlib.credentials_store import (
     CredentialChanges,
+    CredentialsStoreState,
+    CredentialsUnavailable,
+    absent_credentials,
     apply_credentials,
-    has_credential_material,
-    load_credentials_store,
+    stored_records,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind
 from dastlib.onboarding.resources import ResourceMount, ResourceStore
@@ -60,9 +62,11 @@ class OnboardingPreparation:
             receipt = self.executor.interrupt(task_storage_key(task), request, guard=guard)
             self.store.record_preparation(claim, receipt)
             return receipt
-        credentials = load_credentials_store(self.creds_path) or {}
-        if any(ref not in credentials for ref in request.credential_refs):
-            raise ValueError("a credential is unavailable in the DAST credential store")
+        try:
+            credentials = stored_records(request.credential_refs, self.creds_path)
+        except CredentialsUnavailable as unavailable:
+            # The worker answers a refused recipe to the research, which then goes on without it.
+            raise ValueError(str(unavailable)) from unavailable
         selected = [mount for mount in resources if mount.resource.id in request.resource_refs]
         if set(request.resource_refs) != {mount.resource.id for mount in selected}:
             raise ValueError("recipe needs a resource not attached to this task")
@@ -74,7 +78,7 @@ class OnboardingPreparation:
             namespace,
             request,
             inputs=inputs,
-            credentials={ref: credentials[ref] for ref in request.credential_refs},
+            credentials=credentials,
             guard=guard,
         )
         self.store.record_preparation(claim, receipt)
@@ -106,8 +110,12 @@ class OnboardingPreparation:
             raise ValueError("accounts without saved credentials require auth.setup: "
                              "include the agreed account provisioning and login verification procedure")
         references = {account.credential_ref for account in accounts if account.credential_ref}
-        credentials = load_credentials_store(self.creds_path) or {}
-        if any(not has_credential_material(credentials.get(reference)) for reference in references):
+        if not references:
+            return
+        absent, store = absent_credentials(sorted(references), self.creds_path)
+        if store == CredentialsStoreState.UNREADABLE:
+            raise ValueError("the external credential store cannot be read, so no credential_ref can be checked")
+        if absent:
             raise ValueError("auth.accounts credential_ref is unavailable in the external credential store")
 
     def evidence_mounts(self, task):

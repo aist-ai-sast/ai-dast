@@ -119,8 +119,6 @@ def _callback_facts(runs_dir, run_id, job, project_root, redactor):
         )
     except Exception as error:  # noqa: BLE001 - carried as an unusable channel, never out of here
         return oob_mod.callback_packet(
-            run_id,
-            job.job_id,
             status=oob_mod.ChannelStatus.UNAVAILABLE,
             detail=f"the callback channel could not be registered: {type(error).__name__}: {error}",
         )

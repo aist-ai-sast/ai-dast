@@ -629,7 +629,7 @@ def test_a_degraded_gate_reaches_the_metrics_from_the_command_that_records_it(tm
     )
     degraded = {dict(labels)["gate"]: value for labels, value in _samples(collector, "dast_run_gate_degraded").items()}
     assert degraded["network:route53-asset-source-login"] == 1.0
-    assert degraded["source-driven:prod-cross-validation-access"] == 0.0
+    assert degraded["source-driven:source-pin"] == 0.0
 
 
 def test_a_gate_whose_policy_forbids_degrading_is_refused(tmp_path):

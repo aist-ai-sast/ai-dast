@@ -27,7 +27,7 @@ from dastlib.domain import (
     plan_models as plan_models_mod,
     stand_models as stand_models_mod,
 )
-from dastlib.domain.launch_models import normalised_resolution
+from dastlib.domain.launch_models import LaunchAuthentication, normalised_resolution
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_control_models import QueuePage
 from dastlib.domain.workflow_models import EventLevel, LaunchMode, WorkflowOperation
@@ -572,26 +572,22 @@ def _record_declared_accesses(runtime, store, run_id):
 
 
 def _record_unprovisionable_accounts(store, run_id, prepared):
-    """State, at run start, each declared account the run will NOT provision.
+    """State at run start, while a person can still act, which declared accounts have no credential.
 
-    An `operator-supplied` row whose key the store lacks: a run cannot self-register it (admin-managed,
-    2FA, an SSO cookie the operator captures), so it drives neither the provisioning job nor the Phase-1
-    precondition. Not a gate — the run proceeds and the checks that need it settle inconclusive. What
-    this owes the operator is the fact, recorded once here rather than only as a scatter of inconclusive
-    checks with the reason to reconstruct afterwards.
+    Those this run cannot provision (admin-managed, 2FA, an SSO cookie the operator captures) leave their
+    checks inconclusive, and production's leave a re-test `not-tested`. Not a gate: the run proceeds.
     """
-    auth = prepared.get("auth") if isinstance(prepared, dict) else {}
-    refs = [str(ref) for ref in ((auth or {}).get("unprovisionable_account_refs") or ()) if str(ref).strip()]
-    if refs:
-        _event(
-            store,
-            run_id,
-            WorkflowOperation.STAGE_DEGRADED,
-            "accounts the run will not provision (operator-supplied, key absent): "
-            + ", ".join(refs)
-            + " — authenticated checks needing one settle inconclusive",
-            level=EventLevel.WARN,
-        )
+    auth = LaunchAuthentication.model_validate(prepared.get("auth") if isinstance(prepared, dict) else {})
+    for absent, what, settles in (
+        (auth.unprovisionable_account_refs, "accounts the run will not provision (operator-supplied, key absent)",
+         "authenticated checks needing one settle inconclusive"),
+        (auth.absent_production_account_refs, "production accounts without a stored credential",
+         "add one before Phase 7b, or a finding whose production re-test needs it is recorded not-tested"),
+    ):
+        refs = [ref for ref in absent if ref.strip()]
+        if refs:
+            _event(store, run_id, WorkflowOperation.STAGE_DEGRADED, f"{what}: {', '.join(refs)} — {settles}",
+                   level=EventLevel.WARN)
 
 
 def _probe_callback_channel(runtime, store, run_id):

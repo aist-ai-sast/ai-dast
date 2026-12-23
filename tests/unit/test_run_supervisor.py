@@ -162,11 +162,11 @@ def test_map_stream_line_emits_milestones_and_skipped_work(isolated_dast):
     assert (
         _line(
             _tool_use(
-                "dast gate-degraded --run-id r --gate source-driven:prod-cross-validation-access "
+                "dast gate-degraded --run-id r --gate source-driven:source-pin "
                 "--detail 'no prod credential'"
             )
         )
-        == "[WARN] gate degraded, work skipped: source-driven:prod-cross-validation-access — no prod credential"
+        == "[WARN] gate degraded, work skipped: source-driven:source-pin — no prod credential"
     )
 
 
@@ -256,9 +256,9 @@ def test_a_step_that_fails_is_corrected_and_a_stated_fact_waits_for_its_result(i
     assert _line(_tool_result("tu-2", is_error=False), counter) is None
 
     degraded = (
-        "dast gate-degraded --run-id r --gate source-driven:prod-cross-validation-access --detail 'no prod credential'"
+        "dast gate-degraded --run-id r --gate source-driven:source-pin --detail 'no prod credential'"
     )
-    skipped = "gate degraded, work skipped: source-driven:prod-cross-validation-access — no prod credential"
+    skipped = "gate degraded, work skipped: source-driven:source-pin — no prod credential"
     assert _line(_tool_use_with_id(degraded, "tu-3"), counter) is None
     assert _line(_tool_result("tu-3", is_error=False), counter) == f"[WARN] {skipped}"
     _line(_tool_use_with_id(degraded, "tu-4"), counter)
@@ -1028,6 +1028,19 @@ def test_a_published_run_settles_from_the_exit_status_the_runner_records(isolate
     assert cursor == 2
 
 
+def test_lines_written_as_the_process_ends_are_still_read(tmp_path):
+    """The process writes its last line and ends just as the reader asks whether it is still running."""
+    log = tmp_path / "session.log"
+    log.write_text("", encoding="utf-8")
+
+    class EndsWhenAsked:
+        def poll(self):
+            log.write_text("last line\n", encoding="utf-8")
+            return 0
+
+    assert [line for line in supervisor_stream_mod.tail_new_lines(log, EndsWhenAsked()) if line] == ["last line\n"]
+
+
 def test_second_run_rejected_while_first_is_active_then_allowed_after(isolated_dast):
     runtime = _fresh_run_supervisor(isolated_dast)
 
@@ -1583,12 +1596,13 @@ def test_failed_one_shot_activity_is_published_once_without_waiting_for_heartbea
     (run_dir / "activity.jsonl").write_text(
         "\n".join(
             (
-                json.dumps({"seq": 1, "job_id": "discovery", "exit_code": 0}),
+                json.dumps({"seq": 1, "job_id": "discovery", "exit_code": 1, "description": "grep with no match"}),
                 json.dumps(
                     {
                         "seq": 2,
                         "job_id": "discovery",
                         "exit_code": 127,
+                        "output_signals": ["binary-absent"],
                         "description": "query the assigned advisory source",
                     }
                 ),
@@ -1600,7 +1614,8 @@ def test_failed_one_shot_activity_is_published_once_without_waiting_for_heartbea
     counter = stream_log_mod.StreamCounters()
 
     assert stream_log_mod.activity_alert_lines(str(tmp_path), run_id, counter) == (
-        "[WARN] job discovery: shell action failed at evidence seq 2 — query the assigned advisory source",
+        "[WARN] job discovery: shell action failed at evidence seq 2 (binary-absent) — "
+        "query the assigned advisory source",
     )
     assert stream_log_mod.activity_alert_lines(str(tmp_path), run_id, counter) == ()
 

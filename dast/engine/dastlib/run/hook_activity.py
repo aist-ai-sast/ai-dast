@@ -1,8 +1,8 @@
 """The activity row a harness hook records about one tool call: one builder for every hook that writes one.
 
-The PostToolUse logger records a call that ran, the pre-tool engagement guard one it refused. Both attribute
-the row to the job the session is working, redact it the same way and isolate a torn trail the same way, so
-a row's shape and its corruption path do not depend on which hook wrote it.
+The activity logger records a call that ran, succeeded or failed; the pre-tool engagement guard one it
+refused. Both attribute the row to the job the session is working, redact it the same way and isolate a torn
+trail the same way, so a row's shape and its corruption path do not depend on which hook wrote it.
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ class HookedCall:
     description: str = ""
     #: As `ActivityRow.exit_code`.
     exit_code: int | str | None = None
+    #: As `ActivityRow.failed`.
+    failed: bool = False
 
 
 def record(layout, run_id, payload, call, *, source=activity_writer_mod.ActivitySource.LIVE_HOOK):
@@ -63,6 +65,7 @@ def record(layout, run_id, payload, call, *, source=activity_writer_mod.Activity
         description=description,
         output=output,
         exit_code=call.exit_code,
+        failed=call.failed,
         source=source,
     )
     result = activity_writer_mod.append(

@@ -3,6 +3,12 @@
 Updating a host that is already running. Placeholders are resolved in
 [Configuration](configuration.md#placeholders-used-in-these-pages).
 
+Agent sessions run from the runner's own engine checkout, not from what a release ships, so move that
+checkout first. With no unfinished run on the host, a stopped or paused one included, check out the revision
+there and run `git submodule update --init` in it: a check library older or newer than its engine loses the
+checks whose arguments the engine does not know. Run no `dast` command from the moved checkout until the release
+has finished: it would migrate the shared database before the release takes its backup.
+
 ```bash
 deployment/deploy release --config <config> \
     --known-hosts <known-hosts> \

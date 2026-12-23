@@ -27,19 +27,27 @@ def _is_verified_duplicate_column(conn, statement, error):
     return column in columns
 
 
+def _is_recorded(conn, name, checksum):
+    existing = conn.execute("SELECT checksum FROM schema_migrations WHERE name=?", (name,)).fetchone()
+    if existing and existing[0] != checksum:
+        raise MigrationDriftError(f"migration checksum changed: {name}")
+    return existing is not None
+
+
 def _apply_migration(conn, path):
     name = os.path.basename(path)
     with open(path, encoding="utf-8") as handle:
         sql = handle.read()
     checksum = _checksum(sql)
-    existing = conn.execute("SELECT checksum FROM schema_migrations WHERE name=?", (name,)).fetchone()
-    if existing:
-        if existing[0] != checksum:
-            raise MigrationDriftError(f"migration checksum changed: {name}")
+    if _is_recorded(conn, name, checksum):
         return
     statements = [statement.strip() for statement in sql.split(";") if statement.strip()]
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if _is_recorded(conn, name, checksum):
+            # Another process applied it while this one waited for the write lock.
+            conn.rollback()
+            return
         for statement in statements:
             try:
                 conn.execute(statement)

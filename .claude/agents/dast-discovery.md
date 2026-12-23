@@ -33,6 +33,6 @@ doctrine is an assignment requirement, not optional background material.
   row in this same result. Propose it only when it is a genuinely distinct finding; re-confirming an
   existing one spends a second check, verify and production validation on one vulnerability.
 - Return every related asset proved by evidence as a `scope_relations` row containing the exact asset, seed asset,
-  relation and the PostToolUse `evidence_seqs` that prove it. Do not test it merely because it was discovered: the host admits only relations
+  relation and the activity `evidence_seqs` that prove it. Do not test it merely because it was discovered: the host admits only relations
   already inside the engagement boundary and rejects the rest without widening this job's authority.
 - Propose skill growth only for techniques supported by observed results.

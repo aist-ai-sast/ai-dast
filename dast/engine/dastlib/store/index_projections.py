@@ -6,12 +6,11 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import kernel as kernel_mod, prepared_runbook, run_folder
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     artifact_models as artifact_models_mod,
     plan_models as plan_models_mod,
-    runbook_artifact_models as runbook_artifact_models_mod,
     verify_artifact_models as verify_artifact_models_mod,
     workflow_models as workflow_models_mod,
 )
@@ -110,217 +109,184 @@ def _cited_seqs(row):
     return f"evidence seqs: {','.join(str(seq) for seq in row.evidence_seqs)}" if row.evidence_seqs else ""
 
 
-def artifact_records_for_run(runs_dir, rid) -> list[ArtifactProjectionRow]:
-    out: list[ArtifactProjectionRow] = []
-    runbook_path = run_folder.runbook_file(runs_dir, rid)
-    runbook = runbook_artifact_models_mod.RunbookArtifact.model_validate(kernel_mod.jload(runbook_path, {}))
-    if runbook.says_anything():
+def _runbook_records(runs_dir, rid) -> list[ArtifactProjectionRow]:
+    """What the run prepared, one index row per resource, value, spec edit and note."""
+    runbook = prepared_runbook.read(runs_dir, rid)
+    if not runbook.says_anything():
+        return []
+    out = [ArtifactProjectionRow(
+        run_id=rid, artifact_type="runbook", item="__file__", status="present",
+        detail=run_folder.runbook_file(runs_dir, rid),
+    )]
+    for row in runbook.resources:
+        detail = row.model_dump(mode="json", exclude_defaults=True, exclude={"resource", "kind", "status"})
         out.append(
             ArtifactProjectionRow(
                 run_id=rid,
-                artifact_type="runbook",
-                item="__file__",
-                status="present",
-                detail=runbook_path,
+                artifact_type=f"runbook-{row.kind}",
+                item=row.resource,
+                status=row.status,
+                detail=json_text(detail),
             )
         )
-        for row in runbook.accounts_created:
+    for name, value in runbook.values.items():
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid, artifact_type="runbook-value", item=name, status="recorded", detail=value,
+            )
+        )
+    for artifact_type, entries in (("runbook-spec-edit", runbook.spec_edits), ("runbook-note", runbook.notes)):
+        for index, entry in enumerate(entries, 1):
             out.append(
                 ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="runbook-account",
-                    item=row.record_key,
-                    status="created",
-                    detail=json_text(row.payload),
+                    run_id=rid, artifact_type=artifact_type, item=f"item-{index:02d}", status="noted", detail=entry,
                 )
             )
-        for row in runbook.fixture_ids:
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="runbook-fixture",
-                    item=row.record_key,
-                    status="created",
-                    detail=json_text(row.payload),
-                )
-            )
-        for row in runbook.dependency_ids:
-            details = (
-                row.payload
-                if row.payload is not None
-                else {
-                    key: value
-                    for key, value in row.model_dump(by_alias=True, exclude_unset=True).items()
-                    if key not in {"record_key", "payload"} and value not in (None, "", {}, [])
-                }
-            )
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="runbook-dependency",
-                    item=row.record_key,
-                    status=row.status or "created",
-                    detail=json_text(details),
-                )
-            )
-        for row in runbook.spec_edits:
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="runbook-spec-edit",
-                    item=row.record_key,
-                    status="applied",
-                    detail=json_text(row.payload),
-                )
-            )
-        if runbook.summary_note:
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="runbook-note",
-                    item="summary",
-                    status="noted",
-                    detail=runbook.summary_note,
-                )
-            )
-        else:
-            for row in runbook.note_records:
-                out.append(
-                    ArtifactProjectionRow(
-                        run_id=rid,
-                        artifact_type="runbook-note",
-                        item=row.record_key,
-                        status="noted",
-                        detail=json_text(row.payload),
-                    )
-                )
+    return out
 
+
+def _version_rows(rid, fingerprints) -> list[ArtifactProjectionRow]:
+    """One row per version reading, each under an item of its own."""
+    out: list[ArtifactProjectionRow] = []
+    seen_versions = set()
+    for index, row in enumerate(fingerprints, 1):
+        # Keyed by asset and component together: `artifact_records` is keyed on the item, and a pool
+        # scenario establishes the same component on several assets.
+        item = f"{row.asset}/{row.component}" if row.asset else row.component
+        # Two readings of one component on one asset are two rows, not one: the item is the index's key.
+        item = f"{item}#{index}" if item in seen_versions else item
+        seen_versions.add(item)
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-version",
+                item=item,
+                status="observed",
+                detail=json_text(row.model_dump(by_alias=True, exclude_unset=True)),
+            )
+        )
+    return out
+
+
+def _discovery_records(runs_dir, rid) -> list[ArtifactProjectionRow]:
+    """What discovery recorded, one index row per lead, signal and version it named."""
     discovery_path = run_folder.discovery_file(runs_dir, rid)
     discovery = artifact_models_mod.DiscoveryArtifact.model_validate(kernel_mod.jload(discovery_path, {}))
-    if discovery.says_anything():
+    if not discovery.says_anything():
+        return []
+    out: list[ArtifactProjectionRow] = []
+    out.append(
+        ArtifactProjectionRow(
+            run_id=rid,
+            artifact_type="discovery",
+            item="__file__",
+            status="present",
+            detail=discovery_path,
+        )
+    )
+    out.extend(_version_rows(rid, discovery.version_fingerprints))
+    for row in discovery.cves_checked:
         out.append(
             ArtifactProjectionRow(
                 run_id=rid,
-                artifact_type="discovery",
-                item="__file__",
-                status="present",
-                detail=discovery_path,
+                artifact_type="discovery-cve",
+                item=row.identifier,
+                status=row.status,
+                detail=" | ".join(value for value in (row.reason, _cited_seqs(row)) if value),
             )
         )
-        seen_versions = set()
-        for index, row in enumerate(discovery.version_fingerprints, 1):
-            # Keyed by asset and component together: `artifact_records` is keyed on the item, and a pool
-            # scenario establishes the same component on several assets.
-            item = f"{row.asset}/{row.component}" if row.asset else row.component
-            # Two readings of one component on one asset are two rows, not one: the item is the index's key.
-            item = f"{item}#{index}" if item in seen_versions else item
-            seen_versions.add(item)
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-version",
-                    item=item,
-                    status="observed",
-                    detail=json_text(row.model_dump(by_alias=True, exclude_unset=True)),
-                )
+    for row in discovery.new_checks:
+        detail = " | ".join(
+            value for value in (row.check_id, row.skill, row.scope, row.reason, _cited_seqs(row)) if value
+        )
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-check",
+                item=row.item,
+                status=row.status,
+                detail=detail,
             )
-        for row in discovery.cves_checked:
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-cve",
-                    item=row.identifier,
-                    status=row.status,
-                    detail=" | ".join(value for value in (row.reason, _cited_seqs(row)) if value),
-                )
+        )
+    for row in discovery.candidate_findings:
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-candidate",
+                item=row.item,
+                status=row.status,
+                detail=row.detail,
             )
-        for row in discovery.new_checks:
-            detail = " | ".join(
-                value for value in (row.check_id, row.skill, row.scope, row.reason, _cited_seqs(row)) if value
+        )
+    for row in discovery.security_signals:
+        detail = " | ".join(
+            value
+            for value in (
+                row.provider,
+                row.severity,
+                row.mapped_target_surface,
+                row.correlation_type,
+                row.known_version,
             )
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-check",
-                    item=row.item,
-                    status=row.status,
-                    detail=detail,
-                )
+            if value
+        )
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-signal",
+                item=row.identifier,
+                status=row.validation_status or "pending-validation",
+                detail=detail,
             )
-        for row in discovery.candidate_findings:
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-candidate",
-                    item=row.item,
-                    status=row.status,
-                    detail=row.detail,
-                )
+        )
+    for row in discovery.signal_correlations:
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-signal-correlation",
+                item=row.signal_key,
+                status=row.validation_status or row.correlation_type,
+                detail=row.rationale or row.target_surface,
             )
-        for row in discovery.security_signals:
-            detail = " | ".join(
-                value
-                for value in (
-                    row.provider,
-                    row.severity,
-                    row.mapped_target_surface,
-                    row.correlation_type,
-                    row.known_version,
-                )
-                if value
+        )
+    for row in discovery.advisory_correlations:
+        detail = " | ".join(value for value in (row.advisory_source, row.subject, row.detail) if value)
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-advisory-correlation",
+                item=row.advisory_id,
+                status=row.applicability or row.severity,
+                detail=detail,
             )
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-signal",
-                    item=row.identifier,
-                    status=row.validation_status or "pending-validation",
-                    detail=detail,
-                )
+        )
+    for row in discovery.validation_candidates:
+        detail = " | ".join(value for value in ([row.target_surface] + row.source_signals + [row.reason]) if value)
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-validation-candidate",
+                item=row.item,
+                status=row.status or artifact_models_mod.LeadStatus.PENDING,
+                detail=detail,
             )
-        for row in discovery.signal_correlations:
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-signal-correlation",
-                    item=row.signal_key,
-                    status=row.validation_status or row.correlation_type,
-                    detail=row.rationale or row.target_surface,
-                )
+        )
+    for row in discovery.skill_growth:
+        out.append(
+            ArtifactProjectionRow(
+                run_id=rid,
+                artifact_type="discovery-skill-growth",
+                item=row.item,
+                status="proposed",
+                detail=json_text(row.payload),
             )
-        for row in discovery.advisory_correlations:
-            detail = " | ".join(value for value in (row.advisory_source, row.subject, row.detail) if value)
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-advisory-correlation",
-                    item=row.advisory_id,
-                    status=row.applicability or row.severity,
-                    detail=detail,
-                )
-            )
-        for row in discovery.validation_candidates:
-            detail = " | ".join(value for value in ([row.target_surface] + row.source_signals + [row.reason]) if value)
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-validation-candidate",
-                    item=row.item,
-                    status=row.status or artifact_models_mod.LeadStatus.PENDING,
-                    detail=detail,
-                )
-            )
-        for row in discovery.skill_growth:
-            out.append(
-                ArtifactProjectionRow(
-                    run_id=rid,
-                    artifact_type="discovery-skill-growth",
-                    item=row.item,
-                    status="proposed",
-                    detail=json_text(row.payload),
-                )
-            )
+        )
+    return out
 
+
+def _verification_records(runs_dir, rid) -> list[ArtifactProjectionRow]:
+    """Each finding's independent verdict."""
+    out: list[ArtifactProjectionRow] = []
     for vp in glob.glob(os.path.join(run_folder.verify_dir(runs_dir, rid), "*.json")):
         artifact = verify_artifact_models_mod.VerificationArtifact.model_validate(kernel_mod.jload(vp, {}))
         item = artifact.item or os.path.basename(vp)
@@ -336,6 +302,10 @@ def artifact_records_for_run(runs_dir, rid) -> list[ArtifactProjectionRow]:
             )
         )
     return out
+
+
+def artifact_records_for_run(runs_dir, rid) -> list[ArtifactProjectionRow]:
+    return [*_runbook_records(runs_dir, rid), *_discovery_records(runs_dir, rid), *_verification_records(runs_dir, rid)]
 
 
 def decision_rows_for_run(runs_dir, rid) -> list[DecisionProjectionRow]:

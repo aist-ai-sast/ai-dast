@@ -32,6 +32,8 @@ class LaunchAuthentication(ArtifactModel):
     credential_redaction: Mapping = {}
     missing_account_refs: Texts = []
     unprovisionable_account_refs: Texts = []
+    #: Production accounts with no stored credential, for a run whose findings are re-tested there.
+    absent_production_account_refs: Texts = []
 
 
 class OperatorGate(ArtifactModel):

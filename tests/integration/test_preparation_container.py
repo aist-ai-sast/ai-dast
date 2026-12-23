@@ -25,6 +25,7 @@ from dastlib.workflow.store import WorkflowStore
 from git import Actor, Repo
 
 IMAGE = os.environ.get("DAST_PREPARATION_TEST_IMAGE", "")
+BUILDER = os.environ.get("DAST_PREPARATION_TEST_BUILDER", "")
 PREPARATION = {"profiles": {"python": {"description": "Isolated source build", "image": IMAGE}}}
 pytestmark = pytest.mark.skipif(
     not IMAGE or not shutil.which("docker"), reason="requires the isolated OCI acceptance lane"
@@ -194,8 +195,7 @@ def test_cleanup_refuses_a_running_container_that_does_not_belong_to_its_receipt
 
 @pytest.mark.parametrize("buildkit", [False, True], ids=["installed-toolchain", "dockerfile-toolchain"])
 def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes(tmp_path, buildkit, request):
-    builder = os.environ.get("DAST_PREPARATION_TEST_BUILDER", "")
-    if buildkit and not builder:
+    if buildkit and not BUILDER:
         pytest.skip("requires an explicitly selected test BuildKit builder")
     namespace = str(tmp_path)
     credentials = tmp_path / "credentials.json"
@@ -210,7 +210,7 @@ def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes
                 "python": {
                     "description": "Synthetic application build and access probe",
                     "image": IMAGE,
-                    "builder": builder,
+                    "builder": BUILDER,
                 },
             },
         }
@@ -325,7 +325,7 @@ def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes
         assert package_access["package"]["password"] not in build_log.read_text()
         assert "redacted" in build_log.read_text()
         assert build_identity in build_log.read_text()
-        history = transport.command("buildx", "history", "ls", "--builder", builder, "--format", "{{json .}}")
+        history = transport.command("buildx", "history", "ls", "--builder", BUILDER, "--format", "{{json .}}")
         metadata = json.loads((build_log.parent / "build-metadata.json").read_text())
         assert not any(json.loads(line)["ref"] == metadata["buildx.build.ref"] for line in history.splitlines())
     assert set(built.artifacts) == {"app.pyz"}
@@ -429,5 +429,5 @@ def test_real_build_credential_capture_and_restart_do_not_repeat_external_writes
         failed_log = operation_directory(executor.root, namespace, "failed-build") / "build.log"
         assert package_access["package"]["password"] not in failed_log.read_text()
         assert "redacted" in failed_log.read_text()
-        history = transport.command("buildx", "history", "ls", "--builder", builder, "--format", "{{json .}}")
+        history = transport.command("buildx", "history", "ls", "--builder", BUILDER, "--format", "{{json .}}")
         assert not any(json.loads(line)["name"].startswith(failed.container + "@") for line in history.splitlines())

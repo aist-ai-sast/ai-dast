@@ -7,6 +7,7 @@ substitution, double-quoted whitespace/empty values, and escaped positional shel
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import shlex
 from collections.abc import Mapping
@@ -17,6 +18,9 @@ import yaml
 
 from dastlib import org_config
 from dastlib.domain import host_scope as host_scope_mod, resolved_target_models
+from dastlib.domain.agent_execution_models import AgentEngagementBoundary
+from dastlib.domain.runbook_artifact_models import PreparedResource
+from dastlib.domain.target_context_models import EnvRules
 from dastlib.registry import spec_models as spec_models_mod
 
 #: Check-skill invocation namespace and repository root.
@@ -50,18 +54,25 @@ class RunValues:
     oob: Mapping = dataclasses.field(default_factory=dict)
     #: Organisation-operated infrastructure declaration.
     operator: Mapping = dataclasses.field(default_factory=dict)
-    #: Setup-runbook outputs keyed by ``record_key``.
-    fixtures: Mapping = dataclasses.field(default_factory=dict)
+    #: The runbook's `values`, keyed by argument name.
+    prepared_values: Mapping = dataclasses.field(default_factory=dict)
     #: The run's declared-privilege identities, keys only.
     accounts: tuple[resolved_target_models.ResolvedAccount, ...] = ()
-    #: The target's `exclude` entries: hosts, CIDRs and `*.domain` patterns this engagement keeps out.
-    excluded: tuple = ()
+    #: Where the run may send traffic, and the assets this job names.
+    boundary: AgentEngagementBoundary = dataclasses.field(default_factory=AgentEngagementBoundary)
+    scope: tuple[str, ...] = ()
+    #: The resources the run prepared and still uses.
+    resources: tuple[PreparedResource, ...] = ()
+    #: Whether this run may run sqlmap.
+    sqlmap_allowed: bool = False
     #: Repository name -> checkout directory.
     source_checkouts: Mapping = dataclasses.field(default_factory=dict)
     #: The one source repository this job's plan rows name, or "" when they name none.
     repository: str = ""
     #: Project checkout root.
     project_root: str = ""
+    #: What the job may do to the asset, as the run granted it.
+    env_rules: str = ""
     #: Run/job identities for engine commands addressed to the current work item.
     run_id: str = ""
     job_id: str = ""
@@ -155,6 +166,29 @@ def _accounts_table(accounts) -> str:
     )
 
 
+def _scope_hosts(values: RunValues) -> str:
+    """Every host this job may contact by exact name: the engagement's own, and the ones the job itself names
+    that no exclusion covers."""
+    named = [entry for entry in values.scope
+             if not entry.startswith("*.") and not values.boundary.exclusion_of(entry)]
+    hosts = (host_scope_mod.canonical_host(entry) for entry in (*values.boundary.in_scope, *named))
+    return "\n".join(dict.fromkeys(filter(None, hosts)))
+
+
+def _scope_roots(values: RunValues) -> str:
+    """The domain of every `*.domain` entry the job names: hosts below it may be swept."""
+    domains = (host_scope_mod.normalize_host(entry) for entry in values.scope if entry.startswith("*."))
+    return "\n".join(dict.fromkeys(filter(None, domains)))
+
+
+def _resources_table(resources) -> str:
+    """The `resources` value: one JSON object per line, without its cleanup fields and evidence sequences."""
+    return "\n".join(
+        json.dumps(row.for_checks().model_dump(mode="json", exclude={"evidence_seqs"}), sort_keys=True)
+        for row in resources
+    )
+
+
 def _source_root(values: RunValues) -> str:
     """Return the checkout this job reads: the repository its rows name, or the sole declared one.
 
@@ -182,15 +216,11 @@ def _source_root(values: RunValues) -> str:
     return str(rows.get(declared[0]) or "") if declared else ""
 
 
-def _fixture_path(key: str):
-    """Build a reader for the fixture path recorded under an argument name."""
+def _prepared_value(key: str):
+    """Build a reader for the value the run's preparation recorded under an argument name."""
 
     def read(values: RunValues) -> str:
-        rows = values.fixtures if isinstance(values.fixtures, dict) else {}
-        payload = rows.get(key)
-        if isinstance(payload, dict):
-            return str(payload.get("path") or "")
-        return str(payload or "")
+        return str(values.prepared_values.get(key) or "")
 
     return read
 
@@ -242,6 +272,15 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         lambda values: values.work_dir,
         job_queryable=True,
     ),
+    "env_rules": ArgumentSource(
+        "what this job may do to the asset: `full`, `controlled-write` or `read-only`, each defined by the "
+        "autonomy envelope in `CLAUDE.md`. What a write proof is gated on",
+        "the rules this run granted the job",
+        # A job granted none may do the least, so a gate that only names the tiers it admits stays closed.
+        lambda values: values.env_rules or str(EnvRules.READ_ONLY),
+        job_queryable=True,
+        may_be_optional=False,
+    ),
     "oob_host": ArgumentSource(
         "this job's callback receiver — the interaction is the evidence",
         "this job's out-of-band channel",
@@ -249,8 +288,7 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         decided_at_plan=True,
     ),
     "run_id": ArgumentSource(
-        "this run's id, for an engine command a check addresses to its own run: "
-        '`dast oob stage "$run_id" --job "$job_id" --file …`',
+        "this run's id, for a `dast` command that must name the run it answers for",
         "the run this job belongs to",
         lambda values: values.run_id,
         may_be_optional=False,
@@ -363,10 +401,46 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         # In the one spelling every reader compares (`host_scope.canonical_exclusion`), so a URL or a port in
         # the spec's entry cannot make a check's own comparison miss it.
         lambda values: "\n".join(dict.fromkeys(
-            filter(None, (host_scope_mod.canonical_exclusion(entry) for entry in values.excluded)))),
+            filter(None, (host_scope_mod.canonical_exclusion(entry) for entry in values.boundary.excluded)))),
         job_queryable=True,
         query_only=True,
         empty_is_none=True,
+    ),
+    "scope_hosts": ArgumentSource(
+        "the hosts this job may contact by exact name, one per line. An exclusion does not apply to one: the "
+        "engagement listed it. Empty means none beyond the job's own `target_host`",
+        "the run's engagement boundary, and the job's own scope less what the engagement excludes",
+        _scope_hosts,
+        job_queryable=True,
+        query_only=True,
+        empty_is_none=True,
+    ),
+    "scope_roots": ArgumentSource(
+        "the domains under which this job may contact any host no exclusion names, one per line, each written "
+        "without `*.`. A domain only an exact host is listed under is not one. Empty means none",
+        "the `*.domain` entries of the job's own scope",
+        _scope_roots,
+        job_queryable=True,
+        query_only=True,
+        empty_is_none=True,
+    ),
+    "resources": ArgumentSource(
+        "what this run holds on the target or beside it: accounts, tenants, buckets, objects, files — one JSON "
+        "object per line with `resource`, `kind`, `status`, `resource_id`, `detail`, `details` and "
+        "`created_this_run`. Only one with `created_this_run: true`, or whose `details` or `detail` state that "
+        "this engagement owns it, is ours to change. Empty means the run holds none",
+        "the run's record of what it prepared",
+        lambda values: _resources_table(values.resources),
+        job_queryable=True,
+        query_only=True,
+        empty_is_none=True,
+    ),
+    "sqlmap_allowed": ArgumentSource(
+        "whether this run may run sqlmap, `yes` or `no`",
+        "the operator's presence in an attended run, the registered policy in an unattended one",
+        lambda values: "yes" if values.sqlmap_allowed else "no",
+        job_queryable=True,
+        query_only=True,
     ),
     "account_high": ArgumentSource(
         "the credentials-store key of the most-privileged identity this run holds — the principal that "
@@ -395,34 +469,33 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
     ),
     "apk_path": ArgumentSource(
         "the Android package under static analysis",
-        "a setup runbook's fixture recorded under `record_key: apk_path`",
-        _fixture_path("apk_path"),
+        "the `values.apk_path` entry this run's preparation recorded",
+        _prepared_value("apk_path"),
     ),
     "asar_path": ArgumentSource(
         "the Electron archive under static analysis",
-        "a setup runbook's fixture recorded under `record_key: asar_path`",
-        _fixture_path("asar_path"),
+        "the `values.asar_path` entry this run's preparation recorded",
+        _prepared_value("asar_path"),
     ),
 }
 
 
 def resolved_accounts(snapshot):
-    """The snapshot's declared-privilege identities as `RunValues.accounts` rows — keys, never secrets.
+    """A resolved target's declared-privilege identities as `RunValues.accounts` rows — keys, never secrets.
 
-    The one reader of them for plan, packet and `dast job`, read from the snapshot rather than re-derived:
-    Phase 0 already decided which stand and tier this run is on, and deciding it twice is how two answers
-    drift apart. A check that receives a key asks the shared credential mechanism for its value, which
-    keeps the secret out of the invocation line and the activity log.
+    The one reader of them for plan, packet and `dast job`; `snapshot` is the environment `facts.job_target`
+    answers.
     """
-    resolved = resolved_target_models.ResolvedTarget.model_validate(snapshot if isinstance(snapshot, dict) else {})
+    known = isinstance(snapshot, (dict, resolved_target_models.ResolvedTarget))
+    resolved = resolved_target_models.ResolvedTarget.model_validate(snapshot if known else {})
     return tuple(account for account in resolved.accounts if account.key)
 
 
 def resolved_auth_methods(snapshot):
-    """The snapshot's typed descriptors on this run's tier, shared by plan, packet and the methodology query.
+    """A resolved target's typed login descriptors, shared by plan, packet and `dast job`.
 
-    A `{host}` in a method's URLs becomes its asset's host on this run's tier; a method whose asset the
-    run does not address keeps the placeholder, which says the login is not on the tested tier.
+    A `{host}` in a method's URLs becomes its asset's host in that target; a method whose asset it does not
+    address keeps the placeholder, which says the login is not there.
     """
     resolved = resolved_target_models.ResolvedTarget.model_validate(snapshot)
     return tuple(method.on_tier(resolved.addresses) for method in resolved.auth_methods)
@@ -435,12 +508,16 @@ def run_values(
     work_dir="",
     operator=None,
     oob=None,
-    fixtures=None,
+    prepared_values=None,
     accounts=(),
-    excluded=(),
+    boundary=None,
+    scope=(),
+    resources=(),
+    sqlmap_allowed=False,
     source_checkouts=None,
     repository="",
     project_root="",
+    env_rules="",
     run_id="",
     job_id="",
     auth_methods=(),
@@ -450,14 +527,18 @@ def run_values(
         auth_methods=tuple(auth_methods or ()),
         target=str(target or ""),
         work_dir=str(work_dir or ""),
+        env_rules=str(env_rules or ""),
         run_id=str(run_id or ""),
         job_id=str(job_id or ""),
         callback=callback if isinstance(callback, dict) else {},
         oob=oob if isinstance(oob, dict) else {},
         operator=operator if isinstance(operator, dict) else {},
-        fixtures=fixtures if isinstance(fixtures, dict) else {},
+        prepared_values=prepared_values if isinstance(prepared_values, dict) else {},
         accounts=tuple(resolved_target_models.ResolvedAccount.model_validate(row) for row in accounts or ()),
-        excluded=tuple(str(entry) for entry in excluded or () if str(entry).strip()),
+        boundary=boundary or AgentEngagementBoundary(),
+        scope=tuple(scope or ()),
+        resources=tuple(resources or ()),
+        sqlmap_allowed=bool(sqlmap_allowed),
         source_checkouts=(source_checkouts if isinstance(source_checkouts, dict) else {}),
         repository=str(repository or ""),
         project_root=str(project_root or ""),

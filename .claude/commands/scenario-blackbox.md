@@ -37,5 +37,4 @@ Only a distinct `controlled-write` production tier creates Phase 7b work. Re-tes
 policy and record the matching `PRODVAL-<check-id>` verdict. A single-tier
 black-box target has no separate production verdict.
 
-This scenario performs the same engine-owned production-access measurement and gate as source-driven; the rule
-is stated in full in `.claude/commands/scenario-source-driven.md` § Production cross-validation.
+The packet states the production environment. The rule is stated in full in `.claude/commands/scenario-source-driven.md` § Production cross-validation.

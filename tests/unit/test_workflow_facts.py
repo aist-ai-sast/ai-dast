@@ -78,21 +78,21 @@ def test_the_tracker_status_is_the_one_the_sync_recorded(tmp_path):
         assert facts_mod.tracker_status(str(runs_dir), run_id) is None
 
 
-def test_dependency_records_remain_in_the_runbook_instead_of_being_copied_to_resolved_target(tmp_path):
-    """Resolved target declares the precondition; the runbook remains its prepared-record owner."""
+@pytest.mark.parametrize(("rules", "depends_on", "needed"), [
+    ("full", [], True),
+    ("controlled-write", [{"target": "catalog"}], True),
+    ("controlled-write", [], False),
+    ("read-only", [], False),
+])
+def test_a_run_prepares_its_environment_when_its_rules_or_its_dependencies_call_for_it(
+        tmp_path, rules, depends_on, needed):
+    """Skipped, a production-tier target's checks would meet a dependency nobody prepared or explained."""
     runs_dir, run_id = _run(tmp_path)
-    resolved = runs_dir / run_id / "snapshot" / "resolved-target.json"
-    runbook = runs_dir / run_id / "artifacts" / "runbook.json"
+    (runs_dir / run_id / "work").mkdir(exist_ok=True)
+    _write(runs_dir / run_id / "work" / "launch.json", {"run_id": run_id, "prepared": {"env_rules": rules}})
+    _write(runs_dir / run_id / "snapshot" / "resolved-target.json", {"target_name": "t", "depends_on": depends_on})
 
-    _write(resolved, {"target_name": "t", "depends_on": [{"id": "cloud-db"}]})
-    _write(runbook, {"created_dependencies": [{
-        "record_key": "cloud-db", "host": "db.example", "status": "ready",
-    }]})
-
-    assert facts_mod.has_dependencies(str(runs_dir), run_id) is True
-    assert "resolved_dep_artifacts" not in json.loads(resolved.read_text(encoding="utf-8"))
-    assert json.loads(runbook.read_text(encoding="utf-8"))["created_dependencies"][0]["host"] == \
-        "db.example"
+    assert facts_mod.needs_environment_preparation(str(runs_dir), run_id) is needed
 
 
 def test_missing_accounts_are_read_from_the_immutable_launch_preparation(tmp_path):

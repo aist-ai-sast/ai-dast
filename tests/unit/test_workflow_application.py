@@ -2353,7 +2353,7 @@ def test_the_teardown_stage_verifies_the_closing_attempt_that_actually_closed_th
     second = store.claim(run_id, "worker", job_id=closer)
     write_closing_run(
         runs_dir, run_id, env_rules="full",
-        runbook={"created_resources": [{
+        runbook={"resources": [{"status": "ready",
             "resource": "dependency:server", "resource_id": "server-1", "kind": "dependency",
             "created_this_run": True, "ownership_marker": "run-marker",
         }]},
@@ -2901,3 +2901,26 @@ def test_the_terminal_release_reports_a_run_whose_cleanup_was_verified_as_torn_d
     assert facts.teardown_complete is True, "the finalizer's own verdict, not just the report"
     assert state.terminal_outcome.teardown_state == "complete"
     assert outcome["complete"] is True
+
+
+def test_a_teardown_stage_that_raises_still_leaves_the_host_off_the_runs_connection(tmp_path, monkeypatch):
+    """A record the stage cannot read is that run's shortfall; the next run must not start on its VPN."""
+    runtime = _runtime(tmp_path)
+    run_id = _finalizable_run(runtime)
+    artifacts = Path(runtime.layout.runs_dir) / run_id / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "teardown.json").write_text(json.dumps({
+        "run_id": run_id, "ok": False, "cleanup_verified": False,
+        "connection": {"mode": "protonvpn", "ok": False, "detail": "not dropped yet"},
+    }), encoding="utf-8")
+    monkeypatch.setattr(application.teardown_mod.connection_mod, "drop_connection", _dropped)
+
+    def unreadable():
+        raise ValueError("the stored runbook does not validate")
+
+    facts = StageFacts()
+    application.finalize_run(runtime, run_id, callables=_stage_table(teardown=unreadable), facts=facts)
+
+    settled = json.loads((artifacts / "teardown.json").read_text(encoding="utf-8"))
+    assert settled["connection"]["ok"] is True
+    assert facts.teardown_complete is False

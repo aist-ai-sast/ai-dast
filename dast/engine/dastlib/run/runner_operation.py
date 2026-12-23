@@ -10,7 +10,7 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from dastlib import kernel, run_folder, secret_scrub
+from dastlib import current_run, kernel, run_folder, secret_scrub
 from dastlib.domain.operation_models import OperationExecution
 from dastlib.preparation.models import PreparationRequest
 from dastlib.run import activity_writer, runner_host, session_registry, session_sandbox
@@ -94,7 +94,7 @@ def execute(store, run_id, job_id, claim_token, *, attempt, layout, popen=subpro
         ts=kernel.now_iso(), agent=operation.operation_id, agent_type="host-operation",
         session=operation.operation_id, job_id=job_id, attempt=attempt, phase=phase,
         command=command, output=result.output, description=redactor(operation.request.description),
-        redaction=redactor.status, exit_code=result.exit_code,
+        redaction=redactor.status, exit_code=result.exit_code, failed=result.exit_code != 0,
         tool_use_id=operation.operation_id, source=activity_writer.ActivitySource.HOST_OPERATION,
     )
     receipt = activity_writer.append(layout.runs_dir, run_id, record,
@@ -125,9 +125,13 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
                                       die_with_parent=True)
             if operation.request.deadline <= datetime.now(UTC):
                 raise TimeoutError("operation deadline expired before launch")
+            # The experiment is a session of this run like the agent's own, so a `dast` command in it answers
+            # for this run and never for whichever run the host armed last.
+            current_run.write_session(layout.history_dir, run_id, session=operation.operation_id)
             process = popen(list(sandbox.command), stdin=subprocess.DEVNULL, stdout=output,
                             stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
-                            cwd=layout.project_root)
+                            cwd=layout.project_root,
+                            env={**os.environ, current_run.SESSION_ENV_VARS[0]: operation.operation_id})
             session_registry.register(
                 layout.runs_dir, run_id, session_id=operation.operation_id,
                 facts=session_registry.SessionUpdate(
@@ -156,6 +160,7 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
                         terminal_event=session_registry.process_exit_event(process.poll()),
                     ),
                 )
+            current_run.clear_session(layout.history_dir, session=operation.operation_id)
         output.seek(0)
         captured = redactor(output.read(OUTPUT_LIMIT).decode("utf-8", "replace"))
     return OperationExecution(exit_code=exit_code, output=captured, detail=watch.detail, uncertain=watch.uncertain)

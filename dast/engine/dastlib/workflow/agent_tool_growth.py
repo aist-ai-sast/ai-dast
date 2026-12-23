@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import os
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import run_folder
 from dastlib.domain import agent_execution_models
 from dastlib.domain.agent_execution_models import ToolOutcome, is_package_name
-from dastlib.run import host_toolchain as host_toolchain_mod
+from dastlib.run import activity_evidence as activity_evidence_mod, host_toolchain as host_toolchain_mod
 from dastlib.workflow.agent_input_context import is_unread
 from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
@@ -39,20 +39,6 @@ def close_tool_estate(layout, decision):
         )
     except ValueError as error:
         raise AgentResultInvalid(f"tool-growth estate assessment failed: {error}") from error
-
-
-def evidence_sequences(runs_dir, run_id):
-    """The seq of every activity row whose cited evidence file exists in the run folder."""
-    found = set()
-    try:
-        for row, _line in kernel_mod.jsonl_rows(run_folder.activity_log_file(runs_dir, run_id)):
-            if row is not None and isinstance(row.get("seq"), int):
-                evidence = str(row.get("evidence_file") or "")
-                if evidence and os.path.isfile(os.path.join(run_folder.run_dir(runs_dir, run_id), evidence)):
-                    found.add(row["seq"])
-    except OSError:
-        pass
-    return found
 
 
 def prepare_tool_growth(layout, decision, job, result):
@@ -94,9 +80,10 @@ def _validate_rows(layout, result, artifact):
         raise AgentResultInvalid("tool_growth rows need an exact binary and purpose")
     if any(not is_package_name(row.package) for row in artifact.tools):
         raise AgentResultInvalid("tool_growth accepts distro package names only")
-    available = evidence_sequences(layout.runs_dir, result.run_id)
-    if any(not row.evidence_seqs or not set(row.evidence_seqs) <= available for row in artifact.tools):
-        raise AgentResultInvalid("tool_growth rows need existing job evidence sequences")
+    available = activity_evidence_mod.citable(layout.runs_dir, result.run_id)
+    for row in artifact.tools:
+        if fault := activity_evidence_mod.fault(row.evidence_seqs, available):
+            raise AgentResultInvalid(f"the `evidence_seqs` of tool_growth row {row.binary!r} {fault}")
 
 
 def _prepared_history(decision, result):

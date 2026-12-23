@@ -21,8 +21,8 @@ Read this file only when the work order says `launch_mode: unattended`.
 - The admitted `engagement_boundary`, `env_rules`, target, tier, stand, depth and scope are immutable authority.
   A child job or related-scope proposal may narrow or prove a relation inside it, never widen it.
 - Research CLI remains owned by the check being performed; do not turn its tools into `dastlib` operators.
-  For sqlmap specifically, `autonomous_policy.sqlmap.allow: false` skips it and `true` permits only the
-  check's declared non-destructive profile. No shell/file/RCE option is authorized by that policy.
+  For sqlmap specifically, `dast job sqlmap_allowed` answers whether this run may use it, and `yes` permits
+  only the check's declared non-destructive profile. No shell/file/RCE option is authorized by that policy.
 
 ## Research behaviour
 
@@ -39,7 +39,7 @@ not silently skipped.
 
 AIST receives the host's durable workflow transitions, whatever the job's session writes to its stream as the
 runner publishes it, and the job's terminal structured outcome. Record probe commands and evidence through the
-activity hook while the job runs; that record is the canonical evidence of a command having run. The Python supervisor publishes a failed shell action immediately from that durable record; every five
+activity hook while the job runs; that record is the canonical evidence of a command having run. When a tool inside a shell action does not do its work, the Python supervisor publishes that at once from the durable record; every five
 minutes it also reports the active assignment/current surface, phase-job completion percentage, durable action
 count, newest evidence sequence and settled-verdict tally, without asking the model for another turn.
 Preserve substantive findings, degradations and blockers in the terminal result without credentials, personal

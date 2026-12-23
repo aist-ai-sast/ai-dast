@@ -76,6 +76,33 @@ def test_main_records_session_job_attempt_and_tool_identity(hook_run, monkeypatc
     }
 
 
+@pytest.mark.parametrize("error", [
+    "Exit code 127\n/bin/bash: line 1: aws: command not found",
+    "Command timed out after 2m 0s",
+])
+def test_a_command_that_failed_is_recorded_and_its_sequence_told_to_the_agent(
+    hook_run, monkeypatch, capsys, error,
+):
+    """The platform reports a failed call under its own event, with `error` in place of `tool_response`.
+
+    An agent reporting a missing binary has only that call to cite, so without its row the host refuses the
+    result it asked for.
+    """
+    _provenance(monkeypatch, session_registry_mod.SessionRecord())
+
+    run_dir = hook_run("run-failed-call", {
+        "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_use_id": "tool-19",
+        "session_id": "session-6", "tool_input": {"command": "aws s3 ls"}, "error": error,
+    })
+
+    row = json.loads(Path(run_dir, "activity.jsonl").read_text(encoding="utf-8"))
+    assert row["out_tail"] == error and row["failed"] is True
+    assert error in Path(run_dir, row["evidence_file"]).read_text(encoding="utf-8")
+    hook = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert hook["hookEventName"] == "PostToolUseFailure"
+    assert "activity seq 1" in hook["additionalContext"]
+
+
 def test_the_hook_registers_the_transcript_and_the_subagent_it_attributes_the_command_to(
     hook_run, tmp_path, capsys,
 ):
@@ -178,7 +205,7 @@ def test_concurrent_appends_return_unique_evidence_context(tmp_path):
             str(runs_dir), run_id,
             hook_activity_mod.activity_writer_mod.ActivityRow(command=f"probe-{index}"),
             evidence_text=f"output-{index}")
-        return activity_logger.hook_response(result)["hookSpecificOutput"]["additionalContext"]
+        return activity_logger.hook_response(result, "PostToolUse")["hookSpecificOutput"]["additionalContext"]
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         contexts = list(pool.map(append, range(16)))
@@ -213,9 +240,8 @@ def test_both_writers_of_the_row_record_the_same_failure_signature(tmp_path):
     assert appended.signals == ("binary-absent",)
 
 
-def test_the_failed_filter_finds_a_tool_that_never_ran(tmp_path, capsys):
-    """`--failed` gated on `exit_code` alone answered nothing: the Bash tool response carries no exit
-    status, so the field is null in almost every row and the query for "what failed" found nothing."""
+def test_the_failed_filter_finds_a_failed_command_and_a_tool_that_never_ran(tmp_path, capsys):
+    """A failed call carries no exit status, and a tool that never ran can hide in a call that succeeded."""
 
     from dastlib.run import activity as activity_mod, activity_writer as activity_writer_mod
 
@@ -228,6 +254,9 @@ def test_the_failed_filter_finds_a_tool_that_never_ran(tmp_path, capsys):
     activity_writer_mod.append(
         str(runs_dir), run_id, activity_writer_mod.ActivityRow(command="curl -s https://t"),
         evidence_text="$ curl -s https://t\n\n<html>ok</html>\n")
+    activity_writer_mod.append(
+        str(runs_dir), run_id, activity_writer_mod.ActivityRow(command="curl -s https://closed", failed=True),
+        evidence_text="$ curl -s https://closed\n\nExit code 7\n")
 
     from types import SimpleNamespace
 
@@ -238,5 +267,5 @@ def test_the_failed_filter_finds_a_tool_that_never_ran(tmp_path, capsys):
 
     assert status == 0
     assert [json.loads(line)["command"] for line in printed.out.splitlines()] == [
-        "httpx -u https://t"]
-    assert "1 of 2 row(s)" in printed.err
+        "httpx -u https://t", "curl -s https://closed"]
+    assert "2 of 3 row(s)" in printed.err

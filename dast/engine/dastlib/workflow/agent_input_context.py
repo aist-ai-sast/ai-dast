@@ -22,12 +22,15 @@ from dastlib.domain import (
     runbook_artifact_models,
 )
 from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.launch_models import RunPreparation, WorkflowLaunch
 from dastlib.domain.workflow_models import (
     SESSION_OPEN_JOB_STATUSES,
     JobLedger,
     JobPurpose,
     may_have_external_side_effects,
 )
+from dastlib.layout import document_reference
+from dastlib.registry.target_bundles import reviewed_document_roots
 from dastlib.run.activity_writer import ActivityEvidence
 from dastlib.source_archives import archive_path, materialize_source_archive
 from dastlib.workflow import job_refusals as job_refusals_mod, skill_arguments
@@ -172,10 +175,7 @@ class _Projection:
             if required:
                 raise AgentInputBuildError(f"required prepared reference is unreadable: {path}: {error}") from error
             return ""
-        reference = (
-            os.path.relpath(checked, self.project_root)
-            if os.path.commonpath((checked, self.project_root)) == self.project_root else checked
-        )
+        reference = document_reference(self.project_root, checked)
         self.hashes[reference] = "sha256:" + hashlib.sha256(raw).hexdigest()
         return reference
 
@@ -272,6 +272,7 @@ def _recovery_context(projection, job):
                     command=str(row.get("command") or ""),
                     description=str(row.get("description") or ""),
                     exit_code=row.get("exit_code"),
+                    failed=bool(row.get("failed")),
                     evidence_file=str(row.get("evidence_file") or ""),
                 )
             )
@@ -496,23 +497,25 @@ def _launch_payload(projection):
 def _runbook_payload(projection):
     return projection.json(
         run_folder.runbook_file(projection.runs_dir, projection.run_id),
-        default=runbook_artifact_models.RunbookArtifact().model_dump(by_alias=True, exclude_unset=True),
+        default={},
     )
 
 
-def _prepared_launch(launch):
-    launch = launch if isinstance(launch, dict) else {}
-    prepared = launch.get("prepared") if isinstance(launch.get("prepared"), dict) else {}
-    return launch, prepared
+def _launch_preparation(launch) -> RunPreparation:
+    return WorkflowLaunch.model_validate(launch if isinstance(launch, dict) else {}).prepared
 
 
-def _auth_projection(launch):
-    _launch, prepared = _prepared_launch(launch)
-    auth = prepared.get("auth") if isinstance(prepared.get("auth"), dict) else {}
+def _auth_projection(launch, runbook):
+    """How the run signs in. An account a job has since made usable is no longer one it lacks."""
+    auth = _launch_preparation(launch).auth
+    usable = {
+        row.resource for row in runbook.of_kind(runbook_artifact_models.ResourceKind.ACCOUNT)
+        if row.usable
+    }
     return AuthProjection(
-        methods=tuple(auth.get("methods") or []),
-        credentials_store=str(auth.get("credentials_store") or ""),
-        missing_account_refs=tuple(str(value) for value in auth.get("missing_account_refs") or []),
+        methods=tuple(auth.methods or []),
+        credentials_store=auth.credentials_store,
+        missing_account_refs=tuple(ref for ref in auth.missing_account_refs if ref not in usable),
     )
 
 
@@ -530,59 +533,29 @@ def _resolved_accounts(p) -> tuple:
     return skill_arguments.resolved_accounts(p.json(run_folder.resolved_target_file(p.runs_dir, p.run_id)))
 
 
-def _fixtures_by_key(payload) -> dict:
-    """What the setup runbook prepared, keyed by its `record_key`.
-
-    A file path reaches a check only through here, because no run value carries one. The runbook agent
-    owes every fixture a stable explicit key, so the argument map addresses one by that key rather than
-    the check searching the packet for a row that looks right.
-    """
-    artifact = runbook_artifact_models.RunbookArtifact.model_validate(payload if isinstance(payload, dict) else {})
-    return {row.record_key: row.payload for row in artifact.fixture_ids if row.record_key}
+def _runbook(p) -> runbook_artifact_models.RunbookArtifact:
+    payload = _runbook_payload(p)
+    return runbook_artifact_models.RunbookArtifact.model_validate({} if is_unread(payload) else payload)
 
 
-def _prepared_resources(
-    payload,
-    *,
-    account_refs=(),
-    dependency_refs=(),
-    include_accounts=True,
-    include_fixtures=True,
-    include_dependencies=True,
-    include_resources=False,
-):
-    """Select existing runbook rows without inventing another runbook representation."""
-    artifact = runbook_artifact_models.RunbookArtifact.model_validate(payload if isinstance(payload, dict) else {})
-    wanted_accounts = {str(value) for value in account_refs if str(value)}
-    wanted_dependencies = {str(value) for value in dependency_refs if str(value)}
+def _prepared_for_checks(runbook):
+    """What a job that tests the prepared stand receives: the resources in use, without their cleanup fields."""
     return PreparedResources(
-        accounts=tuple(
-            row
-            for row in artifact.accounts_created
-            if include_accounts and (not wanted_accounts or row.record_key in wanted_accounts)
-        ),
-        fixtures=tuple(artifact.fixture_ids) if include_fixtures else (),
-        dependencies=tuple(
-            row
-            for row in artifact.dependency_ids
-            if include_dependencies and (not wanted_dependencies or row.record_key in wanted_dependencies)
-        ),
-        resources=tuple(artifact.created_resources) if include_resources else (),
+        resources=tuple(row.for_checks() for row in runbook.in_use()),
+        values=runbook.values,
+        notes=tuple(runbook.notes),
     )
 
 
 def _prepared_runbooks(p, *, references=(), generic=()):
     """Return exact reviewed runbook references; bulky procedures stay readable on demand."""
     target_name = str(p.target_spec.name or "")
-    shared_root = os.path.realpath(
-        p.target_spec.bundle.shared_runbooks_directory if p.target_spec.bundle
-        else os.path.join(p.project_root, "dast", "runbooks")
-    )
     current_target = os.path.realpath(
         p.target_spec.directory or os.path.join(p.project_root, "dast", "targets", target_name)
     )
     manifest = p.target_spec.bundle.verify() if p.target_spec.bundle is not None else None
-    target_root = current_target if p.target_spec.bundle else os.path.dirname(current_target)
+    target_root, shared_root = reviewed_document_roots(
+        p.target_spec.bundle, project_root=p.project_root, targets_dir=os.path.dirname(current_target))
     paths = {os.path.realpath(os.path.join(shared_root, value)) for value in generic if str(value).strip()}
     for reference in references:
         if str(reference).strip():

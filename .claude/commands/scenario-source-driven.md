@@ -34,7 +34,7 @@ operator; the workflow owns every shared mechanical phase. An agent must not rep
   requested version, `DIVERGENT` a stand on a line cut off it, `COMMIT_RESOLUTION_FAILED` a stand whose deployed
   version could not be read. A refusal can also carry `MISSING_SAFETY_LABEL`, `EXPLICITLY_DENIED`,
   `REPOSITORY_MISMATCH` or `UNRESOLVED_COMMIT` — report whichever codes it names.
-- AWS and production access gates are resolved by the workflow. An agent records the research consequence of a
+- AWS access gates are resolved by the workflow. An agent records the research consequence of a
   degradation but does not resolve or waive the gate itself.
 - A dependency declared by `depends_on` needs the full build/launch/bind semantics in its runbook job, not only a
   reachability check.
@@ -82,9 +82,8 @@ production target under `controlled-write` rules. Never modify another user's re
 - Every finding records the derived id `PRODVAL-<check-id>`; the base id is already registered plan/job work.
 - Use `vuln`, `safe`, `inconclusive` or `not-tested` with evidence/reason. Missing access is an explicit
   `not-tested`, not an absent verdict.
-- The engine measures production authentication first (`artifacts/prod-access.json`) and puts the
-  `prod-cross-validation-access` gate only to a run whose production access that measurement leaves
-  unproven — `unavailable`, or no measurement covering the work now due. Anything the probe could not
-  measure answers `unknown` — a transport fault, an unreadable credentials store, a grant it cannot
-  form, a run whose own production standing it cannot read — and this work then settles reachability
-  itself with its own verdict.
+- The packet's `target` is the production environment: its rules, declared login methods and account
+  references. This work establishes production access itself, with whichever declared login the product has,
+  and settles only its own finding.
+- Reproduce what needs no login without one. A production account with no stored credential, named in
+  `target.account_gaps`, makes `not-tested` only a finding whose re-test needs that account.

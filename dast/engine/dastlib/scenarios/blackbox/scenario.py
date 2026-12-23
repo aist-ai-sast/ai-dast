@@ -73,9 +73,7 @@ def steps():
     """The investigative additions: recon first, then conditional production validation."""
     return (
         *fixed_host_mod.recon_steps(scenario_type, label="black-box"),
-        *fixed_host_mod.prod_validation_steps(
-            scenario_type, gate=gate_named(gates(), "prod-cross-validation-access", scenario_type).name,
-        ),
+        *fixed_host_mod.prod_validation_steps(scenario_type),
     )
 
 
@@ -90,17 +88,12 @@ def authorization_spec_paths():
 
 
 def gates():
-    """Return conditional AWS-session and production-validation gates."""
+    """Return the conditional AWS-session gate."""
     return (
         fixed_host_mod.aws_sso_login_gate(
             why="A tier that names an `aws_profile` needs a live AWS session to resolve, and whether one can be "
             "obtained without a person depends on how that profile gets its credentials — the gate contract "
             "branches on that. A tier with a fixed host and no profile never reaches this gate.",
-        ),
-        fixed_host_mod.prod_cross_validation_gate(
-            why="Doctrine requires a production verdict for every confirmed finding when the spec declares a "
-            "controlled-write prod tier distinct from the tested stand, and reaching prod needs credentials "
-            "only a person can supply. Continuing records each missing verdict as not-tested with its reason.",
         ),
     )
 

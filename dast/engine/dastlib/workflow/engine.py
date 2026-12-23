@@ -460,10 +460,8 @@ def _mint_derived_queue_jobs(store, run_id, phase, facts, *, mode, load_spec, ca
             continue
         step = queue_steps.get(queue_name)
         if step is not None:
-            # Work arriving after its phase closed needs that phase's own preparation re-driven before its
-            # gate is judged: the prod-access measurement taken when nothing owed a production verdict
-            # answers a different question than the one now being asked, and its step reports itself
-            # unsettled for exactly that reason.
+            # Work arriving after its phase closed needs that phase's own preparation re-driven before the
+            # step's gate, when it names one, is judged.
             held = scenario_steps_mod.scenario_steps(
                 store,
                 run_id,
@@ -574,7 +572,6 @@ def _decision_for_claim(store, run_id, claim):
         work_order=engine_jobs_mod.work_order_for(store, run_id, claim),
         agent_contract=claim.agent_contract,
         agent_profile=contract.profile,
-        result_schema=contract.result_schema(claim.launch_mode),
     )
 
 

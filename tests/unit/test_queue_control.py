@@ -138,6 +138,8 @@ def test_registered_wait_retains_stand_and_resumes_once_with_real_process_error(
     row = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
     assert row.status == "pending" and row.operations[-1].state == "failed"
     assert row.operations[-1].exit_code == 7 and row.operations[-1].evidence_seq == 1
+    trail = Path(run_folder.activity_log_file(store.runs_dir, run_id)).read_text(encoding="utf-8")
+    assert json.loads(trail)["failed"] is True
     assert (
         "experiment failed at its own assertion" in Path(store.runs_dir, run_id, "evidence/auto/0001.txt").read_text()
     )
@@ -396,7 +398,6 @@ def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_pa
     packet.write_text(json.dumps({"scenario": {"type": "source-driven"}}))
 
     masked = []
-
     def capture(argv, **kwargs):
         masked.append(tuple(kwargs.get("masked_paths") or ()))
         return SimpleNamespace(command=tuple(argv))
@@ -408,6 +409,36 @@ def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_pa
 
     assert masked == [(str(tmp_path / "source-target"), str(tmp_path / "workspace" / "preparation"))], \
         "the experiment runs with the mask its run's scenario declares, not one the packet names"
+
+
+def test_a_delegated_experiment_answers_for_its_own_run_and_not_the_one_armed_last(queue, tmp_path):
+    """A run resumed after another one ended would otherwise read the other run's callbacks."""
+    import sys
+    from types import SimpleNamespace
+
+    from dastlib import current_run
+    from dastlib.run import runner_operation
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    layout = instance_layout(tmp_path, runs_dir=store.runs_dir)
+    current_run.write(layout.history_dir, "a-later-run")
+    held = store.claim(run_id, "worker", job_id="research")
+    script = (f"import sys; sys.path.insert(0, {str(Path(current_run.__file__).parents[1])!r}); "
+              f"from dastlib import current_run; print(current_run.read_for_session({layout.history_dir!r}))")
+    store.wait_for_operation(
+        run_id, held.job_id, held.claim_token, attempt=held.attempt,
+        request={"argv": [sys.executable, "-c", script], "deadline": _deadline(store), "description": "Ask the run"},
+    )
+    assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
+
+    runner_operation.execute(
+        store, run_id, held.job_id, held.claim_token, attempt=held.attempt, layout=layout,
+        sandbox_builder=lambda argv, **_kwargs: SimpleNamespace(command=tuple(argv)),
+    )
+
+    assert Path(store.runs_dir, run_id, "evidence/auto/0001.txt").read_text().rstrip().endswith(run_id)
+    assert current_run.read(layout.history_dir) == "a-later-run"
 
 
 def _freeze_handoff_authority(

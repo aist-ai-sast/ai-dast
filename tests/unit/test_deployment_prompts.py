@@ -208,6 +208,10 @@ def test_a_complete_session_writes_a_config_the_validator_accepts(tmp_path, repo
     assert config.allowed_targets == ((target,) if target else ())
     assert config.autonomous_policy["aws_session"] == {"on_unavailable": "fail"}
     module = _module("deployment_config")
+    # An instance's file written before the setting was retired still deploys, without it.
+    older = {**written["dast_gateway_autonomous_policy"], "prod_validation": {"on_unavailable": "abort"}}
+    carried = module.GatewayDeploymentConfig.from_mapping({**written, "dast_gateway_autonomous_policy": older})
+    assert carried.autonomous_policy == config.autonomous_policy
     for flag in ("oob_relay_responder", "oob_relay_ntlm", "oob_relay_jndi",
                  "oob_relay_listener", "oob_relay_smb", "oob_relay_ftp", "saml_idp_enabled"):
         module.GatewayDeploymentConfig.from_mapping({**written, flag: False})

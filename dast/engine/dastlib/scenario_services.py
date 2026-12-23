@@ -13,7 +13,7 @@ from dastlib import (
 )
 from dastlib.recon import collector as recon_collector_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import prod_access as prod_access_mod, snapshot_runtime as snapshot_runtime_mod
+from dastlib.run import snapshot_runtime as snapshot_runtime_mod
 from dastlib.scenarios import base as scenarios_base_mod
 from dastlib.workflow import gates as workflow_gates_mod
 
@@ -88,10 +88,6 @@ def _resolve_source_pin(*args, **kwargs):
     return source_pin_mod.resolve_source_pin(*args, **kwargs)
 
 
-def _probe_prod_access(*args, **kwargs):
-    return prod_access_mod.handler(*args, **kwargs)
-
-
 def _hosts_claimed_by_autonomous_targets(*args, **kwargs):
     return targets_mod.hosts_claimed_by_autonomous_targets(*args, **kwargs)
 
@@ -108,7 +104,6 @@ def build() -> scenarios_base_mod.ScenarioRuntimeServices:
         resolve_source_pin=_resolve_source_pin,
         source_pin_error=source_pin_mod.SourcePinError,
         collect_recon=_collect_recon,
-        probe_prod_access=_probe_prod_access,
         hosts_claimed_by_autonomous_targets=_hosts_claimed_by_autonomous_targets,
     )
 

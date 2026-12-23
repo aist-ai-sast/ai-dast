@@ -47,7 +47,7 @@ assets:
 """
 
 PLAN_ROWS = ("AUTHN", "XPL-xss")
-DEGRADABLE_GATE = "blackbox:prod-cross-validation-access"
+DEGRADABLE_GATE = "blackbox:aws-sso-login"
 
 #: The same target with source, which is what makes it a source-driven one — the scenario a dispatcher may
 #: drive unattended. Its repository is not checked out, so arming it pins no revision.
@@ -328,13 +328,13 @@ def test_a_degraded_gate_is_reported_without_holding_the_run_open(isolated_dast,
     _launch(isolated_dast, RUN, {"version": 1, "run_id": RUN, "target": TARGET, "mode": "attended",
                                  "phase_0_prepared": True})
     isolated_dast.run(
-        "gate-degraded", RUN, "--gate", DEGRADABLE_GATE, "--detail", "no production account was supplied",
+        "gate-degraded", RUN, "--gate", DEGRADABLE_GATE, "--detail", "no AWS session was available",
     )
 
     status = WorkflowStore(_runs(isolated_dast)).status(RUN)
 
     assert [(row.gate, row.detail) for row in status.gates] == [
-        (DEGRADABLE_GATE, "no production account was supplied")
+        (DEGRADABLE_GATE, "no AWS session was available")
     ]
     assert status.completion.complete is True
 
@@ -969,7 +969,7 @@ def test_workflow_job_answers_with_the_work_order_and_the_claim_the_session_need
     _launch(isolated_dast, RUN, {"version": 1, "run_id": RUN, "target": TARGET, "mode": "attended",
                                  "phase_0_prepared": True})
     isolated_dast.run(
-        "gate-degraded", RUN, "--gate", DEGRADABLE_GATE, "--detail", "no production account was supplied",
+        "gate-degraded", RUN, "--gate", DEGRADABLE_GATE, "--detail", "no AWS session was available",
     )
     store = _writing_store(isolated_dast.history_dir / "runs")
     store.add_job(
@@ -1038,8 +1038,8 @@ def test_workflow_job_answers_with_the_work_order_and_the_claim_the_session_need
     assert pending["objective"] == "chase the lead"
     assert pending["required_outputs"] == ["verdict"]
     assert pending["caveats"] == [
-        f"{DEGRADABLE_GATE} [operator; prod_validation.on_unavailable=record-not-tested]: "
-        "no production account was supplied"
+        f"{DEGRADABLE_GATE} [operator; aws_session.on_unavailable=skip-aws]: "
+        "no AWS session was available"
     ]
     assert pending["claim_token"] == ""
 

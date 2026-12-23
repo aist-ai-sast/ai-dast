@@ -127,6 +127,14 @@ def engagement_exclusions(runs_dir, run_id) -> tuple[str, ...]:
     return tuple(spec.exclude) if spec is not None else ()
 
 
+def _armed_for_production(runs_dir, run_id):
+    """The armed spec a statement about production rests on; a torn one is refused, never read as absent."""
+    try:
+        return run_folder.armed_target_spec_or_refuse(runs_dir, run_id)
+    except ValueError as error:
+        raise ArmedSpecUnreadable(f"production standing is unknown: {error}") from error
+
+
 def production_surface_for_run(runs_dir, run_id):
     """The controlled-write production surface the run was armed with.
 
@@ -134,11 +142,7 @@ def production_surface_for_run(runs_dir, run_id):
     torn spec read as "this run declared no production asset" turns a file nobody could read into a
     statement that nobody owed production a verdict.
     """
-    try:
-        armed = run_folder.armed_target_spec_or_refuse(runs_dir, run_id)
-    except ValueError as error:
-        raise ArmedSpecUnreadable(f"production standing is unknown: {error}") from error
-    return production_surface(armed, _tested_addresses(runs_dir, run_id))
+    return production_surface(_armed_for_production(runs_dir, run_id), _tested_addresses(runs_dir, run_id))
 
 
 def projected_production_surface(runs_dir, run_id):
@@ -151,6 +155,41 @@ def projected_production_surface(runs_dir, run_id):
     caller makes for itself.
     """
     return production_surface(run_folder.armed_target_spec(runs_dir, run_id) or {}, _tested_addresses(runs_dir, run_id))
+
+
+def wider_than_production(env_rules) -> bool:
+    """Whether a run's own rules permit at least what production does, so production's replace them there.
+
+    Narrower or unresolved rules stay in force on production: a run granted less gains nothing by moving.
+    """
+    return env_rules in (EnvRules.FULL, EnvRules.CONTROLLED_WRITE)
+
+
+def production_target_for_run(runs_dir, run_id) -> ResolvedTarget:
+    """The production environment of the target this run was armed with, resolved as a tested tier is.
+
+    A run whose own rules are narrower than production's keeps them there. Refuses when the armed spec cannot
+    be read or declares no controlled-write production tier.
+    """
+    spec = TargetSpec.from_mapping(_armed_for_production(runs_dir, run_id))
+    tier, environment = production_environment(spec)
+    if environment is None:
+        raise ValueError(f"run {run_id!r} was armed with no controlled-write production tier")
+    tested = ResolvedTarget.model_validate(
+        kernel_mod.json_file_or_default(run_folder.resolved_target_file(runs_dir, run_id), {})
+    )
+    production = resolved_target_from_spec(
+        spec,
+        run_id=run_id,
+        stand="",
+        generated_at=tested.generated_at,
+        scenario_type=tested.capabilities.scenario_type,
+        run_type=tested.run_type,
+        tier=tier,
+    )
+    # Set on the result: an override left blank would ask for the tier's own rules.
+    return production if wider_than_production(tested.env_rules) else production.model_copy(
+        update={"env_rules": tested.env_rules})
 
 
 def resolved_target_from_spec(
@@ -226,7 +265,6 @@ def resolved_target_and_environment_from_spec(
         # the same options, so validating and dumping here would state that twice.
         source_pin=spec.primary_source_pin_payload(),
         depends_on=spec.sanitized_dependencies(),
-        resolved_dep_artifacts={},
         capabilities=spec.capabilities(resolved_environment.tier, scenario_type=scenario_type),
         notes=spec.notes,
     )

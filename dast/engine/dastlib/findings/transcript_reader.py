@@ -27,6 +27,8 @@ class TranscriptShellCall:
     tool: message_blocks.ToolName = message_blocks.ToolName.BASH
     output: str = ""
     exit_code: int | None = None
+    #: The platform's own mark on the result.
+    failed: bool = False
 
 
 def _stamped_blocks(transcript_path):
@@ -71,6 +73,7 @@ def shell_calls(transcript_path) -> tuple[TranscriptShellCall, ...]:
     tools: dict[str, str] = {}
     outputs: dict[str, str] = {}
     exit_codes: dict[str, int | None] = {}
+    failed: set[str] = set()
     for timestamp, block in _stamped_blocks(transcript_path):
         if block.get("type") == BlockType.TOOL_USE and block.get("name") in message_blocks.SHELL_TOOLS:
             tool_use_id = str(block.get("id") or "")
@@ -95,6 +98,8 @@ def shell_calls(transcript_path) -> tuple[TranscriptShellCall, ...]:
             # from it: the audit reads these calls to count them.
             content = block.get("content")
             outputs[str(block["tool_use_id"])] = message_blocks.result_text(block)
+            if block.get("is_error"):
+                failed.add(str(block["tool_use_id"]))
             if isinstance(content, dict):
                 exit_codes[str(block["tool_use_id"])] = content.get("exit_code")
     return tuple(
@@ -105,6 +110,7 @@ def shell_calls(transcript_path) -> tuple[TranscriptShellCall, ...]:
             tool=message_blocks.ToolName(tools[tool_use_id]),
             output=outputs.get(tool_use_id, ""),
             exit_code=exit_codes.get(tool_use_id),
+            failed=tool_use_id in failed,
         )
         for tool_use_id, (timestamp, command) in started.items()
     )

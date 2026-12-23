@@ -9,6 +9,8 @@ from dataclasses import dataclass
 #: The one directory holding every target's source clone. A single path rather than a name per clone, so a rule
 #: about target source — which scenario may read it, what git ignores — is stated once instead of per repository.
 TARGET_SOURCES_DIRNAME = "source-target"
+#: Procedures every target shares, relative to the engine root.
+SHARED_RUNBOOKS = os.path.join("dast", "runbooks")
 
 
 class SourceLocationRefused(ValueError):
@@ -27,6 +29,12 @@ def _contained(root: str, relative: str, refusal: str) -> str:
     if os.path.commonpath((root, resolved)) != root or resolved == root:
         raise SourceLocationRefused(refusal)
     return resolved
+
+
+def document_reference(project_root: str, path: str) -> str:
+    """How a packet and a runbook name one document: engine documents relatively, instance ones absolutely."""
+    path, project_root = os.path.realpath(path), os.path.realpath(project_root)
+    return os.path.relpath(path, project_root) if os.path.commonpath((path, project_root)) == project_root else path
 
 
 def target_repo_dir(project_root: str, repos: Mapping | None, repo: str) -> str:

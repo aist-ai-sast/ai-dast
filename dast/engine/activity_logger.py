@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""PostToolUse hook — ground-truth activity logger for dast-engine.
+"""PostToolUse and PostToolUseFailure hook — ground-truth activity logger for dast-engine.
 
-Claude Code runs this after every tool call; it records the shell calls (`message_blocks.SHELL_TOOLS`).
+Claude Code runs this after every tool call, whether it succeeded or failed; it records the shell calls
+(`message_blocks.SHELL_TOOLS`).
 It reads the hook JSON on stdin and appends a tamper-evident record to the CURRENT run's
 activity.jsonl. The HARNESS invokes this, not the agent — so a step the agent
 skipped or fabricated simply has no entry here. Never raises; always exit 0.
@@ -37,7 +38,10 @@ def main():
     tr = data.tool_response
     # normalise tool_response into text + exit code
     out, exit_code = "", None
-    if isinstance(tr, dict):
+    failed = data.hook_event_name == HookEvent.POST_TOOL_USE_FAILURE.value
+    if failed:
+        out = data.error   # the platform's own account of the failure, which opens with the exit status if there is one
+    elif isinstance(tr, dict):
         out = (tr.get("stdout") or "") + (("\n[stderr]\n" + tr["stderr"]) if tr.get("stderr") else "")
         exit_code = tr.get("exit_code", tr.get("returnCodeInterpretation"))
     elif isinstance(tr, str):
@@ -63,7 +67,7 @@ def main():
             facts=session_registry_mod.SessionUpdate(transcript=tp),
         )
     # agent/subagent id. A subagent (Task/Agent tool) tool-call carries `agent_id` + `agent_type` in
-    # the PostToolUse payload; the MAIN agent's payload has neither, and session_id/transcript_path are
+    # the hook payload; the MAIN agent's payload has neither, and session_id/transcript_path are
     # the PARENT's for both, so they cannot distinguish subagents. Stamp the real agent_id so the
     # engine attributes each command to the exact subagent that ran it.
     atype = data.agent_type
@@ -77,14 +81,16 @@ def main():
         )
     result = hook_activity_mod.record(
         _LAYOUT, rid, data,
-        hook_activity_mod.HookedCall(command=command, output=out, description=description, exit_code=exit_code),
+        hook_activity_mod.HookedCall(command=command, output=out, description=description, exit_code=exit_code,
+                                      failed=failed),
     )
     if result.appended:
-        print(json.dumps(hook_response(result)))
+        print(json.dumps(hook_response(result, data.hook_event_name or HookEvent.POST_TOOL_USE.value)))
 
 
-def hook_response(result):
-    """Return the minimal model-visible reference for the sequence the writer actually allocated.
+def hook_response(result, event):
+    """Return the minimal model-visible reference for the sequence the writer actually allocated, as the answer
+    to `event`: the platform reads the context only under the name of the event it fired.
 
     A matched failure signature is named here as well as in the row, because the agent is the party that
     knows whether this command was meant to run the tool — and it is the party that would otherwise draw a
@@ -101,7 +107,7 @@ def hook_response(result):
         )
     return {
         "hookSpecificOutput": {
-            "hookEventName": HookEvent.POST_TOOL_USE.value,
+            "hookEventName": event,
             "additionalContext": context,
         }
     }

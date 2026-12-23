@@ -16,8 +16,8 @@ from dastlib.domain import (
     check_result_models,
     finding_models as finding_models_mod,
     plan_models,
+    resolved_target_models,
     runbook_artifact_models,
-    target_context_models,
 )
 from dastlib.domain.workflow_models import (
     answerable_attempts,
@@ -27,8 +27,9 @@ from dastlib.findings import check_publication, run_insights as run_insights_mod
 from dastlib.run import (
     repair as repair_mod,
     skill_updates as skill_updates_mod,
+    teardown as teardown_mod,
 )
-from dastlib.workflow import facts as facts_mod, skill_arguments
+from dastlib.workflow import skill_arguments
 from dastlib.workflow.agent_input_context import (
     _assert_readable,
     _auth_projection,
@@ -36,17 +37,17 @@ from dastlib.workflow.agent_input_context import (
     _discovery_facts,
     _evidence_for,
     _findings_only,
-    _fixtures_by_key,
     _in_flight_checks,
     _job_repository,
     _launch_payload,
-    _prepared_launch,
-    _prepared_resources,
+    _launch_preparation,
+    _prepared_for_checks,
     _prepared_runbooks,
     _readable_source_checkouts,
     _recon_facts,
     _resolved_accounts,
     _resolved_auth_methods,
+    _runbook,
     _runbook_payload,
     _select_result,
     _settled_ledger,
@@ -68,6 +69,7 @@ from dastlib.workflow.agent_input_models import (
     DiscoveryContext,
     EnvironmentContext,
     PacketVerdict,
+    PreparedResources,
     ProdvalContext,
     ProjectionData,
     ReconContext,
@@ -94,7 +96,7 @@ def project_recon(p, job):
     return ProjectionData(
         ReconContext(
             recon_collection=p.json(run_folder.recon_collection_file(p.runs_dir, p.run_id), required=True),
-            auth_refs=_auth_projection(launch),
+            auth_refs=_auth_projection(launch, _runbook(p)),
         ),
         methodology,
     )
@@ -102,11 +104,9 @@ def project_recon(p, job):
 
 def project_account(p, job):
     del job
-    launch = _launch_payload(p)
-    _launch, prepared = _prepared_launch(launch)
-    tier = str(prepared.get("tier") or "")
-    stand = str(prepared.get("stand") or "")
-    auth = _auth_projection(launch)
+    prepared = _launch_preparation(_launch_payload(p))
+    tier, stand = prepared.tier, prepared.stand
+    assigned = tuple(prepared.auth.missing_account_refs)
     accounts = p.target_spec.accounts_for_tier(tier)
     setup = p.target_spec.auth.get("setup")
     by_key = {
@@ -119,20 +119,17 @@ def project_account(p, job):
     }
     return ProjectionData(
         AccountContext(
-            missing_account_refs=auth.missing_account_refs,
+            missing_account_refs=assigned,
             provisioning_instructions=RunbookInstructions(
-                records={ref: by_key.get(ref, {}) for ref in auth.missing_account_refs},
+                records={ref: by_key.get(ref, {}) for ref in assigned},
                 documents=_prepared_runbooks(
                     p,
                     references=(setup,) if setup else (),
                     generic=("provision-test-account.md",),
                 ),
             ),
-            prepared_resources=_prepared_resources(
-                _runbook_payload(p),
-                account_refs=auth.missing_account_refs,
-                include_fixtures=False,
-                include_dependencies=False,
+            prepared_resources=PreparedResources(
+                resources=tuple(row for row in _runbook(p).resources if row.resource in assigned),
             ),
         )
     )
@@ -142,15 +139,14 @@ def project_environment(p, job):
     del job
     launch = _launch_payload(p)
     resolved = p.json(run_folder.resolved_target_file(p.runs_dir, p.run_id), required=True)
-    # A dependency's identity is its `target`, which is also the runbook's `dependency_ids` key.
-    dependencies = tuple(
-        target_context_models.DependencyReference.model_validate(row)
-        for row in (resolved.get("depends_on") if isinstance(resolved, dict) else None) or ()
-        if isinstance(row, dict)
-    )
-    current_runbook = runbook_artifact_models.RunbookArtifact.model_validate(_runbook_payload(p))
-    existing = {row.record_key for row in current_runbook.dependency_ids}
-    unmet = [row for row in dependencies if row.target not in existing]
+    dependencies = resolved_target_models.ResolvedTarget.model_validate(resolved).depends_on
+    runbook = _runbook(p)
+    prepared = {
+        row.resource
+        for row in runbook.of_kind(runbook_artifact_models.ResourceKind.DEPENDENCY)
+        if row.usable
+    }
+    unmet = [row for row in dependencies if row.target not in prepared]
     raw = p.target_spec.raw if isinstance(p.target_spec.raw, dict) else {}
     raw_setup = raw.get("setup")
     if raw_setup is None and isinstance(raw.get("build"), dict):
@@ -167,9 +163,6 @@ def project_environment(p, job):
             unmet_dependencies=tuple(unmet),
             setup_fixture_instructions=RunbookInstructions(
                 records={
-                    "dependencies": [
-                        row.model_dump(by_alias=True, exclude_unset=True) for row in dependencies
-                    ],
                     "integration": p.target_spec.integration,
                     "notes": p.target_spec.notes,
                 },
@@ -178,12 +171,10 @@ def project_environment(p, job):
                     references=setup_refs,
                 ),
             ),
-            prepared_resources=_prepared_resources(
-                current_runbook.model_dump(by_alias=True, exclude_unset=True),
-                dependency_refs=tuple(existing) + tuple(row.target for row in dependencies),
-                include_resources=True,
+            prepared_resources=PreparedResources(
+                resources=runbook.in_use(), values=runbook.values, notes=tuple(runbook.notes),
             ),
-            auth_refs=_auth_projection(launch),
+            auth_refs=_auth_projection(launch, runbook),
             recon=p.json(run_folder.recon_file(p.runs_dir, p.run_id)),
         )
     )
@@ -215,9 +206,9 @@ def project_change(p, job):
 
 
 def project_check(p, job):
-    runbook = _runbook_payload(p)
-    if not isinstance(runbook, dict) or is_unread(runbook):
+    if is_unread(_runbook_payload(p)):
         raise AgentInputBuildError("check requires the current prepared runbook")
+    runbook = _runbook(p)
     if job.plan_rows:
         rows = select_plan_rows(p.json(run_folder.check_plan_file(p.runs_dir, p.run_id), required=True), job)
         assignment = {"plan_rows": [row.model_dump(by_alias=True, exclude_unset=True) for row in rows]}
@@ -254,13 +245,13 @@ def project_check(p, job):
                 work_dir=p.work_dir,
                 operator=org_config_mod.operator_infrastructure(org),
                 oob=(org or {}).get("oob") or {},
-                fixtures=_fixtures_by_key(runbook),
+                prepared_values=runbook.values,
                 accounts=_resolved_accounts(p),
-                excluded=facts_mod.engagement_boundary(p.runs_dir, p.run_id).excluded,
                 auth_methods=_resolved_auth_methods(p),
                 source_checkouts=_readable_source_checkouts(p, job_id=job.job_id),
                 repository=repository,
                 project_root=p.project_root,
+                env_rules=job.env_rules,
                 run_id=p.run_id,
                 job_id=job.job_id,
             ),
@@ -287,7 +278,7 @@ def project_check(p, job):
         p.json(run_folder.workflow_jobs_file(p.runs_dir, p.run_id), default={}), targets, job.job_id,
     )
     prepared = CheckContext(
-        prepared_resources=_prepared_resources(runbook),
+        prepared_resources=_prepared_for_checks(runbook),
         exact_assignment=assignment,
         callback=p.callback,
         recon=_recon_facts(p.json(run_folder.recon_file(p.runs_dir, p.run_id)), terms=exact_terms),
@@ -299,7 +290,7 @@ def project_check(p, job):
 
 
 def project_discovery(p, job):
-    runbook = _runbook_payload(p)
+    runbook = _runbook(p)
     plan = p.json(run_folder.check_plan_file(p.runs_dir, p.run_id), required=True)
     parsed = plan_models.CheckPlan.model_validate(plan if isinstance(plan, dict) else {})
     worklist = [
@@ -318,7 +309,7 @@ def project_discovery(p, job):
     return ProjectionData(
         DiscoveryContext(
             source_checkouts=_readable_source_checkouts(p, job_id=job.job_id),
-            prepared_resources=_prepared_resources(runbook),
+            prepared_resources=_prepared_for_checks(runbook),
             worklist=tuple(worklist),
             skill_catalog=skill_catalog,
             recon=p.json(run_folder.recon_file(p.runs_dir, p.run_id)),
@@ -349,11 +340,11 @@ def _candidate_context(p, job):
 
 
 def project_verify(p, job):
-    runbook = _runbook_payload(p)
+    runbook = _runbook(p)
     candidate = _candidate_context(p, job)
     return ProjectionData(
         VerifyContext(
-            prepared_resources=_prepared_resources(runbook),
+            prepared_resources=_prepared_for_checks(runbook),
             candidate=candidate.packet(),
             decision_evidence=DecisionEvidence(decision=candidate.decision, evidence=candidate.evidence),
             tracker=_tracker_projection(
@@ -369,13 +360,11 @@ def project_verify(p, job):
 
 
 def project_prodval(p, job):
-    runbook = _runbook_payload(p)
+    # No prepared resources: `prepared_runbook.held_for` states why a production re-test is given none.
     candidate = _candidate_context(p, job)
     return ProjectionData(
         ProdvalContext(
-            prepared_resources=_prepared_resources(runbook),
             source_verdict_evidence=VerdictEvidence(verdict=candidate.packet(), evidence=candidate.evidence),
-            prod_access=p.json(run_folder.prod_access_file(p.runs_dir, p.run_id), required=True),
             validation_asset=str(job.validation_asset),
         )
     )
@@ -457,18 +446,12 @@ def _reported_owners(p, ceded_subjects):
 
 
 def project_close(p, job):
-    del job
-    runbook = _runbook_payload(p)
-    runbook = runbook if isinstance(runbook, dict) else {}
     discovery = p.json(run_folder.discovery_file(p.runs_dir, p.run_id))
+    removed = teardown_mod.removed_before(p.runs_dir, p.run_id, job_id=job.job_id, attempt=job.attempt)
     return ProjectionData(
         CloseContext(
-            created_resources=tuple(runbook.get("created_resources") or []),
-            cleanup_instructions=tuple(
-                row.get("cleanup_runbook")
-                for row in runbook.get("created_resources") or []
-                if isinstance(row, dict) and row.get("cleanup_runbook")
-            ),
+            # Whatever is left out, the host records itself: what these rules keep, and what is already removed.
+            resources=tuple(row for row in _runbook(p).removable(job.env_rules) if row.resource not in removed),
             discovery_tool_growth={
                 "discovery": discovery,
                 "tool_growth": _tool_growth_projection(p),
@@ -628,13 +611,13 @@ def project_repair(p, job):
 
 
 def project_research(p, job):
-    runbook = _runbook_payload(p)
+    runbook = _runbook(p)
     exact_terms = (*job.inputs, *job.scope)
     return ProjectionData(
         ResearchContext(
             source_checkouts=_readable_source_checkouts(p, job_id=job.job_id),
             recon=_recon_facts(p.json(run_folder.recon_file(p.runs_dir, p.run_id)), terms=exact_terms),
             change=_change_facts(p.json(run_folder.change_analysis_file(p.runs_dir, p.run_id)), terms=exact_terms),
-            prepared_resources=_prepared_resources(runbook),
+            prepared_resources=_prepared_for_checks(runbook),
         )
     )

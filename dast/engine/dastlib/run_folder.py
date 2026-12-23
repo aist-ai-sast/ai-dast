@@ -459,11 +459,6 @@ def recon_file(runs_dir, run_id):
     return artifact_file(runs_dir, run_id, "recon.json")
 
 
-def prod_access_file(runs_dir, run_id):
-    """Whether this run can authenticate to the target's production tier, as Phase 7b measured it."""
-    return artifact_file(runs_dir, run_id, "prod-access.json")
-
-
 def runbook_file(runs_dir, run_id):
     """What `dast-runbook` achieved; downstream job packets read this owner directly."""
     return artifact_file(runs_dir, run_id, "runbook.json")
@@ -558,7 +553,6 @@ RUN_ARTIFACTS = (
     RunArtifact("artifacts/recon-collection.json", recon_collection_file, ArtifactKind.JSON),
     RunArtifact("artifacts/recon.json", recon_file, ArtifactKind.JSON),
     RunArtifact("artifacts/discovery.json", discovery_file, ArtifactKind.JSON),
-    RunArtifact("artifacts/prod-access.json", prod_access_file, ArtifactKind.JSON),
     RunArtifact("artifacts/runbook.json", runbook_file, ArtifactKind.JSON),
     RunArtifact("artifacts/tool-growth/", tool_growth_dir, ArtifactKind.DIR),
     # A directory per check job, holding that job's callback channel and the interactions it saw —

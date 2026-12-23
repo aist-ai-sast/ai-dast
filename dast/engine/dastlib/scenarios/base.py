@@ -28,12 +28,6 @@ class GateTag(StrEnum):
     ENGINE_ENFORCED = "engine-enforced"
 
 
-class GateCondition(StrEnum):
-    """The run facts a scenario step may make its gate conditional on; `facts` reads each one."""
-
-    PROD_ACCESS_UNPROVEN = "prod_access_unproven"
-
-
 def _member(vocabulary, value, refusal):
     """`value` as a member of `vocabulary`, or blank for blank; anything else is `refusal`."""
     if not value:
@@ -262,7 +256,6 @@ class ScenarioRuntimeServices:
     resolve_source_pin: Callable
     source_pin_error: type[Exception]
     collect_recon: Callable
-    probe_prod_access: Callable
     hosts_claimed_by_autonomous_targets: Callable
 
 
@@ -391,8 +384,6 @@ class ScenarioStep:
     #: Opaque scenario-owned mutual-exclusion key for target state this agent step can mutate or observe.
     concurrency_key: str = ""
     requires_gate: str = ""
-    #: Fact enabling ``requires_gate``; blank requests the gate unconditionally.
-    requires_gate_when: GateCondition | Literal[""] = ""
     #: The audit requirement that must hold for this run to owe the step; blank means every run owes it.
     applies_when: AuditRequirement | Literal[""] = ""
     #: Core mechanical stages this scenario step consumes.
@@ -409,7 +400,6 @@ class ScenarioStep:
             ("seed_agent_job", JobPurpose),
             ("agent_contract", AgentContractName),
             ("requests_queue", DerivedQueueName),
-            ("requires_gate_when", GateCondition),
             ("applies_when", AuditRequirement),
         ):
             value = getattr(self, name)
@@ -426,8 +416,6 @@ class ScenarioStep:
             raise ValueError(
                 f"scenario step {self.id!r} states a completion exactly when it requests no derived queue"
             )
-        if self.requires_gate_when and not self.requires_gate:
-            raise ValueError(f"scenario step {self.id!r} names a gate condition but no gate for it to decide")
         if self.seed_agent_job and not self.agent_contract:
             raise ValueError(f"scenario agent step {self.id!r} needs an explicit agent_contract")
         if not self.seed_agent_job and self.agent_contract:

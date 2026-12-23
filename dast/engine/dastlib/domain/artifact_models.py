@@ -291,20 +291,27 @@ class CleanupDisposition(StrEnum):
         """Whether the resource may still exist after this outcome."""
         return self in (CleanupDisposition.LEFT_STANDING, CleanupDisposition.UNVERIFIED, CleanupDisposition.FAILED)
 
+    @classmethod
+    def agent_written(cls) -> tuple[CleanupDisposition, ...]:
+        """The outcomes a closer may give a resource; the host records the others itself."""
+        return (cls.CLEANED, cls.UNVERIFIED, cls.FAILED)
 
-class CleanupResource(ArtifactModel):
-    """One run-owned resource and the Phase-9 agent's evidenced cleanup outcome."""
 
-    resource: Text = ""
-    resource_id: Text = ""
-    kind: Text = ""
-    created_this_run: Flag = False
+#: An outcome as a record holds it. The schema a closer is given offers only what it may write.
+RecordedDisposition = Annotated[
+    CleanupDisposition | Literal[""],
+    WithJsonSchema({"type": "string", "enum": [outcome.value for outcome in CleanupDisposition.agent_written()]}),
+]
+
+
+class CleanupRow(ArtifactModel):
+    """The outcome of closing one resource. What the resource is stays in the run's runbook."""
+
+    resource: Text = Field(default="", description="The key the packet's `resources` row names it by.")
     ownership_verified: Flag = False
     action: Text = ""
-    outcome: CleanupDisposition | Literal[""] = Field(
+    outcome: RecordedDisposition = Field(
         default="", description="cleaned: run-owned resource removed and its absence verified. "
-        "not-created: pre-existing resource left unchanged. "
-        "left-standing: retained because the tier's rules forbid destructive cleanup. "
         "unverified: run-owned resource NOT removed, because the access available to this run cannot remove "
         "it (read-only access, or a removal the provider refused for permission), cannot prove its state, or "
         "finds its run marker missing or not this run's — nothing was removed; a person settles it. "
@@ -317,24 +324,18 @@ class CleanupResource(ArtifactModel):
         "as observed rather than assumed. The host names the access a person needs from it.",
     )
     detail: Text = ""
-    evidence_seqs: EvidenceSeqs = []
+    evidence_seqs: EvidenceSeqs = Field(
+        default=[], description="The activity sequences this closing attempt recorded for the resource: the "
+        "marker check, the removal and the post-check, or the access it tried.",
+    )
 
 
-class CleanupArtifact(ArtifactModel):
-    """Product-independent handoff from cleanup research to deterministic final teardown.
+class CleanupReport(ArtifactModel):
+    """What the Phase-9 agent returns. The run, the job and every other resource are the host's to record."""
 
-    Its identity is exact rather than tolerant: `version` and `attempt` must be the numbers themselves,
-    because teardown verifies it was written by one closing job attempt and a coerced value would let
-    another attempt's artifact pass as this one. A closer may leave `version` out; it is then this one.
-    """
-
-    version: StrictInt = 1
-    run_id: Text = ""
-    job_id: Text = ""
-    attempt: StrictInt = 0
     #: Every row kept, not the tolerant `Rows`: a row it would drop is one the ledger then reads as
     #: having no outcome, which is a different failure from the one the closer made.
-    resources: list[CleanupResource] = []
+    resources: list[CleanupRow] = []
 
     @model_validator(mode="after")
     def _each_resource_named_once(self):
@@ -345,9 +346,34 @@ class CleanupArtifact(ArtifactModel):
 
     @property
     def complete(self) -> bool:
-        """Every ledger resource reached an outcome and no removal failed.
+        """Every resource reached an outcome and no removal failed.
 
         Derived rather than authored: stated beside the rows, it is a second answer to the same question
         and the two can disagree.
         """
         return all(row.outcome and row.outcome != CleanupDisposition.FAILED for row in self.resources)
+
+
+class RecordedCleanupRow(CleanupRow):
+    """One outcome as the host keeps it: which closing attempt settled it, and the id it was settled for.
+
+    Attempt zero is a row an earlier engine wrote: the attempt that wrote its record settled it.
+    """
+
+    attempt: StrictInt = 0
+    resource_id: Text = ""
+
+
+class CleanupArtifact(CleanupReport):
+    """The report as the run keeps it: every declared resource, and the closing job attempt it belongs to.
+
+    Its identity is exact rather than tolerant: `version` and `attempt` must be the numbers themselves,
+    because teardown verifies it was written by one closing job attempt and a coerced value would let
+    another attempt's artifact pass as this one.
+    """
+
+    version: StrictInt = 1
+    run_id: Text = ""
+    job_id: Text = ""
+    attempt: StrictInt = 0
+    resources: list[RecordedCleanupRow] = []

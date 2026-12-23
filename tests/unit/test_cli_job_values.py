@@ -25,6 +25,9 @@ import pytest
 from dastlib import kernel, run_folder
 from dastlib.cli import registry as cli_registry_mod
 from dastlib.domain.workflow_models import AgentContractName, JobStatus, WorkflowJob
+from dastlib.workflow import facts
+
+from tests.conftest import write_sealed_launch
 
 API_SPEC = """\
 name: api
@@ -33,7 +36,7 @@ component_type: spa-frontend
 product_family: api
 environments:
   default_tier: prod
-  prod: {rules: read-only, addresses: {api: "https://api.example.test:8443/path"}}
+  prod: {rules: controlled-write, addresses: {api: "https://api.example.test:8443/path"}}
 auth:
   methods:
     - {id: login, type: bearer, token_url: "https://api.example.test/token", note: "account required"}
@@ -59,21 +62,36 @@ def test_job_cli_reads_persisted_plan_target_and_auth_descriptors(isolated_dast)
     run_id = "2026-08-20_prod_deep_api"
     isolated_dast.run("init")
     isolated_dast.add_target("api", API_SPEC)
-    run = isolated_dast.arm(run_id, "api")
+    run = isolated_dast.arm(run_id, "api", env_rules="controlled-write")
     store = WorkflowStore(str(isolated_dast.history_dir / "runs"), redactor=ProjectRedactor((), ()))
     store.add_job(run_id, WorkflowJob(
         job_id="grouped-job", purpose="check", objective="object access", scope=["grouping-key"],
-        plan_rows=["chosen-row"], agent_contract="check", agent_execution_version=1,
+        plan_rows=["chosen-row"], agent_contract="check", agent_execution_version=1, env_rules="controlled-write",
     ))
     store.claim(run_id, "probe-session", job_id="grouped-job")
     for selector, expected in (
         ("target_url", "https://api.example.test:8443/path"),
         ("target_host", "api.example.test"),
         ("work_dir", str(run / "artifacts/check-work/grouped-job")),
+        ("env_rules", "controlled-write"),
+        ("scope_hosts", "api.example.test"),
+        ("resources", ""),
         ("auth_methods", "login\tbearer\thttps://api.example.test/token\t\taccount required"),
     ):
         result = isolated_dast.run("job", selector, "--run", run_id)
         assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize(("mode", "policy", "allowed"), [
+    ("attended", {}, True), ("unattended", {"sqlmap": {"allow": True}}, True),
+    ("unattended", {"sqlmap": {"allow": False}}, False), ("unattended", {}, False),
+])
+def test_an_unattended_run_uses_sqlmap_only_where_its_registered_policy_allows_it(tmp_path, mode, policy, allowed):
+    runs_dir = tmp_path / "runs"
+    write_sealed_launch(runs_dir, "run-1", mode=mode)
+    kernel.jdump(run_folder.integration_context_file(str(runs_dir), "run-1"), {"autonomous_policy": policy})
+
+    assert facts.sqlmap_allowed(str(runs_dir), "run-1") is allowed
 
 
 def _runtime(tmp_path):
@@ -138,6 +156,16 @@ def test_the_job_in_flight_is_found_without_being_named(monkeypatch, tmp_path, c
     assert cli_registry_mod._run_job(
         Namespace(what="work_dir", run="run-1", job=""), _runtime(tmp_path)) is None
     assert capsys.readouterr().out.strip().endswith("/in-flight")
+
+
+def test_a_job_waiting_for_its_script_still_answers_that_script(monkeypatch, tmp_path, capsys):
+    """The host runs a script a session handed over while the session waits, and the script asks for its job."""
+    jobs = [_job("waiting", status=JobStatus.WAITING), _job("queued-later", status=JobStatus.PENDING)]
+    monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime, writes=False: _store(jobs))
+
+    assert cli_registry_mod._run_job(
+        Namespace(what="work_dir", run="run-1", job=""), _runtime(tmp_path)) is None
+    assert capsys.readouterr().out.strip().endswith("/waiting")
 
 
 def test_no_job_in_flight_is_refused_rather_than_picked(monkeypatch, tmp_path, capsys):

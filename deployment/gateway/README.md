@@ -287,6 +287,11 @@ refusal otherwise stops a release that moves the host backwards. Migrations do n
 previous image cannot read the current schema, keep the stack disabled and perform the database
 recovery above.
 
+Let every unfinished run end first, a stopped or paused one included. A run continues on the engine that is installed, and an engine reads what
+earlier ones wrote, not what later ones did: moved back mid-run, it finds none of the resources the run
+recorded, so Phase 9 leaves them in place. Then move the runner's engine checkout back and run
+`git submodule update --init` in it before the release: `git checkout` alone leaves the newer check library.
+
 ## CA rollover
 
 Back up complete private-CA state and the protected onboarding bundle. Stop the Compose stack,

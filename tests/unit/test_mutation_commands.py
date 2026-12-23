@@ -402,39 +402,6 @@ def test_prodval_rejects_rechecking_a_source_verdict_already_on_production(isola
     assert "prod_validation" not in verdict
 
 
-def test_runbook_dependencies_are_not_copied_into_resolved_target(isolated_dast):
-    run_id = "fixture-run"
-    run_dir = isolated_dast.history_dir / "runs" / run_id
-    snapshot_dir = run_dir / "snapshot"
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-    resolved_target_path = snapshot_dir / "resolved-target.json"
-    resolved_target_path.write_text(
-        json.dumps({"run_id": run_id, "target_name": "prodstand", "target_host": "qa.example"}),
-        encoding="utf-8",
-    )
-    artifacts_dir = run_dir / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    (artifacts_dir / "runbook.json").write_text(
-        json.dumps(
-            {
-                "dependency_ids": {
-                    "mediaserver": {"host": "10.0.0.5:7001", "status": "ready", "notes": "built from source"},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    resolved_target = isolated_dast.read_json(resolved_target_path)
-    assert resolved_target == {
-        "run_id": run_id,
-        "target_name": "prodstand",
-        "target_host": "qa.example",
-    }
-    with pytest.raises(KeyError):
-        isolated_dast.load_command("ingest-runbook")
-
-
 def test_the_verb_a_check_prints_is_what_the_holder_actually_superseded(isolated_dast, capsys):
     """`recorded` and `updated` are read off the rows the holder replaced, not re-derived beside it.
 

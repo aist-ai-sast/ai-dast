@@ -290,6 +290,14 @@ def holds_research_reservation(job) -> bool:
     return job.executor == JobExecutor.AGENT and needs_research_reservation(job.agent_contract)
 
 
+def occupies_research_environment(job) -> bool:
+    """Whether this row holds the run's one research environment now: claimed, or due to resume the operation
+    the host ran for it. The claim path admits no second one, so at most one row of a run answers true."""
+    return holds_research_reservation(job) and (
+        job.status in HELD_JOB_STATUSES or (job.status == JobStatus.PENDING and bool(job.operations))
+    )
+
+
 def running_agent_jobs(jobs):
     """The model sessions in flight among these rows, which is what the session ceiling counts.
 
@@ -1181,8 +1189,8 @@ class JobLedger(ArtifactModel):
 class ScopeRelation(ArtifactModel):
     """One asset an agent proved related to a seed asset, and accepted into the run's engagement.
 
-    `relation` is the agent's explanation. `evidence_seqs` addresses the existing PostToolUse evidence
-    ledger, so an explanation alone cannot expand the work a run is allowed to schedule. What IS closed is
+    `relation` is the agent's explanation. `evidence_seqs` addresses the run's activity
+    log, so an explanation alone cannot expand the work a run is allowed to schedule. What IS closed is
     whether the asset is inside the engagement, which the scenario answers and this row records with the
     reason.
     """

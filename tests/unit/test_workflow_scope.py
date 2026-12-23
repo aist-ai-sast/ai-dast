@@ -316,7 +316,7 @@ def test_a_relation_citing_evidence_the_trail_does_not_hold_refuses_the_whole_re
     the result is refused outright rather than recorded as a refused relation."""
     from dastlib.workflow.agent_result import AgentResultInvalid
 
-    with pytest.raises(AgentResultInvalid, match="needs existing PostToolUse evidence sequences"):
+    with pytest.raises(AgentResultInvalid, match="cites \\[41\\], which the activity log holds no evidence for"):
         _prepared_relations(
             tmp_path,
             [

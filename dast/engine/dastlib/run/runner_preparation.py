@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 from dastlib import kernel, org_config, run_folder, secret_scrub
-from dastlib.credentials_store import load_credentials_store
+from dastlib.credentials_store import CredentialsUnavailable, stored_records
 from dastlib.domain.execution_state import OperationState
 from dastlib.domain.file_models import RelativePath
 from dastlib.domain.operation_models import OperationExecution
@@ -124,13 +124,14 @@ class RunPreparation:
         try:
             self.guard()
             spec, accounts = self._authority(request)
-            records = load_credentials_store(self.creds_path) or {}
-            if not set(request.credential_refs) <= records.keys():
-                raise JobInvalid("a requested account is unavailable in the external credential store")
+            try:
+                credentials = stored_records(request.credential_refs, self.creds_path)
+            except CredentialsUnavailable as unavailable:
+                raise JobInvalid(str(unavailable)) from unavailable
             with self._inputs(request, spec) as inputs:
                 receipt = self.executor.execute(
                     self.namespace, request, inputs=inputs,
-                    credentials={ref: records[ref] for ref in request.credential_refs},
+                    credentials=credentials,
                     guard=self.guard, credential_targets=accounts,
                 )
         except (JobConflict, OSError, RuntimeError, ValueError) as error:

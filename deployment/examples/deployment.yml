@@ -51,5 +51,4 @@ dast_gateway_autonomous_policy:
   source_pin: {on_failure: abort}
   aws_session: {on_unavailable: fail}
   aws_asset_source: {on_unavailable: skip-source}
-  prod_validation: {on_unavailable: abort}
   sqlmap: {allow: false, profile: non-destructive}

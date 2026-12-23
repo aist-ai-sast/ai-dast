@@ -32,7 +32,7 @@ the assigned surface.
   probe of an authenticated surface answers a different question and its `safe` is about nothing.
 - Assess whether each tool result actually supports the conclusion; try another angle when it does not.
 - For a claim that concludes from an out-of-band callback, send the payloads as the skill states them and
-  read what arrived with the packet's `callback.poll_command`; the `oob-callback` reference states how.
+  read what arrived with `dast oob poll`; the `oob-callback` reference states how.
 - A poll that reports the channel was unusable means nothing was tested, so that claim is `inconclusive`
   naming the channel.
 - Return one verdict per assigned row/item. A `vuln` result includes an authored decision trace and real

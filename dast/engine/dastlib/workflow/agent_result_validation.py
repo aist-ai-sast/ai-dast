@@ -37,15 +37,7 @@ def without_runbook_surplus(raw, contract_name):
     runbook = payload.get("runbook") if isinstance(payload, Mapping) else None
     if not isinstance(runbook, Mapping):
         return raw, ()
-    accepted = set(runbook_artifact_models.RunbookArtifact.model_fields)
-    for model_field in runbook_artifact_models.RunbookArtifact.model_fields.values():
-        for alias in (
-            model_field.alias,
-            model_field.validation_alias,
-            model_field.serialization_alias,
-        ):
-            if isinstance(alias, str):
-                accepted.add(alias)
+    accepted = runbook_artifact_models.RunbookArtifact.accepted_fields()
     surplus = tuple(sorted(str(key) for key in runbook if key not in accepted))
     if not surplus:
         return raw, ()
@@ -133,7 +125,9 @@ def _validate_assigned_requirements(decision, result):
     declared = {row.id: row.required for row in decision.work_order.validation_requirements}
     outcomes = {row.id: row.outcome for row in result.validation_requirements}
     if len(outcomes) != len(result.validation_requirements) or set(outcomes) != set(declared):
-        raise AgentResultInvalid("validation_requirements must contain exactly the assigned ids once")
+        raise AgentResultInvalid(
+            f"validation_requirements needs one row for each assigned id and no other: assigned {sorted(declared)}, "
+            f"returned {sorted(row.id for row in result.validation_requirements)}")
     unsatisfied = [
         name for name, required in declared.items() if required and outcomes[name] != RequirementOutcome.PASSED
     ]

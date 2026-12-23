@@ -11,7 +11,7 @@ from __future__ import annotations
 import io
 import sys
 
-from dastlib import current_run as current_run_mod
+from dastlib.cli.asking_job import asking_run
 from dastlib.domain import host_scope as host_scope_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.workflow import facts as facts_mod
@@ -41,7 +41,7 @@ def configure_scope(parser):
 def run_scope(args, runtime):
     """Answer one `dast scope` action for the armed run; 4 when no run or no boundary can be read."""
     layout = runtime.layout
-    run_id = (args.run or "").strip() or (current_run_mod.read_for_session(layout.history_dir) or "")
+    run_id = asking_run(args.run, layout)
     if not run_id:
         print("no run is armed, so there is no engagement boundary to apply. Pass --run.", file=sys.stderr)
         return 4

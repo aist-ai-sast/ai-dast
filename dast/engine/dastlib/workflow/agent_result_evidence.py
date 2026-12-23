@@ -27,6 +27,7 @@ from dastlib.findings import (
 from dastlib.registry import targets as targets_mod
 from dastlib.reporting import findings as finding_reports_mod
 from dastlib.run import (
+    activity_evidence as activity_evidence_mod,
     check_backlog as check_backlog_mod,
     plan_persistence as plan_persistence_mod,
 )
@@ -46,7 +47,6 @@ from dastlib.workflow.agent_result_models import (
 from dastlib.workflow.agent_result_policy import (
     DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
 )
-from dastlib.workflow.agent_tool_growth import evidence_sequences as _evidence_sequences
 
 
 def _verdict_seqs(verdict):
@@ -102,12 +102,16 @@ def validate_check_payload(runs_dir, run_id, job, results):
         _refuse_address_outside_production_validation(job, results)
     else:
         _refuse_asset_outside_registered_work(runs_dir, run_id, results)
-    available = _evidence_sequences(runs_dir, run_id)
+    available = activity_evidence_mod.citable(runs_dir, run_id)
     for entry in results:
         verdict = entry.verdict
         cited = _verdict_seqs(verdict)
-        if verdict.status in check_result_models.VERDICT_STATUSES and (not cited or not cited <= available):
-            raise AgentResultInvalid("a verdict needs existing activity sequences and evidence files")
+        fault = activity_evidence_mod.fault(cited, available)
+        if fault and verdict.status in check_result_models.VERDICT_STATUSES:
+            raise AgentResultInvalid(
+                f"verdict {verdict.check_id!r} is {verdict.status!r}, so its `evidence_seqs` must cite the "
+                f"activity sequences that back it, and it {fault}"
+            )
         _refuse_inadequate_decision_trace(verdict, entry.decision)
         _refuse_safe_from_an_unusable_channel(runs_dir, run_id, job, verdict)
 
@@ -472,9 +476,9 @@ def validate_report(layout, run_id, job, payload, redactor, prepared_input):
 def validate_research_evidence(runs_dir, run_id, payload):
     if not payload.evidence_seqs and not payload.evidence_files:
         raise AgentResultInvalid("completed research needs evidence sequences or evidence files")
-    available = _evidence_sequences(runs_dir, run_id)
-    if not set(payload.evidence_seqs) <= available:
-        raise AgentResultInvalid("research cites an absent activity sequence or evidence file")
+    available = activity_evidence_mod.citable(runs_dir, run_id)
+    if payload.evidence_seqs and (fault := activity_evidence_mod.fault(payload.evidence_seqs, available)):
+        raise AgentResultInvalid(f"the research result {fault}")
     run_dir = os.path.realpath(run_folder.run_dir(runs_dir, run_id))
     for reference in payload.evidence_files:
         candidate = os.path.realpath(os.path.join(run_dir, reference))

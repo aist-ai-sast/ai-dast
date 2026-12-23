@@ -208,9 +208,8 @@ CORE_JOBS = (
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         purpose=JobPurpose.TROUBLESHOOT,
         objective="Prepare the complete test environment: resolve every unmet `depends_on`, populate "
-        "the product fixtures/resources needed for meaningful depth, and write exact run-owned "
-        "resource identities to `artifacts/runbook.json`; reuse but never claim pre-existing "
-        "resources",
+        "the product fixtures/resources needed for meaningful depth, and return the exact identity of "
+        "every resource; reuse but never claim pre-existing resources",
         phase=RunPhase.PRECONDITIONS,
         inputs=["snapshot/resolved-target.json"],
         required_outputs=["artifacts/runbook.json"],
@@ -220,7 +219,8 @@ CORE_JOBS = (
             "procedure against the live environment, including authenticated identity and ownership. "
             "Cite the observations in detail. An unread procedure, denied probe, unavailable account or "
             "unprepared required fixture means this requirement failed; merely recording the target URL "
-            "or deferring preparation to checks does not pass it.",
+            "or deferring preparation to checks does not pass it. A dependency marked `optional` that could not be "
+            "prepared, and a fixture only it makes possible, do not fail it once their reason is recorded.",
         )],
         applies="needs_environment_preparation",
     ),
@@ -244,8 +244,8 @@ CORE_JOBS = (
         # structured cleanup result and drops the connection; neither side writes the other's artifact.
         purpose=JobPurpose.CUSTOM,
         objective="Perform Phase 9 as `.claude/agents/dast-closer.md` states it: clean only resources "
-        "the runbook ledger proves were created by this run, record evidenced outcomes in "
-        "`artifacts/cleanup.json`, and decide which CONFIRMED techniques merit skill growth",
+        "the runbook ledger proves were created by this run, return each one's evidenced outcome, and "
+        "decide which CONFIRMED techniques merit skill growth",
         phase=RunPhase.TEARDOWN,
         inputs=["artifacts/runbook.json", "artifacts/discovery.json", "artifacts/tool-growth/"],
         required_outputs=list(teardown_mod.CLOSER_OUTPUTS),

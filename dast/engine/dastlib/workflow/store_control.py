@@ -30,6 +30,7 @@ from dastlib.domain.workflow_models import (
     AttemptOutcome,
     EventLevel,
     JobExecutor,
+    JobOrigin,
     JobStatus,
     WorkflowEvent,
     WorkflowJob,
@@ -91,9 +92,7 @@ class WorkflowControlMixin:
             self._claimed(job, claim_token)
             if not job.disposition:
                 return False
-            job.claim_token = job.claimed_by = job.claimed_at = ""
-            job.updated_at = self.now()
-            self._settle_disposition(ledger, job, job.disposition)
+            self._release_and_settle(ledger, job)
             self._write_ledger(run_id, ledger)
             self.reconcile_dispositions(run_id, ledger=ledger)
             return True
@@ -158,6 +157,12 @@ class WorkflowControlMixin:
         QueueAction.CANCEL: (JobStatus.CANCELLED, WorkflowOperation.CANCELLED),
         QueueAction.DELAY: (JobStatus.DELAYED, WorkflowOperation.DELAYED),
     }
+
+    def _release_and_settle(self, ledger, job):
+        """Release a job nobody works on any more, leaving it in the status its recorded disposition names."""
+        job.claim_token = job.claimed_by = job.claimed_at = ""
+        job.updated_at = self.now()
+        self._settle_disposition(ledger, job, job.disposition)
 
     def _settle_disposition(self, ledger, job, action):
         """Leave `job` in the status its disposition names, recorded under that disposition's operation.
@@ -308,6 +313,28 @@ class WorkflowControlMixin:
         if job.status not in (JobStatus.PENDING, JobStatus.FAILED):
             raise JobConflict("only unclaimed work may be removed by a queue state set")
         self._request_disposition(ledger, job, action=QueueAction.CANCEL, reason=reason)
+
+    def withdraw_steps(self, run_id, phase, *, prefix, declared):
+        """Cancel this phase's unfinished mechanical steps whose scenario no longer declares them."""
+        def undeclared(ledger):
+            return [
+                job for job in ledger.jobs
+                if job.executor == JobExecutor.ENGINE and job.origin == JobOrigin.SCENARIO and job.phase == phase
+                and job.job_id.startswith(prefix) and job.job_id not in declared
+                and job.status not in (JobStatus.COMPLETED, JobStatus.CANCELLED)
+            ]
+
+        if not undeclared(self.ledger(run_id)):
+            return
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            for job in undeclared(ledger):
+                job.disposition = QueueAction.CANCEL
+                job.disposition_reason = "this engine's scenario no longer has the step"
+                # The run owes nothing for it, so its absence is no lost coverage.
+                job.required = False
+                self._release_and_settle(ledger, job)
+            self._write_ledger(run_id, ledger)
 
     @staticmethod
     def _accepted_changes(job, changes):

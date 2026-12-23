@@ -53,9 +53,10 @@ class AgentResultApplicationServices:
 class AgentResultApplication:
     """Validate, publish, and finally settle an exact held claim."""
 
-    def __init__(self, layout, services: AgentResultApplicationServices):
+    def __init__(self, layout, services: AgentResultApplicationServices, *, replayed=False):
         self.layout = layout
         self.services = services
+        self.replayed = replayed
 
     def apply(self, decision, raw_result):
         decision = HeldAgentDecision.model_validate(decision)
@@ -147,11 +148,11 @@ class AgentResultApplication:
         return self._apply_failed_result(context, result, prepared_tool_growth)
 
     def _apply_failed_close(self, context, result, prepared_tool_growth, tool_estate):
-        teardown_mod.store_close_result(context, prepared_close(context, result.payload))
+        cleanup = teardown_mod.store_close_result(context, prepared_close(context, result.payload))
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)
         blockers = [
             row.detail or f"{row.resource}: {row.outcome}"
-            for row in result.payload.cleanup.resources
+            for row in cleanup.resources
             if row.outcome and row.outcome.may_remain
         ]
         terminal_tool_gap = bool(prepared_tool_growth and prepared_tool_growth.repeated_missing)
@@ -233,7 +234,8 @@ class AgentResultApplication:
         )
         additional_scope = tuple(row.asset for row in common.relations)
         prepared_contract = contract.applicator.prepare(context, payload, additional_scope)
-        if context.job.agent_contract != AgentContractName.REPAIR:
+        # A replayed result is the record itself, so there is nothing to retain and nothing it could conflict with.
+        if context.job.agent_contract != AgentContractName.REPAIR and not self.replayed:
             context.store.begin_agent_publication(
                 context.run_id, context.job_id, context.job.claim_token,
                 result=result.publication_payload(), input_digest=context.decision.input_digest,

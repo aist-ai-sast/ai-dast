@@ -120,6 +120,22 @@ def cleanup_handoff(resource: str, detail: str, job_id: str, access: str = "") -
     )
 
 
+def stale_credentials(keys, reason: str, job_id: str) -> OperatorAction:
+    """The action asking a person to free the store keys of accounts this run removed, when the store refused."""
+    named = ", ".join(keys)
+    return OperatorAction(
+        classification=OperatorClassification.INFRASTRUCTURE,
+        impact=OperatorImpact.CLEANUP,
+        action_summary=f"Remove from the credentials store the records of accounts that no longer exist: {named}. "
+        "While they stay, the next run takes the accounts as present and cannot sign in",
+        error=reason,
+        subject=named,
+        phase=RunPhase.TEARDOWN,
+        stage=handlers_mod.TEARDOWN_HANDLER_ID,
+        job_id=job_id,
+    )
+
+
 def records(runs_dir: str, run_id: str) -> tuple[dict[str, Any], ...]:
     payload = lifecycle_mod.load_json(run_folder.operator_actions_file(runs_dir, run_id), {})
     rows = payload.get("issues") if isinstance(payload, dict) else ()

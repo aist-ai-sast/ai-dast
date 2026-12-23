@@ -1,9 +1,8 @@
 """Which gates a run must pass, and who answers one.
 
-A gate is looked up by the run's own scenario rather than by name alone. Two gates — `aws-sso-login` and
-`prod-cross-validation-access` — are declared by more than one scenario, so a name-only lookup returns
-whichever scenario the registry happens to iterate first: the answer is right today only because those
-declarations agree, and nothing holds them equal.
+A gate is looked up by the run's own scenario rather than by name alone: more than one scenario declares
+`aws-sso-login`, each with its own reason, so a name-only lookup would answer with whichever scenario the
+registry iterates first.
 
 A gate is REQUESTED by the work that needs it, not resolved in advance. Requesting it is what makes the
 two launch modes differ, and the difference is the only one: an unattended run reads the answer the

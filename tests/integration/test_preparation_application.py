@@ -100,7 +100,7 @@ def test_run_prepares_uses_and_cleans_its_fixture_and_recovers_without_repeating
         "name": "shop", "scenario_type": "blackbox", "component_type": "api-backend",
         "description": "Disposable fixture acceptance application", "product_family": "acceptance",
         "environments": {"default_tier": "test", "test": {
-            "addresses": {"shop": "http://application:3000"}, "rules": "full"}},
+            "addresses": {"shop": "http://application.example.test:3000"}, "rules": "full"}},
         "auth": {"methods": [{"id": "form-login", "type": "form"}], "setup": "setup.md", "accounts": [{
             "ref": "member", "credential_ref": "acceptance.member", "tier": "test", "role": "customer",
             "provisioning": "self-service",
@@ -145,7 +145,7 @@ def test_run_prepares_uses_and_cleans_its_fixture_and_recovers_without_repeating
                                          objective="Exercise the isolated fixture lifecycle", agent_execution_version=1,
                                          launch_mode="attended", env_rules="full"))
         held = store.claim(run_id, "acceptance", job_id=mode)
-        arguments = ("python3", helper, mode, "http://application:3000", "acceptance.member",
+        arguments = ("python3", helper, mode, "http://application.example.test:3000", "acceptance.member",
                      "--expected-products", str(count))
         resources = ["target"]
         if mode == "cleanup":

@@ -8,10 +8,9 @@ from dastlib import finding_sidecar, kernel as kernel_mod, run_folder
 from dastlib.domain import (
     artifact_models as artifact_models_mod,
     check_result_models,
-    prod_access_models as prod_access_models_mod,
     runbook_artifact_models as runbook_models_mod,
 )
-from dastlib.domain.workflow_models import CoreJob, DerivedQueueName, OutputKind, RequiredOutput
+from dastlib.domain.workflow_models import CoreJob, OutputKind, RequiredOutput
 from dastlib.run import run_state_store as run_state_store_mod
 from dastlib.workflow.result_identity import (
     expected_result_check_ids,
@@ -112,18 +111,6 @@ class RequiredOutputVerifier:
             and isinstance(payload.get("sources"), list)
             and payload["sources"]
             and payload.get("passive_only") is True
-        )
-
-    def _prod_access_settles(self, run_id, _job, path, results):
-        # A pre-finding ``not-required`` measurement cannot settle later production work.
-        payload = kernel_mod.json_file_or_default(path, None)
-        if isinstance(payload, dict) and payload.get("status") != prod_access_models_mod.NOT_REQUIRED:
-            return True
-        # Imported here: `facts` reaches the store that composes this verifier.
-        from dastlib.workflow import facts as facts_mod
-
-        return not facts_mod.queue_candidates_for_run(
-            self.runs_dir, run_id, DerivedQueueName.PRODVAL, self._results(run_id, results),
         )
 
     def _environment_runbook_holds(self, run_id, job, path, _results):
@@ -249,7 +236,6 @@ _ADDRESS_RULES = {
 _ARTIFACT_RULES = {
     "artifacts/recon.json": RequiredOutputVerifier._recon_is_research,
     "artifacts/recon-collection.json": RequiredOutputVerifier._collection_is_passive,
-    "artifacts/prod-access.json": RequiredOutputVerifier._prod_access_settles,
     "artifacts/runbook.json": RequiredOutputVerifier._environment_runbook_holds,
 }
 

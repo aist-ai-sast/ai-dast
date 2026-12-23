@@ -792,11 +792,19 @@ def prepare_registry_run(runtime, run_id):
 PHASE_NINE_CLOSER = {"job_id": CoreJob.SKILL_GROWTH, "attempt": 1}
 
 
+def write_activity(runs_dir, run_id, *, seq, job_id, attempt=1, phase=""):
+    """One activity row with the evidence file it points at, as the hook leaves both."""
+    evidence = Path(run_folder.run_dir(str(runs_dir), run_id)) / f"evidence/auto/{seq:04d}.txt"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.write_text("output", encoding="utf-8")
+    with open(run_folder.activity_log_file(str(runs_dir), run_id), "a", encoding="utf-8") as log:
+        log.write(json.dumps({"seq": seq, "job_id": job_id, "attempt": attempt, "phase": phase,
+                              "evidence_file": f"evidence/auto/{seq:04d}.txt"}) + "\n")
+
+
 def write_closer_evidence(runs_dir, run_id, *, attempt=1, seq=1):
     """The activity row a Phase-9 closer attempt records, which its cleanup claims cite by `seq`."""
-    with open(run_folder.activity_log_file(str(runs_dir), run_id), "a", encoding="utf-8") as log:
-        log.write(json.dumps({"seq": seq, "job_id": PHASE_NINE_CLOSER["job_id"], "attempt": attempt,
-                              "phase": "9"}) + "\n")
+    write_activity(runs_dir, run_id, seq=seq, job_id=PHASE_NINE_CLOSER["job_id"], attempt=attempt, phase="9")
 
 
 def write_closing_run(runs_dir, run_id, *, mode="direct", env_rules="", runbook=None, cleanup=None):
@@ -825,12 +833,14 @@ def write_unreachable_object_run(runs_dir, run_id, *, outcome, evidence_attempt=
     and citing the closer's own evidence at `evidence_attempt`. The closer describes every object of the
     bucket the same way, so only the resource names tell them apart."""
     def created(name):
-        return {"resource": f"upload:{name}", "resource_id": f"upload/run-{name}", "kind": "storage object",
+        return {"resource": f"upload:{name}", "resource_id": f"upload/run-{name}", "kind": "object",
                 "created_this_run": True}
 
     write_closing_run(
         runs_dir, run_id, env_rules="full",
-        runbook={"created_resources": [{**created(name), "ownership_marker": "run-marker"} for name in objects]},
+        runbook={"resources": [
+            {"status": "ready", **created(name), "ownership_marker": "run-marker"} for name in objects
+        ]},
         cleanup={"resources": [{
             **created(name), "ownership_verified": False, "action": "none - no credential reaches it",
             "outcome": outcome, "detail": detail, "owner_account": owner_account, "evidence_seqs": [1],

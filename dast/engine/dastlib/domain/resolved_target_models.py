@@ -114,11 +114,6 @@ class ResolvedTarget(ArtifactModel):
     repository_keys: Texts = Field(default_factory=list)
     source_pin: ResolvedTargetSourcePin = Field(default_factory=ResolvedTargetSourcePin)
     depends_on: Rows[DependencyReference] = Field(default_factory=list)
-    #: Written when the target is resolved, in Phase 0 — before any setup runbook has run. So it never
-    #: carries a BUILT artifact: that path exists only after the runbook produced it, and reaches a
-    #: consumer as a fixture keyed by `record_key`, which is what the argument map reads. Empty until a
-    #: producer for resolve-time dependency artifacts exists.
-    resolved_dep_artifacts: Mapping = Field(default_factory=dict)
     capabilities: TargetCapabilities = Field(default_factory=TargetCapabilities)
     notes: Text = ""
 

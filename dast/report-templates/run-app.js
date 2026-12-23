@@ -62,7 +62,7 @@ function Step({s, n}) {
       <${Icon} n=${open?"chevd":"chevr"} s=13/>
       <span className=seq>${n!=null?n:"seq "+s.seq}</span>
       <span style=${{flex:1,fontWeight:600}}>${s.label||"probe"}</span>
-      <span className=muted style=${{fontSize:"11.5px"}}>seq ${s.seq} · exit ${s.exit} · ${s.bytes}b${s.agent_label?html` · <${Icon} n=bot s=13/> <b style=${{color:"var(--blue)"}}>${s.agent_label}</b>`:""}</span>
+      <span className=muted style=${{fontSize:"11.5px"}}>seq ${s.seq} · ${s.failed?"failed, ":""}exit ${s.exit} · ${s.bytes}b${s.agent_label?html` · <${Icon} n=bot s=13/> <b style=${{color:"var(--blue)"}}>${s.agent_label}</b>`:""}</span>
     </div>
     ${open && html`<div>
       <div className=cmd>${s.clean||s.command}</div>

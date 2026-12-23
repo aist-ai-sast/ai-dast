@@ -44,14 +44,17 @@ def test_closing_turns_every_tool_observation_into_an_operator_estate_decision(t
             {
                 "binary": "jq", "package": "jq", "package_version": "1.6-1",
                 "installer": "apt", "outcome": "installed", "needed_for": "parse JSON",
+                "evidence_seqs": [1],
             },
             {
                 "binary": "yq", "package": "yq", "package_version": "",
                 "installer": "apt", "outcome": "named-not-supplied", "needed_for": "parse YAML",
+                "evidence_seqs": [1],
             },
             {
                 "binary": "custom", "package": "Custom Tool", "package_version": "",
                 "installer": "apt", "outcome": "installed", "needed_for": "inspect target",
+                "evidence_seqs": [1],
             },
         ],
     }]

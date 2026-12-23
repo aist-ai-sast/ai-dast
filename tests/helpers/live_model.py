@@ -1,8 +1,10 @@
 """Shared real-model execution through the production onboarding and job owners."""
 
+import contextlib
 import os
 import shutil
 import subprocess
+import unittest.mock
 from pathlib import Path
 
 import pytest
@@ -73,8 +75,26 @@ def live_worker(isolated_dast, *, preparation=None):
     return worker, str(owner["id"])
 
 
+@contextlib.contextmanager
+def recorded_corrections():
+    """The refusals the runner returned to the session, gathered while it still corrects them."""
+    refused = []
+    correct = dast_runner.result_correction_mod.correct_in_session
+
+    def recorded(**request):
+        refused.append(request["refusal"])
+        return correct(**request)
+
+    with unittest.mock.patch.object(dast_runner.result_correction_mod, "correct_in_session", recorded):
+        yield refused
+
+
 def run_live_job(runtime, store, run_id, job_id, spec, redactor):
-    """Drive only the selected existing job contract, using the deployed model/result/operation owners."""
+    """Drive only the selected existing job contract, using the deployed model/result/operation owners.
+
+    A result the host sent back for correction fails here even when the correction was accepted: that turn is
+    the cost a contract the model can follow does not have.
+    """
     layout = runtime.layout
     scenario = scenarios.resolve("blackbox")
     boundary = (*scenario.read_boundary(layout), layout.preparation_dir)
@@ -93,11 +113,13 @@ def run_live_job(runtime, store, run_id, job_id, spec, redactor):
             "agent_input": built.agent_input, "agent_profile": built.agent_profile,
             "result_schema": built.result_schema, "session_read_boundary": boundary,
         })
-        outcome = dast_runner._run_job_session(
-            runs_root=layout.runs_dir, project_root=layout.project_root, run_id=run_id,
-            decision=prepared.wire_dump(), scan_cli=shutil.which("claude"), scan_run_dir=run_directory,
-            spool_dir=run_directory, grace_seconds=2, poll_seconds=1, popen=subprocess.Popen, mirror_stop=False,
-        )
+        with recorded_corrections() as refused:
+            outcome = dast_runner._run_job_session(
+                runs_root=layout.runs_dir, project_root=layout.project_root, run_id=run_id,
+                decision=prepared.wire_dump(), scan_cli=shutil.which("claude"), scan_run_dir=run_directory,
+                spool_dir=run_directory, grace_seconds=2, poll_seconds=1, popen=subprocess.Popen, mirror_stop=False,
+            )
+        assert not refused, refused
         job = next(row for row in store.ledger(run_id).jobs if row.job_id == job_id)
         if job.status == "completed":
             return job

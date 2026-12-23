@@ -76,7 +76,7 @@ def canary_selfcheck_marker_path(runs_dir, run_id):
 
 def cmd_canary_selfcheck(args, *, runs_dir):
     """Self-contained replacement for the manual echo+canary dance — no token to invent or
-    repeat. Run the SAME command twice, in two SEPARATE tool calls (the PostToolUse hook logs
+    repeat. Run the SAME command twice, in two SEPARATE tool calls (the activity hook logs
     a Bash call only after it completes, so a single call can never observe its own logged
     effect — this is a hook-timing constraint no amount of engine cleverness removes).
     The first call arms; the second call checks activity.jsonl for the first call's own

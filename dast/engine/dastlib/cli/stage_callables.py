@@ -17,7 +17,12 @@ from dastlib import (
     run_folder,
     secret_scrub as secret_scrub_mod,
 )
-from dastlib.credentials_store import has_credential_material
+from dastlib.credentials_store import (
+    CredentialsStoreState,
+    CredentialsUnavailable,
+    absent_credentials,
+    retire_credentials,
+)
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import (
     EventLevel,
@@ -189,22 +194,14 @@ class StageCallableBuilder:
 
     def account_preconditions(self):
         missing = self.facts.missing_account_refs
-        credentials_path = str(self.runtime.settings.org.get("creds_path") or "")
-        credentials = (
-            secret_scrub_mod.load_credentials_store(credentials_path)
-            if credentials_path
-            else None
-        )
-        unresolved = [
-            ref
-            for ref in missing
-            if not isinstance(credentials, dict) or not has_credential_material(credentials.get(ref))
-        ]
+        unresolved, store = absent_credentials(
+            missing, str(self.runtime.settings.org.get("creds_path") or ""))
         self.facts.account_preconditions_ready = not unresolved
         if unresolved:
             print(
-                "workflow-next: credential refs remain unresolved after account preparation: "
-                + ", ".join(unresolved),
+                "workflow-next: credential refs remain unresolved after account preparation"
+                + (" because the credentials store cannot be read" if store == CredentialsStoreState.UNREADABLE else "")
+                + ": " + ", ".join(unresolved),
                 file=sys.stderr,
             )
             return 4
@@ -342,15 +339,14 @@ class StageCallableBuilder:
             self.facts.teardown_complete = True
             return 0
         closer = next(
-            (
-                job
-                for job in self.event_store.ledger(self.run_id).jobs
-                if job.job_id == workflow_engine_mod.SKILL_GROWTH_JOB
-                and job.status == JobStatus.COMPLETED
-            ),
+            (job for job in self.event_store.ledger(self.run_id).jobs
+             if job.job_id == workflow_engine_mod.SKILL_GROWTH_JOB),
             None,
         )
-        if closer is None:
+        if closer is not None:
+            # Before the outcome is judged: a close that failed over one resource may have removed an account.
+            self._retire_accounts(closer)
+        if closer is None or closer.status != JobStatus.COMPLETED:
             # A separate fact, because the exit status cannot say whether Phase 9's closer completed,
             # and the postcondition needs that to word the shortfall.
             self.facts.teardown_complete = False
@@ -367,6 +363,30 @@ class StageCallableBuilder:
         )
         self.facts.teardown_complete = record.ok
         return 0 if record.ok else 4
+
+    def _retire_accounts(self, closer):
+        """Free the credential keys of the accounts proved removed, so the next run provisions ones that work.
+
+        Only keys the target declares: any other name is the agent's own and says nothing about the store. A
+        store that refuses leaves the cleanup standing, and a person is handed the stale keys. The launch
+        names the accounts the run was to provision, for a run that closes before its target was resolved.
+        """
+        declared = {
+            *workflow_facts_mod.job_target(self.layout.runs_dir, self.run_id).account_refs,
+            *workflow_facts_mod.missing_account_refs(self.layout.runs_dir, self.run_id),
+        }
+        removed = teardown_mod.removed_accounts(self.layout.runs_dir, self.run_id, job_id=closer.job_id)
+        keys = tuple(key for key in removed if key in declared)
+        if not keys:
+            return
+        try:
+            retire_credentials(self.runtime.settings.org.get("creds_path"), keys, run_id=self.run_id)
+        except CredentialsUnavailable as unavailable:
+            self.event_store.record_operator_issue(
+                self.run_id,
+                operator_actions_mod.stale_credentials(keys, str(unavailable), closer.job_id),
+                phase=RunPhase.TEARDOWN,
+            )
 
     def _owe_cleanup(self, closer, outcome):
         """Hand a person a run-owned resource the closer recorded `unverified`: not removed.

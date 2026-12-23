@@ -44,6 +44,8 @@
 
 - name: Assert Claude Code is installed (>= pinned floor)
   ansible.builtin.assert:
-    that: "'Claude Code' in claude_code_claude_ver.stdout"
-    fail_msg: "claude --version returned '{{ claude_code_claude_ver.stdout }}', expected a Claude Code version string"
+    that:
+      - "'Claude Code' in claude_code_claude_ver.stdout"
+      - "claude_code_claude_ver.stdout.split()[0] is version(claude_code_version, '>=')"
+    fail_msg: "claude --version returned '{{ claude_code_claude_ver.stdout }}', expected Claude Code {{ claude_code_version }} or later"
     success_msg: "Claude Code OK: {{ claude_code_claude_ver.stdout }} (pinned floor {{ claude_code_version }})"

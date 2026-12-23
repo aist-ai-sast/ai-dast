@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
@@ -128,6 +129,8 @@ class AgentTarget(_ClosedModel):
 
     target_id: str
     tier: str = ""
+    #: What this job cannot sign in with, and what that settles. A fact for the job, not text it must return.
+    account_gaps: list[str] = Field(default_factory=list)
     resolved: dict[str, Any] = Field(default_factory=dict)
     #: The source repositories the target declares, by the name a proposed check's `repository` uses. On
     #: the target rather than in one contract's context, because every contract that proposes check work
@@ -171,7 +174,8 @@ class AgentToolGrowthRow(_ClosedModel):
     #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
     outcome: Literal[ToolOutcome.INSTALLED, ToolOutcome.NAMED_NOT_SUPPLIED, ToolOutcome.NOT_ATTEMPTED_ON_TIER]
     needed_for: str
-    evidence_seqs: list[int] = Field(default_factory=list)
+    evidence_seqs: list[int] = Field(
+        min_length=1, description="Activity sequences of the calls that showed this outcome.")
 
 
 class AgentToolGrowthArtifact(_ClosedModel):
@@ -211,7 +215,7 @@ class RequirementOutcome(StrEnum):
 
 
 class ValidationOutcome(_ClosedModel):
-    id: str
+    id: str = Field(description="The `id` of one entry of the assignment's `validation_requirements`.")
     #: Members as a `Literal` rather than the enum itself, so the result schema states the values inline.
     outcome: Literal[RequirementOutcome.PASSED, RequirementOutcome.FAILED, RequirementOutcome.NOT_OBSERVED]
     detail: str = ""
@@ -245,24 +249,11 @@ class AgentScopeRelation(_ClosedModel):
     evidence_seqs: list[int] = Field(min_length=1)
 
 
-class AccountStatus(StrEnum):
-    """Whether a provisioning session left one assigned account usable."""
-
-    AVAILABLE = "available"
-    FAILED = "failed"
-
-
-class AccountProvisionResult(_ClosedModel):
-    ref: str
-    #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
-    status: Literal[AccountStatus.AVAILABLE, AccountStatus.FAILED]
-    detail: str = ""
-    evidence_seqs: list[int] = Field(default_factory=list)
-
-
 class CheckResultEntry(_ClosedModel):
-    verdict: check_result_models.RecordedCheckResult
-    decision: analysis_models.DecisionTrace | None = None
+    verdict: check_result_models.AuthoredCheckResult
+    decision: analysis_models.DecisionTrace | None = Field(
+        default=None, description="How the verdict was reached. A `vuln` verdict is refused without it.",
+    )
 
 
 class ReconPayload(_ClosedModel):
@@ -270,7 +261,6 @@ class ReconPayload(_ClosedModel):
 
 
 class AccountProvisionPayload(_ClosedModel):
-    accounts: list[AccountProvisionResult]
     runbook: runbook_artifact_models.RunbookArtifact
 
 
@@ -359,7 +349,7 @@ class SkillGrowthArtifact(_ClosedModel):
 
 
 class ClosePayload(_ClosedModel):
-    cleanup: artifact_models.CleanupArtifact
+    cleanup: artifact_models.CleanupReport
     skill_growth: SkillGrowthArtifact
 
 
@@ -452,7 +442,10 @@ class _AgentExecutionResult(_ClosedModel):
     outcome: AgentOutcome
     operation: DelegatedOperationRequest | SessionWait | None = None
     detail: str = ""
-    validation_requirements: list[ValidationOutcome] = Field(default_factory=list)
+    validation_requirements: list[ValidationOutcome] = Field(
+        default_factory=list, description="One row for each entry of the assignment's `validation_requirements`; "
+        "`not-observed` for one this result does not settle yet.",
+    )
     host_packages: list[str] = Field(default_factory=list)
     tool_growth: AgentToolGrowthArtifact | None = None
     new_jobs: list[AgentNewJob] = Field(default_factory=list)
@@ -625,6 +618,7 @@ class ResearchResult(_AgentExecutionResult):
 def closed_json_schema(
     model: type[BaseModel], withhold: Iterable[str] = (), withhold_payload: Iterable[str] = (),
     *, outcomes: Iterable[str] = (), withhold_models: Iterable[type[BaseModel]] = (),
+    assignment: AgentAssignment | None = None,
 ) -> dict[str, Any]:
     """Return the generation schema with every model-shaped object closed recursively.
 
@@ -635,11 +629,15 @@ def closed_json_schema(
     `withhold` drops top-level envelope fields the caller's contract refuses. `withhold_payload` drops
     them wherever they are declared below the envelope, for a payload model shared with a stored artifact
     that legitimately still reads the field. `outcomes` narrows the outcomes the schema offers.
-    `withhold_models` drops one alternative of a union wherever it is offered. Either way a result the
-    applicator would reject cannot be composed from the schema the agent is given.
+    `withhold_models` drops one alternative of a union wherever it is offered. `assignment` is what the packet
+    tells the agent it owes: the schema demands a row for each requirement and each verdict in it, and the
+    applicator checks that none repeats. A field or outcome the contract refuses cannot be composed at all.
     """
     schema = model.model_json_schema()
     _withhold_envelope(schema, withhold, outcomes)
+    requirements, slots = (assignment.validation_requirements, assignment.result_slots) if assignment else ((), ())
+    _demand_requirements(schema, tuple(row.id for row in requirements))
+    _demand_verdicts(schema, tuple(dict.fromkeys(row.check_id for row in slots)))
     withheld_refs = {f"#/$defs/{withheld.__name__}" for withheld in withhold_models}
     for withheld in withhold_models:
         schema.get("$defs", {}).pop(withheld.__name__, None)
@@ -677,6 +675,38 @@ def _withhold_envelope(schema, withhold, outcomes) -> None:
         outcome.pop("allOf", None)
         outcome.pop("$ref", None)
         outcome["enum"] = [str(value) for value in outcomes]
+
+
+def _demand_requirements(schema, requirement_ids) -> None:
+    """Require one row per assigned id and offer no other id, in place.
+
+    A schema that leaves the field optional lets the agent omit a row the host then refuses, which spends a
+    correction turn, and the whole attempt when the correction misses it as well.
+    """
+    rows = schema.get("properties", {}).get("validation_requirements")
+    if rows is None:  # a payload schema read on its own has no envelope
+        return
+    rows.update(minItems=len(requirement_ids), maxItems=len(requirement_ids))
+    if not requirement_ids:
+        return
+    row = copy.deepcopy(schema["$defs"][ValidationOutcome.__name__])
+    row["properties"]["id"]["enum"] = list(requirement_ids)
+    rows["items"] = row
+    rows.pop("default", None)
+    schema["required"] = [*schema["required"], "validation_requirements"]
+
+
+def _demand_verdicts(schema, check_ids) -> None:
+    """Require one verdict per assigned check id and offer no other id, in place.
+
+    Miscounted verdicts are the costlier refusal: the host counts it against the job's attempts.
+    """
+    verdict = schema.get("$defs", {}).get(check_result_models.AuthoredCheckResult.__name__)
+    if verdict is None or not check_ids:
+        return
+    verdict["properties"]["check_id"]["enum"] = list(check_ids)
+    schema["$defs"][CheckPayload.__name__]["properties"]["results"].update(
+        minItems=len(check_ids), maxItems=len(check_ids))
 
 
 def _drop_alternatives(value, withheld_refs) -> None:

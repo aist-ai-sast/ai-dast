@@ -193,8 +193,7 @@ def execution_compatible(ledger, candidate):
         return True
     return not any(
         row.job_id != candidate.job_id
-        and workflow_models_mod.holds_research_reservation(row)
-        and (row.status in HELD_JOB_STATUSES or (row.status == JobStatus.PENDING and row.operations))
+        and workflow_models_mod.occupies_research_environment(row)
         for row in ledger.jobs
     )
 
@@ -274,7 +273,9 @@ class WorkflowTransitionsMixin:
 
     def _grant_run_authority(self, run_id, candidate):
         """Stamp this run's granted authority onto the job, by `grant_authority`'s rule."""
-        grant_authority(candidate, facts_mod.authority(self.runs_dir, run_id))
+        grant_authority(candidate, facts_mod.authority(
+            self.runs_dir, run_id, validation_asset=candidate.validation_asset,
+        ))
 
     def _already_declared(self, ledger, candidate):
         """The job this id already names, or `None`.
@@ -331,19 +332,20 @@ class WorkflowTransitionsMixin:
                     if job_id and any(row.job_id == job_id for row in ledger.jobs):
                         raise JobConflict(f"job {job_id!r} is not pending")
                     return None
-                claimed = self._claim_in_ledger(ledger, candidates[0], worker_id, wave=wave)
+                claimed = self._claim_in_ledger(run_id, ledger, candidates[0], worker_id, wave=wave)
                 self._write_ledger(run_id, ledger)
             return claimed.detached()
         except Exception as error:
             self._log_error(run_id, "claim", error, job_id=job_id)
             raise
 
-    def _claim_in_ledger(self, ledger, claimed, worker_id, *, wave=0):
+    def _claim_in_ledger(self, run_id, ledger, claimed, worker_id, *, wave=0):
         """Apply the one claim transition while the caller holds the ledger lock."""
         self._refuse_unclaimable(ledger, claimed)
         self._assign_wave(claimed, wave)
         claimed.status = JobStatus.RUNNING
         claimed.attempt += 1
+        self._grant_production_rules(run_id, claimed)
         # The handout that finds no session is the one that opens it, and the session is named after it
         # from then on. A handout that finds one continues it, so the name does not move. Only an agent
         # job has a session, so a stage leaves the field at zero rather than carrying a name for a
@@ -356,6 +358,16 @@ class WorkflowTransitionsMixin:
         claimed.updated_at = claimed.claimed_at
         self._record_transition(ledger, WorkflowOperation.CLAIMED, claimed)
         return claimed
+
+    def _grant_production_rules(self, run_id, claimed):
+        """Give a job that works on production the rules in force there now.
+
+        The stamp it was added with may be an earlier engine's, which granted the tested stand's wider rules.
+        """
+        if claimed.validation_asset:
+            claimed.env_rules = facts_mod.authority(
+                self.runs_dir, run_id, validation_asset=claimed.validation_asset,
+            ).env_rules
 
     def _refuse_unclaimable(self, ledger, claimed):
         """Every reason this job may not be handed out now, raised before anything is mutated."""
@@ -425,7 +437,7 @@ class WorkflowTransitionsMixin:
             )
             if candidate is None:
                 return None
-            claimed = self._claim_in_ledger(ledger, candidate, worker_id, wave=wave)
+            claimed = self._claim_in_ledger(run_id, ledger, candidate, worker_id, wave=wave)
             self._write_ledger(run_id, ledger)
             return claimed.detached()
 

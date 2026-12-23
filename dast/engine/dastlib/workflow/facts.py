@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
     plan_models as plan_models_mod,
-    prod_access_models as prod_access_models_mod,
+    policy as policy_mod,
     verdict_queues as verdict_queues_mod,
     workflow_models as workflow_models_mod,
 )
 from dastlib.domain.agent_execution_models import AgentEngagementBoundary
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import VerdictStatus, is_derived_check_id
+from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import DerivedQueueName, LaunchMode, ScopeRelations
 from dastlib.findings import run_insights as run_insights_mod
@@ -24,7 +26,7 @@ from dastlib.run import (
     run_state_store as run_state_store_mod,
     runner_host as runner_host_mod,
 )
-from dastlib.scenarios.base import AuditRequirement, GateCondition
+from dastlib.scenarios.base import AuditRequirement
 from dastlib.store import sync_runtime as sync_runtime_mod
 from dastlib.workflow.stage_facts import ArtifactFacts, StageFacts
 
@@ -133,17 +135,15 @@ def missing_account_refs(runs_dir, run_id):
     return tuple(ref for ref in refs if ref.strip())
 
 
-def has_dependencies(runs_dir, run_id):
-    """Whether the run's resolved target declares a `depends_on` precondition."""
-    resolved = kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
-    declared = resolved.get("depends_on") if isinstance(resolved, dict) else None
-    return bool(declared)
+def declared_dependencies(runs_dir, run_id):
+    """The `depends_on` rows of the run's resolved target, each identified by its `target`."""
+    return tuple(row for row in job_target(runs_dir, run_id).depends_on if row.target.strip())
 
 
 def needs_environment_preparation(runs_dir, run_id):
     """A full test run always prepares fixtures; declared dependencies also need their runbook."""
     rules = artifact_facts_mod.env_rules(runs_dir, run_id)
-    return rules == EnvRules.FULL or has_dependencies(runs_dir, run_id)
+    return rules == EnvRules.FULL or bool(declared_dependencies(runs_dir, run_id))
 
 
 def tracker_is_enabled(runs_dir, run_id):
@@ -207,12 +207,22 @@ def step_applies(scenario, step, *, spec):
     return not step.applies_when or requirement_met(scenario, step.applies_when, spec=spec)
 
 
-def authority(runs_dir, run_id):
-    """Return the run's tier rules and launch mode, stamped onto every job it adds.
+def authority(runs_dir, run_id, *, validation_asset=""):
+    """Return the tier rules and launch mode stamped onto a job the run adds.
+
+    The rules are those of the environment `job_target` answers for the job, so the two cannot differ.
 
     Where the run may send traffic is not stamped: `engagement_boundary` states it, read fresh each time,
     because the related assets a run accepts widen it while the run works.
     """
+    granted = _tested_authority(runs_dir, run_id)
+    if not validation_asset or not targets_mod.wider_than_production(granted.env_rules):
+        return granted
+    return dataclasses.replace(granted, env_rules=job_target(runs_dir, run_id, validation_asset).env_rules)
+
+
+def _tested_authority(runs_dir, run_id):
+    """The authority of a job on the tier this run tests."""
     path = run_folder.resolved_target_file(runs_dir, run_id)
     if not os.path.exists(path):
         # Phase 0 uses its immutable launch record before the Phase 2 snapshot exists.
@@ -231,9 +241,22 @@ def authority(runs_dir, run_id):
         # A present but unreadable authority artifact must fail closed.
         raise UnreadableAuthority(f"cannot read this run's resolved target from {path}")
     return workflow_models_mod.GrantedAuthority(
-        env_rules=str(resolved.get("env_rules") or ""),
+        env_rules=ResolvedTarget.model_validate(resolved).env_rules,
         launch_mode=str(launch_mode(runs_dir, run_id) or ""),
     )
+
+
+def job_target(runs_dir, run_id, validation_asset="") -> ResolvedTarget:
+    """The environment one job works in: the tier the run tests, or production for a job that validates a
+    production asset.
+
+    The one answer to which addresses, rules, login methods and accounts are the job's, so none of them can
+    be the tested stand's while the asset is production's.
+    """
+    if validation_asset:
+        return targets_mod.production_target_for_run(runs_dir, run_id)
+    payload = kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
+    return ResolvedTarget.model_validate(payload)
 
 
 def launch_mode(runs_dir, run_id) -> LaunchMode | None:
@@ -244,6 +267,13 @@ def launch_mode(runs_dir, run_id) -> LaunchMode | None:
     nothing admitted rather than one admitted differently.
     """
     return _launch(runs_dir, run_id).mode or None
+
+
+def sqlmap_allowed(runs_dir, run_id) -> bool:
+    """Whether this run may run sqlmap: an operator at the console may, an unattended run only by its policy."""
+    if launch_mode(runs_dir, run_id) == LaunchMode.ATTENDED:
+        return True
+    return policy_mod.run_policy(runs_dir, run_id).value("sqlmap", "allow") is True
 
 
 def degradation_caveats(runs_dir, run_id):
@@ -307,31 +337,6 @@ def engagement_assets(runs_dir, run_id):
     if rows:
         return tuple(row for row in rows if row.strip())
     return armed_assets(runs_dir, run_id)
-
-
-def prod_access_unproven(runs_dir, run_id):
-    """Return whether access is absent or stale; ``unknown`` is settled by validation jobs."""
-    payload = kernel_mod.json_file_or_default(run_folder.prod_access_file(runs_dir, run_id), None)
-    if not isinstance(payload, dict):
-        return True
-    status = str(payload.get("status") or "")
-    return status not in (*prod_access_models_mod.PROVEN_REACHABLE, prod_access_models_mod.UNKNOWN)
-
-
-#: The reader for each fact a scenario step may gate on, one per `GateCondition` member.
-GATE_CONDITIONS = {GateCondition.PROD_ACCESS_UNPROVEN: prod_access_unproven}
-
-if set(GATE_CONDITIONS) != set(GateCondition):
-    raise RuntimeError(
-        f"every gate condition needs one reader: {sorted(set(GATE_CONDITIONS) ^ set(GateCondition))}"
-    )
-
-
-def step_gate_required(runs_dir, run_id, step):
-    """Evaluate the step's gate condition; a step names only a declared one, refused at its declaration."""
-    if not step.requires_gate_when:
-        return True
-    return bool(GATE_CONDITIONS[step.requires_gate_when](runs_dir, run_id))
 
 
 def queue_candidates(queue_name, rows, *, production=None):

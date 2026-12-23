@@ -150,7 +150,11 @@ def _workflow_progress(runs_dir, run_id, phase):
 
 
 def activity_alert_lines(runs_dir, run_id, counter=None):
-    """Publish newly-observed failed shell actions without waiting for the next heartbeat."""
+    """Publish newly-observed shell actions whose tool did not do its work, without waiting for the next heartbeat.
+
+    A recognised failure signature makes one, not the exit status alone: a probe of a closed port, a `grep`
+    with no match and a `test` all exit non-zero as their ordinary answer.
+    """
     seen = counter.activity_alert_sequences if counter is not None else set()
     lines = []
     try:
@@ -162,15 +166,16 @@ def activity_alert_lines(runs_dir, run_id, counter=None):
             if not sequence or sequence in seen:
                 continue
             seen.add(sequence)
-            exit_code = row.get("exit_code")
-            if exit_code in (None, 0, "0"):
+            signals = row.get("output_signals") or ()
+            if not signals:
                 continue
             job_id = _one_line(row.get("job_id"), _VALUE_CHARS)
             description = _one_line(row.get("description"), _DETAIL_CHARS)
             subject = f"job {job_id}" if job_id else "current job"
             suffix = f" — {description}" if description else ""
             lines.append(
-                log_line(EventLevel.WARN, f"{subject}: shell action failed at evidence seq {sequence}{suffix}")
+                log_line(EventLevel.WARN, f"{subject}: shell action failed at evidence seq {sequence} "
+                                         f"({', '.join(signals)}){suffix}")
             )
     except OSError:
         pass

@@ -21,6 +21,7 @@ class ActivityEntry(ReportModel):
     label: str
     clean: str
     exit: Any
+    failed: bool = False
     sha1: str
     bytes: int
     evidence_file: str

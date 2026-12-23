@@ -57,14 +57,23 @@ POLICY_SCHEMA = {
     "aws_asset_source": {
         "on_unavailable": {"fail", "skip-source"},
     },
-    "prod_validation": {
-        "on_unavailable": {"record-not-tested", "abort"},
-    },
     "sqlmap": {
         "allow": {True, False},
         "profile": {"non-destructive"},
     },
 }
+
+#: Keys a stored policy may still carry and nothing asks about. Dropped wherever a policy is read, so a
+#: registration or a deployment config that names one stays valid.
+RETIRED_POLICY_KEYS = frozenset({"prod_validation"})
+
+
+def without_retired_keys(policy):
+    """`policy` without the keys this vocabulary retired; a value that is not a mapping is returned as is."""
+    if not isinstance(policy, dict):
+        return policy
+    return {key: fields for key, fields in policy.items() if key not in RETIRED_POLICY_KEYS}
+
 
 # Conservative fallback: every ambiguous/unavailable path aborts or is disallowed outright.
 # A `register` call must supply a full policy; this is only the merge base for omitted keys.
@@ -78,7 +87,6 @@ DEFAULT_POLICY = {
     # because one of several asset sources is unreachable tests nothing at all, which is the larger loss.
     # The skip is recorded as a degradation, so the smaller pool is never silent.
     "aws_asset_source": {"on_unavailable": "skip-source"},
-    "prod_validation": {"on_unavailable": "abort"},
     "sqlmap": {"allow": False, "profile": "non-destructive"},
 }
 
@@ -90,7 +98,6 @@ ASSUMABLE_FIELDS = frozenset({
     ("aws_asset_source", "on_unavailable"),
     ("aws_session", "on_unavailable"),
     ("connection", "on_failure"),
-    ("prod_validation", "on_unavailable"),
     ("source_pin", "on_failure"),
     ("source_remote_auth", "on_failure"),
     ("sqlmap", "allow"),
@@ -133,11 +140,12 @@ class RunPolicy(BaseModel):
         pairs = context.get("autonomous_policy_assumed") or ()
         return cls(
             carried=True,
-            registered=registered if isinstance(registered, dict) else {},
+            registered=without_retired_keys(registered) if isinstance(registered, dict) else {},
             assumed=tuple(
                 (str(pair[0]), str(pair[1]))
                 for pair in pairs
                 if isinstance(pair, (list, tuple)) and len(pair) == 2
+                and str(pair[0]).split(".")[0] not in RETIRED_POLICY_KEYS
             ),
         )
 
@@ -148,12 +156,12 @@ class RunPolicy(BaseModel):
         torn, or not a mapping. A policy that omits the key IS answered, with `None`, because absence
         must not read as permission.
         """
-        if not self.carried:
-            return None, False
-        block = self.registered.get(gate.policy_key)
-        if not isinstance(block, dict):
-            return None, True
-        return block.get(gate.policy_field), True
+        return self.value(gate.policy_key, gate.policy_field), self.carried
+
+    def value(self, key, field):
+        """What is registered under this policy path; `None` where nothing is, which permits nothing."""
+        block = self.registered.get(key)
+        return block.get(field) if isinstance(block, dict) else None
 
     def answered_from_schema_default(self, gate) -> bool:
         """Whether admission, rather than the integrator, supplied this gate's field."""

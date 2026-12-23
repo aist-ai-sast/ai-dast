@@ -10,7 +10,6 @@ import types
 
 import pytest
 from dastlib import kernel as kernel_mod, run_folder
-from dastlib.domain import prod_access_models
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.plan_models import PHASES, PlanRow, RunPhase, RunState
@@ -22,6 +21,7 @@ from dastlib.domain.workflow_models import (
     OutputKind,
     RequiredOutput,
     RetryPolicy,
+    ValidationRequirement,
     WorkflowJob,
 )
 from dastlib.registry.targets import TargetSpec
@@ -157,9 +157,8 @@ def _set_capacity(runs_dir, run_id, capacity=3):
 class _Stages:
     """Every mechanical stage, recording what ran so a repeat is visible, and the facts they establish."""
 
-    def __init__(self, runs_dir, run_id, *, failing=(), applicable=(), prod_access="unavailable"):
+    def __init__(self, runs_dir, run_id, *, failing=(), applicable=()):
         self.calls = []
-        self.prod_access = prod_access
         self._runs_dir = runs_dir
         self._run_id = run_id
         self._failing = set(failing)
@@ -202,8 +201,6 @@ class _Stages:
 
     def _scenario_handler(self, handler_id):
         """What the fixture's stand-in for one scenario handler leaves behind."""
-        if handler_id == "probe-prod-access":
-            return lambda: _write_prod_access(self._runs_dir, self._run_id, self.prod_access)
         if handler_id == "collect-recon":
             return lambda: _write_recon_collection(self._runs_dir, self._run_id)
         return None
@@ -250,16 +247,6 @@ class _Stages:
             return 0
 
         return run
-
-
-def _write_prod_access(runs_dir, run_id, status):
-    """What the Phase-7b probe leaves behind: whether production authenticates for this run."""
-    artifact = pathlib.Path(run_folder.prod_access_file(str(runs_dir), run_id))
-    artifact.parent.mkdir(parents=True, exist_ok=True)
-    artifact.write_text(
-        json.dumps({"version": 1, "run_id": run_id, "status": status, "detail": "fixture"}), encoding="utf-8"
-    )
-    return 0
 
 
 def _write_recon_collection(runs_dir, run_id):
@@ -354,11 +341,12 @@ def _complete_declared_outputs(store, run_id, decision, runs_dir):
                         if relative == "artifacts/skill-growth.json"
                         else (
                             {
-                                "created_resources": [
+                                "resources": [
                                     {
-                                        "resource": "fixture:synthetic",
+                                        "resource": "synthetic",
                                         "resource_id": "fixture-1",
-                                        "kind": "fixture",
+                                        "kind": "object",
+                                        "status": "ready",
                                         "created_this_run": True,
                                         "ownership_marker": run_id,
                                         "cleanup_runbook": "dast/targets/synthetic/cleanup.md",
@@ -375,7 +363,7 @@ def _complete_declared_outputs(store, run_id, decision, runs_dir):
                 job = next(row for row in store.ledger(run_id).jobs if row.job_id == decision.job_id)
                 runbook = kernel_mod.json_file_or_default(run_folder.runbook_file(str(runs_dir), run_id), {})
                 resources = []
-                for row in runbook.get("created_resources", []):
+                for row in runbook.get("resources", []):
                     if not row.get("created_this_run"):
                         continue
                     cleaned = job.env_rules == "full"
@@ -1309,69 +1297,6 @@ def test_research_remains_exclusive_even_when_the_model_session_capacity_is_larg
     assert any(row.status == "pending" for row in store.ledger(run_id).jobs)
 
 
-def test_a_run_holding_a_confirmed_finding_can_still_be_asked_whether_it_is_complete(tmp_path):
-    """A `not-required` production measurement stops settling its step once a finding owes a verdict.
-
-    That question is asked while answering "is this run complete", which `workflow-next`, `store.status`
-    and `workflow-finalize` all ask, so a run that cannot answer it can be neither driven nor closed and
-    dies holding a confirmed finding it never reported.
-
-    The `not-required` status is load-bearing rather than incidental: `run/prod_access.py` writes it when
-    nothing owed a verdict at Phase 7b, and any later `vuln` re-opens the step. An `available` status, or
-    an absent artifact, short-circuits past the line this case exists to reach.
-    """
-    runs_dir, run_id = _runs(tmp_path)
-    (runs_dir / run_id / "snapshot" / "resolved-target.json").write_text(
-        json.dumps(
-            {
-                "target_name": "qa-target",
-                "target_host": "https://prod.example.test",
-                "env_rules": "controlled-write",
-            }
-        ),
-        encoding="utf-8",
-    )
-    (runs_dir / run_id / "check_results.json").write_text(
-        json.dumps(
-            [
-                {
-                    "check_id": "ROW-0",
-                    "target": "https://staging.example.test",
-                    "item": "throttle identity is caller-controlled",
-                    "status": "vuln",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    _write_prod_access(runs_dir, run_id, prod_access_models.NOT_REQUIRED)
-    _write_recon_collection(runs_dir, run_id)
-    _write_state(runs_dir, run_id, phase="7", audit_done=True, target_name="qa-target")
-    _write_plan(
-        runs_dir,
-        run_id,
-        {
-            "floor": [
-                {"id": "ROW-0", "target": "https://staging.example.test", "status": "done"},
-            ]
-        },
-    )
-    store = _store(runs_dir, load_spec=lambda _name: _ProdCapableSpec())
-    prod_access_step = next(
-        step
-        for step in scenarios_registry_mod.resolve("source-driven").steps()
-        if step.completion == "artifact:artifacts/prod-access.json"
-    )
-
-    settled = store.step_settled(run_id, prod_access_step)
-    status = store.status(run_id)
-
-    # Unsettled BECAUSE a finding owes a production verdict - the finding sits on a non-production
-    # asset - and not because a file is missing.
-    assert settled is False
-    assert status.completion.complete is False
-
-
 def test_an_objective_is_not_declared_by_a_run_that_never_works_its_phase(tmp_path):
     """A run wound down before its research phase reaches `_phase_work` only at the closing phase.
 
@@ -2280,43 +2205,6 @@ def test_a_run_that_did_not_opt_out_of_durable_publication_is_not_told_that_it_d
 
 
 
-def test_a_scenario_step_that_needs_a_gate_stops_the_run_until_someone_answers_it(tmp_path):
-    """The gate is requested by the work that needs it. An attended run is told which setting settles it;
-    nothing pre-authorises the declared set, and silence is not the permissive branch."""
-    runs_dir, run_id = _runs(tmp_path)
-    _write_state(runs_dir, run_id, phase="7b", audit_done=True)
-    _write_plan(runs_dir, run_id, {"floor": []})
-    (runs_dir / run_id / "check_results.json").write_text(
-        json.dumps(
-            [
-                {
-                    "target": "https://qa.example.test",
-                    "item": "AUTHZ",
-                    "status": "vuln",
-                    "check_id": "AUTHZ",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    _armed(runs_dir, run_id, {"name": "t", "sources": [{"repo": "r", "path": "."}]})
-    store = _store(runs_dir)
-    _settled_stage(store, run_id, "phase-2-selftest", phase="2")
-
-    decision = _advance(
-        store,
-        run_id,
-        _Stages(runs_dir, run_id, prod_access="unavailable"),
-        mode="attended",
-        load_spec=lambda _name: _ProdCapableSpec(),
-    )
-
-    assert decision.kind == "WAIT_GATE"
-    assert decision.stage == "source-driven:prod-validation"
-    assert "prod_validation.on_unavailable" in decision.reasons[0]
-    assert not [job for job in store.ledger(run_id).jobs if job.queue_name == "prodval"]
-
-
 def test_a_gate_discovered_inside_mechanics_uses_the_same_attended_dispatch_protocol(tmp_path):
     """Source auth and pin failures are knowable only while their Python operator is running.
 
@@ -2420,8 +2308,8 @@ def test_a_dynamic_mechanical_gate_uses_only_registered_policy_unattended(tmp_pa
     assert gates_mod.answered(str(runs_dir), run_id) == {"source-driven:source-pin"}
 
 
-def test_a_scenario_step_whose_gate_the_policy_answered_enables_the_prod_queue(tmp_path):
-    """The scenario requests the existing per-finding prod queue instead of seeding a duplicate job."""
+def test_a_confirmed_finding_seeds_the_prod_queue_once(tmp_path):
+    """One finding is one production job, whatever else asks for its validation."""
     runs_dir, run_id = _runs(tmp_path)
     _write_state(runs_dir, run_id, phase="7b", audit_done=True)
     _write_plan(runs_dir, run_id, {"floor": []})
@@ -2440,32 +2328,32 @@ def test_a_scenario_step_whose_gate_the_policy_answered_enables_the_prod_queue(t
             },
         },
     )
-    (runs_dir / run_id / "integration-context.json").write_text(
-        json.dumps({"autonomous_policy": {"prod_validation": {"on_unavailable": "record-not-tested"}}}),
-        encoding="utf-8",
-    )
     store = _store(runs_dir)
     _settled_stage(store, run_id, "phase-2-selftest", phase="2")
 
     decision = _advance(store, run_id, _Stages(runs_dir, run_id), load_spec=lambda _name: _ProdCapableSpec())
 
     assert decision.kind == "RUN_AGENT"
-    prod = next(job for job in store.ledger(run_id).jobs if job.queue_name == "prodval")
+    (prod,) = [job for job in store.ledger(run_id).jobs if job.queue_name == "prodval"]
     assert prod.job_id.startswith("queue-prodval-")
     assert prod.purpose == "validate"
     assert prod.required_outputs == ["prod-validation:inputs"]
     # The older independent-challenge queue is correctly handed out first.
     assert decision.phase == "7"
 
+    _advance(store, run_id, _Stages(runs_dir, run_id), load_spec=lambda _name: _ProdCapableSpec())
+    assert [job.job_id for job in store.ledger(run_id).jobs if job.queue_name == "prodval"] == [prod.job_id]
 
-def test_reachable_production_validates_the_finding_instead_of_holding_the_run_at_a_gate(tmp_path):
-    """The gate asks whether prod can be reached, so a run that CAN reach it is never asked.
 
-    `prod_validation.on_unavailable` answers for production being out of reach; a run whose measurement
-    proves it reachable owes that gate nothing and validates its finding instead.
-    """
+@pytest.mark.parametrize("scenario_type", ["source-driven", "blackbox"])
+@pytest.mark.parametrize("mode", ["attended", "unattended"])
+def test_a_finding_is_validated_on_production_whatever_a_run_holds_for_logging_in_there(
+    tmp_path, mode, scenario_type,
+):
+    """Missing production access settles one finding, never the run: nothing asks for it before the work, and
+    a stored policy that still says `prod_validation: abort` cannot end the run."""
     runs_dir, run_id = _runs(tmp_path)
-    _write_state(runs_dir, run_id, phase="7b", audit_done=True)
+    _write_state(runs_dir, run_id, phase="7b", audit_done=True, scenario_type=scenario_type)
     _write_plan(runs_dir, run_id, {"floor": []})
     (runs_dir / run_id / "check_results.json").write_text(
         json.dumps([{"item": "AUTHZ", "status": "vuln", "check_id": "AUTHZ"}]), encoding="utf-8"
@@ -2475,6 +2363,7 @@ def test_reachable_production_validates_the_finding_instead_of_holding_the_run_a
         run_id,
         {
             "name": "t",
+            "scenario_type": scenario_type,
             "sources": [{"repo": "r", "path": "."}],
             "assets": [{"id": "app"}],
             "environments": {
@@ -2489,7 +2378,7 @@ def test_reachable_production_validates_the_finding_instead_of_holding_the_run_a
     _settled_stage(store, run_id, "phase-2-selftest", phase="2")
 
     decision = _drive(
-        store, run_id, _Stages(runs_dir, run_id, prod_access="available"), load_spec=lambda _name: _ProdCapableSpec()
+        store, run_id, _Stages(runs_dir, run_id), mode=mode, load_spec=lambda _name: _ProdCapableSpec(scenario_type),
     )
 
     assert decision.kind != "WAIT_GATE"
@@ -2660,43 +2549,6 @@ def test_a_step_whose_completion_form_the_engine_cannot_read_is_a_blocker(tmp_pa
 
     with pytest.raises(ValueError, match="not one this engine reads"):
         store.step_settled(run_id, step)
-
-
-def test_a_gate_the_policy_answered_is_recorded_as_a_degradation(tmp_path):
-    """Resolving a gate is not passing it: the audit, the report and the metrics read the degradations, so
-    an answer applied and not recorded is a run that tested less than it was asked to and reads as clean."""
-    runs_dir, run_id = _runs(tmp_path)
-    _write_state(runs_dir, run_id, phase="7b", audit_done=True)
-    _write_plan(runs_dir, run_id, {"floor": []})
-    (runs_dir / run_id / "check_results.json").write_text(
-        json.dumps([{"item": "AUTHZ", "status": "vuln", "check_id": "AUTHZ"}]), encoding="utf-8"
-    )
-    _armed(
-        runs_dir,
-        run_id,
-        {
-            "name": "t",
-            "sources": [{"repo": "r", "path": "."}],
-            "assets": [{"id": "app"}],
-            "environments": {
-                "prod": {"rules": "controlled-write", "addresses": {"app": "https://prod.example.test"}},
-            },
-        },
-    )
-    (runs_dir / run_id / "integration-context.json").write_text(
-        json.dumps({"autonomous_policy": {"prod_validation": {"on_unavailable": "record-not-tested"}}}),
-        encoding="utf-8",
-    )
-    store = _store(runs_dir)
-    _settled_stage(store, run_id, "phase-2-selftest", phase="2")
-
-    _drive(store, run_id, _Stages(runs_dir, run_id), load_spec=lambda _name: _ProdCapableSpec())
-
-    recorded = json.loads((runs_dir / run_id / "run-state.json").read_text())["degradations"]
-    assert [(row["gate"], row["answer"], row["answer_source"]) for row in recorded] == [
-        ("source-driven:prod-cross-validation-access", "record-not-tested", "registered")
-    ]
-    assert "source-driven:prod-validation" in recorded[0]["detail"]
 
 
 def test_every_later_agent_work_order_carries_the_run_s_declared_caveats(tmp_path):
@@ -4048,8 +3900,10 @@ def _prepared_check_invocation(
     (run_dir / "artifacts" / "runbook.json").write_text(
         json.dumps(
             {
-                "fixture_ids": [{"id": "fixture-17", "password": secret}],
-                "dependency_ids": {},
+                "resources": [{"resource": "bookmark", "kind": "object", "status": "ready",
+                               "resource_id": "fixture-17", "details": {"password": secret},
+                               "created_this_run": True, "cleanup_runbook": "cleanup.md"}],
+                "values": {"catalog_edition": "blue"},
             }
         ),
         encoding="utf-8",
@@ -4275,8 +4129,10 @@ def test_prepared_check_packet_is_typed_fixture_complete_and_secret_free(tmp_pat
 
     packet = json.loads(invocation.agent_input)
     assert packet["prepared_context"]["exact_assignment"]["plan_rows"][0]["id"] == "AUTH-1"
-    fixture = packet["prepared_context"]["prepared_resources"]["fixtures"][0]
-    assert fixture["payload"]["id"] == "fixture-17"
+    prepared = packet["prepared_context"]["prepared_resources"]
+    assert prepared["resources"][0]["resource_id"] == "fixture-17"
+    assert prepared["values"] == {"catalog_edition": "blue"}
+    assert "cleanup_runbook" not in prepared["resources"][0], "a check acts on no cleanup field"
     # A check's methodology reaches its session as an invocation the runtime expands, so the packet
     # carries the line and not a second copy of the skill's text.
     assert packet["methodology"] == {}
@@ -4331,7 +4187,6 @@ def test_a_check_receives_its_own_callback_host_without_performing_any_setup(tmp
     callback = json.loads(invocation.agent_input)["prepared_context"]["callback"]
     assert callback["status"] == "bound"
     assert callback["host"] == _BOUND["domain"]
-    assert callback["poll_command"] == f"dast oob poll run-prepared-check --job {_PREPARED_CHECK_JOB}"
 
 
 _DECLARING_SKILL = """---
@@ -5277,7 +5132,6 @@ def test_a_channel_failure_outside_the_expected_error_ends_one_packet_not_the_ru
     assert callback["status"] == "unavailable"
     assert callback["host"] == ""
     assert "could not be reaped" in callback["detail"]
-    assert callback["poll_command"].startswith("dast oob poll ")
 
 
 def test_requeued_job_receives_its_refusals_and_only_attributed_activity(tmp_path):
@@ -5306,6 +5160,7 @@ def test_requeued_job_receives_its_refusals_and_only_attributed_activity(tmp_pat
                 "command": "curl https://qa.example.test/login",
                 "description": "Probe login",
                 "exit_code": 0,
+                "failed": False,
                 "evidence_file": "evidence/auto/0007.txt",
             }
         ],
@@ -5742,7 +5597,7 @@ def test_a_packet_carries_each_fact_once_and_no_artifact_the_job_did_not_ask_abo
     packet = json.loads(invocation.agent_input)
 
     # The target's own spec file, and every field only it declares, stays out.
-    assert set(packet["target"]) == {"target_id", "tier", "resolved", "source_repositories"}
+    assert set(packet["target"]) == {"target_id", "tier", "account_gaps", "resolved", "source_repositories"}
     assert "launch" not in packet["prepared_context"]
     assert "resolved_asset" not in packet["prepared_context"]
     assert invocation.agent_input.count('"target_host":"https://qa.example.test"') == 1
@@ -6005,12 +5860,15 @@ def test_a_dependency_the_runbook_prepared_is_reported_met_and_an_unprepared_one
     )
     (run_dir / "snapshot" / "resolved-target.json").write_text(
         json.dumps(
-            {"tier": "test", "depends_on": [{"target": "database"}, {"target": "mediaserver"}]}
+            {"tier": "test", "depends_on": [{"target": "database"}, {"target": "mediaserver"}, {"target": "queue"}]}
         ),
         encoding="utf-8",
     )
     (run_dir / "artifacts" / "runbook.json").write_text(
-        json.dumps({"dependency_ids": {"database": {"status": "running"}}}), encoding="utf-8"
+        json.dumps({"resources": [
+            {"resource": "database", "kind": "dependency", "status": "ready"},
+            {"resource": "queue", "kind": "dependency", "status": "unavailable", "detail": "the image did not start"},
+        ]}), encoding="utf-8"
     )
     (project_root / "dast" / "targets" / "fixture-target").mkdir(parents=True)
     projection = agent_input_context_mod._Projection(
@@ -6022,7 +5880,7 @@ def test_a_dependency_the_runbook_prepared_is_reported_met_and_an_unprepared_one
         target_spec=TargetSpec.from_mapping(
             {
                 "name": "fixture-target",
-                "depends_on": [{"target": "database"}, {"target": "mediaserver"}],
+                "depends_on": [{"target": "database"}, {"target": "mediaserver"}, {"target": "queue"}],
             }
         ),
     )
@@ -6031,14 +5889,13 @@ def test_a_dependency_the_runbook_prepared_is_reported_met_and_an_unprepared_one
         projection, WorkflowJob(job_id="environment", agent_contract="environment-preparation")
     ).context
 
-    assert [row.target for row in environment.unmet_dependencies] == ["mediaserver"]
-    assert [row.record_key for row in environment.prepared_resources.dependencies] == ["database"]
+    assert [row.target for row in environment.unmet_dependencies] == ["mediaserver", "queue"]
+    assert [row.resource for row in environment.prepared_resources.resources] == ["database", "queue"]
 
-    # The agent reads the packet, not the model. `dast-runbook.md` tells the agent a dependency row's
-    # `record_key` is this row's `target`, so a second spelling of that key leaves the dependency
-    # reported unmet forever — which is why the packet's keys are asserted, not the attributes.
+    # The agent reads the packet, not the model, and must answer under exactly this `target`, so the packet's
+    # keys are asserted rather than the attributes.
     assert environment.model_dump(mode="json")["unmet_dependencies"] == [
-        {"target": "mediaserver", "why": "", "optional": False, "setup": ""}
+        {"target": name, "why": "", "optional": False, "setup": ""} for name in ("mediaserver", "queue")
     ]
 
 
@@ -6096,7 +5953,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
     (run_dir / "artifacts" / "runbook.json").write_text(
         json.dumps(
             {
-                "dependency_ids": {"database": {"status": "ready"}},
+                "resources": [{"resource": "database", "kind": "dependency", "status": "ready"}],
             }
         ),
         encoding="utf-8",
@@ -6194,7 +6051,6 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
         ),
         encoding="utf-8",
     )
-    (run_dir / "artifacts" / "prod-access.json").write_text(json.dumps({"status": "available"}), encoding="utf-8")
     (run_dir / "artifacts" / "jira-known-issues.json").write_text(
         json.dumps({"status": "complete", "issues": []}), encoding="utf-8"
     )
@@ -6461,9 +6317,10 @@ def _apply_runtime(layout):
             "environment-preparation",
             {
                 "runbook": {
-                    "dependency_ids": [
+                    "resources": [
                         {
-                            "record_key": "database",
+                            "resource": "database",
+                            "kind": "dependency",
                             "status": "ready",
                         }
                     ]
@@ -6597,12 +6454,12 @@ def test_a_failed_close_with_a_defective_artifact_is_refused_for_correction_and_
         "outcome": "failed",
         "detail": "a removal did not take",
         "payload": {
-            "cleanup": {"attempt": claim.attempt + 1, "resources": []},
+            "cleanup": {"resources": [{"resource": "never-declared", "outcome": "cleaned"}]},
             "skill_growth": {"version": 1, "run_id": decision.run_id, "proposals": []},
         },
     }
 
-    with pytest.raises(agent_result_mod.AgentResultInvalid, match="cleanup identity"):
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="a resource the run never declared"):
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
     held = next(row for row in store.ledger(decision.run_id).jobs if row.job_id == claim.job_id)
     assert (held.status, held.failed_attempts) == ("running", 0)
@@ -7124,6 +6981,60 @@ def test_every_contracts_agent_schema_omits_exactly_what_that_contract_refuses()
     assert judged_modes == {
         (name, str(mode)) for name in agent_contracts_mod.AGENT_CONTRACTS for mode in LaunchMode
     }, "every contract is judged under every launch mode, so a mode cannot go unchecked"
+
+
+def _assignment(**fields):
+    from dastlib.domain import agent_execution_models as execution_models
+
+    return execution_models.AgentAssignment(purpose="purpose", objective="objective", **fields)
+
+
+def test_the_result_schema_demands_exactly_the_requirements_the_job_was_assigned():
+    """The host refuses a result missing an assigned row, so the schema must not let the agent leave it out."""
+    from dastlib.workflow.agent_contracts import contract_for
+
+    contract = contract_for("environment-preparation")
+    schema = contract.result_schema(assignment=_assignment(
+        validation_requirements=[{"id": "preparation-postconditions", "objective": "verify"}]))
+    rows = schema["properties"]["validation_requirements"]
+
+    assert "validation_requirements" in schema["required"]
+    assert (rows["minItems"], rows["maxItems"]) == (1, 1)
+    assert rows["items"]["properties"]["id"]["enum"] == ["preparation-postconditions"]
+    assert rows["items"]["additionalProperties"] is False
+    unassigned = contract.result_schema(assignment=_assignment())
+    assert "validation_requirements" not in unassigned["required"]
+    assert unassigned["properties"]["validation_requirements"]["maxItems"] == 0
+
+
+@pytest.mark.parametrize("contract", ["check", "prodval"])
+def test_the_result_schema_demands_the_verdicts_the_job_was_assigned(contract):
+    """The host refuses a verdict without these fields, so the schema must not offer them as optional."""
+    from dastlib.workflow.agent_contracts import contract_for
+
+    schema = contract_for(contract).result_schema(assignment=_assignment(result_slots=[
+        {"check_id": name, "target": "https://qa.example.test", "expected_revision": 0} for name in ("AUTHZ", "CSRF")
+    ]))
+    verdict = schema["$defs"]["AuthoredCheckResult"]
+    results = schema["$defs"]["CheckPayload"]["properties"]["results"]
+
+    assert {"target", "item", "status", "check_id", "evidence_seqs"} == set(verdict["required"])
+    assert verdict["properties"]["check_id"]["enum"] == ["AUTHZ", "CSRF"]
+    assert (results["minItems"], results["maxItems"]) == (2, 2)
+
+
+def test_a_refused_requirement_answer_names_the_ids_the_job_was_assigned(tmp_path):
+    application, layout, _store_, claim, decision = _claimed_contract_result_job(
+        tmp_path, "environment-preparation", phase="3",
+        job_fields={"validation_requirements": [ValidationRequirement(id="postconditions", objective="verify")]},
+    )
+    decision = decision.model_copy(update={"work_order": claim})
+
+    with pytest.raises(application.AgentResultInvalid, match=r"assigned \['postconditions'\], returned \[\]"):
+        application.apply_agent_result(layout=layout, decision=decision, raw_result={
+            "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+            "payload": {"runbook": {"notes": ["nothing to prepare"]}},
+        })
 
 
 def test_a_result_carrying_a_refused_field_is_settled_and_the_drop_is_announced(tmp_path, monkeypatch):
@@ -8088,21 +7999,16 @@ def test_account_result_publishes_the_merged_runbook_for_downstream_cleanup(tmp_
         "attempt": claim.attempt,
         "outcome": "completed",
         "payload": {
-            "accounts": [
-                {
-                    "ref": "qa-secondary",
-                    "status": "available",
-                    "evidence_seqs": [1],
-                }
-            ],
             "runbook": {
                 "unexpectedVendorField": "target-specific-value-in-the-wrong-place",
-                "accounts_created": {"qa-secondary": {"role": "viewer"}},
-                "created_resources": [
+                "resources": [
                     {
-                        "resource": "account:qa-secondary",
+                        "resource": "qa-secondary",
                         "resource_id": "account-42",
                         "kind": "account",
+                        "status": "ready",
+                        "details": {"role": "viewer"},
+                        "evidence_seqs": [1],
                         "created_this_run": True,
                         "ownership_marker": run_id,
                         "cleanup_runbook": "dast/targets/qa-target/cleanup.md",
@@ -8138,10 +8044,10 @@ def test_account_result_publishes_the_merged_runbook_for_downstream_cleanup(tmp_
 
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
     stored = json.loads(pathlib.Path(run_folder.runbook_file(str(runs_dir), run_id)).read_text(encoding="utf-8"))
-    assert stored["accounts_created"][0]["record_key"] == "qa-secondary"
-    assert {row["resource_id"] for row in stored["created_resources"]} == {
-        "fixture-7",
-        "account-42",
+    # The earlier engine's row and this job's are one list, both still owned by the run.
+    assert {row["resource"]: (row["resource_id"], row["created_this_run"]) for row in stored["resources"]} == {
+        "fixture:existing": ("fixture-7", True),
+        "qa-secondary": ("account-42", True),
     }
     assert "unexpectedVendorField" not in stored
     assert "cloudSystemId" not in stored
@@ -8192,11 +8098,12 @@ def test_environment_result_preserves_partial_or_reused_ownership_runbook(tmp_pa
         else "existing database is reachable; reused without claiming cleanup ownership",
         "payload": {
             "runbook": {
-                "created_resources": [
+                "resources": [
                     {
-                        "resource": "dependency:database",
+                        "resource": "database",
                         "resource_id": "db-42",
                         "kind": "dependency",
+                        "status": "ready" if outcome == "completed" else "degraded",
                         "created_this_run": outcome == "failed",
                         "ownership_marker": run_id if outcome == "failed" else "",
                         "cleanup_runbook": "dast/targets/qa-target/cleanup.md" if outcome == "failed" else "",
@@ -8211,19 +8118,19 @@ def test_environment_result_preserves_partial_or_reused_ownership_runbook(tmp_pa
     canonical_runbook.write_text(json.dumps({"fixture_ids": {"existing": "fixture-1"}}), encoding="utf-8")
 
     if outcome == "completed":
-        resource = result["payload"]["runbook"]["created_resources"][0]
+        resource = result["payload"]["runbook"]["resources"][0]
         original = dict(resource)
         resource.update(created_this_run=True, ownership_marker=run_id,
                         cleanup_runbook="cleanup.md: delete the resource")
-        with pytest.raises(agent_result_mod.AgentResultInvalid, match=r"created_resources\[0\].cleanup_runbook"):
+        with pytest.raises(agent_result_mod.AgentResultInvalid, match="'database': cleanup_runbook"):
             agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
         assert json.loads(canonical_runbook.read_text())["fixture_ids"] == {"existing": "fixture-1"}
         resource.update(original)
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == outcome
     stored = json.loads(pathlib.Path(run_folder.runbook_file(str(runs_dir), run_id)).read_text(encoding="utf-8"))
-    assert stored["fixture_ids"][0]["payload"] == "fixture-1"
-    assert stored["created_resources"][0]["resource_id"] == "db-42"
-    assert stored["created_resources"][0]["created_this_run"] == (outcome == "failed")
+    assert stored["values"] == {"existing": "fixture-1"}
+    assert stored["resources"][0]["resource_id"] == "db-42"
+    assert stored["resources"][0]["created_this_run"] == (outcome == "failed")
     job = next(row for row in store.ledger(run_id).jobs if row.job_id == claim.job_id)
     assert job.status == outcome
     if outcome == "failed":
@@ -8476,8 +8383,8 @@ def test_discovery_drops_a_withheld_candidate_field_and_names_the_drop(tmp_path)
 
 
 _FAILED_REMOVAL = {
-    "resource": "dependency:server", "resource_id": "server-1", "created_this_run": True,
-    "outcome": "failed", "detail": "the delete answered 500 and the server is still listed",
+    "resource": "dependency:server", "outcome": "failed",
+    "detail": "the delete answered 500 and the server is still listed",
 }
 
 
@@ -8491,9 +8398,8 @@ _FAILED_REMOVAL = {
         ("completed", [], "every run-owned resource was released"),
     ],
 )
-@pytest.mark.parametrize("explicit_version", [True, False])
 def test_a_close_result_lands_both_phase_nine_artifacts_whichever_way_it_settles(
-    tmp_path, outcome, resources, detail, explicit_version,
+    tmp_path, outcome, resources, detail,
 ):
     """Phase 9's two result paths store the same two artifacts through different branches.
 
@@ -8517,13 +8423,7 @@ def test_a_close_result_lands_both_phase_nine_artifacts_whichever_way_it_settles
         "outcome": outcome,
         "detail": detail,
         "payload": {
-            "cleanup": {
-                **({"version": 1} if explicit_version else {}),
-                "run_id": run_id,
-                "job_id": claim.job_id,
-                "attempt": claim.attempt,
-                "resources": resources,
-            },
+            "cleanup": {"resources": resources},
             "skill_growth": {"version": 1, "run_id": run_id, "proposals": []},
         },
     }
@@ -8532,23 +8432,27 @@ def test_a_close_result_lands_both_phase_nine_artifacts_whichever_way_it_settles
         runbook_path = pathlib.Path(run_folder.runbook_file(runs_dir, run_id))
         runbook_path.parent.mkdir(parents=True, exist_ok=True)
         _written(runbook_path, {
-            "created_resources": [{"resource": "existing-account", "resource_id": "user-42",
-                                   "created_this_run": False}],
+            "resources": [{"resource": "existing-account", "resource_id": "user-42", "kind": "account",
+                           "status": "ready"}],
         })
-        with pytest.raises(agent_result_mod.AgentResultInvalid, match="pre-existing resource"):
+        result["payload"]["cleanup"]["resources"] = [{"resource": "existing-account", "outcome": "cleaned"}]
+        with pytest.raises(agent_result_mod.AgentResultInvalid, match="existing-account"):
             agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
         assert not pathlib.Path(run_folder.cleanup_file(runs_dir, run_id)).exists()
         assert next(row for row in store.ledger(run_id).jobs if row.job_id == claim.job_id).status == JobStatus.RUNNING
-        result["payload"]["cleanup"]["resources"] = [{
-            "resource": "existing-account", "resource_id": "user-42", "created_this_run": False,
-            "outcome": "not-created", "detail": "The account predates this run and remains available.",
-        }]
+        # The host records a resource the run did not create; the closer is not asked about it.
+        result["payload"]["cleanup"]["resources"] = []
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == outcome
     assert pathlib.Path(run_folder.cleanup_file(runs_dir, run_id)).is_file(), \
         "phase 9 settled without landing the cleanup ledger the audit reads"
     assert pathlib.Path(run_folder.artifact_file(runs_dir, run_id, "skill-growth.json")).is_file(), \
         "phase 9 settled without landing the skill-growth proposals"
     settled = next(row for row in store.ledger(run_id).jobs if row.job_id == claim.job_id)
+    if outcome == "completed":
+        landed = json.loads(pathlib.Path(run_folder.cleanup_file(runs_dir, run_id)).read_text(encoding="utf-8"))
+        assert (landed["run_id"], landed["job_id"], landed["attempt"]) == (run_id, claim.job_id, claim.attempt)
+        (row,) = landed["resources"]
+        assert (row["resource"], row["outcome"]) == ("existing-account", "not-created")
     if outcome == "failed":
         assert settled.retry.on_restart == "requeue"
     else:
@@ -8569,9 +8473,9 @@ def test_a_close_settles_with_the_estate_proposals_for_the_tools_the_run_lacked(
     # Shaped as the run stores it: `prepare_tool_growth` persists an `AgentToolGrowthArtifact`.
     reported = {"run_id": "run-that-reported-it", "job_id": "phase-6-check-1", "tools": [
         {"binary": "nuclei", "package": "nuclei", "needed_for": "template scan", "installer": "apt",
-         "outcome": "named-not-supplied", "package_version": ""},
+         "outcome": "named-not-supplied", "package_version": "", "evidence_seqs": [1]},
         {"binary": "nmap", "package": "nmap", "needed_for": "port scan", "installer": "apt",
-         "outcome": "installed", "package_version": "7.95"},
+         "outcome": "installed", "package_version": "7.95", "evidence_seqs": [2]},
     ]}
     agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
         root,
@@ -8586,7 +8490,7 @@ def test_a_close_settles_with_the_estate_proposals_for_the_tools_the_run_lacked(
         "run_id": run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": outcome,
         "detail": "the scan finished without the template scanner",
         "payload": {
-            "cleanup": {"run_id": run_id, "job_id": claim.job_id, "attempt": claim.attempt, "resources": []},
+            "cleanup": {"resources": []},
             "skill_growth": {"version": 1, "run_id": run_id, "proposals": []},
         },
     }
@@ -8823,31 +8727,27 @@ def _spec_with_operator_supplied_account():
     )
 
 
-def test_an_absent_operator_supplied_account_is_a_live_caveat_a_present_one_is_not(tmp_path, monkeypatch):
-    """FIX 1b at the packet boundary, both directions against a readable live store: an operator-supplied
-    key the store lacks becomes one caveat; the same key present in the store yields none (the
-    false-absent guard — a key a runbook provisioned reads present)."""
+def test_an_operator_supplied_account_is_a_gap_only_while_the_store_lacks_it(tmp_path, monkeypatch):
+    """A key a runbook has since provisioned reads as present, so the store is read when the job is prepared."""
 
-    def caveats_for(sub, store_contents):
+    def gaps_for(sub, store_contents):
         creds = tmp_path / f"{sub}-creds.json"
         creds.write_text(json.dumps(store_contents), encoding="utf-8")
         org = tmp_path / f"{sub}-org.yaml"
         org.write_text(f"creds_path: {creds}\n", encoding="utf-8")
         monkeypatch.setenv("DAST_ORG_CONFIG", str(org))
         invocation, _s = _prepared_check_invocation(tmp_path / sub, target_spec=_spec_with_operator_supplied_account())
-        return json.loads(invocation.agent_input)["authority"]["degradation_caveats"]
+        return json.loads(invocation.agent_input)["target"]["account_gaps"]
 
-    # Readable store that does not hold the key -> the caveat fires (the readable-but-absent branch).
-    absent = caveats_for("absent", {"some-other-key": {"v": 1}})
+    absent = gaps_for("absent", {"some-other-key": {"v": 1}})
     assert any("lic-user@test" in c and "operator-supplied key absent" in c for c in absent)
 
-    # The same key present in the readable store -> no false-absent caveat.
-    present = caveats_for("present", {"lic-user@test": {"cookie": "x"}})
+    present = gaps_for("present", {"lic-user@test": {"cookie": "x"}})
     assert not any("lic-user@test" in c for c in present)
 
 
 def test_a_check_packet_carries_recorded_verdicts_for_its_asset_only(tmp_path):
-    """Lever A boundary: the check packet shows the vuln/inconclusive findings already recorded on its
+    """The check packet shows the vuln/inconclusive findings already recorded on its
     asset (identity only, no reasoning), omitting other assets and safe verdicts, so the agent reconciles
     with an existing finding instead of recording a parallel one."""
     run_dir = tmp_path / "project" / "runs" / "run-prepared-check"

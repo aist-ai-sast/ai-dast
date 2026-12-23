@@ -16,6 +16,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from dastlib import kernel
+from dastlib.layout import SHARED_RUNBOOKS
 
 MANIFEST_FILE = "bundle.json"
 SHARED_RUNBOOKS_DIRECTORY = ".engine-runbooks"
@@ -135,6 +136,16 @@ def _sync(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def reviewed_document_roots(bundle, *, project_root, targets_dir) -> tuple[str, str]:
+    """Where the target's and the shared procedures of a run live: every document an agent is given comes from
+    there, and only one from there is accepted back as a cleanup procedure."""
+    roots = (
+        (bundle.directory, bundle.shared_runbooks_directory) if bundle
+        else (targets_dir, os.path.join(project_root, SHARED_RUNBOOKS))
+    )
+    return os.path.realpath(roots[0]), os.path.realpath(roots[1])
 
 
 def _files(directory: Path) -> dict[str, str]:

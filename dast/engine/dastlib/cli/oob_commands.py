@@ -11,9 +11,9 @@ from dastlib import (
     kernel as kernel_mod,
     oob as oob_mod,
     org_config as org_config_mod,
-    run_folder,
     secret_scrub as secret_scrub_mod,
 )
+from dastlib.cli.asking_job import asking_job, asking_run
 from dastlib.workflow import store as workflow_store_mod
 
 
@@ -32,6 +32,11 @@ class OobAction(StrEnum):
 
 #: The actions read from the relay's own capture rather than from the job's callback channel.
 _CAPTURE_ACTIONS = frozenset((OobAction.HASHES, OobAction.CONNECTIONS))
+
+
+#: The actions that must name their run: `bind` registers a job's channel, `unstage` removes every file the
+#: run staged, including those another job still waits for.
+_RUN_NAMING_ACTIONS = frozenset((OobAction.BIND, OobAction.UNSTAGE))
 
 
 def configure_oob(parser):
@@ -66,11 +71,13 @@ def configure_oob(parser):
             "the class a JNDI reference points at, which no run-scoped path can serve"
         ),
     )
-    parser.add_argument("run_id")
+    parser.add_argument(
+        "run_id", nargs="?", default="", help="the run; a check leaves it out, and its own run answers")
     parser.add_argument(
         "--job",
         default="",
-        help="the check job whose channel this is; a channel belongs to one job, never to the run",
+        help="the check job whose channel this is, one channel per job; a check leaves it out, and the job now "
+        "working the target answers",
     )
     parser.add_argument(
         "--seconds",
@@ -91,13 +98,17 @@ def run_oob(
 ):
     """Return 3 for no interaction and 4 for an unusable callback channel."""
     runs_dir = runtime.layout.runs_dir
+    if args.action in _RUN_NAMING_ACTIONS and not args.run_id:
+        print(f"{args.action} must name its run", file=sys.stderr)
+        return 4
+    args.run_id = asking_run(args.run_id, runtime.layout)
+    if not args.run_id:
+        print("no run is armed, so there is no callback channel to answer for. Name the run.", file=sys.stderr)
+        return 4
     if args.action == OobAction.UNSTAGE:
         return _unstage(args, runtime, workflow_store)
+    args.job = asking_job(args.job, args.run_id, workflow_store(runtime))
     if not args.job:
-        print(
-            "--job is required: a callback channel belongs to one check job",
-            file=sys.stderr,
-        )
         return 4
     try:
         oob_mod.validate_job(args.job)
@@ -190,7 +201,8 @@ def _perform_channel_action(args, runtime, *, server, token, redactor, print_fou
             redactor=redactor,
         )
         return print_found(runs_dir, args.run_id, args.job, found)
-    print(json.dumps(channel.to_dict(), indent=2))
+    records = os.path.abspath(oob_mod.interactions_file(runs_dir, args.run_id, args.job))
+    print(json.dumps({**channel.to_dict(), "records": records}, indent=2))
     return None if channel.usable else 4
 
 
@@ -261,10 +273,7 @@ def print_interactions(runs_dir, run_id, job_id, found):
                 }
             )
         )
-    stored = os.path.relpath(
-        oob_mod.interactions_file(runs_dir, run_id, job_id),
-        run_folder.run_dir(runs_dir, run_id),
-    )
+    stored = os.path.abspath(oob_mod.interactions_file(runs_dir, run_id, job_id))
     print(
         f"{len(found.rows)} interaction(s), candidates including unrelated traffic; attribute by "
         f"full-id and peer, never this count; records in {stored}"

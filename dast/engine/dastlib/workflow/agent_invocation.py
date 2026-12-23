@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from dastlib import kernel as kernel_mod, org_config as org_config_mod, run_folder
+from dastlib.credentials_store import CredentialsStoreState
 from dastlib.domain import (
     agent_execution_models as execution_models,
     policy as policy_mod,
@@ -122,14 +123,15 @@ class AgentInvocationBuilder:
         )
         prepared["artifact_hashes"] = dict(sorted(projection.hashes.items()))
         target = self._resolved_target(projection, projected, launch, spec_payload)
-        account_caveats = self._account_caveats(target.tier, str(target.resolved.get("stand") or ""))
+        target = target.model_copy(update={
+            "account_gaps": self._account_gaps(target.tier, str(target.resolved.get("stand") or "")),
+        })
         packet = self._packet(
             prepared=prepared,
             projected=projected,
             launch_policy=launch_policy,
             contract_text=contract_text,
             target=target,
-            account_caveats=account_caveats,
             prior_tool_growth=prior_tool_growth,
         )
         self._validate_prepared_sections(prepared)
@@ -232,23 +234,32 @@ class AgentInvocationBuilder:
             raise AgentInputBuildError("required skill invocation is unavailable")
         return projected
 
+    def _environment(self, projection, launch):
+        """The resolved target this job works in, as the fields that are stated.
+
+        A production job's is production's alone. A tested one's is completed from the launch, which decided
+        the tier, stand and host before the snapshot of the target existed.
+        """
+        if self.job.validation_asset:
+            return facts.job_target(
+                self.runs_dir, self.decision.run_id, self.job.validation_asset,
+            ).model_dump(mode="json", by_alias=True)
+        recorded = projection.json(
+            run_folder.resolved_target_file(self.runs_dir, self.decision.run_id), required=True,
+        ) if self.contract.resolved_fields else {}
+        if not isinstance(recorded, dict):
+            raise AgentInputBuildError("resolved target is not an object")
+        environment = resolved_target_models.ResolvedTarget.model_validate(recorded).model_dump(
+            mode="json", by_alias=True, exclude_unset=True)
+        for key in ("tier", "stand", "target_host"):
+            environment[key] = environment.get(key) or getattr(launch.prepared, key)
+        return environment
+
     def _resolved_target(self, projection, projected, launch, spec_payload):
         target_id = str(
             spec_payload.get("name") or spec_payload.get("target") or getattr(self.target_spec, "name", "") or ""
         )
-        prepared_launch = launch.prepared
-        resolved_owner = (
-            projection.json(
-                run_folder.resolved_target_file(self.runs_dir, self.decision.run_id),
-                required=True,
-            )
-            if self.contract.resolved_fields
-            else {}
-        )
-        if not isinstance(resolved_owner, dict):
-            raise AgentInputBuildError("resolved target is not an object")
-        resolved_target = resolved_target_models.ResolvedTarget.model_validate(resolved_owner)
-        resolved_owner = resolved_target.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        environment = self._environment(projection, launch)
         selected = (
             tuple(key for key in self.contract.resolved_fields if key in projected.context_fields)
             if projected.context_fields is not None
@@ -262,38 +273,48 @@ class AgentInvocationBuilder:
                 f"{sorted(self.contract.resolved_fields)}"
             )
         resolved = {
-            key: resolved_owner[key]
+            key: environment[key]
             for key in (*resolved_target_models.IDENTITY_FIELDS, *selected)
-            if key in resolved_owner and resolved_owner[key] not in (None, "", [], {})
+            if key in environment and environment[key] not in (None, "", [], {})
         }
-        for key, value in (("stand", prepared_launch.stand), ("target_host", prepared_launch.target_host)):
-            if value:
-                resolved.setdefault(key, value)
         if projected.context_fields is not None:
             resolved["full_target_snapshot"] = projection.reference(
                 run_folder.resolved_target_file(self.runs_dir, self.decision.run_id),
                 required=True,
             )
-        tier = str(resolved_owner.get("tier") or prepared_launch.tier or spec_payload.get("tier") or "")
         return execution_models.AgentTarget(
-            target_id=target_id, tier=tier, resolved=resolved,
+            target_id=target_id, tier=str(environment.get("tier") or spec_payload.get("tier") or ""), resolved=resolved,
             source_repositories=list(
                 self.target_spec.source_repository_names() if self.target_spec is not None else ()
             ),
         )
 
-    def _account_caveats(self, tier, stand):
+    def _account_gaps(self, tier, stand):
+        """The accounts a verdict-writing job must treat as unavailable, with what that settles: operator-supplied
+        ones on the tested stand, any without a credential on production."""
         if self.job.agent_contract not in VERDICT_AUTHORING_CONTRACTS:
             return []
         creds_path = (org_config_mod.load_org_config(self.instance_root) or {}).get("creds_path") or ""
-        _missing, unprovisionable, _state = run_prep_mod.missing_account_refs(
-            self.target_spec, creds_path, stand=stand, tier=tier
+        gaps = run_prep_mod.account_gaps(self.target_spec, creds_path, stand=stand, tier=tier)
+        on_production = bool(self.job.validation_asset)
+        # No job provisions a production account, so there every key without a credential stays without one.
+        refs = (*gaps.missing, *gaps.unprovisionable) if on_production else gaps.unprovisionable
+        if not refs:
+            return []
+        if gaps.store == CredentialsStoreState.UNREADABLE:
+            return [
+                "the credentials store could not be read when this job was prepared, so which of these accounts "
+                f"has a credential is unknown: {', '.join(refs)} — try the store before settling a check as "
+                "lacking one, and name the unreadable store if that is the reason"
+            ]
+        effect = (
+            "no credential is available for it on production — a finding whose re-test needs it is `not-tested` "
+            "naming it; one that needs no login, or another account, is still re-tested"
+            if on_production else
+            "operator-supplied key absent from the credentials store — settle authenticated checks "
+            "inconclusive gated on it rather than re-reading the store"
         )
-        return [
-            f"account {ref}: operator-supplied key absent from the credentials store — settle "
-            f"authenticated checks inconclusive gated on it rather than re-reading the store"
-            for ref in unprovisionable
-        ]
+        return [f"account {ref}: {effect}" for ref in refs]
 
     def _packet(
         self,
@@ -303,7 +324,6 @@ class AgentInvocationBuilder:
         launch_policy,
         contract_text,
         target,
-        account_caveats,
         prior_tool_growth,
     ):
         return execution_models.AgentExecutionInput(
@@ -335,10 +355,7 @@ class AgentInvocationBuilder:
                     self.runs_dir, self.decision.run_id, validation_asset=self.job.validation_asset,
                 ),
                 env_rules=self.job.env_rules,
-                degradation_caveats=[
-                    *list(getattr(self.decision.work_order, "caveats", ()) or ()),
-                    *account_caveats,
-                ],
+                degradation_caveats=list(getattr(self.decision.work_order, "caveats", ()) or ()),
             ),
             launch_policy=execution_models.AgentLaunchPolicy(**launch_policy.model_dump()),
             scenario=execution_models.AgentScenario(type=self.scenario.scenario_type, contract=contract_text),
@@ -378,7 +395,7 @@ class AgentInvocationBuilder:
             if retained is not None:
                 return retained
             kernel_mod.atomic_write(snapshot, encoded)
-        return self._invocation(encoded)
+        return self._invocation(encoded, packet.assignment)
 
     def _snapshot_path(self):
         return run_folder.agent_input_file(
@@ -397,13 +414,13 @@ class AgentInvocationBuilder:
             self.decision.run_id, self.job.job_id, self.job.attempt, self.job.agent_contract,
         ):
             raise AgentInputBuildError("retained packet does not belong to this claim")
-        return self._invocation(encoded)
+        return self._invocation(encoded, retained.assignment)
 
-    def _invocation(self, encoded):
+    def _invocation(self, encoded, assignment):
         return BuiltAgentInvocation(
             agent_input=encoded,
             agent_profile=self.contract.profile,
-            result_schema=self.contract.result_schema(self.job.launch_mode),
+            result_schema=self.contract.result_schema(self.job.launch_mode, assignment),
             snapshot_path=self._snapshot_path(),
         )
 

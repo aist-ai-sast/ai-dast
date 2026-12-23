@@ -59,7 +59,7 @@ that bypasses conflict detection and can discard another account's concurrent pr
 
 ## 6. Record non-secret provisioning facts
 For a pinned target bundle, record the verified identity, role, tenant and verification method in this
-attempt's `RunbookArtifact.accounts_created` row under the assigned credential key. The approved bundle
+attempt's `resources` row for the account, under the assigned credential key. The approved bundle
 is immutable; propose descriptor corrections through target onboarding. Do not edit its files.
 
 For a mutable repository target, update the descriptor as follows.
@@ -81,9 +81,21 @@ a finding to report. Then `python3 dast/engine/dast_engine.py targets validate <
 - On a test stand, the full flow above. On a `controlled-write` prod tier, only the additive half CLAUDE.md's
   autonomy envelope permits: register OUR OWN account and seed our own resources, never touch another
   tenant's, never build or launch anything, never delete.
+- On `full`, the one removal is Phase 9's, of an account this run registered — see Cleanup.
 - Create accounts and resources additively; modify or delete nothing pre-existing.
 - Record the account reference and the identity/role evidence in the finding report when it demonstrates impact;
   credential values remain in the store, as required by CLAUDE.md #5.
+
+## Cleanup
+A target whose own runbook says how to remove an account is followed instead of this section. Otherwise, for
+an account whose `resources` row says `created_this_run: true`:
+1. Log in as that account and confirm the identity is the row's `resource_id` and carries its ownership marker.
+2. Remove it through the product's own flow for closing the caller's account, never through another
+   principal's administrative route.
+3. Confirm the login is refused, and record the account `cleaned` with that evidence. The host then frees its
+   credential key; leave the store as it is.
+
+A product that offers no such flow leaves the account in place: record it `unverified` and name what was missing.
 
 ## If it cannot complete
 If registration or email verification is unreachable (no mailbox access, sign-up gated), return the unavailable account and the evidence of the blocker. An assigned Phase 1 account remains a failed precondition until usable credentials are saved and verified; do not substitute anonymous execution. Optional operator-supplied accounts follow the target's declared degraded-coverage policy and are not provisioning assignments.

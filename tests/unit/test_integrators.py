@@ -136,7 +136,6 @@ def test_a_run_may_assume_only_the_answers_that_cost_it_coverage():
         ["aws_asset_source", "on_unavailable"],
         ["aws_session", "on_unavailable"],
         ["connection", "on_failure"],
-        ["prod_validation", "on_unavailable"],
         ["source_pin", "on_failure"],
         ["source_remote_auth", "on_failure"],
         ["sqlmap", "allow"],
@@ -145,7 +144,6 @@ def test_a_run_may_assume_only_the_answers_that_cost_it_coverage():
     assert [policy[key][field] for key, field in assumed] == [
         "skip-source",
         "fail",
-        "abort",
         "abort",
         "abort",
         "abort",

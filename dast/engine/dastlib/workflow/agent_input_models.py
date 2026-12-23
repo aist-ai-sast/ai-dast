@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SerializeAsAny, model_serializer
 
 from dastlib.domain import check_result_models, runbook_artifact_models, target_context_models, workflow_models
 
@@ -115,12 +115,13 @@ class RunbookInstructions(AgentContextModel):
 
 
 class PreparedResources(AgentContextModel):
-    """Job-relative rows read from the one canonical ``RunbookArtifact`` owner."""
+    """The run's prepared resources and values, read from the one canonical ``RunbookArtifact`` owner."""
 
-    accounts: tuple[runbook_artifact_models.RunbookRecord, ...] = ()
-    fixtures: tuple[runbook_artifact_models.RunbookRecord, ...] = ()
-    dependencies: tuple[runbook_artifact_models.RunbookDependencyRecord, ...] = ()
-    resources: tuple[runbook_artifact_models.RunbookCreatedResource, ...] = ()
+    #: `PreparedResource` rows for a job that prepares, `ResourceState` rows for every other.
+    resources: tuple[SerializeAsAny[runbook_artifact_models.ResourceState], ...] = ()
+    values: dict[str, str] = Field(default_factory=dict)
+    #: What a preparing job stated for later phases that belongs to no resource.
+    notes: tuple[str, ...] = ()
 
 
 class RecoveryActivity(AgentContextModel):
@@ -128,6 +129,7 @@ class RecoveryActivity(AgentContextModel):
     command: str
     description: str
     exit_code: JsonValue
+    failed: bool = False
     evidence_file: str
 
 
@@ -224,9 +226,7 @@ class VerifyContext(AgentContextModel):
 
 
 class ProdvalContext(AgentContextModel):
-    prepared_resources: PreparedResources
     source_verdict_evidence: VerdictEvidence
-    prod_access: dict[str, JsonValue]
     validation_asset: str
 
 
@@ -257,8 +257,8 @@ class DiscoveryToolGrowth(AgentContextModel):
 
 
 class CloseContext(AgentContextModel):
-    created_resources: tuple[dict[str, JsonValue], ...]
-    cleanup_instructions: tuple[str, ...]
+    #: What this run created, still has and may remove under its rules; empty is a run with nothing to clean.
+    resources: tuple[runbook_artifact_models.PreparedResource, ...]
     discovery_tool_growth: DiscoveryToolGrowth
     current_findings: tuple[PacketVerdict, ...]
     skill_proposals: tuple[dict[str, JsonValue], ...]

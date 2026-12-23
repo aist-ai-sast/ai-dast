@@ -28,21 +28,32 @@ Execute the account-provisioning or environment-preparation assignment in `AGENT
   instance documents stored outside the engine checkout.
 - Follow the entry point's linked procedures among the supplied documents. Completion means their required
   postconditions were observed; a missing or unexecuted required procedure is a failed preparation, even
-  when the target itself exists. Preserve partial ownership records on that failure.
-- Never modify or delete a pre-existing resource during preparation. Reuse it without claiming ownership and
-  record every inspected or reused dependency, fixture, account and binding in `created_resources` with
-  `created_this_run: false`. Every resource actually created by this run records its exact id,
-  `created_this_run: true`, ownership marker and reviewed cleanup runbook.
+  when the target itself exists. Preserve partial ownership records on that failure. A dependency marked
+  `optional` is the exception: attempt it, and when it cannot be prepared record it `unavailable` with the
+  reason; neither it nor a fixture only it makes possible then fails the preparation.
+- Never modify or delete a pre-existing resource during preparation; reuse it without claiming ownership.
+- Return one `resources` row for every account, dependency and object this attempt prepared, reused, or looked
+  for and found unavailable. The result schema defines the fields; these rules decide their values:
+  - `resource` is the key every later phase uses. An account's is its exact ref as the packet spells it: in
+    `missing_account_refs` when provisioning accounts, in `target.resolved.account_refs` when preparing the
+    environment. A dependency's is the exact `target` of its `depends_on` entry, and every declared dependency
+    needs a row. Keep the key of a resource already in `prepared_context.prepared_resources`. When you replace
+    one that cannot be used, report the replacement under that same key: the host sees the new `resource_id`,
+    keeps the earlier resource on record and gives those this run created to the closer. Give an additional
+    resource a key no row holds.
+  - `created_this_run: true` only for a resource this run itself created; an attempt that provably created
+    nothing is `unavailable` with `created_this_run: false`. On `full`, a row with `created_this_run: true`
+    carries the exact `resource_id`, the `ownership_marker` and the reviewed `cleanup_runbook`: the closer
+    removes nothing else.
+  - A resource that is absent or could not be prepared is `status: unavailable` with the reason in `detail`.
+- A named value a check binds as an argument, such as the path of a built artifact, goes in `values` under that
+  argument's name. Everything about a resource goes in its own row, never in `values` as well.
+- When the setup needs nothing prepared, return no resources and say in `notes` what you inspected.
 - Propose corrections to an immutable target bundle through target onboarding. Correct a mutable repository
   runbook only when executing it proves a reusable factual instruction is stale. Every
   corrected live fact says `verified YYYY-MM-DD on <stand>`; do not add edit-history prose.
-- Give every account, fixture, dependency, spec-edit and note delta row a stable explicit `record_key`; never rely
-  on a positional `item-01` identity.
-- A dependency row's `record_key` is the `depends_on` entry's `target`, which is what the next run matches a
-  prepared dependency by; any other spelling leaves it reported unmet forever.
-- An account row's `record_key` is the exact key the packet listed in `missing_account_refs`, including an
-  explicit `credential_ref` when supplied. Do not derive a replacement key. The host refuses the whole result, failure
-  path included, when a ref you report `available` has no record under that exact key.
+- For account provisioning, cite in the row's `evidence_seqs` the activity that proved the account signs in; the
+  host refuses a usable account without it.
 - Return the same ownership delta on failure, including every side effect
   completed before the blocker; the host preserves existing records, and the failed outcome remains failed rather
   than claiming that preparation succeeded.

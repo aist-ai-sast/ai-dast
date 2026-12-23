@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from dastlib import kernel as kernel_mod
 from dastlib.credentials_store import (
     CREDENTIAL_FIELDS as CREDENTIAL_FIELDS,
+    CredentialsStoreState,
     load_credentials_store as load_credentials_store,
 )
 from dastlib.domain.claude_models import ClaudeSettings
@@ -174,10 +175,10 @@ def credential_coverage(creds_path):
     """Report redactable and uncovered credential-store fields for Phase 0."""
     payload = load_credentials_store(creds_path)
     if payload is None:
-        return {"state": "unreadable", "redacted_fields": [], "unprotected_fields": []}
+        return {"state": CredentialsStoreState.UNREADABLE.value, "redacted_fields": [], "unprotected_fields": []}
     classified = _classified(payload)
     return {
-        "state": "read",
+        "state": CredentialsStoreState.READ.value,
         #: Field names replaced by the redactor.
         "redacted_fields": sorted({path.rsplit(".", 1)[-1] for _value, path in classified.secrets}),
         #: Unclassified or too-short fields written unchanged, named as ``entry.field``.

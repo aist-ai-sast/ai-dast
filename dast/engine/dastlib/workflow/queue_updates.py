@@ -361,7 +361,9 @@ class QueueUpdater:
             validation_asset=validation_asset,
             concurrency_key=value,
             updated_at=self.now(),
-            **facts_mod.authority(self.runs_dir, run_id).job_fields(),
+            **facts_mod.authority(
+                self.runs_dir, run_id, validation_asset=validation_asset,
+            ).job_fields(),
         )
 
     def _validation_asset(self, run_id, queue_name, target):

@@ -11,7 +11,6 @@ from dastlib.domain.stand_models import StandOption
 from dastlib.domain.workflow_models import AgentContractName, DerivedQueueName, JobPurpose, OutputKind
 from dastlib.scenarios.base import (
     AuditRequirement,
-    GateCondition,
     GateRequest,
     GateTag,
     LaunchPreparation,
@@ -33,18 +32,6 @@ def aws_sso_login_gate(*, why):
         policy_key="aws_session",
         policy_field="on_unavailable",
         degrades_to="skip-aws",
-    )
-
-
-def prod_cross_validation_gate(*, why):
-    """The gate a fixed-host scenario raises while production access for Phase 7b is unproven."""
-    return ScenarioGate(
-        name="prod-cross-validation-access",
-        tag=GateTag.OPERATOR_INPUT,
-        why=why,
-        policy_key="prod_validation",
-        policy_field="on_unavailable",
-        degrades_to="record-not-tested",
     )
 
 
@@ -107,25 +94,16 @@ def recon_steps(scenario_type, *, label):
     )
 
 
-def prod_validation_steps(scenario_type, *, gate):
-    """Phase 7b of a fixed-host scenario: prove production access, then validate each confirmed finding.
+def prod_validation_steps(scenario_type):
+    """Phase 7b of a fixed-host scenario: validate each confirmed finding on production.
 
-    `gate` is the scenario's own production-access gate, raised only while that access is unproven.
+    No gate precedes it: missing production access settles the finding that needed it, never the run.
     """
     return (
-        ScenarioStep(
-            id=f"{scenario_type}:prod-access-probe",
-            phase=RunPhase.PROD_VALIDATION,
-            handler_id="probe-prod-access",
-            completion=OutputKind.ARTIFACT.of("artifacts/prod-access.json"),
-            applies_when=AuditRequirement.PROD_VALIDATION,
-        ),
         ScenarioStep(
             id=f"{scenario_type}:prod-validation",
             phase=RunPhase.PROD_VALIDATION,
             requests_queue=DerivedQueueName.PRODVAL,
-            requires_gate=gate,
-            requires_gate_when=GateCondition.PROD_ACCESS_UNPROVEN,
             applies_when=AuditRequirement.PROD_VALIDATION,
         ),
     )
@@ -141,22 +119,14 @@ def authorization_spec_paths():
 
 
 def handlers(scenario_type):
-    """Build the deterministic recon and production-access handlers."""
+    """Build the deterministic recon handler."""
 
     def collect_recon(spec, *, context, run_id):
         return context.runtime_services().collect_recon(
             scenario_type, spec, context, run_id,
         )
 
-    def probe_prod_access(spec, *, context, run_id):
-        return context.runtime_services().probe_prod_access(
-            spec, context=context, run_id=run_id,
-        )
-
-    return {
-        "collect-recon": collect_recon,
-        "probe-prod-access": probe_prod_access,
-    }
+    return {"collect-recon": collect_recon}
 
 
 def floor_rows(scenario_type, spec, *, assets=()):

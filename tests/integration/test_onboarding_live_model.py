@@ -31,6 +31,7 @@ from dastlib.workflow.agent_input_projection import project_environment
 
 from tests.helpers.live_model import live_worker, run_live_job
 
+IMAGE = os.environ.get("DAST_PREPARATION_TEST_IMAGE", "")
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.live_model,
@@ -223,12 +224,11 @@ def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat
 def test_live_agent_registers_and_publishes_fixture_contract_without_populating_target(
     isolated_dast, juice_shop, monkeypatch,
 ):
-    image = os.environ.get("DAST_PREPARATION_TEST_IMAGE")
-    if not image:
+    if not IMAGE:
         pytest.skip("requires a preparation toolchain image")
     settings = PreparationSettings.model_validate({"profiles": {"application": {
         "description": "Python HTTP client with access only to the isolated test application",
-        "image": image, "network": juice_shop,
+        "image": IMAGE, "network": juice_shop,
     }}})
     worker, owner = live_worker(isolated_dast, preparation=settings.model_dump(mode="json"))
     target_name = "shop-" + uuid.uuid4().hex[:12]
@@ -341,12 +341,11 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
 def test_live_agent_confirms_temporary_email_and_saved_credentials_support_a_fresh_login(
     isolated_dast, verified_email_application,
 ):
-    image = os.environ.get("DAST_PREPARATION_TEST_IMAGE")
-    if not image:
+    if not IMAGE:
         pytest.skip("requires a preparation toolchain image")
     settings = PreparationSettings.model_validate({"profiles": {"application": {
         "description": "HTTP research inside the isolated identity application and temporary inbox network",
-        "image": image, "network": verified_email_application,
+        "image": IMAGE, "network": verified_email_application,
     }}})
     worker, owner = live_worker(isolated_dast, preparation=settings.model_dump(mode="json"))
     target_name = "verified-account-" + uuid.uuid4().hex[:12]

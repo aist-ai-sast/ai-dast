@@ -70,8 +70,8 @@ class AgentContract:
         alive and supervised for it; an attended session's result is applied, never waited on."""
         return self.delegates_operations(launch_mode) and launch_mode == LaunchMode.UNATTENDED
 
-    def result_schema(self, launch_mode=LaunchMode.UNATTENDED):
-        """The exact schema an agent under this contract is handed for a run launched this way.
+    def result_schema(self, launch_mode=LaunchMode.UNATTENDED, assignment=None):
+        """The exact schema an agent under this contract is handed for `assignment` in a run launched this way.
 
         One expression, because what the agent is offered and what the applicator keeps are one claim:
         composed at the call site instead, the schema could quietly stop withholding a field while every
@@ -84,6 +84,7 @@ class AgentContract:
             self.withheld_payload_fields,
             outcomes=() if delegating else execution_models.SETTLING_OUTCOMES,
             withhold_models=() if self.waits_in_session(launch_mode) else (SessionWait,),
+            assignment=assignment,
         )
 
     def withheld_result_fields(self, launch_mode=LaunchMode.UNATTENDED) -> tuple[str, ...]:
@@ -147,7 +148,7 @@ AGENT_CONTRACTS = {
             "env_rules",
             "component_type",
             "depends_on",
-            "resolved_dep_artifacts",
+            "account_refs",
             "capabilities",
         ),
         allow_new_jobs=True,
@@ -188,7 +189,6 @@ AGENT_CONTRACTS = {
             "sources",
             "source_pin",
             "depends_on",
-            "resolved_dep_artifacts",
             "capabilities",
         ),
         methodology_invoked=True,
@@ -251,8 +251,7 @@ AGENT_CONTRACTS = {
         context_model=input_models.ProdvalContext,
         result_model=execution_models.ProdvalResult,
         applicator=result_publication_mod.PRODVAL_APPLICATOR,
-        mandatory=("source_verdict_evidence", "validation_asset", "prod_access"),
-        optional=("prepared_resources",),
+        mandatory=("source_verdict_evidence", "validation_asset"),
         resolved_fields=("stand", "target_host", "env_rules", "auth_methods", "account_refs", "capabilities"),
         allow_new_jobs=True,
     ),
@@ -290,8 +289,7 @@ AGENT_CONTRACTS = {
         result_model=execution_models.CloseResult,
         applicator=result_publication_mod.CLOSE_APPLICATOR,
         mandatory=(
-            "created_resources",
-            "cleanup_instructions",
+            "resources",
             "discovery_tool_growth",
             "current_findings",
         ),

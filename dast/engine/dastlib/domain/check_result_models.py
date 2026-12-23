@@ -222,9 +222,8 @@ class CededSubject(ArtifactModel):
 
 
 class RecordedCheckResult(ArtifactModel):
-    #: `target`, `item` and `status` are what every reader identifies a verdict by, and they default to blank
-    #: rather than being required, because a required field makes `model_validate({})` raise and reading an artifact
-    #: Defaults permit tolerant reads; the CLI requires target, item, and a valid status on writes.
+    #: `target`, `item` and `status` are what every reader identifies a verdict by. Blank by default, so a stored
+    #: row lacking one still reads; `AuthoredCheckResult` requires them of an agent.
     target: Text = Field(default="", description="The asset this verdict is about — the host, not the program.")
     item: Text = Field(default="", description="Human-readable name of the check; not its identity or provenance.")
     status: Text = Field(default="", description="One of `vuln`, `safe`, `inconclusive`, `not-tested`.")
@@ -238,7 +237,8 @@ class RecordedCheckResult(ArtifactModel):
     )
     evidence_seqs: Text = Field(
         default="",
-        description="Comma-separated activity sequence numbers whose commands and responses back this verdict.",
+        description="Comma-separated activity sequence numbers whose commands and responses back this verdict. "
+        "Empty only on `not-tested`.",
     )
     evidence_files: Text = Field(
         default="", description="Run-relative paths to captured responses, where a seq does not carry them."
@@ -269,6 +269,21 @@ class RecordedCheckResult(ArtifactModel):
         if self.check_id:
             return assigned_verdict_id(self.target, self.check_id)
         return labelled_verdict_id(self.target, self.item)
+
+
+def _stated(name: str):
+    """The stored field `name`, without the default that lets a row on disk lack it."""
+    return Field(description=RecordedCheckResult.model_fields[name].description)
+
+
+class AuthoredCheckResult(RecordedCheckResult):
+    """A verdict as an agent returns it: what a stored row may lack, its author must state."""
+
+    target: Text = _stated("target")
+    item: Text = _stated("item")
+    status: Text = _stated("status")
+    check_id: Text = _stated("check_id")
+    evidence_seqs: Text = _stated("evidence_seqs")
 
 
 class CheckResultRevision(BaseModel):

@@ -126,9 +126,8 @@ def configure_activity(parser):
     parser.add_argument(
         "--failed",
         action="store_true",
-        help="only rows whose command exited non-zero or whose output carries a tool-failure "
-        "signature — the second is what finds a tool that never ran, since the Bash tool "
-        "response supplies no exit status",
+        help="only rows whose command failed or whose output carries a tool-failure signature — the "
+        "second finds a tool that never ran behind a pipeline or a later command that succeeded",
     )
     parser.add_argument(
         "--full",

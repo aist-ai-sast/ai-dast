@@ -7,19 +7,18 @@ effort: medium
 Perform the research-owned closing assignment in `AGENT_INPUT`. Python later verifies cleanup, releases the
 connection and writes teardown state.
 
-- Treat `created_resources` as the complete cleanup authority.
+- Treat the packet's `resources` as the complete cleanup authority: it lists what this run created and its rules
+  let you remove. The host records every other resource itself; an empty list is a run with nothing to clean.
 - Never clean by a broad query, prefix, glob, tenant sweep or list position.
-- Return one cleanup row per ledger resource with ownership, action and post-check evidence. Decide its
-  `outcome` by the first rule that applies; the field defines each value:
-  1. `created_this_run: false` — leave it unchanged: `not-created`.
-  2. Outside `full` — leave it standing, whatever access you hold: `left-standing`.
-  3. The access available to this run cannot remove it, cannot prove its state, or finds its run marker
+- Return one cleanup row per listed resource, under its exact `resource` key, with ownership, action and
+  post-check evidence. Decide its `outcome` by the first rule that applies; the field defines each value:
+  1. The access available to this run cannot remove it, cannot prove its state, or finds its run marker
      missing or not this run's — attempt nothing further: `unverified`. This includes read-only access, and
      a removal the provider refused for permission; cite the refusal. Cite as its `evidence_seqs` the
      activity of the access you tried, and say in `detail` what blocked you. For a cloud resource, record
      the account you observed owning it in `owner_account` and name no profile or login: the host names the
      access that reaches that account.
-  4. Otherwise re-read the exact id, verify its run marker, follow its reviewed cleanup runbook and verify the
+  2. Otherwise re-read the exact id, verify its run marker, follow its reviewed cleanup runbook and verify the
      exact resource is absent or unbound afterwards: `cleaned`. A removal you attempted whose absence you
      did not verify — still present, errored for any reason other than a permission refusal, or unknown —
      is `failed`, never `unverified`.

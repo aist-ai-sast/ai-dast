@@ -416,17 +416,22 @@ class RunFinalizer:
         return self.callables[handlers_mod.HANDLERS_BY_ID[handler_id].callable_name]
 
     def _teardown(self):
-        """Release networking on a terminal path while preserving cleanup failure."""
-        status = self._stage_callable(TERMINAL_OPERATIONS[TerminalOperationKey.TEARDOWN].handler_id)()
-        if status in (None, 0):
+        """Release networking on a terminal path while preserving cleanup failure, a raised one included."""
+        released_by_stage = False
+        try:
+            status = self._stage_callable(TERMINAL_OPERATIONS[TerminalOperationKey.TEARDOWN].handler_id)()
+            released_by_stage = status in (None, 0)
+        finally:
+            if not released_by_stage:
+                teardown_mod.release_connection(
+                    self.runs_dir,
+                    self.run_id,
+                    event=lambda operation, message: self.store.record_event(
+                        self.run_id, operation, message, phase=RunPhase.TEARDOWN,
+                    ),
+                )
+        if released_by_stage:
             return status
-        teardown_mod.release_connection(
-            self.runs_dir,
-            self.run_id,
-            event=lambda operation, message: self.store.record_event(
-                self.run_id, operation, message, phase=RunPhase.TEARDOWN,
-            ),
-        )
         # `release_connection` composes "the connection dropped AND cleanup was verified" and persists
         # it as the artifact's own `ok`. Recomputing it here from the same file is a second place for
         # the two halves to be combined, and the one that drifts is the terminal verdict.

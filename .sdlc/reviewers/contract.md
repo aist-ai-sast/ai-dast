@@ -188,6 +188,12 @@ it. The cost lands on every call the agent makes afterwards, and nobody sees it 
 Report each instance with the file and the line. Important where the step runs per check or per wave, minor
 where it runs once per run.
 
+## E14 — A check that names the engine's internals
+
+Applies to the check library only. Rule 16 of `.claude/commands/skill-authoring.md` states the obligation
+and its test; question 11 of `.claude/commands/audit-check.md` lists the words to search for and the
+severity. Apply both to every line of a changed section.
+
 ## What the base already gives you, unchanged
 
 Completeness, internal consistency, clarity and scope as categories; the calibration that only flags

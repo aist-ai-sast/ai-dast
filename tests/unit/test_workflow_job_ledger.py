@@ -408,9 +408,10 @@ def test_full_environment_job_requires_owned_resource_cleanup_identity(tmp_path)
     artifact.write_text(
         json.dumps(
             {
-                "created_resources": [
+                "resources": [
                     {
-                        "resource": "fixture:account",
+                        "resource": "tester",
+                        "status": "ready",
                         "resource_id": "account-42",
                         "kind": "account",
                         "created_this_run": True,
@@ -425,7 +426,7 @@ def test_full_environment_job_requires_owned_resource_cleanup_identity(tmp_path)
     valid = artifact.read_text(encoding="utf-8")
     for missing in ("resource_id", "ownership_marker", "cleanup_runbook"):
         incomplete = json.loads(valid)
-        del incomplete["created_resources"][0][missing]
+        del incomplete["resources"][0][missing]
         artifact.write_text(json.dumps(incomplete), encoding="utf-8")
         with pytest.raises(JobInvalid, match="artifacts/runbook.json"):
             store.complete(run_id, claim.job_id, claim.claim_token, {"outcome": "settled"})

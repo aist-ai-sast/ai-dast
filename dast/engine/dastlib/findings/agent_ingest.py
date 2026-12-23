@@ -105,6 +105,7 @@ def ingest_transcript(layout, run_id, transcript_path, agent_id, agent_type=""):
             output=output,
             redaction=redactor.status,
             exit_code=call.exit_code,
+            failed=call.failed,
             tool=call.tool,
             tool_use_id=call.tool_use_id,
             source=activity_writer_mod.ActivitySource.TRANSCRIPT_RECONCILIATION,

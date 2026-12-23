@@ -11,7 +11,8 @@ from dastlib.workflow.errors import WorkflowRunInvalid
 _OPERATOR_VALUE_CHARS = 180
 
 #: Set when a job is written rather than by its author, so they are not part of "is this the same work".
-_VOLATILE_JOB_FIELDS = LIFECYCLE_FIELDS
+#: `env_rules` is the run's to grant, and `grant_authority` refuses a job declaring others, so it names no work.
+_VOLATILE_JOB_FIELDS = (*LIFECYCLE_FIELDS, "env_rules")
 
 
 def _lifecycle_state(job, redact):

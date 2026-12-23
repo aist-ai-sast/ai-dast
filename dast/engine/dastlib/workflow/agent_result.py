@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from dastlib import (
+    prepared_runbook,
     run_folder,
     secret_scrub as secret_scrub_mod,
 )
+from dastlib.domain.accepted_result_legacy import current_result
+from dastlib.domain.runbook_artifact_models import ResourceKind
 from dastlib.domain.workflow_models import JobStatus
 from dastlib.workflow import (
     agent_result_evidence as result_evidence_mod,
     agent_result_publication as result_publication_mod,
     engine as workflow_engine_mod,
+    facts as facts_mod,
 )
 from dastlib.workflow.agent_result_application import (
     AgentResultApplication,
@@ -120,13 +124,22 @@ def replay_agent_result(*, layout, run_id, job_id):
         decision = held_decision_for(job, runs_dir=layout.runs_dir, run_id=run_id, claim_token=job.claim_token)
         if decision.input_digest != accepted["input_digest"]:
             raise AgentResultInvalid("accepted result input changed before replay")
-        return apply_agent_result(layout=layout, decision=decision, raw_result=accepted["result"])
+        # Written to the schema of the engine that accepted it, which an update may since have changed.
+        recorded = prepared_runbook.read(layout.runs_dir, run_id).of_kind(ResourceKind.DEPENDENCY)
+        stated = current_result(job.agent_contract, accepted["result"], unrecorded_dependencies=[
+            row.target for row in facts_mod.declared_dependencies(layout.runs_dir, run_id)
+            if row.target not in {held.resource for held in recorded}
+        ])
+        return apply_agent_result(layout=layout, decision=decision, raw_result=stated, replayed=True)
     except (OSError, ValueError, JobConflict, JobInvalid) as error:
         return store.defer_agent_publication(run_id, job_id, error=str(error))
 
 
-def apply_agent_result(*, layout, decision, raw_result):
-    """Apply a fully validated terminal result and settle the exact held claim last."""
+def apply_agent_result(*, layout, decision, raw_result, replayed=False):
+    """Apply a fully validated terminal result and settle the exact held claim last.
+
+    `replayed` says the result is the one already on record for this attempt, read back to be published.
+    """
     services = AgentResultApplicationServices(
         project_redactor=secret_scrub_mod.project_redactor,
         normalize_runbook=_without_runbook_surplus,
@@ -139,4 +152,4 @@ def apply_agent_result(*, layout, decision, raw_result):
         apply_scope_and_jobs=result_publication_mod.apply_scope_and_jobs,
         store_json=result_evidence_mod.store_redacted_json,
     )
-    return AgentResultApplication(layout, services).apply(decision, raw_result)
+    return AgentResultApplication(layout, services, replayed=replayed).apply(decision, raw_result)

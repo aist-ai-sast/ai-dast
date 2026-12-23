@@ -1,6 +1,6 @@
 """Read a run's command trail: the rows an agent cites as evidence.
 
-The trail is written by the PostToolUse hook and the subagent ingest, and read back to answer one question —
+The trail is written by the activity hook and the subagent ingest, and read back to answer one question —
 "what did command N actually do" — when a verdict cites `evidence_seqs`. Without a query for it, a caller
 loads a file that reaches megabytes to reach a handful of rows.
 """
@@ -37,20 +37,19 @@ def _wanted_sequences(raw):
 #: integrity handle for the output it quotes; the rest of a row is bulk the caller already has, since a
 #: `command` is routinely a multi-kilobyte heredoc the agent wrote itself and `evidence_file` names where the
 #: full output lives.
-_ANSWER_FIELDS = ("seq", "ts", "tool", "agent", "exit_code", "output_signals", "out_bytes",
+_ANSWER_FIELDS = ("seq", "ts", "tool", "agent", "exit_code", "failed", "output_signals", "out_bytes",
                   "out_sha1", "evidence_file")
 
 
 def _looks_failed(record):
     """Whether this row is one a caller asking "what failed" wants.
 
-    Two answers, because the trail carries two kinds of evidence and only one of them is reliable. A
-    non-zero `exit_code` is definitive but almost never present: the Bash tool response supplies none, so
-    the field is null in the overwhelming majority of rows. A recorded failure signature is the other half
-    — a tool that answered `command not found` or `No such option` ran and did nothing, which is exactly
-    what this filter exists to surface and what an exit-code-only test cannot see.
+    Three answers, because each can stand alone. `failed` says the whole call failed; a stored `exit_code` is
+    a status, or the platform's reading of one, that a call reported as a success can carry too. A recorded
+    failure signature is a tool inside the command line that answered `command not found` or
+    `No such option` and did nothing, which a pipeline or a later command can hide from both.
     """
-    return bool(record.get("exit_code")) or bool(record.get("output_signals"))
+    return bool(record.get("failed")) or bool(record.get("exit_code")) or bool(record.get("output_signals"))
 
 
 #: How much of the two free-form fields one row carries. Bounded rather than dropped: the first line of a

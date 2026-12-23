@@ -45,7 +45,10 @@ def policy_for_run(stored):
 
     `assumed` holds `[key, field]` pairs; rendering the dotted path is `ScenarioGate`'s own job.
     """
-    policy = {key: dict(fields) if isinstance(fields, dict) else fields for key, fields in (stored or {}).items()}
+    policy = {
+        key: dict(fields) if isinstance(fields, dict) else fields
+        for key, fields in policy_mod.without_retired_keys(stored or {}).items()
+    }
     assumed = []
     for key, field in sorted(ASSUMABLE_FIELDS):
         block = policy.setdefault(key, {})
@@ -64,6 +67,7 @@ def merge_policy(overrides):
         overrides = {}
     if not isinstance(overrides, dict):
         return overrides
+    overrides = policy_mod.without_retired_keys(overrides)
     merged = {key: dict(fields) for key, fields in DEFAULT_POLICY.items()}
     for key, fields in overrides.items():
         if key not in DEFAULT_POLICY or not isinstance(fields, dict):

@@ -450,7 +450,6 @@ def _plan_time_values(runs_dir, run_id, layout, target_spec):
         callback=channel,
         oob=(org_config_mod.load_org_config(project_root) or {}).get("oob") or {},
         accounts=skill_arguments_mod.resolved_accounts(snapshot),
-        excluded=targets_mod.engagement_exclusions(runs_dir, run_id),
         auth_methods=skill_arguments_mod.resolved_auth_methods(snapshot),
         source_checkouts=_source_checkouts(run_id, layout, target_spec),
         project_root=project_root,

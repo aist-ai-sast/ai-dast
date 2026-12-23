@@ -11,6 +11,11 @@ import pytest
 from dastlib.preparation.container import ContainerExecutor
 from dastlib.preparation.models import PreparationSettings
 
+# Read when the lane is collected: every test starts with the engine's `DAST_*` environment cleared.
+APPLICATION = os.environ.get("DAST_APPLICATION_TEST_IMAGE", "")
+EMAIL_APPLICATION = os.environ.get("DAST_EMAIL_APPLICATION_TEST_IMAGE", "")
+MAILBOX = os.environ.get("DAST_MAILBOX_TEST_IMAGE", "")
+
 
 @dataclass(frozen=True)
 class ApplicationNetwork:
@@ -20,8 +25,7 @@ class ApplicationNetwork:
 
 @pytest.fixture
 def application_network():
-    configured = os.environ.get("DAST_APPLICATION_TEST_IMAGE") or os.environ.get("DAST_EMAIL_APPLICATION_TEST_IMAGE")
-    if not configured or not shutil.which("docker"):
+    if not (APPLICATION or EMAIL_APPLICATION) or not shutil.which("docker"):
         pytest.skip("requires the real application OCI lane")
     transport = ContainerExecutor(PreparationSettings())
     identity = "dast-application-" + uuid.uuid4().hex
@@ -49,12 +53,12 @@ def _wait_for_application(probe, *, seconds=60):
 
 @pytest.fixture
 def juice_shop(application_network):
-    application = os.environ.get("DAST_APPLICATION_TEST_IMAGE", "")
-    if not application:
+    if not APPLICATION:
         pytest.skip("requires the real application OCI lane")
     transport, identity = application_network.transport, application_network.name
     transport.command("run", "--detach", "--name", identity, "--network", identity,
-                      "--network-alias", "application", "--cap-drop", "ALL", application)
+                      "--network-alias", "application", "--network-alias", "application.example.test",
+                      "--cap-drop", "ALL", APPLICATION)
     _wait_for_application(lambda: transport.command(
         "exec", identity, "/nodejs/bin/node", "-e",
         "fetch('http://127.0.0.1:3000/rest/admin/application-version')"
@@ -65,22 +69,20 @@ def juice_shop(application_network):
 
 @pytest.fixture
 def verified_email_application(application_network, tmp_path):
-    application = os.environ.get("DAST_EMAIL_APPLICATION_TEST_IMAGE", "")
-    mailbox = os.environ.get("DAST_MAILBOX_TEST_IMAGE", "")
-    if not application or not mailbox:
+    if not EMAIL_APPLICATION or not MAILBOX:
         pytest.skip("requires the verified-email application OCI lane")
     transport, network = application_network.transport, application_network.name
     realm = tmp_path / "onboarding-realm.json"
     shutil.copyfile(Path(__file__).parents[1] / "fixtures/preparation/onboarding-realm.json", realm)
     realm.chmod(0o644)
     transport.command("run", "--detach", "--name", network + "-mail", "--network", network,
-                      "--network-alias", "mailbox", "--cap-drop", "ALL", mailbox)
+                      "--network-alias", "mailbox", "--cap-drop", "ALL", MAILBOX)
     identity = network + "-identity"
     transport.command(
         "run", "--detach", "--name", identity, "--network", network,
         "--network-alias", "application", "--cap-drop", "ALL", "--memory", "2g",
         "--mount", f"type=bind,src={realm},dst=/opt/keycloak/data/import/onboarding-realm.json,readonly",
-        application, "start-dev", "--import-realm", "--hostname-strict=false", "--health-enabled=true",
+        EMAIL_APPLICATION, "start-dev", "--import-realm", "--hostname-strict=false", "--health-enabled=true",
     )
     _wait_for_application(lambda: transport.command(
         "exec", identity, "bash", "-c",

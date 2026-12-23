@@ -52,11 +52,12 @@ CREATE TABLE IF NOT EXISTS decision_traces (
   run_id TEXT, decision_key TEXT, verdict TEXT, summary TEXT, conclusion TEXT, step_count INTEGER,
   PRIMARY KEY (run_id, decision_key));
 
--- ground-truth activity (loaded from runs/<id>/activity.jsonl, written by the PostToolUse hook)
+-- ground-truth activity (loaded from runs/<id>/activity.jsonl, written by the activity hook)
 CREATE TABLE IF NOT EXISTS activity (
   run_id TEXT, seq INTEGER, ts TEXT, tool TEXT, command TEXT, exit_code TEXT,
   out_bytes INTEGER, out_sha1 TEXT, evidence_file TEXT,
   source TEXT NOT NULL DEFAULT '',
+  failed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (run_id, seq));
 
 -- per (target x checklist-item) verdict with reasoning + evidence refs (agent-written via `check`)

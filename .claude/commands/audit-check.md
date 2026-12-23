@@ -269,6 +269,11 @@ irrelevant. Shared evidence may be linked from several rows, but â€œall checkedâ
     and the available engine query. Reject direct reads of private config/packet/storage layouts used
     to bypass a missing supported input. Distinguish those from documented context and locally produced
     artifacts. Propose the missing interface when needed; do not manufacture a successful binding.
+    For a file under `checks/`, also apply `skill-authoring.md` rule 16 to every line: search for
+    `AGENT_INPUT`, `packet`, `authority.`, `assignment.`, `callback.`, `launch_policy`,
+    `prepared_resources`, `runbook`, `closer`, a run artifact's file name and an engine phase number, and
+    judge each hit by that rule's test. A hit that fails it is `important`, with the argument or `dast`
+    command that replaces it named in the repair.
 12. **Are artifacts attributable, protected and consumed?** Trace normal work to the job's work_dir,
     distinguish temporary material from durable evidence, and check the relevant capture/redaction and
     private-storage/cleanup rules. Identify producer, consumer and freshness. Evidence retention is a

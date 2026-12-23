@@ -1,160 +1,247 @@
-"""Domain models for runbook artifacts."""
+"""What a run prepared: the resources it stood up or reused, and the values its checks are given."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator
 from typing import Annotated, Any
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, ConfigDict, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
-from dastlib.domain.domain_base import ArtifactModel, Mapping, Rows, Text
-
-
-def _record_key_for(payload: Any, index: int) -> str:
-    """The key a record is filed under: its own `ref` when it has one, otherwise its position."""
-    if isinstance(payload, dict) and payload.get("ref"):
-        return str(payload.get("ref") or f"item-{index:02d}")
-    return f"item-{index:02d}"
+from dastlib.domain import runbook_legacy
+from dastlib.domain.domain_base import ArtifactModel, Bullets, EvidenceSeqs, Mapping, Rows, Text
+from dastlib.domain.resource_vocabulary import ResourceKind as ResourceKind, ResourceStatus as ResourceStatus
+from dastlib.domain.target_context_models import EnvRules
 
 
-def _records_from_mapping_or_sequence(value: Any, keyed_by_ref: bool) -> list:
-    """Rows for a field the agent may have written as a mapping or as a list.
+class ResourceState(ArtifactModel):
+    """One resource as any job of the run needs to know it."""
 
-    A mapping's keys ARE the record keys — that is how a runbook names a dependency it stood up. A list has none, so
-    the key is the payload's `ref` where the field carries one and its position otherwise. `keyed_by_ref` is what
-    distinguishes the two: a fixture list is positional, a dependency list is not.
-    """
-    if isinstance(value, dict):
-        return [{"record_key": str(key), "payload": payload} for key, payload in value.items()]
-    # Neither shape: no records. Iterating it would make one phantom record per character of a string, or per key
-    # of a mapping this branch has already ruled out.
-    if not isinstance(value, list):
-        return []
-    rows = []
-    for index, payload in enumerate(value, 1):
-        # The canonical writer emits the normalized row shape. Accepting it on the next read makes
-        # A dumped RunbookArtifact validates directly instead of wrapping a record inside another.
-        if isinstance(payload, dict) and "record_key" in payload:
-            rows.append(payload)
-            continue
-        rows.append(
-            {
-                "record_key": _record_key_for(payload, index) if keyed_by_ref else f"item-{index:02d}",
-                "payload": payload,
-            }
-        )
-    return rows
+    # Offered to the author only, as `RunbookArtifact.problems_when_prepared` asks it of a finished preparation:
+    # stated in the schema, a missing reason is corrected at once and spends no refusal.
+    model_config = ConfigDict(json_schema_extra={
+        "if": {"properties": {"status": {"const": ResourceStatus.UNAVAILABLE.value}}, "required": ["status"]},
+        "then": {"properties": {"detail": {"type": "string", "minLength": 1}}, "required": ["detail"]},
+    })
 
+    resource: str = Field(
+        min_length=1,
+        description="The one key every phase names this resource by. An account's is its exact ref from the packet, "
+        "a dependency's is the exact `target` of its `depends_on` entry; any other resource gets a "
+        "short stable name.",
+    )
+    kind: ResourceKind
+    status: ResourceStatus = Field(
+        description="ready: usable as intended. degraded: usable with the limits `detail` states. "
+        "unavailable: absent or could not be prepared, for the reason `detail` states.",
+    )
+    resource_id: Text = Field(
+        default="", description="The exact id the product gave it, or what addresses it where the product gives none, "
+        "such as a file's path. Required for a resource this run created, and for one it found existing even when "
+        "that one is unavailable.",
+    )
+    detail: Text = Field(default="", description="What was observed, and why it is not ready when it is not.")
+    details: Mapping = Field(
+        default={}, description="Product facts a check needs to use it: endpoints, names, owner, credential ref. "
+        "Never a credential value.",
+    )
+    created_this_run: bool = Field(default=False, description="True only for a resource this run itself created.")
+    evidence_seqs: EvidenceSeqs = []
 
-def _positional_records(value: Any) -> list:
-    return _records_from_mapping_or_sequence(value, keyed_by_ref=False)
-
-
-def _ref_keyed_records(value: Any) -> list:
-    return _records_from_mapping_or_sequence(value, keyed_by_ref=True)
-
-
-def _note_records(value: Any) -> list:
-    """Notes as records — only when the agent wrote a list. A single summary string is `summary_note` instead."""
-    return _positional_records(value) if isinstance(value, list) else []
+    @property
+    def usable(self) -> bool:
+        return self.status != ResourceStatus.UNAVAILABLE
 
 
-def _summary_note(value: Any) -> str:
-    """The one summary sentence, when the agent wrote notes as a string rather than as records."""
-    return value.strip() if isinstance(value, str) else ""
+class PreparedResource(ResourceState):
+    """One resource with what the closer needs to prove ownership and remove it."""
 
-
-class RunbookRecord(ArtifactModel):
-    """One thing the runbook did, under the key the index files it by."""
-
-    record_key: Text = ""
-    #: Whatever the agent recorded, kept whole: the index renders it as JSON text and nothing branches on its shape.
-    payload: Any = None
-
-
-class RunbookDependencyRecord(ArtifactModel):
-    """A stood-up dependency. Fixed keys downstream consumes: `host`/`endpoint`, `status`, `notes`; anything else the
-    runbook produced lives under `extra` — never a sibling top-level key, so downstream never guesses where to look.
-    """
-
-    record_key: Text = ""
-    #: These are typed text because downstream job packets consume them directly from this owner.
-    host: Text = ""
-    endpoint: Text = ""
-    status: Text = ""
-    notes: Text = ""
-    #: `Mapping` rather than a bare `dict`: a dependency whose `extra` an agent wrote as a sentence would otherwise
-    #: raise while indexing or preparing a downstream packet.
-    extra: Mapping = {}
-    #: Only a non-object source value needs this escape hatch. Object-shaped dependency data is represented
-    #: once by the typed fields plus ``extra``; retaining the complete object here would duplicate every value
-    #: in the canonical artifact and every downstream agent packet.
-    payload: Any = None
-
-
-class RunbookCreatedResource(ArtifactModel):
-    """A resource the preparation agent can prove belongs to this run."""
-
-    resource: Text = ""
-    resource_id: Text = ""
-    kind: Text = ""
-    created_this_run: bool = False
-    ownership_marker: Text = ""
+    ownership_marker: Text = Field(default="", description="The run's marker on a resource this run created.")
     cleanup_runbook: Text = Field(
-        default="", description="Exact path to an existing reviewed Markdown cleanup procedure, as listed "
-        "in the prepared documents. Use the absolute path for an external target bundle or the "
-        "project-relative path for a repository target. No prose, commands or heading suffix. "
-        "Required for resources created by this run on full tiers; empty for resources it must not delete.",
+        default="", description="Exact path of the reviewed Markdown procedure that removes a resource this run "
+        "created, as listed in the prepared documents. No prose, commands or heading suffix.",
     )
 
+    #: The key a later resource took over from this one. The host writes it, so no author is offered it.
+    replaced_by: SkipJsonSchema[Text] = ""
 
-def _dependency_records(value: Any) -> list:
-    """Normalize dependency rows from a runbook artifact."""
-    rows = []
-    for row in _ref_keyed_records(value):
-        payload = row.get("payload")
-        if not isinstance(payload, dict) and not any(
-            key in row for key in ("host", "endpoint", "status", "notes", "extra")
-        ):
-            rows.append({"record_key": row["record_key"], "payload": payload})
-            continue
-        source = payload if isinstance(payload, dict) else row
-        fixed = {"host", "endpoint", "status", "notes", "extra"}
-        declared_extra = row.get("extra") if isinstance(row.get("extra"), dict) else None
-        source_extra = source.get("extra") if isinstance(source.get("extra"), dict) else None
-        rows.append(
-            {
-                "record_key": row["record_key"],
-                "host": row.get("host") or source.get("host", ""),
-                "endpoint": row.get("endpoint") or source.get("endpoint", ""),
-                "status": row.get("status") or source.get("status", ""),
-                "notes": row.get("notes") or source.get("notes", ""),
-                "extra": declared_extra
-                or source_extra
-                or {
-                    key: item
-                    for key, item in source.items()
-                    if key not in fixed and key not in {"record_key", "payload", "ref"}
-                },
-            }
-        )
-    return rows
+    def for_checks(self) -> ResourceState:
+        """This resource without its cleanup fields, which only the closer acts on."""
+        return ResourceState.model_validate(self.model_dump(mode="json", include=set(ResourceState.model_fields)))
+
+    @property
+    def never_existed(self) -> bool:
+        """Looked for or attempted, and nothing by that key was ever observed."""
+        return not self.usable and not self.created_this_run and not self.resource_id
+
+    def is_the_one_in(self, update: PreparedResource) -> bool:
+        """Whether a later record under this key describes this resource rather than another one.
+
+        Two ids decide it. A record without an id says nothing against the one already held. An id given for
+        a resource held without one completes it only when both agree on who created it: otherwise an object
+        the run merely found would inherit the ownership of one it made, and the closer would remove it.
+        """
+        if self.resource_id and update.resource_id:
+            return self.resource_id == update.resource_id
+        return not update.resource_id or self.created_this_run == update.created_this_run
+
+    def updated_by(self, update: PreparedResource) -> PreparedResource:
+        """A later record of this same resource, with the ownership this one settled.
+
+        An observed resource keeps who created it: a later job may neither claim it nor disown it. A creation
+        that never yielded an id is only an attempt, so a job that finds nothing there may say so. Being
+        replaced is the host's to say, so a report of the same resource leaves that as it was.
+        """
+        update = update.model_copy(update={"replaced_by": self.replaced_by})
+        nothing_came_of_it = self.created_this_run and not self.resource_id and update.never_existed
+        if self.never_existed or nothing_came_of_it:
+            return update
+        return update.model_copy(update={
+            "resource_id": self.resource_id or update.resource_id,
+            "created_this_run": self.created_this_run,
+            "ownership_marker": self.ownership_marker or update.ownership_marker,
+            # The procedure proves nothing about ownership, so a corrected path replaces a wrong one.
+            "cleanup_runbook": update.cleanup_runbook or self.cleanup_runbook,
+        })
+
+
+def _named_values(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): runbook_legacy.as_text(entry) for key, entry in value.items()}
 
 
 class RunbookArtifact(ArtifactModel):
-    accounts_created: Annotated[Rows[RunbookRecord], BeforeValidator(_ref_keyed_records)] = Field(
-        default_factory=list
+    """The run's one record of its preparation, merged from every job that prepared something."""
+
+    resources: Rows[PreparedResource] = Field(
+        default=[], description="Every account, dependency and object this job prepared, reused or found unavailable, "
+        "one row each.",
     )
-    fixture_ids: Annotated[Rows[RunbookRecord], BeforeValidator(_positional_records)] = Field(
-        default_factory=list
+    values: Annotated[dict[str, str], BeforeValidator(_named_values)] = Field(
+        default={}, description="Named values a check binds as an argument and no resource row holds, such as the path "
+        "of a built artifact. The key is the argument name. Never a credential value.",
     )
-    dependency_ids: Annotated[Rows[RunbookDependencyRecord], BeforeValidator(_dependency_records)] = Field(
-        default_factory=list
+    spec_edits: Bullets = Field(default=[], description="Corrections the target spec needs, one sentence each.")
+    notes: Bullets = Field(default=[], description="Facts for later phases that belong to no resource.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reads_what_earlier_engines_wrote(cls, payload: Any) -> Any:
+        return runbook_legacy.current_shape(payload)
+
+    def of_kind(self, *kinds: ResourceKind) -> tuple[PreparedResource, ...]:
+        return tuple(row for row in self.resources if row.kind in kinds)
+
+    def in_use(self) -> tuple[PreparedResource, ...]:
+        """The resources a job may work with; a replaced one is kept only for the closer."""
+        return tuple(row for row in self.resources if not row.replaced_by)
+
+    def created(self) -> tuple[PreparedResource, ...]:
+        """The resources this run owns."""
+        return tuple(row for row in self.resources if row.created_this_run)
+
+    def removable(self, env_rules: str) -> tuple[PreparedResource, ...]:
+        """The resources a closer working under `env_rules` settles: only `full` permits a removal."""
+        return self.created() if env_rules == EnvRules.FULL else ()
+
+    def repeated_resources(self) -> tuple[str, ...]:
+        seen, repeated = set(), []
+        for row in self.resources:
+            (repeated.append if row.resource in seen else seen.add)(row.resource)
+        return tuple(dict.fromkeys(repeated))
+
+    def problems_when_prepared(
+        self, *, env_rules: str, dependencies: Iterable[str], is_cleanup_document: Callable[[str], bool],
+    ) -> tuple[str, ...]:
+        """Everything a finished preparation still owes, so the one correction a session is given answers all of it.
+
+        The caller supplies the facts of the run: its rules, the dependencies it declared, and whether a path
+        names a reviewed document the closer can open.
+        """
+        problems = [f"resource {name!r} is listed more than once" for name in self.repeated_resources()]
+        if not (self.resources or self.values or self.notes):
+            problems.append("an empty preparation must state in `notes` what was inspected and why nothing was needed")
+        recorded = {row.resource for row in self.of_kind(ResourceKind.DEPENDENCY)}
+        problems.extend(
+            f"dependency {name!r} needs a resource row of kind dependency under that exact key"
+            for name in dict.fromkeys(dependencies) if name not in recorded
+        )
+        problems.extend(
+            f"resource {row.resource!r}: detail must state why it is unavailable"
+            for row in self.resources if not row.usable and not row.detail.strip()
+        )
+        for row in self.removable(env_rules):
+            # A replaced one is as complete as its own job left it, and no later job can complete it.
+            if not row.replaced_by:
+                problems.extend(_missing_for_removal(row, is_cleanup_document))
+        return tuple(problems)
+
+    @classmethod
+    def accepted_fields(cls) -> frozenset[str]:
+        """Every top-level field a runbook is read from, the ones earlier engines wrote included."""
+        return frozenset((*cls.model_fields, *runbook_legacy.FIELDS))
+
+    def merged_with(self, update: RunbookArtifact) -> RunbookArtifact:
+        """This record with a later job's delta applied; no resource the run created ever leaves it."""
+        rows = {row.resource: row for row in self.resources}
+        for row in update.resources:
+            _record(rows, row.model_copy(update={"replaced_by": ""}))
+        return RunbookArtifact(
+            resources=list(rows.values()),
+            values={**self.values, **update.values},
+            spec_edits=_joined(self.spec_edits, update.spec_edits),
+            notes=_joined(self.notes, update.notes),
+        )
+
+
+def _missing_for_removal(row: PreparedResource, is_cleanup_document: Callable[[str], bool]) -> Iterator[str]:
+    """What the closer would lack to prove ownership of a resource this run created and remove it."""
+    named = f"resource {row.resource!r}"
+    if not row.resource_id:
+        yield f"{named}: resource_id must name the exact created resource"
+    if not row.ownership_marker:
+        yield f"{named}: ownership_marker must establish this run's ownership"
+    if not is_cleanup_document(row.cleanup_runbook):
+        yield (
+            f"{named}: cleanup_runbook is {row.cleanup_runbook!r} and must be the exact path of an existing "
+            "reviewed .md document inside this run's pinned target bundle, repository target root or shared runbooks; "
+            "use its supplied document path without prose, commands or heading suffix"
+        )
+
+
+def _record(rows: dict[str, PreparedResource], update: PreparedResource) -> None:
+    """Put `update` under its key, keeping a different resource that held the key under one of its own.
+
+    A key names what the checks use now, so a replacement account takes the ref of the unusable one, and
+    both stay on record for the closer.
+    """
+    key = update.resource
+    held = rows.get(key)
+    if held is None or held.never_existed:
+        rows[key] = update
+        return
+    if held.is_the_one_in(update):
+        rows[key] = held.updated_by(update)
+        return
+    returned = next(
+        (row for row in rows.values() if row.replaced_by == key and row.resource_id == update.resource_id), None,
     )
-    created_resources: Rows[RunbookCreatedResource] = []
-    spec_edits: Annotated[Rows[RunbookRecord], BeforeValidator(_positional_records)] = Field(default_factory=list)
-    #: `notes` is one key with two shapes, so it feeds two fields: a string is the summary, a list is records.
-    #: `validation_alias`, not `alias`: both read the one `notes` key, so neither may claim it on the write side.
-    summary_note: Annotated[Text, BeforeValidator(_summary_note)] = Field(default="", validation_alias="notes")
-    note_records: Annotated[Rows[RunbookRecord], BeforeValidator(_note_records)] = Field(
-        default_factory=list, validation_alias="notes"
-    )
+    if returned is not None:
+        del rows[returned.resource]
+    retired = _free_key(rows, f"{key} (replaced: {held.resource_id or 'no id'})")
+    rows[retired] = held.model_copy(update={"resource": retired, "replaced_by": key})
+    if returned is not None:
+        update = returned.model_copy(update={"replaced_by": ""}).updated_by(update)
+    rows[key] = update
+
+
+def _free_key(rows, wanted: str) -> str:
+    key, number = wanted, 2
+    while key in rows:
+        key, number = f"{wanted} #{number}", number + 1
+    return key
+
+
+def _joined(*groups: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(entry for group in groups for entry in group if entry))

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import re
-
 from dastlib import (
-    kernel as kernel_mod,
+    prepared_runbook,
     run_folder,
     tracker as tracker_mod,
 )
@@ -31,6 +29,7 @@ from dastlib.findings import (
 )
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
+    activity_evidence as activity_evidence_mod,
     repair as repair_mod,
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
@@ -60,7 +59,6 @@ from dastlib.workflow.agent_result_models import (
     AppliedContractResult,
     PreparedRunbookPublication,
 )
-from dastlib.workflow.agent_tool_growth import evidence_sequences as _evidence_sequences
 from dastlib.workflow.result_identity import validates_production
 
 
@@ -101,14 +99,13 @@ def _judged_relations(store, layout, run_id, job, result):
     """`(accepted, refused)` for the result's scope relations, each judged by `relation_admission`, which
     also admits the relations accepted earlier in this same result: a later relation may be seeded from one.
     """
-    available_evidence = _evidence_sequences(layout.runs_dir, run_id)
+    available_evidence = activity_evidence_mod.citable(layout.runs_dir, run_id)
     accepted_rows, refused_rows = [], []
     for relation in result.scope_relations:
-        cited = set(relation.evidence_seqs)
         # Integrity, not scope: a relation citing evidence the trail does not hold is a false statement,
         # so the whole result is refused. A true relation the engagement does not admit is kept as a fact.
-        if not cited or not cited <= available_evidence:
-            raise AgentResultInvalid(f"related asset {relation.asset!r} needs existing PostToolUse evidence sequences")
+        if fault := activity_evidence_mod.fault(relation.evidence_seqs, available_evidence):
+            raise AgentResultInvalid(f"the scope relation for {relation.asset!r} {fault}")
         try:
             accepted, because = relation_admission_mod.judge_related_asset(
                 layout.runs_dir, run_id, asset=relation.asset, seed=str(relation.seed_asset or ""),
@@ -146,80 +143,27 @@ def apply_scope_and_jobs(store, run_id, prepared):
     store.add_scope_relations_and_jobs(run_id, prepared)
 
 
-def _merge_runbook_rows(current, update, key, *, preserve_current=False):
-    merged = {key(row): row for row in current}
-    for row in update:
-        identity = key(row)
-        if not preserve_current or identity not in merged:
-            merged[identity] = row
-    return list(merged.values())
-
-
-def _stable_runbook_delta_rows(rows, field_name):
-    identities = []
-    for row in rows:
-        identity = str(row.get("record_key") or row.get("resource") or "").strip()
-        if not identity or (field_name == "fixture_ids" and re.fullmatch(r"item-\d+", identity)):
-            raise AgentResultInvalid(f"runbook delta {field_name} rows need a stable explicit identity")
-        identities.append(identity)
-    if len(identities) != len(set(identities)):
-        raise AgentResultInvalid(f"runbook delta {field_name} repeats an identity")
-
-
-def _merge_runbook_payload(current, update):
-    current_artifact = runbook_artifact_models.RunbookArtifact.model_validate(current)
-    before = current_artifact.model_dump(
-        by_alias=True,
-        exclude_unset=True,
-        include=set(runbook_artifact_models.RunbookArtifact.model_fields),
+def _prepare_runbook_publication(context, delta, *, require_postcondition=True):
+    current = prepared_runbook.read(context.layout.runs_dir, context.run_id)
+    # Refused for a failed job too: merging would drop one of the two, and nobody would then remove it.
+    problems = tuple(
+        f"resource {name!r} is listed more than once; give each its own key" for name in delta.repeated_resources()
     )
-    after = update.model_dump(by_alias=True, exclude_unset=True)
-    merged = dict(before)
-    keyed_fields = {
-        "accounts_created": (lambda row: row.get("record_key"), False),
-        "fixture_ids": (lambda row: row.get("record_key"), False),
-        "dependency_ids": (lambda row: row.get("record_key"), False),
-        "created_resources": (lambda row: row.get("resource"), True),
-        "spec_edits": (lambda row: row.get("record_key"), False),
-        "note_records": (lambda row: row.get("record_key"), False),
-    }
-    for field_name, (identity, preserve_current) in keyed_fields.items():
-        delta = after.get(field_name, [])
-        if not delta:
-            continue
-        _stable_runbook_delta_rows(delta, field_name)
-        merged[field_name] = _merge_runbook_rows(
-            before.get(field_name, []),
-            delta,
-            identity,
-            preserve_current=preserve_current,
-        )
-    if after.get("summary_note"):
-        merged["summary_note"] = after["summary_note"]
-    merged_fields = {*keyed_fields, "summary_note"}
-    ignored = tuple(
-        sorted(
-            field_name
-            for field_name, value in after.items()
-            if field_name not in merged_fields and value not in (None, "", [], {})
-        )
-    )
-    return merged, ignored
-
-
-def _prepare_runbook_publication(context, runbook, *, require_postcondition=True):
-    current = kernel_mod.json_file_or_default(run_folder.runbook_file(context.layout.runs_dir, context.run_id), {})
-    merged, ignored = _merge_runbook_payload(
-        current if isinstance(current, dict) else {},
-        runbook,
-    )
+    merged = current.merged_with(delta)
     if require_postcondition:
-        error = context.store.environment_runbook_error(context.job, merged, run_id=context.run_id)
-        if error:
-            raise AgentResultInvalid(f"merged environment runbook does not satisfy its required output: {error}")
+        problems += context.store.environment_runbook_problems(context.job, merged, run_id=context.run_id)
+    if problems:
+        raise AgentResultInvalid("the run's runbook would not hold: " + "; ".join(problems))
+    # The closer opens this path from its own working directory, so it is stored as the packet spells it.
+    rows = [
+        row.model_copy(update={"cleanup_runbook": reference})
+        if (reference := context.store.cleanup_runbook_reference(row.cleanup_runbook, run_id=context.run_id))
+        else row
+        for row in merged.resources
+    ]
     return PreparedRunbookPublication(
-        merged,
-        tuple(sorted({*ignored, *context.ignored_runbook_fields})),
+        merged.model_copy(update={"resources": rows}).model_dump(mode="json"),
+        context.ignored_runbook_fields,
     )
 
 
@@ -237,22 +181,25 @@ def _prepare_account_runbook(context, payload, *, require_all_available):
     ) != (context.run_id, context.job_id, context.job.attempt, AgentContractName.ACCOUNT_PROVISION):
         raise AgentResultInvalid("prepared account input identity differs from the held claim")
     assigned = set(packet.prepared_context.get("missing_account_refs") or [])
-    returned = [row.ref for row in payload.accounts]
-    if set(returned) != assigned or len(returned) != len(set(returned)):
-        raise AgentResultInvalid("account result must cover every assigned ref exactly once")
-    usable = agent_execution_models.AccountStatus.AVAILABLE
-    if require_all_available and any(row.status != usable for row in payload.accounts):
+    accounts = payload.runbook.of_kind(runbook_artifact_models.ResourceKind.ACCOUNT)
+    assigned_rows = [row for row in accounts if row.resource in assigned]
+    unanswered = sorted(assigned - {row.resource for row in assigned_rows})
+    if unanswered:
+        raise AgentResultInvalid(
+            "every assigned account ref needs a resource row of kind account under that exact ref; missing: "
+            + ", ".join(unanswered)
+        )
+    if require_all_available and any(not row.usable for row in assigned_rows):
         raise AgentResultInvalid("completed account provisioning requires every ref available")
-    available = _evidence_sequences(context.layout.runs_dir, context.run_id)
-    if any(
-        row.status == usable and (not row.evidence_seqs or not set(row.evidence_seqs) <= available)
-        for row in payload.accounts
-    ):
-        raise AgentResultInvalid("every provisioned account ref needs existing evidence sequences")
-    recorded_refs = {row.record_key for row in payload.runbook.accounts_created}
-    required_recorded = {row.ref for row in payload.accounts if row.status == usable}
-    if not required_recorded <= recorded_refs:
-        raise AgentResultInvalid("available account refs need matching records in the runbook delta")
+    available = activity_evidence_mod.citable(context.layout.runs_dir, context.run_id)
+    unproven = [
+        f"{row.resource} {fault}" for row in assigned_rows
+        if row.usable and (fault := activity_evidence_mod.fault(row.evidence_seqs, available))
+    ]
+    if unproven:
+        raise AgentResultInvalid(
+            "every provisioned account ref needs `evidence_seqs` that prove it: " + "; ".join(unproven)
+        )
     return _prepare_runbook_publication(
         context,
         payload.runbook,

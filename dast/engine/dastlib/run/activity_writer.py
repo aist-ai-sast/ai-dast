@@ -86,6 +86,8 @@ class ActivityRow:
     redaction: str = ""
     #: The exit status the harness reported: a number, or its own reading of the result when it gives none.
     exit_code: int | str | None = None
+    #: The call failed, as the platform or the host that ran it reported. The platform gives no `exit_code` then.
+    failed: bool = False
     source: ActivitySource = ActivitySource.LIVE_HOOK
 
     def published(self) -> dict[str, Any]:

@@ -19,11 +19,14 @@ def tail_new_lines(path, process):
     """Yield appended lines until the process exits and the file is drained."""
     with open(path, encoding="utf-8", errors="replace") as stream:
         while True:
+            # Asked before the read: what the process wrote just before it ended is then still read, where
+            # asking after an empty read would drop it.
+            ended = process.poll() is not None
             line = stream.readline()
             if line:
                 yield line
                 continue
-            if process.poll() is not None:
+            if ended:
                 return
             time.sleep(0.2)
             yield None

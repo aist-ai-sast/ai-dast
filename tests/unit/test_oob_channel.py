@@ -343,14 +343,13 @@ def test_a_job_that_never_registered_is_distinguishable_from_one_whose_channel_f
     assert channel.detail
 
 
-def test_the_packet_carries_the_host_and_the_command_that_reads_it_back(run):
+def test_the_packet_carries_the_callback_host(run):
     runs_dir, run_id = run
 
     prepared = oob_mod.callback_for(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
 
     assert prepared["status"] == "bound"
     assert prepared["host"] == DOMAIN
-    assert prepared["poll_command"] == f"dast oob poll {run_id} --job {JOB}"
 
 
 def test_a_packet_built_without_a_channel_says_so_rather_than_carrying_an_empty_host(run):

@@ -101,7 +101,7 @@ def _build_activity_entries(runs_dir, run_id, activity_rows):
 
     activities_by_seq = {}
     activities = []
-    for seq, timestamp, command, exit_code, output_sha1, output_bytes, evidence_file in activity_rows:
+    for seq, timestamp, command, exit_code, output_sha1, output_bytes, evidence_file, failed in activity_rows:
         label, clean_command = describe_step(command or "")
         agent_id = agent_index.seq_agent.get(seq, "")
         activity = report_models_mod.ActivityEntry(
@@ -111,6 +111,7 @@ def _build_activity_entries(runs_dir, run_id, activity_rows):
             label=label,
             clean=clean_command,
             exit=exit_code,
+            failed=bool(failed),
             sha1=output_sha1,
             bytes=output_bytes,
             evidence_file=evidence_file or "",
@@ -475,7 +476,7 @@ def executed_activity_rows(db_connection, run_id):
     """The run's command log as the report shows it: every call that ran, in sequence — a call the pre-tool
     guard refused ran nothing and has no place in it."""
     return db_connection.execute(
-        "SELECT seq,ts,command,exit_code,out_sha1,out_bytes,evidence_file FROM activity "
+        "SELECT seq,ts,command,exit_code,out_sha1,out_bytes,evidence_file,failed FROM activity "
         f"WHERE run_id=? AND {activity_writer_mod.EXECUTED_SQL} ORDER BY CAST(seq AS INTEGER)",
         (run_id,),
     ).fetchall()

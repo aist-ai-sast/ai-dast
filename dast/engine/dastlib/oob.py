@@ -682,17 +682,16 @@ def callback_for(runs_dir, run_id, job_id, *, server="", token="", redactor=None
     else:
         channel = bind(runs_dir, run_id, job_id, server=server, token=token, redactor=redactor, popen=popen)
     return callback_packet(
-        run_id, job_id, status=channel.status, detail=channel.detail,
+        status=channel.status, detail=channel.detail,
         host_name=host(runs_dir, run_id, job_id) if channel.usable else "",
     )
 
 
-def callback_packet(run_id, job_id, *, status, detail, host_name=""):
-    """The callback facts a job's packet carries: the channel's state, why, how to poll it, and its host."""
+def callback_packet(*, status, detail, host_name=""):
+    """The callback facts a job's packet carries: the channel's state, why, and its host."""
     return {
         "status": status,
         "detail": detail,
-        "poll_command": f"dast oob poll {run_id} --job {job_id}",
         "host": host_name,
     }
 

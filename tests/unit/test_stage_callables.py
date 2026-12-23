@@ -13,8 +13,12 @@ import pathlib
 import sys
 
 import pytest
+from dastlib import kernel, run_folder
+from dastlib.cli import registry as registry_mod
+from dastlib.credentials_store import absent_credentials
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.plan_models import PHASES
+from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.registry.targets import TargetSpec
 from dastlib.run import skill_updates as skill_updates_mod
 from dastlib.workflow import engine as engine_mod, handlers as handlers_mod
@@ -25,6 +29,8 @@ from tests.conftest import (
     instance_layout,
     prepare_registry_run as _prepare_registry_run,
     registry_runtime as _registry_runtime,
+    write_closer_evidence,
+    write_closing_run,
     write_unreachable_object_run,
 )
 from tests.unit.test_workflow_dispatcher import (
@@ -522,6 +528,60 @@ def test_teardown_releases_a_run_whose_closer_could_not_reach_a_resource_and_tel
     # The organisation here declares no AWS profile, so the person is told which account needs access
     # rather than sent to a login that cannot reach it.
     assert "AWS account 333333333333, which no declared AWS profile is known to reach" in issues[0]["action_summary"]
+
+
+@pytest.mark.parametrize(("store_readable", "closed", "last_attempt"),
+                         [(True, True, 1), (False, True, 1), (True, False, 1), (True, False, 2)],
+                         ids=["closed", "unreadable-store", "another-removal-failed", "retry-lost-its-session"])
+def test_teardown_frees_the_credential_key_of_an_account_the_closer_removed(
+    tmp_path, store_readable, closed, last_attempt,
+):
+    """The next run then provisions an account that works. Only a key the target declares is touched, a store
+    that cannot be written leaves the cleanup standing and hands a person the stale key, and a close that
+    failed over another resource still frees the account it did remove, also when a later attempt ended
+    without an answer of its own."""
+    from dastlib.run import operator_actions as operator_actions_mod
+
+    runtime = _registry_runtime(tmp_path)
+    run_id = "2026-08-20_qa_deep_removed_account"
+    _prepare_registry_run(runtime, run_id)
+    runs_dir = runtime.layout.runs_dir
+    names = ("customer@test", "undeclared@test")
+    outcomes = {name: ("account", "cleaned") for name in names}
+    if not closed:
+        outcomes["upload:object"] = ("object", "failed")
+    write_closing_run(
+        runs_dir, run_id, env_rules="full",
+        runbook={"resources": [{
+            "resource": name, "resource_id": f"id-{name}", "kind": kind, "status": "ready",
+            "created_this_run": True, "ownership_marker": "run-marker",
+        } for name, (kind, _outcome) in outcomes.items()]},
+        cleanup={"resources": [{
+            "resource": name, "resource_id": f"id-{name}", "ownership_verified": True, "outcome": outcome,
+            "evidence_seqs": [1],
+        } for name, (_kind, outcome) in outcomes.items()]},
+    )
+    write_closer_evidence(runs_dir, run_id)
+    kernel.jdump(run_folder.resolved_target_file(runs_dir, run_id), {"account_refs": ["customer@test"]})
+    kernel.jdump(run_folder.workflow_jobs_file(runs_dir, run_id), JobLedger(run_id=run_id, jobs=[
+        WorkflowJob(job_id=engine_mod.SKILL_GROWTH_JOB, attempt=last_attempt, phase="9",
+                    status="completed" if closed else "failed"),
+    ]).model_dump(mode="json"))
+    held = {name: {"secret": f"secret-of-{name}"} for name in names}
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(json.dumps(held) if store_readable else "{")
+    runtime.settings.org["creds_path"] = str(credentials)
+    callables, facts = registry_mod._stage_callables(runtime, run_id, "acme-web")
+
+    assert (callables["teardown"](), facts.teardown_complete) == ((0, True) if closed else (4, False))
+
+    if store_readable:
+        assert absent_credentials(names, credentials)[0] == ("customer@test",)
+    else:
+        assert credentials.read_text() == "{"
+        (owed,) = operator_actions_mod.records(runs_dir, run_id)
+        assert owed["impact"] == "cleanup" and "customer@test" in owed["action_summary"]
+        assert "undeclared@test" not in owed["action_summary"]
 
 
 def test_teardown_hands_each_unreachable_resource_to_a_person_as_its_own_action(tmp_path):

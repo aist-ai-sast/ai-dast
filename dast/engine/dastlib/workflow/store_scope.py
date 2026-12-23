@@ -5,17 +5,17 @@ import json
 import os
 
 from dastlib import run_folder
-from dastlib.domain import (
-    runbook_artifact_models as runbook_models_mod,
-)
-from dastlib.domain.target_context_models import EnvRules
+from dastlib.domain.runbook_artifact_models import RunbookArtifact
 from dastlib.domain.workflow_models import (
+    AgentContractName,
     JobOrigin,
     ScopePublication,
     ScopeRelation,
     ScopeRelations,
 )
+from dastlib.layout import document_reference
 from dastlib.registry import targets as targets_mod
+from dastlib.registry.target_bundles import reviewed_document_roots
 from dastlib.scenarios import base as scenarios_base_mod
 from dastlib.workflow import facts as facts_mod, launch_authority
 from dastlib.workflow.errors import (
@@ -167,60 +167,45 @@ class WorkflowScopeMixin:
             now=self.now,
         )
 
-    def _reviewed_cleanup_runbook(self, value, *, run_id):
-        """A runbook within the admitted bundle, or within a legacy installation's target root."""
+    def cleanup_runbook_reference(self, value, *, run_id):
+        """The one reference for a reviewed cleanup document, or empty when `value` names none.
+
+        A relative path is read from the engine and then from the instance: the two are separate
+        directories when the engine is a dependency, and the targets belong to the instance.
+        """
         if not self.project_root or not isinstance(value, str) or not value.strip():
-            return False
-        relative = os.path.normpath(value.strip())
+            return ""
         bundle = launch_authority.bundle_for_run(self.runs_dir, run_id, database_path=self.database_path)
         if bundle is not None:
             bundle.verify()
-        allowed = os.path.realpath(bundle.directory if bundle else self.target_specs_dir)
-        candidate = os.path.realpath(os.path.join(self.project_root, relative))
-        try:
-            inside = os.path.commonpath((allowed, candidate)) == allowed
-        except ValueError:
-            inside = False
-        return bool(inside and candidate.endswith(".md") and os.path.isfile(candidate))
+        allowed = reviewed_document_roots(
+            bundle, project_root=self.project_root, targets_dir=self.target_specs_dir)
+        roots = (self.project_root, self.layout.instance_root if self.layout else self.project_root)
+        for root in dict.fromkeys(roots):
+            candidate = os.path.realpath(os.path.join(root, os.path.normpath(value.strip())))
+            if (
+                candidate.endswith(".md")
+                and any(os.path.commonpath((root, candidate)) == root for root in allowed)
+                and os.path.isfile(candidate)
+            ):
+                return document_reference(self.project_root, candidate)
+        return ""
 
     def validate_environment_runbook(self, job, artifact, *, run_id=""):
         """Validate the Phase-3 owner payload without consulting a persisted copy."""
-        return not self.environment_runbook_error(job, artifact, run_id=run_id)
+        return not self.environment_runbook_problems(job, artifact, run_id=run_id)
 
-    def environment_runbook_error(self, job, artifact, *, run_id=""):
-        """Explain the same postcondition to the agent's existing correction loop."""
-        artifact = (
-            artifact
-            if isinstance(artifact, runbook_models_mod.RunbookArtifact)
-            else runbook_models_mod.RunbookArtifact.model_validate(artifact)
+    def environment_runbook_problems(self, job, artifact, *, run_id="") -> tuple[str, ...]:
+        """Every unmet postcondition, so the one correction a session is given can answer all of them."""
+        if not isinstance(artifact, RunbookArtifact):
+            artifact = RunbookArtifact.model_validate(artifact)
+        prepares = run_id and job.agent_contract == AgentContractName.ENVIRONMENT_PREPARATION
+        return artifact.problems_when_prepared(
+            env_rules=job.env_rules,
+            dependencies=[row.target for row in facts_mod.declared_dependencies(self.runs_dir, run_id)]
+            if prepares else (),
+            is_cleanup_document=lambda value: bool(self.cleanup_runbook_reference(value, run_id=run_id)),
         )
-        resources = [row.resource for row in artifact.created_resources]
-        if any(not resource for resource in resources) or len(resources) != len(set(resources)):
-            return "created_resources must have nonempty, distinct resource identities"
-        if job.env_rules == EnvRules.FULL:
-            if not artifact.created_resources:
-                return "created_resources must record the prepared or reused resources"
-            for index, row in enumerate(artifact.created_resources):
-                field = f"created_resources[{index}]"
-                if not row.resource_id:
-                    return f"{field}.resource_id must name the exact observed resource"
-                if not row.created_this_run:
-                    continue
-                if not row.ownership_marker:
-                    return f"{field}.ownership_marker must establish this run's ownership"
-                if not self._reviewed_cleanup_runbook(row.cleanup_runbook, run_id=run_id):
-                    return f"{field}.cleanup_runbook must be the exact path of an existing reviewed .md " \
-                        "document inside this run's pinned target bundle or repository target root; " \
-                        "use its supplied document path without prose, commands or heading suffix"
-            return ""
-        if not (
-            artifact.created_resources
-            or artifact.accounts_created
-            or artifact.fixture_ids
-            or artifact.dependency_ids
-        ):
-            return "runbook must record the prepared accounts, fixtures, dependencies or resources"
-        return ""
 
     def update_queues(
         self,

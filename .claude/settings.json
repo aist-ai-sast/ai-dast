@@ -92,6 +92,17 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/dast/engine/activity_logger.py\""
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "matcher": "",

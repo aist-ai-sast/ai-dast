@@ -18,14 +18,17 @@ RUN_ID = "run-refused"
 def _trail(tmp_path):
     runs_dir = tmp_path / "runs"
     (runs_dir / RUN_ID).mkdir(parents=True)
+    recorded = {"ts": "2026-08-20T10:00:00", "tool": "Bash", "out_sha1": "0" * 12, "out_bytes": 2}
     rows = [
         {"seq": 1, "agent": "a1", "command": "curl -s https://app.example.com/",
          "evidence_file": "evidence/auto/0001.txt"},
         {"seq": 2, "agent": "a1", "command": "curl -s https://go.example.com/", "evidence_file": None,
          "source": "refused-before-execution"},
+        {"seq": 3, "agent": "a1", "command": "curl -s https://down.example.com/", "failed": True,
+         "evidence_file": "evidence/auto/0003.txt"},
     ]
     Path(run_folder.activity_log_file(str(runs_dir), RUN_ID)).write_text(
-        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        "".join(json.dumps(recorded | row) + "\n" for row in rows), encoding="utf-8")
     connection = sqlite3.connect(":memory:")
     db_schema.apply_schema(connection, project_root=ENGINE_ROOT)
     indexing._insert_activity_rows(str(runs_dir), connection, RUN_ID)
@@ -36,17 +39,19 @@ def test_the_index_keeps_which_rows_never_ran_and_the_audit_cites_only_those_tha
     runs_dir, connection = _trail(tmp_path)
 
     assert connection.execute("SELECT seq, source FROM activity ORDER BY seq").fetchall() == [
-        (1, ""), (2, "refused-before-execution")]
-    assert audit_runtime._logged_sequence_numbers(connection, RUN_ID) == {1}
-    assert run_insights.agent_index(runs_dir, RUN_ID).agent_probes == {"a1": [1]}
+        (1, ""), (2, "refused-before-execution"), (3, "")]
+    assert audit_runtime._logged_sequence_numbers(connection, RUN_ID) == {1, 3}
+    assert run_insights.agent_index(runs_dir, RUN_ID).agent_probes == {"a1": [1, 3]}
 
 
-def test_the_run_report_lists_only_the_commands_that_ran(tmp_path):
+def test_the_run_report_lists_only_the_commands_that_ran_and_says_which_failed(tmp_path):
     from dastlib.reporting import run_data
 
-    _runs_dir, connection = _trail(tmp_path)
+    runs_dir, connection = _trail(tmp_path)
 
-    assert [row[0] for row in run_data.executed_activity_rows(connection, RUN_ID)] == [1]
+    *_, shown = run_data._build_activity_entries(
+        runs_dir, RUN_ID, run_data.executed_activity_rows(connection, RUN_ID))
+    assert [(row.seq, row.failed) for row in shown] == [(1, False), (3, True)]
 
 
 def test_a_report_step_citing_a_refused_call_shows_no_command(tmp_path):

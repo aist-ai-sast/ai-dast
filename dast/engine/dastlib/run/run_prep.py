@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from dastlib import secret_scrub as secret_scrub_mod
-from dastlib.credentials_store import has_credential_material
+from dastlib.credentials_store import CredentialsStoreState, absent_credentials
 from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.launch_models import RunPreparation
 from dastlib.registry import targets as targets_mod
@@ -15,21 +17,38 @@ class RunPrepRefused(Exception):
     """The run cannot be prepared, and the message says which fact is missing."""
 
 
-def missing_account_refs(spec, creds_path, *, stand, tier):
-    """Split absent account keys into self-service and operator-supplied groups."""
+@dataclass(frozen=True)
+class AccountGaps:
+    """The declared accounts of one tier with no usable credential, by who can supply it."""
+
+    #: Self-service keys a run may provision.
+    missing: tuple[str, ...]
+    #: Operator-supplied keys, never provisioning work.
+    unprovisionable: tuple[str, ...]
+    #: `unreadable` makes both lists every declared key: none was seen, and none is known to be absent.
+    store: CredentialsStoreState
+
+
+def account_gaps(spec, creds_path, *, stand, tier) -> AccountGaps:
+    """Which declared accounts of this tier the credentials store holds nothing for."""
     keys = spec.account_keys(stand=stand, tier=tier)
     operator_supplied = spec.operator_supplied_account_keys(stand=stand, tier=tier)
-    store = secret_scrub_mod.load_credentials_store(creds_path) if creds_path else None
-    if store is None:
-        # Store unreadable: a self-service key is unknown-missing (provisioning may still fill it); an
-        # operator-supplied key is the operator's to place either way, so it is never provisioning work.
-        provisionable = [key for key in keys if key not in operator_supplied]
-        unprovisionable = [key for key in keys if key in operator_supplied]
-        return provisionable, unprovisionable, "unreadable"
-    absent = [key for key in keys if not has_credential_material(store.get(key))]
-    missing = [key for key in absent if key not in operator_supplied]
-    unprovisionable = [key for key in absent if key in operator_supplied]
-    return missing, unprovisionable, "read"
+    absent, store = absent_credentials(keys, creds_path)
+    return AccountGaps(
+        missing=tuple(key for key in absent if key not in operator_supplied),
+        unprovisionable=tuple(key for key in absent if key in operator_supplied),
+        store=store,
+    )
+
+
+def _absent_production_accounts(spec, creds_path, *, scenario, tested_tier):
+    """Production account keys the store was read for and holds nothing under, when the run owes production
+    verdicts from another tier."""
+    tier, environment = targets_mod.production_environment(spec)
+    if environment is None or tier == tested_tier or not scenario.audit_requirements().prod_validation:
+        return []
+    gaps = account_gaps(spec, creds_path, stand="", tier=tier)
+    return [*gaps.missing, *gaps.unprovisionable] if gaps.store == CredentialsStoreState.READ else []
 
 
 def _operator_gates(scenario_type):
@@ -90,14 +109,14 @@ def prepare(
     # The stand this run prepared, resolved once: the account keys and the payload must name the same one.
     prepared_stand = stand or (stands[0] if len(stands) == 1 else "")
     creds_path = str(settings.org.get("creds_path") or "")
-    missing_refs, unprovisionable_refs, store_state = missing_account_refs(
+    gaps = account_gaps(
         spec,
         creds_path,
         stand=prepared_stand,
         tier=resolved.tier,
     )
     required_access = spec.required_account_keys(stand=prepared_stand, tier=resolved.tier)
-    unavailable = sorted(required_access.intersection(unprovisionable_refs))
+    unavailable = sorted(required_access.intersection(gaps.unprovisionable))
     if unavailable:
         raise RunPrepRefused(
             "required operator-supplied accounts are unavailable: " + ", ".join(unavailable)
@@ -130,16 +149,19 @@ def prepare(
             "explore": {"count": len(explore_ids), "ids": explore_ids},
             "auth": {
                 "methods": spec.sanitized_auth_methods(),
-                "credentials_store": store_state,
+                "credentials_store": gaps.store.value,
                 # What this run's redactor will and will not replace. An entry listed as carrying no
                 # credential is where one kept in a field the engine does not read would be — unprotected,
                 # and visible here before the run writes anything rather than after a report ships.
                 "credential_redaction": secret_scrub_mod.credential_coverage(creds_path),
-                "missing_account_refs": missing_refs,
+                "missing_account_refs": list(gaps.missing),
                 # Declared `operator-supplied` and absent: recorded so the gap is visible, but it drives
                 # neither the provisioning job nor the Phase-1 gate — the run proceeds and the checks that
                 # need it settle inconclusive.
-                "unprovisionable_account_refs": unprovisionable_refs,
+                "unprovisionable_account_refs": list(gaps.unprovisionable),
+                "absent_production_account_refs": _absent_production_accounts(
+                    spec, creds_path, scenario=scenario, tested_tier=resolved.tier,
+                ),
             },
             "operator_gates": _operator_gates(scenario_type),
         }

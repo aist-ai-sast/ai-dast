@@ -222,9 +222,8 @@ def _inconclusive(**fields):
     ({"service": "", "component_name": "", "endpoints": [
         {"protocol": "https", "host": "fixture.example.invalid", "port": 443, "path": "login"},
     ]}, True),
-    ({"endpoints": [{"protocol": "https", "host": " "}]}, False),
     ({"component_name": "", "component_version": "1"}, False),
-    ({"title": " "}, False),
+    ({"title": ""}, False),
 ])
 def test_authored_schema_and_publication_accept_the_same_finding(kind, fields, accepted):
     finding = (_finding if kind == "curated" else _inconclusive)(**fields)
@@ -234,6 +233,15 @@ def test_authored_schema_and_publication_accept_the_same_finding(kind, fields, a
     output = {"kind": kind, "finding": finding.model_dump(mode="json")}
     assert Draft202012Validator(schema).is_valid(output) is accepted
     assert (not finding_models_mod.integration_signal_errors(finding)) is accepted
+
+
+@pytest.mark.parametrize(("fields", "path"), [
+    ({"title": " "}, "$.title"), ({"endpoints": [{"protocol": "https", "host": " "}]}, "$.endpoints[0].host"),
+])
+def test_a_finding_whose_required_text_is_only_whitespace_is_refused(fields, path):
+    (refusal,) = finding_models_mod.integration_signal_errors(_finding(**fields))
+
+    assert path in refusal
 
 
 def test_an_ungraded_finding_is_refused_by_the_name_its_own_author_writes(isolated_dast):

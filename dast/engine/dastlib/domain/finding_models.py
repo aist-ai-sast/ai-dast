@@ -301,6 +301,9 @@ def authored_vocabulary_errors(finding: BaseFinding) -> tuple[str, ...]:
     return tuple(errors)
 
 
+_REQUIRED_TEXTS = ("target", "title", "asset", "summary", "source_item")
+_ENDPOINT_TEXTS = ("protocol", "host")
+
 #: The publication requirements are also the authored schema. Stored artifact models stay tolerant;
 #: the same rules are applied when writing, repairing and exporting a primary finding.
 _PRIMARY_FINDING_SCHEMA = {
@@ -308,8 +311,8 @@ _PRIMARY_FINDING_SCHEMA = {
     "allOf": [
         *[
             {"description": f"finding requires a nonblank {name}",
-             "required": [name], "properties": {name: {"type": "string", "pattern": r"\S"}}}
-            for name in ("target", "title", "asset", "summary", "source_item")
+             "required": [name], "properties": {name: {"type": "string", "minLength": 1}}}
+            for name in _REQUIRED_TEXTS
         ],
         {"description": "cwe must be a nonnegative integer",
          "properties": {"cwe": {"type": "integer", "minimum": 0}}},
@@ -333,8 +336,8 @@ _PRIMARY_FINDING_SCHEMA = {
          ]},
         {"description": "each endpoint requires a nonblank protocol and host",
          "properties": {"endpoints": {"type": "array", "items": {
-             "type": "object", "allOf": [{"required": ["protocol", "host"],
-                 "properties": {name: {"type": "string", "pattern": r"\S"} for name in ("protocol", "host")}}],
+             "type": "object", "allOf": [{"required": list(_ENDPOINT_TEXTS),
+                 "properties": {name: {"type": "string", "minLength": 1} for name in _ENDPOINT_TEXTS}}],
          }}}},
     ],
 }
@@ -346,11 +349,23 @@ AuthoredFinding = Annotated[_Finding, GetPydanticSchema(
 )]
 
 
+def _blank_texts(payload):
+    """The required texts that hold only whitespace, which the schema's minimum length lets through."""
+    rows = [("$", payload, _REQUIRED_TEXTS)]
+    rows += [(f"$.endpoints[{index}]", row, _ENDPOINT_TEXTS)
+             for index, row in enumerate(payload.get("endpoints") or ()) if isinstance(row, dict)]
+    for path, row, names in rows:
+        for name in names:
+            text = row.get(name)
+            if isinstance(text, str) and text.isspace():
+                yield f"finding requires a nonblank {name} ({path}.{name})"
+
+
 def integration_signal_errors(finding: BaseFinding) -> tuple[str, ...]:
     """Validate the same primary-finding requirements advertised to the author."""
     payload = finding.model_dump(mode="json")
-    return tuple(
+    return (*_blank_texts(payload), *(
         f"{rule['description']} ({error.json_path})"
         for rule in _PRIMARY_FINDING_SCHEMA["allOf"]
         for error in Draft202012Validator(rule).iter_errors(payload)
-    )
+    ))

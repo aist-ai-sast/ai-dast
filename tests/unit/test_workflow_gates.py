@@ -38,9 +38,9 @@ def _run(tmp_path, *, scenario, run_id="2026-08-20_qa_deep_gates", policy=None, 
 
 
 def test_a_gate_is_resolved_against_the_scenario_the_run_was_armed_with(tmp_path):
-    """`aws-sso-login` and `prod-cross-validation-access` are each declared by two
-    scenarios, so a name-only lookup answers with whichever the registry iterates first. The run's own
-    scenario is what decides, and a gate another scenario declares is not this run's to pass."""
+    """`aws-sso-login` is declared by two scenarios, so a name-only lookup answers with whichever the
+    registry iterates first. The run's own scenario is what decides, and a gate another scenario declares
+    is not this run's to pass."""
     raw_names = {row.name for scenario in scenarios_registry.SCENARIOS.values() for row in scenario.gates()}
     shared = [
         name
@@ -53,20 +53,20 @@ def test_a_gate_is_resolved_against_the_scenario_the_run_was_armed_with(tmp_path
     declared = gates_mod.for_run(runs_dir, run_id)
 
     assert "network:route53-asset-source-login" in declared
-    assert "source-driven:prod-cross-validation-access" not in declared
+    assert "source-driven:source-pin" not in declared
 
 
 def test_gate_degraded_records_the_armed_scenario_namespace_not_a_global_first_match(tmp_path):
     runs_dir, run_id = _run(tmp_path, scenario="blackbox")
 
     status = plan_state.cmd_gate_degraded(
-        Namespace(run_id=run_id, gate="blackbox:prod-cross-validation-access", detail="operator accepted loss"),
+        Namespace(run_id=run_id, gate="blackbox:aws-sso-login", detail="operator accepted loss"),
         runs_dir=runs_dir,
     )
 
     assert status == 0
     state = json.loads(pathlib.Path(runs_dir, run_id, "run-state.json").read_text())
-    assert state["degradations"][-1]["gate"] == "blackbox:prod-cross-validation-access"
+    assert state["degradations"][-1]["gate"] == "blackbox:aws-sso-login"
 
 
 def test_who_authorised_a_gate_answer_is_decided_by_the_mode_not_by_a_file(tmp_path):
@@ -109,13 +109,13 @@ def test_an_attended_run_degrades_a_gate_its_own_policy_block_would_refuse(tmp_p
         tmp_path,
         scenario="source-driven",
         mode="attended",
-        policy={"prod_validation": {"on_unavailable": "abort"}},
+        policy={"source_pin": {"on_failure": "abort"}},
     )
 
     status = plan_state.cmd_gate_degraded(
         Namespace(
             run_id=run_id,
-            gate="source-driven:prod-cross-validation-access",
+            gate="source-driven:source-pin",
             detail="operator accepted the loss",
         ),
         runs_dir=runs_dir,
@@ -136,7 +136,7 @@ def test_a_launch_record_this_engine_cannot_read_refuses_rather_than_raising(tmp
     status = plan_state.cmd_gate_degraded(
         Namespace(
             run_id=run_id,
-            gate="source-driven:prod-cross-validation-access",
+            gate="source-driven:source-pin",
             detail="torn launch record",
         ),
         runs_dir=runs_dir,
@@ -155,7 +155,7 @@ def test_an_unattended_run_that_registered_no_policy_is_told_that_is_why(tmp_pat
     status = plan_state.cmd_gate_degraded(
         Namespace(
             run_id=run_id,
-            gate="source-driven:prod-cross-validation-access",
+            gate="source-driven:source-pin",
             detail="no policy on record",
         ),
         runs_dir=runs_dir,
@@ -179,7 +179,7 @@ def test_a_run_whose_launch_record_names_no_mode_cannot_degrade_a_gate(tmp_path,
     status = plan_state.cmd_gate_degraded(
         Namespace(
             run_id=run_id,
-            gate="source-driven:prod-cross-validation-access",
+            gate="source-driven:source-pin",
             detail="no mode on record",
         ),
         runs_dir=runs_dir,
@@ -195,20 +195,20 @@ def test_an_unattended_run_passes_a_gate_only_on_the_answer_its_integrator_regis
     runs_dir, run_id = _run(
         tmp_path,
         scenario="source-driven",
-        policy={"prod_validation": {"on_unavailable": "record-not-tested"}},
+        policy={"source_pin": {"on_failure": "continue-caveat"}},
     )
-    request = gates_mod.GateRequest("source-driven:prod-cross-validation-access", detail="required by prod validation")
+    request = gates_mod.GateRequest("source-driven:source-pin", detail="required by the source pin")
 
     gate, answer = gates_mod.resolve(runs_dir, run_id, request, mode="unattended")
 
-    assert gate.name == "source-driven:prod-cross-validation-access"
-    assert answer == "record-not-tested"
+    assert gate.name == "source-driven:source-pin"
+    assert answer == "continue-caveat"
 
 
 def test_a_policy_that_does_not_carry_the_gate_s_answer_stops_the_run(tmp_path):
     """Absence must not read as permission: a policy with no answer for this gate is not an answer."""
     runs_dir, run_id = _run(tmp_path, scenario="source-driven", policy={"source_pin": {}})
-    request = gates_mod.GateRequest("source-driven:prod-cross-validation-access")
+    request = gates_mod.GateRequest("source-driven:source-pin")
 
     with pytest.raises(gates_mod.GateUnanswerable, match="degrades only on"):
         gates_mod.resolve(runs_dir, run_id, request, mode="unattended")
@@ -217,7 +217,7 @@ def test_a_policy_that_does_not_carry_the_gate_s_answer_stops_the_run(tmp_path):
 def test_a_run_with_no_registered_policy_cannot_answer_its_own_gate(tmp_path):
     """The interactive run carries no policy. Unattended, that is a blocker rather than a free pass."""
     runs_dir, run_id = _run(tmp_path, scenario="source-driven")
-    request = gates_mod.GateRequest("source-driven:prod-cross-validation-access")
+    request = gates_mod.GateRequest("source-driven:source-pin")
 
     with pytest.raises(gates_mod.GateUnanswerable, match="no registered policy"):
         gates_mod.resolve(runs_dir, run_id, request, mode="unattended")
@@ -227,11 +227,11 @@ def test_an_attended_run_sends_the_gate_to_the_operator_naming_the_setting_that_
     runs_dir, run_id = _run(
         tmp_path,
         scenario="source-driven",
-        policy={"prod_validation": {"on_unavailable": "record-not-tested"}},
+        policy={"source_pin": {"on_failure": "continue-caveat"}},
     )
-    request = gates_mod.GateRequest("source-driven:prod-cross-validation-access")
+    request = gates_mod.GateRequest("source-driven:source-pin")
 
-    with pytest.raises(gates_mod.GateUnanswerable, match="prod_validation.on_unavailable"):
+    with pytest.raises(gates_mod.GateUnanswerable, match="source_pin.on_failure"):
         gates_mod.resolve(runs_dir, run_id, request, mode="attended")
 
 
@@ -249,13 +249,13 @@ def test_a_gate_that_declares_no_degrade_value_cannot_be_passed_in_either_mode(t
 def test_a_gate_already_recorded_as_degraded_does_not_stop_the_run_again(tmp_path):
     """`gate-degraded` is what records the answer, and a run that recorded one has passed that gate."""
     runs_dir, run_id = _run(
-        tmp_path, scenario="source-driven", degraded=("source-driven:prod-cross-validation-access",)
+        tmp_path, scenario="source-driven", degraded=("source-driven:source-pin",)
     )
-    request = gates_mod.GateRequest("source-driven:prod-cross-validation-access")
+    request = gates_mod.GateRequest("source-driven:source-pin")
 
     gate, answer = gates_mod.resolve(runs_dir, run_id, request, mode="attended")
 
-    assert gate.name == "source-driven:prod-cross-validation-access"
+    assert gate.name == "source-driven:source-pin"
     assert "already recorded" in answer
 
 
@@ -263,12 +263,12 @@ def test_one_gate_is_degraded_once(tmp_path):
     """The audit, the report and the metrics all read `run-state.degradations`. A second row for the same
     gate inflates every one of those counts for a single answer."""
     runs_dir, run_id = _run(
-        tmp_path, scenario="source-driven", policy={"prod_validation": {"on_unavailable": "record-not-tested"}}
+        tmp_path, scenario="source-driven", policy={"source_pin": {"on_failure": "continue-caveat"}}
     )
-    gate = gates_mod.for_run(runs_dir, run_id)["source-driven:prod-cross-validation-access"]
+    gate = gates_mod.for_run(runs_dir, run_id)["source-driven:source-pin"]
 
-    first = gates_mod.record_degradation(runs_dir, run_id, gate, answer="record-not-tested", detail="once")
-    second = gates_mod.record_degradation(runs_dir, run_id, gate, answer="record-not-tested", detail="again")
+    first = gates_mod.record_degradation(runs_dir, run_id, gate, answer="continue-caveat", detail="once")
+    second = gates_mod.record_degradation(runs_dir, run_id, gate, answer="continue-caveat", detail="again")
 
     assert first is not None and second is None
     state = json.loads(pathlib.Path(runs_dir, run_id, "run-state.json").read_text())
