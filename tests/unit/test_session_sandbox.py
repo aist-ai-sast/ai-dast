@@ -14,7 +14,7 @@ BWRAP = shutil.which("bwrap")
 
 
 @pytest.mark.skipif(BWRAP is None, reason="requires the real Linux repair namespace")
-def test_repair_can_persist_selected_backend_state_without_modifying_run_evidence(tmp_path):
+def test_repair_can_persist_selected_backend_state_without_modifying_run_evidence(tmp_path, model_url):
     project = tmp_path / "project"
     runs = project / "runs"
     run = runs / "test-run"
@@ -22,7 +22,7 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
     evidence = run / "evidence.txt"
     evidence.write_text("original evidence")
     org = {"claude": {"backends": {"default": {
-        "base_url": "http://localhost:11434", "model": "configured-model",
+        "base_url": model_url, "model": "configured-model",
     }}}}
     # A compatible backend serves sessions only once it has passed acceptance.
     model_acceptance.write_record(tmp_path / "history", model_acceptance.AcceptanceRecord(

@@ -24,7 +24,7 @@ MODEL_ENVIRONMENT = (
 
 
 class ModelProvider(StrEnum):
-    """Which kind of server one Claude backend reaches. The local ones report their own capacity."""
+    """Which kind of server one Claude backend reaches."""
 
     ANTHROPIC_COMPATIBLE = "anthropic-compatible"
     OLLAMA = "ollama"

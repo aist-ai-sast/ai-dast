@@ -36,7 +36,7 @@ def test_model_readiness_uses_the_runner_existing_home_login(isolated_dast, tmp_
 @pytest.mark.integration
 @pytest.mark.skipif(shutil.which("claude") is None, reason="requires the live-model container's Claude CLI")
 @pytest.mark.parametrize("mode", [(), ("--onboarding",)], ids=["scan", "onboarding"])
-def test_model_check_requires_native_login_only_for_the_native_backend(isolated_dast, mode):
+def test_model_check_requires_native_login_only_for_the_native_backend(isolated_dast, mode, model_url):
     isolated_dast.own_project()
     for name in (*MODEL_ENVIRONMENT, *PROVIDER_ENVIRONMENT, "DAST_CLAUDE_BACKEND"):
         isolated_dast.env.pop(name, None)
@@ -44,7 +44,7 @@ def test_model_check_requires_native_login_only_for_the_native_backend(isolated_
     isolated_dast.overlay_org(claude={"backend": "native", "backends": {
         "native": {},
         "local": {
-            "base_url": "http://127.0.0.1:9", "model": "installation-model",
+            "base_url": model_url, "model": "installation-model",
             "auth_token_env": "INSTALLATION_MODEL_TOKEN",
         },
     }})
@@ -58,7 +58,7 @@ def test_model_check_requires_native_login_only_for_the_native_backend(isolated_
     assert unaccepted.returncode == 1
     assert "dast model-check --acceptance" in unaccepted.stderr
     backend = ClaudeSettings.model_validate({"backends": {"local": {
-        "base_url": "http://127.0.0.1:9", "model": "installation-model", "auth_token_env": "INSTALLATION_MODEL_TOKEN",
+        "base_url": model_url, "model": "installation-model", "auth_token_env": "INSTALLATION_MODEL_TOKEN",
     }}}).backends["local"]
     model_acceptance.write_record(Path(isolated_dast.env["DAST_HIST"]), model_acceptance.AcceptanceRecord(
         identity=model_acceptance.BackendIdentity.of(backend),

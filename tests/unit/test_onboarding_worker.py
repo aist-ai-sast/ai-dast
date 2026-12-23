@@ -729,7 +729,7 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
 @pytest.mark.parametrize("compatible", [False, True], ids=["native", "configured-backend"])
 def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
-    tmp_path, monkeypatch, compatible, isolated_dast,
+    tmp_path, monkeypatch, compatible, isolated_dast, model_url,
 ):
     secret = "synthetic-model-token"
     monkeypatch.setenv("ANTHROPIC_API_KEY", secret)
@@ -745,7 +745,7 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
     org = {
         "creds_path": str(credentials),
         "claude": {"backend": "local", "backends": {"local": {
-            "base_url": "http://localhost:11434", "model": "local-model", "auth_token_ref": "model",
+            "base_url": model_url, "model": "local-model", "auth_token_ref": "model",
         }}},
     } if compatible else {}
     executable = tmp_path / "model-transport"
@@ -761,7 +761,7 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
                 *([
                     "assert not os.environ.get('ANTHROPIC_API_KEY')",
                     "assert 'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ",
-                    "assert os.environ['ANTHROPIC_BASE_URL'] == 'http://localhost:11434'",
+                    f"assert os.environ['ANTHROPIC_BASE_URL'] == {model_url!r}",
                     "assert os.environ['ANTHROPIC_MODEL'] == 'local-model'",
                     f"assert os.environ['ANTHROPIC_AUTH_TOKEN'] == {backend_secret!r}",
                     f"assert {backend_secret!r} not in ' '.join(sys.argv)",

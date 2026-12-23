@@ -158,8 +158,8 @@ same host environment and authentication as scan sessions, including the runner
 account's ordinary home or a configured dedicated authentication directory.
 The deployment uses this same command: native profiles check authentication through
 `claude auth status`; compatible profiles resolve their configured credentials without
-requiring a Claude subscription login. Ollama profiles also perform the capacity
-discovery described below.
+requiring a Claude subscription login. Profiles with a server URL also perform the
+capacity discovery described below.
 
 ### Accepting a new model backend
 
@@ -204,8 +204,11 @@ nor changes Ollama's memory allocation, sampling or output limits. Configure mod
 capacity on the inference server; a new CLI session discovers it again.
 
 If Ollama cannot report an effective window, session launch reports the missing
-capacity instead of substituting a fixed limit. Other Anthropic-compatible
-servers without a provider adapter retain native CLI context behavior. With
+capacity instead of substituting a fixed limit. Any other Anthropic-compatible server
+is asked through its `/v1/models` listing, and the window it states for the selected
+model reaches the CLI the same way. A server without a listing, or one that states no
+window for the model, leaves the native CLI context behavior; an unreachable server or
+a refused key fails the session launch. With
 `provider: llamacpp`, DAST verifies the selected model through `/v1/models` and reads
 the server's allocated `default_generation_settings.n_ctx` through `/props`.
 It does not substitute the model's training maximum or change the server's automatic
@@ -218,7 +221,27 @@ The llama.cpp endpoints are documented in its
 
 For an authenticated endpoint, set `auth_token_ref` to a credential-store record
 containing `token`, or set `auth_token_env` to a protected environment variable name.
-Do not put token values in `org.yaml`. A compatible backend with neither uses a
+Do not put token values in `org.yaml`. A hosted model with a key from its provider's
+console is declared like this, whichever provider it is:
+
+```yaml
+claude:
+  backend: kimi
+  backends:
+    anthropic: {}
+    kimi:
+      base_url: https://api.kimi.ai/coding
+      model: k3.1-pro
+      auth_token_ref: kimi-code
+```
+
+Store the key as the runner account through `dast credentials apply`, which reads
+`{"updates": {"kimi-code": {"token": "..."}}}` from stdin; replacing a stored key is
+described in [targets and scenarios](../architecture/targets-and-scenarios.md). The key
+is resolved when a session starts, so it must outlive the longest session: use a
+long-lived provider key, not a short-lived login token.
+
+A compatible backend with neither `auth_token_ref` nor `auth_token_env` uses a
 non-secret placeholder for servers that require the header but do not authenticate it.
 Ambient Anthropic credentials are removed when selecting a compatible backend.
 Its CLI state is private and excluded from durable backup. There is no automatic

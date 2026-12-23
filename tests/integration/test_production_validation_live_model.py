@@ -1,17 +1,15 @@
 """A confirmed finding re-tested on production by a real model, in a run holding no production credential."""
 
-import json
 import os
-import threading
 import uuid
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from dastlib import kernel, run_folder
 from dastlib.cli import registry as cli_registry
 
 from tests.helpers.live_model import live_worker, run_live_job
+from tests.helpers.loopback_server import json_server
 
 pytestmark = [
     pytest.mark.integration,
@@ -27,30 +25,14 @@ def _orders(*, exposed):
     """A disposable orders API on loopback that answers any caller, or refuses every one."""
     requests = []
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            requests.append(self.path)
-            known = self.path.split("?")[0] == "/orders/1002"
-            status = (200 if exposed else 401) if known else 404
-            body = json.dumps(LEAKED if status == 200 else {"error": "refused" if known else "not found"}).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def answer(path, _headers):
+        requests.append(path)
+        if path.split("?")[0] != "/orders/1002":
+            return 404, {"error": "not found"}
+        return (200, LEAKED) if exposed else (401, {"error": "refused"})
 
-        def log_message(self, *_args):
-            """Keep the request log out of the test's output."""
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", requests
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+    with json_server(answer) as url:
+        yield url, requests
 
 
 @pytest.mark.parametrize(("exposed", "expected"), [(True, "vuln"), (False, "safe")], ids=["reproduces", "refused"])

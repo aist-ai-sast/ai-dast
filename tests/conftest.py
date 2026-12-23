@@ -24,6 +24,8 @@ from dastlib.run import (
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.store import WorkflowStore
 
+from tests.helpers.model_server import model_server
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 #: The organisation every workspace this file builds runs as. Its own header states why it is not the
@@ -667,6 +669,13 @@ def require_repo_checkout(dast_workspace: "DastWorkspace", repo_name: str) -> Pa
     if not (repo_dir / ".git").exists():
         pytest.skip(f"{repo_name} is not checked out under {layout_mod.TARGET_SOURCES_DIRNAME}/")
     return repo_dir
+
+
+@pytest.fixture
+def model_url():
+    """A compatible backend whose model listing states no window for any model."""
+    with model_server([]) as (url, _seen):
+        yield url
 
 
 @pytest.fixture

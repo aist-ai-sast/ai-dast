@@ -267,8 +267,8 @@ context window through its API. No context size is duplicated in the test comman
 or DAST configuration. For llama.cpp, select `DAST_LIVE_MODEL_PROVIDER=llamacpp`;
 the adapter reads its allocated context from `/props`. For another compatible
 server, explicitly select `DAST_LIVE_MODEL_PROVIDER=anthropic-compatible`; its
-context handling is the CLI's native behavior until that provider supplies a
-capacity adapter.
+window comes from the server's model listing, as
+[configuration](../deployment/configuration.md) describes.
 
 A pinned candidate is not a certified model. Hardware, effective context and
 sampling affect outcomes even with identical weights. Retain failed results and

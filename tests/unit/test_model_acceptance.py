@@ -20,10 +20,21 @@ from dastlib.domain.claude_models import ClaudeSettings
 from dastlib.model_acceptance import AcceptanceRecord, BackendIdentity, ProbeName, ProbeOutcome
 from dastlib.run import session_sandbox
 
+from tests.helpers.loopback_server import json_server
+from tests.helpers.model_server import model_server
+
 LOCAL = {"claude": {"backend": "local", "backends": {
     "local": {"provider": "anthropic-compatible", "base_url": "http://127.0.0.1:9", "model": "candidate-model"},
     "native": {},
 }}}
+
+
+@pytest.fixture(autouse=True)
+def served_model(monkeypatch):
+    """The backend under test answers its model listing, which every connection reads the context window from."""
+    with model_server([{"id": "candidate-model"}]) as (url, _seen):
+        monkeypatch.setitem(LOCAL["claude"]["backends"]["local"], "base_url", url)
+        yield
 
 
 def _identity(org):
@@ -228,3 +239,47 @@ def test_a_tool_call_that_works_only_some_of_the_time_is_not_accepted(tmp_path, 
     assert not narrated.passed
     assert narrated.detail.startswith("passed 1 of 2 tries, 3 required")
 
+
+@pytest.mark.parametrize("listed, window", [
+    ({"context_length": 262144}, "262144"),
+    ({"max_input_tokens": 200000}, "200000"),
+    ({"max_model_len": 32768}, "32768"),
+    ({}, None),
+], ids=["context_length", "max_input_tokens", "max_model_len", "unstated"])
+def test_the_client_gets_the_context_window_the_server_states_for_the_selected_model(tmp_path, listed, window):
+    org = json.loads(json.dumps(LOCAL))
+    with model_server([{"id": "other", "context_length": 0}, {"id": "candidate-model", **listed}]) as (url, seen):
+        org["claude"]["backends"]["local"].update(base_url=url, auth_token_env="PROVIDER_KEY")
+        model_acceptance.write_record(tmp_path / "history", _record(org))
+        environment = _connect(tmp_path, org, PROVIDER_KEY="private-provider-key",
+                               CLAUDE_CODE_MAX_CONTEXT_TOKENS="999").environment
+
+    assert environment.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS") == window
+    assert seen == ["Bearer private-provider-key"]
+
+
+def test_a_server_without_a_model_listing_keeps_the_clients_own_window_and_a_refused_key_stops_the_session(tmp_path):
+    org = json.loads(json.dumps(LOCAL))
+    for status in (404, 401):
+        with model_server([], status=status) as (url, _seen):
+            org["claude"]["backends"]["local"]["base_url"] = url
+            model_acceptance.write_record(tmp_path / "history", _record(org))
+            if status == 404:
+                assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in _connect(tmp_path, org).environment
+            else:
+                with pytest.raises(ValueError, match="model listing"):
+                    _connect(tmp_path, org)
+
+
+def test_the_listing_request_leaves_through_the_hosts_proxy_like_the_clients_own_requests(tmp_path, monkeypatch):
+    org = json.loads(json.dumps(LOCAL))
+    org["claude"]["backends"]["local"]["base_url"] = "http://hosted-model.invalid"
+
+    def answer(path, _headers):
+        reached = path == "http://hosted-model.invalid/v1/models"
+        return (200 if reached else 502), {"data": [{"id": "candidate-model", "context_length": 4096}]}
+
+    with json_server(answer) as proxy:
+        monkeypatch.setenv("http_proxy", proxy)
+        model_acceptance.write_record(tmp_path / "history", _record(org))
+        assert _connect(tmp_path, org).environment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "4096"

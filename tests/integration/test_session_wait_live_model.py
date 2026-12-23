@@ -18,9 +18,7 @@ from dastlib.domain.workflow_models import AgentOutcome
 from dastlib.model_acceptance_probes import ProbeResult
 from dastlib.run import runner_one_shot, session_registry
 
-#: Read at collection: the suite clears every `DAST_*` variable before each test runs.
-LIVE_MODEL = os.environ.get("DAST_LIVE_MODEL", "")
-LIVE_PROVIDER = os.environ.get("DAST_LIVE_MODEL_PROVIDER", "ollama")
+from tests.helpers.live_model import LIVE_AUTH_TOKEN_ENV, LIVE_MODEL, LIVE_PROVIDER
 
 pytestmark = [
     pytest.mark.integration,
@@ -40,6 +38,7 @@ def _connection(state_directory):
         "base_url": os.environ.get("ANTHROPIC_BASE_URL") or "http://localhost:11434",
         "model": LIVE_MODEL,
         "provider": LIVE_PROVIDER,
+        "auth_token_env": LIVE_AUTH_TOKEN_ENV,
     }}}}
     return claude_backend.prepare_connection(
         org, state_directory=state_directory, inherited=os.environ, confined=False, redactor=lambda value: value,
