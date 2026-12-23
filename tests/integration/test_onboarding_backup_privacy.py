@@ -9,6 +9,8 @@ import pytest
 import yaml
 from dastlib.onboarding.runtime import publisher_for_runtime
 
+from tests.helpers.onboarding_targets import public_api_target
+
 
 @pytest.mark.integration
 @pytest.mark.skipif(shutil.which("restic") is None, reason="requires restic in the Kali test image")
@@ -23,13 +25,7 @@ def test_backup_excludes_private_intake_but_keeps_published_targets_and_reports(
     intake.write_text("private-credential-upload-before-import")
     draft = isolated_dast.root / "draft"
     draft.mkdir()
-    (draft / "target.yaml").write_text(yaml.safe_dump({
-        "name": "public-api", "description": "Reviewed public API",
-        "component_type": "api-backend", "product_family": "example", "scenario_type": "blackbox",
-        "environments": {"default_tier": "test", "test": {
-            "addresses": {"api": "https://example.test"}, "rules": "full"}},
-        "assets": [{"id": "api", "required_checks": [{"id": "PUBLIC", "skill": "auth", "scope": "public endpoints"}]}],
-    }))
+    (draft / "target.yaml").write_text(yaml.safe_dump(public_api_target("public-api")))
     bundles = publisher_for_runtime(runtime).bundles
     host_state = Path(runtime.layout.onboarding_host_dir) / "preparation" / "secrets.json"
     host_state.parent.mkdir(parents=True)

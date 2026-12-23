@@ -874,6 +874,8 @@ class DeployedProductTargetSpec(BaseTargetSpec):
             except CheckUnreadable as error:
                 problems.append(f"{where}: '{row.id}' -> check '{row.skill}' cannot be placed: {error}")
                 continue
+            if bound_to_host is None:
+                continue  # No such check; the reference rule reports it, and it has no place to be wrong about.
             if asset is None and bound_to_host:
                 problems.append(f"{where}: '{row.id}' -> check '{row.skill}' is bound to a host, so it is declared "
                                 "on the asset it tests")

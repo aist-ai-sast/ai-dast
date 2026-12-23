@@ -141,7 +141,8 @@ def _retired_spec_key_problems(payload):
     """A declaration the engine dropped, refused rather than ignored."""
     problems = []
     for section, key, replacement in _RETIRED_SPEC_KEYS:
-        for index, row in enumerate(payload.get(section) or ()):
+        rows = payload.get(section)
+        for index, row in enumerate(rows if isinstance(rows, list) else ()):
             if isinstance(row, dict) and key in row:
                 problems.append(f"{section}[{index}].{key} is no longer read — {replacement}")
     return problems

@@ -97,8 +97,10 @@ access database is no longer consulted.
 Proposal checks persist their configuration once; their display columns are derived
 on read. Existing proposal digests and approvals remain valid.
 
-An engine without support for this proposal representation, persisted progress or
-`deleting`/`deleted` task states cannot read those records. Stop the worker and gateway before restoring a
+An engine without support for this proposal representation, persisted progress,
+`deleting`/`deleted` task states or an unfinished publication's `activated_targets`
+cannot read those records. The last one is gone once that publication completes or its
+task is deleted, so settle unfinished publications before rolling back. Stop the worker and gateway before restoring a
 compatible pre-upgrade onboarding database backup; account for publications made
 after that backup separately. Do not start an older worker against newer task
 records or remove progress fields by hand. Rolling back AIST's UI alone does not

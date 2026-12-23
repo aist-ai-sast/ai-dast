@@ -6,9 +6,7 @@ from pathlib import Path
 
 from dastlib.credentials_store import (
     CredentialChanges,
-    CredentialsStoreState,
     CredentialsUnavailable,
-    absent_credentials,
     apply_credentials,
     stored_records,
 )
@@ -17,8 +15,6 @@ from dastlib.onboarding.resources import ResourceMount, ResourceStore
 from dastlib.onboarding.store import OnboardingConflict, task_storage_key
 from dastlib.preparation.executor import PreparationExecutor
 from dastlib.preparation.models import PreparationInput, PreparationSettings
-from dastlib.registry.target_spec import TargetSpec
-from dastlib.run import snapshot_sources
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +22,6 @@ logger = logging.getLogger(__name__)
 class OnboardingPreparation:
     def __init__(self, runtime, store):
         self.store = store
-        self.instance_root = runtime.layout.instance_root
         self.settings = PreparationSettings.model_validate(runtime.settings.org.get("preparation") or {})
         self.creds_path = runtime.settings.org.get("creds_path")
         self.executor = PreparationExecutor(
@@ -103,21 +98,6 @@ class OnboardingPreparation:
             resources.discard_consumed(task.owner, task.id, resource.id)
         return task
 
-    def validate_account_references(self, task, auth):
-        """Saved accounts must exist; deferred accounts need a Phase 1 procedure."""
-        accounts = auth.accounts
-        if any(not account.credential_ref for account in accounts) and not auth.setup:
-            raise ValueError("accounts without saved credentials require auth.setup: "
-                             "include the agreed account provisioning and login verification procedure")
-        references = {account.credential_ref for account in accounts if account.credential_ref}
-        if not references:
-            return
-        absent, store = absent_credentials(sorted(references), self.creds_path)
-        if store == CredentialsStoreState.UNREADABLE:
-            raise ValueError("the external credential store cannot be read, so no credential_ref can be checked")
-        if absent:
-            raise ValueError("auth.accounts credential_ref is unavailable in the external credential store")
-
     def evidence_mounts(self, task):
         mounts = []
         for receipt in task.preparation:
@@ -135,14 +115,3 @@ class OnboardingPreparation:
                 )
                 mounts.append(ResourceMount(artifact, path, f"/resources/{identity}/{path.name}"))
         return tuple(mounts)
-
-
-    def validate_source_references(self, target):
-        """Verify proposed Git references against the instance source checkouts."""
-        spec = TargetSpec.from_mapping(target.model_dump(mode="json", by_alias=True, exclude_unset=True))
-        repositories = set(spec.repos or {}) | set(spec.recorded_repository_names())
-        repositories.update(pin.resolve_from.repo for pin in spec.source_pin_entries()
-                            if pin.resolve_from and pin.resolve_from.repo)
-        for repository in sorted(repositories):
-            if not snapshot_sources.head_commit(self.instance_root, spec.repos, repository):
-                raise ValueError(f"source repository {repository!r} has no readable Git commit")

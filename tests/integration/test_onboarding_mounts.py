@@ -18,6 +18,7 @@ from dastlib.preparation.container import ContainerExecutor
 from dastlib.preparation.models import PreparationSettings
 
 from deployment.gateway.deployment_admin import instance_paths
+from tests.helpers.onboarding_targets import public_api_target
 
 IMAGE = os.environ.get("DAST_PREPARATION_TEST_IMAGE", "")
 pytestmark = pytest.mark.skipif(not IMAGE or not shutil.which("docker"), reason="requires the OCI acceptance lane")
@@ -114,24 +115,8 @@ def test_running_gateway_discovers_and_refreshes_approved_instance_targets(isola
             task = publisher.store.create(str(owner["id"]), description, OnboardingInput(prompt=description))
             draft = isolated_dast.root / task.id
             draft.mkdir()
-            (draft / "target.yaml").write_text(yaml.safe_dump({
-                "name": "application", "description": description, "scenario_type": "blackbox",
-                "component_type": "api-backend", "product_family": "example",
-                "environments": {"default_tier": "test", "test": {
-                    "addresses": {"application": "https://example.test"}, "rules": "full"}},
-                "assets": [{"id": "application",
-                            "required_checks": [{"id": "PUBLIC", "skill": "auth", "scope": "public endpoints"}]}],
-                "integration": {
-                    "enabled": True, "scenarios": ["autonomous"], "autonomous": {"enabled": False},
-                    "parameters": {
-                        "schema": {
-                            "$schema": "https://json-schema.org/draft/2020-12/schema",
-                            "type": "object", "properties": {}, "additionalProperties": False,
-                        },
-                        "defaults": {},
-                    },
-                },
-            }))
+            target = public_api_target("application", description=description)
+            (draft / "target.yaml").write_text(yaml.safe_dump(target))
             manifest = publisher.bundles.prepare(draft)
             proposal = OnboardingProposal(summary=description, review={"coverage": "Public endpoints only"},
                                            targets=(ProposedTarget(

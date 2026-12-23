@@ -10,13 +10,13 @@ from pathlib import Path
 import pytest
 from dastlib import model_acceptance
 from dastlib.domain.claude_models import ModelProvider
-from dastlib.gateway import integrators
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.run import runner_operation
 from dastlib.scenarios import registry as scenarios
 from dastlib.workflow import agent_input, engine, operations
 
 from deployment.gateway import dast_runner
+from tests.helpers.onboarding_targets import onboarding_integrator
 
 #: Read at import: the suite clears every `DAST_*` variable before each test runs, so a read inside a test
 #: sees none of them.
@@ -65,14 +65,8 @@ def live_worker(isolated_dast, *, preparation=None):
     if os.environ.get("ANTHROPIC_BASE_URL"):
         _carry_acceptance(isolated_dast)
     runtime = isolated_dast.load_runtime()
-    with runtime.open_connection() as connection:
-        owner, _token, _changed = integrators.ensure(
-            connection, name="local-model-acceptance", cidrs=[], targets=[],
-            policy=integrators.merge_policy({}), expires_at=None, now=runtime.now(),
-            capabilities=["targets:onboard"],
-        )
-    worker = OnboardingWorker(runtime)
-    return worker, str(owner["id"])
+    owner = onboarding_integrator(runtime, name="local-model-acceptance")
+    return OnboardingWorker(runtime), owner
 
 
 @contextlib.contextmanager

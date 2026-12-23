@@ -113,7 +113,7 @@ class OnboardingPublisher:
                     integrator_id=int(task.owner),
                     target=target.target,
                     now=datetime.fromtimestamp(self.store.now(), UTC).isoformat(),
-                    replacing=target.replaces_revision is not None,
+                    replacing=task.replaces_other(target.target, target.replaces_revision),
                 )
         finally:
             connection.close()
@@ -137,6 +137,10 @@ class OnboardingPublisher:
                     self.persistence.admit(directory, approved_in_place=self.bundles.holds(
                         manifest, expected_revision=proposed.replaces_revision,
                     ))
+                    # Saved first: whatever interrupts this publication, the task still knows the content is its own.
+                    if proposed.revision not in task.placed_revisions(proposed.target):
+                        task.activated_targets = [*task.activated_targets, proposed]
+                        self.store.save_publication(task)
                     self.bundles.activate(manifest, expected_revision=proposed.replaces_revision)
                     # Saved before the grant and outside its history.db transaction: a push may be slow.
                     task.storage_receipt = self.persistence.save(directory, approval=task.approved_digest)
@@ -148,13 +152,16 @@ class OnboardingPublisher:
                             target=proposed.target,
                             publication_id=f"{task.id}:{task.approved_digest}",
                             now=datetime.fromtimestamp(self.store.now(), UTC).isoformat(),
-                            replacing=proposed.replaces_revision is not None,
+                            replacing=task.replaces_other(proposed.target, proposed.replaces_revision),
                         )
                     finally:
                         connection.close()
                     task.published_targets = [
                         item for item in task.published_targets if item.target != proposed.target
                     ] + [proposed]
+                    task.activated_targets = [
+                        item for item in task.activated_targets if item.target != proposed.target
+                    ]
                     if proposed.binding is not None:
                         receipt = PublishedBinding(
                             target=proposed.target,

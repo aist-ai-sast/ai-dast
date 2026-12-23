@@ -17,7 +17,13 @@ from dastlib.registry import (
     target_catalog as _catalog_mod,
     target_validation as _validation_mod,
 )
-from dastlib.registry.target_bundles import MANIFEST_FILE, BundleReference, read_bundle
+from dastlib.registry.target_bundles import (
+    MANIFEST_FILE,
+    TARGET_FILE,
+    BundleReference,
+    read_bundle,
+    read_target_payload,
+)
 from dastlib.registry.target_spec import (
     ExcludedHostNamed as ExcludedHostNamed,
     ResolvedEnvironment,
@@ -292,21 +298,10 @@ integration_stand_candidates = _catalog_mod.integration_stand_candidates
 integration_eligibility_policy = _catalog_mod.integration_eligibility_policy
 
 
-TARGET_FILE = "target.yaml"
-#: What reading a published target file can raise: the file, its encoding, or its YAML.
-TARGET_FILE_ERRORS = (OSError, UnicodeDecodeError) + ((yaml.YAMLError,) if yaml is not None else ())
-
 
 def target_file_path(targets_dir, name):
     """Where target `name`'s published spec lives under `targets_dir`."""
     return os.path.join(targets_dir, name, TARGET_FILE)
-
-
-def read_target_payload(target_file):
-    """A published target file's raw mapping, as written; raises one of `TARGET_FILE_ERRORS` when it cannot
-    be read or parsed."""
-    with open(target_file, encoding="utf-8") as spec_file:
-        return yaml.safe_load(spec_file)
 
 
 @functools.lru_cache(maxsize=256)

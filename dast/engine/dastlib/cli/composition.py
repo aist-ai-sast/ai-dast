@@ -12,6 +12,7 @@ from dastlib import observability, org_config as org_config_mod, settings as set
 from dastlib.gateway import admission as admission_mod
 from dastlib.kernel import now_utc_z
 from dastlib.registry import targets as targets_mod
+from dastlib.registry.target_bundles import TARGET_FILE_ERRORS
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.shared_files import share_file
 from dastlib.store import db_schema as db_schema_mod, history_store as history_store_mod
@@ -68,7 +69,7 @@ def check_skill_resolver(layout):
 
 
 def check_host_resolver(layout):
-    """Answers "is this check bound to a host" from the check's own `arguments:`; False for a non-check,
+    """Answers "is this check bound to a host" from the check's own `arguments:`; None for a non-check,
     which `resolve_check_skill` already reports. A check whose file or front matter cannot be read raises
     `CheckUnreadable`, which the placement rule reports against the row that names it."""
     from dastlib.registry.spec_models import CheckUnreadable
@@ -77,7 +78,7 @@ def check_host_resolver(layout):
     def names_host(skill):
         path = skill_arguments.check_skill_path(layout.project_root, skill)
         if not path:
-            return False
+            return None
         try:
             with open(path, encoding="utf-8") as handle:
                 return skill_arguments.names_host(handle.read())
@@ -228,7 +229,7 @@ class EngineRuntime:
             target_file = targets_mod.target_file_path(self.layout.target_specs_dir, name)
             try:
                 payload = targets_mod.read_target_payload(target_file)
-            except targets_mod.TARGET_FILE_ERRORS as error:
+            except TARGET_FILE_ERRORS as error:
                 problems[name] = [f"cannot read {target_file}: {error}"]
                 continue
             problems[name] = self.validate_spec_payload(payload)

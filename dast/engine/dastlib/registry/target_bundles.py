@@ -9,7 +9,8 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -19,6 +20,7 @@ from dastlib import kernel
 from dastlib.layout import SHARED_RUNBOOKS
 
 MANIFEST_FILE = "bundle.json"
+TARGET_FILE = "target.yaml"
 SHARED_RUNBOOKS_DIRECTORY = ".engine-runbooks"
 DEPENDENCIES_DIRECTORY = ".dependencies"
 #: Bundle-only entries a materialized target leaves out: it reads shared runbooks and siblings live.
@@ -148,7 +150,8 @@ def reviewed_document_roots(bundle, *, project_root, targets_dir) -> tuple[str, 
     return os.path.realpath(roots[0]), os.path.realpath(roots[1])
 
 
-def _files(directory: Path) -> dict[str, str]:
+def target_files(directory: Path) -> dict[str, str]:
+    """Each file of one target directory and its digest; the manifest is not one of its files."""
     files = {}
     for path in sorted(directory.rglob("*")):
         mode = path.lstat().st_mode
@@ -157,9 +160,19 @@ def _files(directory: Path) -> dict[str, str]:
         if stat.S_ISREG(mode) and path != directory / MANIFEST_FILE:
             with path.open("rb") as stream:
                 files[path.relative_to(directory).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
-    if "target.yaml" not in files:
-        raise BundleInvalid("bundle has no target.yaml")
+    if TARGET_FILE not in files:
+        raise BundleInvalid(f"bundle has no {TARGET_FILE}")
     return files
+
+
+#: What reading a target file can raise: the file, its encoding, or its YAML.
+TARGET_FILE_ERRORS = (OSError, UnicodeDecodeError, yaml.YAMLError)
+
+
+def read_target_payload(target_file: str | Path):
+    """A target file's raw mapping, as written; raises one of `TARGET_FILE_ERRORS` when it cannot."""
+    with open(target_file, encoding="utf-8") as spec_file:
+        return yaml.safe_load(spec_file)
 
 
 def read_bundle(directory: str | Path, *, expected_revision: str = "") -> BundleManifest:
@@ -171,7 +184,7 @@ def read_bundle(directory: str | Path, *, expected_revision: str = "") -> Bundle
             raise BundleInvalid("bundle manifest must not be a symlink")
         manifest = BundleManifest.model_validate_json(manifest_path.read_bytes())
         _plain_name(manifest.target)
-        if manifest.files != _files(directory):
+        if manifest.files != target_files(directory):
             raise BundleInvalid("target bundle content differs from its manifest")
         if expected_revision and manifest.revision != expected_revision:
             raise BundleInvalid("target bundle differs from the approved revision")
@@ -210,9 +223,9 @@ class TargetBundleStore:
         self.shared_runbooks = Path(shared_runbooks) if shared_runbooks is not None else None
         self.materialize = materialize
 
-    def prepare(self, source: str | Path, *, dependencies: dict[str, Path] | None = None) -> BundleManifest:
-        source = Path(source)
-        _files(source)
+    @contextmanager
+    def _staged(self, source: Path) -> Iterator[Path]:
+        """A private copy of one target directory, on the store's filesystem and under its group."""
         self.revisions.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".prepare-", dir=self.revisions) as temporary:
             staging = Path(temporary) / "bundle"
@@ -221,43 +234,96 @@ class TargetBundleStore:
             # copytree copies private source modes, clearing inherited setgid. Restore it
             # before adding manifests or dependencies so they keep the store's shared group.
             staging.chmod(0o2700)
+            yield staging
+
+    def prepare(
+        self, source: str | Path, *, dependencies: dict[str, Path] | None = None, payload: dict | None = None,
+    ) -> BundleManifest:
+        """Freeze `source` as a revision; `payload` replaces its target file in the frozen copy only."""
+        source = Path(source)
+        target_files(source)
+        with self._staged(source) as staging:
+            if payload is not None:
+                (staging / TARGET_FILE).write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
             if self.shared_runbooks is not None:
                 shared = staging / SHARED_RUNBOOKS_DIRECTORY
                 if shared.exists():
                     raise BundleInvalid("shared runbooks are supplied by the engine")
                 shutil.copytree(self.shared_runbooks, shared, symlinks=True)
             try:
-                payload = yaml.safe_load((staging / "target.yaml").read_text())
-            except (OSError, yaml.YAMLError) as error:
+                payload = read_target_payload(staging / TARGET_FILE)
+            except TARGET_FILE_ERRORS as error:
                 raise BundleInvalid(str(error)) from error
             if not isinstance(payload, dict):
-                raise BundleInvalid("target.yaml must contain a mapping")
+                raise BundleInvalid(f"{TARGET_FILE} must contain a mapping")
             name = _plain_name(str(payload.get("name") or ""))
             problems = self.validate(payload)
             if problems:
                 raise BundleInvalid("; ".join(problems))
             retained = self._retain_dependencies(staging, payload, dependencies or {})
-            manifest = BundleManifest(target=name, files=_files(staging), dependencies=retained)
+            manifest = BundleManifest(target=name, files=target_files(staging), dependencies=retained)
             for reference in _dependency_runbooks(payload):
                 manifest.runbook_path(staging, reference)
-            kernel.atomic_jdump(str(staging / MANIFEST_FILE), manifest.model_dump())
-            destination = self.revisions / name / manifest.revision
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            # Serialize publishers of this target, not scans or research sessions.
-            with open(destination.parent / ".publish.lock", "a+b") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if destination.exists():
-                    read_bundle(destination, expected_revision=manifest.revision)
-                else:
-                    for path in sorted(staging.rglob("*"), reverse=True):
-                        path.chmod(0o2750 if path.is_dir() else 0o640 | (path.stat().st_mode & 0o110))
-                        _sync(path)
-                    staging.chmod(0o2750)
-                    _sync(staging)
-                    staging.rename(destination)
-                    _sync(destination.parent)
-                    _sync(self.revisions)
+            self._keep(staging, manifest)
             return manifest
+
+    def _keep(self, staging: Path, manifest: BundleManifest) -> None:
+        """Store a staged directory as this manifest's revision; keeping it twice changes nothing."""
+        kernel.atomic_jdump(str(staging / MANIFEST_FILE), manifest.model_dump())
+        destination = self.revisions / manifest.target / manifest.revision
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # Serialize publishers of this target, not scans or research sessions.
+        with open(destination.parent / ".publish.lock", "a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if destination.exists():
+                read_bundle(destination, expected_revision=manifest.revision)
+            else:
+                for path in sorted(staging.rglob("*"), reverse=True):
+                    path.chmod(0o2750 if path.is_dir() else 0o640 | (path.stat().st_mode & 0o110))
+                    _sync(path)
+                staging.chmod(0o2750)
+                _sync(staging)
+                staging.rename(destination)
+                _sync(destination.parent)
+                _sync(self.revisions)
+
+    @contextmanager
+    def _existing(self, name: str) -> Iterator[Path]:
+        """The active entry of `name`; what cannot be read there is the operator's to settle, not a draft's fault."""
+        pointer = self.active / _plain_name(name)
+        try:
+            yield pointer
+        except (OSError, BundleInvalid) as error:
+            raise BundleInvalid(
+                f"the existing target directory {pointer} cannot be read as a target, which only the operator "
+                f"can settle: {error}"
+            ) from error
+
+    def active_revision(self, name: str, *, known: tuple[str, ...] = ()) -> str | None:
+        """The revision `name` holds, None while the name is free, or "" for a directory that is none of `known`."""
+        with self._existing(name) as pointer:
+            return self._current_revision(pointer, tuple(self._revision_manifest(name, item) for item in known))
+
+    def revision_payload(self, name: str, revision: str) -> dict:
+        """The target file of one kept revision."""
+        return read_target_payload(self.revisions / _plain_name(name) / revision / TARGET_FILE)
+
+    def checkout(self, name: str, destination: Path, *, known: tuple[str, ...] = ()) -> str:
+        """Write an editable copy of what `name` holds now, without the engine's own snapshots.
+
+        A directory that is none of the `known` revisions is first kept as a revision, so replacing it is the same
+        compare-and-swap as replacing a published bundle. It is not validated: it is what is being replaced.
+        """
+        revision = self.active_revision(name, known=known)
+        if revision is None:
+            raise BundleInvalid(f"there is no existing target {name!r}")
+        if not revision:
+            with self._existing(name) as pointer, self._staged(pointer) as staging:
+                manifest = BundleManifest(target=name, files=target_files(staging))
+                self._keep(staging, manifest)
+            revision = manifest.revision
+        self._copy_materialized(self.revisions / name / revision, destination)
+        return revision
 
     @staticmethod
     def _retain_dependencies(staging, payload, authorized):
@@ -270,11 +336,11 @@ class TargetBundleStore:
             if name not in authorized:
                 raise BundleInvalid(f"dependency setup target {name!r} is not available for this publication")
             source = Path(authorized[name])
-            original = _files(source)
+            original = target_files(source)
             manifest = read_bundle(source) if (source / MANIFEST_FILE).exists() else None
             copied = destination / name
             shutil.copytree(source, copied, symlinks=True)
-            if _files(copied) != original:
+            if target_files(copied) != original:
                 raise BundleInvalid(f"dependency {name!r} changed while preparing its snapshot")
             if manifest is not None:
                 read_bundle(copied, expected_revision=manifest.revision)
@@ -291,7 +357,7 @@ class TargetBundleStore:
         if os.path.lexists(pointer / MANIFEST_FILE):
             return read_bundle(pointer).revision
         try:
-            present = _files(pointer)
+            present = target_files(pointer)
         except (OSError, BundleInvalid):
             present = None
         for candidate in candidates:
@@ -306,19 +372,24 @@ class TargetBundleStore:
         current = self._current_revision(self.active / name, (manifest, replaced))
         return current is not None and current in (manifest.revision, expected_revision)
 
+    @staticmethod
+    def _copy_materialized(revision: Path, destination: Path) -> None:
+        """Copy a revision's own files into a new directory."""
+        destination.mkdir()
+        files = _materialized_files(read_bundle(revision))
+        for name in sorted(files):
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(revision / name, target)
+        if target_files(destination) != files:
+            raise BundleInvalid("target bundle changed while it was copied")
+
     def _stage(self, destination: Path, staging: Path, pointer: Path) -> None:
         if not self.materialize:
             staging.symlink_to(os.path.relpath(destination, pointer.parent), target_is_directory=True)
             return
-        staging.mkdir()
+        self._copy_materialized(destination, staging)
         staging.chmod(0o2750)
-        manifest = read_bundle(destination)
-        for name in sorted(_materialized_files(manifest)):
-            target = staging / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(destination / name, target)
-        if _files(staging) != _materialized_files(manifest):
-            raise BundleInvalid("target bundle changed while it was materialized")
 
     def activate(self, manifest: BundleManifest, *, expected_revision: str | None) -> Path:
         """Compare-and-swap the active revision. Repeating a completed publication is idempotent."""

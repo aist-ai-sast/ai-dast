@@ -184,7 +184,7 @@ class DastWorkspace:
     db_path: Path
     env: dict[str, str]
 
-    def run(self, *args: str, check: bool = True) -> CommandResult:
+    def run(self, *args: str, check: bool = True, stdin: str | None = None) -> CommandResult:
         command = [sys.executable, str(DAST_ENGINE_SCRIPT), *args]
         lease = None
         pass_fds = ()
@@ -206,6 +206,7 @@ class DastWorkspace:
                 env=self.env,
                 capture_output=True,
                 text=True,
+                input=stdin,
                 pass_fds=pass_fds,
             )
         finally:

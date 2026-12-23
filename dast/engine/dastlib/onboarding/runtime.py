@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Literal
 
 import jsonschema
-import yaml
 from pydantic import BaseModel, ConfigDict
 
 from dastlib.domain.onboarding_models import ProposedTarget
@@ -54,8 +53,7 @@ def validate_binding_publication(bundles: TargetBundleStore, proposed: ProposedT
     binding = proposed.binding
     if binding is None:
         return
-    directory = bundles.revisions / proposed.target / proposed.revision
-    spec = TargetSpec.from_mapping(yaml.safe_load((directory / "target.yaml").read_text()))
+    spec = TargetSpec.from_mapping(bundles.revision_payload(proposed.target, proposed.revision))
     capability = capability_for_binding(spec)
     if (
         binding.capability_revision != capability.capability_revision

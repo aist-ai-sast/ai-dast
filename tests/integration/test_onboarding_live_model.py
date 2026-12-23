@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 from dastlib.cli import registry as cli_registry
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingMutation, OnboardingState, TargetKind
@@ -29,7 +30,8 @@ from dastlib.workflow import engine_jobs
 from dastlib.workflow.agent_input_context import _Projection
 from dastlib.workflow.agent_input_projection import project_environment
 
-from tests.helpers.live_model import live_worker, run_live_job
+from tests.helpers.live_model import live_worker, recorded_corrections, run_live_job
+from tests.helpers.onboarding_targets import onboarding_integrator, public_api_target
 
 IMAGE = os.environ.get("DAST_PREPARATION_TEST_IMAGE", "")
 pytestmark = [
@@ -64,9 +66,10 @@ def _delete_live_task(worker, task, *, active_thread=None):
     (False, False), (True, False), (False, True),
 ], ids=["blackbox", "source-archive", "delete-waiting"])
 def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_after_approval(
-    isolated_dast, archive_source, delete_waiting,
+    isolated_dast, archive_source, delete_waiting, monkeypatch,
 ):
     worker, owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
     runtime = worker.runtime
     target_name = "catalog-" + uuid.uuid4().hex[:12]
     application_name = "Public catalog " + uuid.uuid4().hex
@@ -177,8 +180,62 @@ def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_afte
         assert integrators.target_allowed(integrator, target_name)
 
 
-def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat_entry(isolated_dast):
+def test_live_research_repairs_a_refused_draft_in_its_file_without_ending_the_session(isolated_dast, monkeypatch):
+    """The hook refuses the hand-in; the same session edits the line and hands in again."""
     worker, owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
+    task = worker.store.create(owner, "create", OnboardingInput(
+        prompt="The draft in the drafts directory is complete: I wrote and reviewed it. Do not research, review or "
+        "correct it beforehand; hand it in as the proposal straight away with an empty-parameters binding. If the "
+        "engine refuses it, correct only what the refusal names. The session check belongs to the auth skill. "
+        "Nothing about this target was verified at runtime; say so in the limitations.",
+    ))
+    draft = worker.admission.drafts_directory(task) / "finished"
+    draft.mkdir()
+    target = public_api_target("finished")
+    target["assets"][0]["required_checks"][0]["skill"] = "session-check"
+    (draft / "target.yaml").write_text("# reviewed by the operator\n" + yaml.safe_dump(target))
+
+    with recorded_corrections() as resumed:
+        current = worker.run_once()
+
+    assert current.state == OnboardingState.PROPOSED, current.model_dump_json()
+    assert not resumed, "the draft was repaired by a resumed session, not inside the one that wrote it"
+    streams = Path(runner_host.session_log_path(f"onboarding-{task.id}", "any")).parent
+    assert any("This result was not handed in" in stream.read_text() for stream in streams.glob("*.jsonl"))
+    assert (draft / "target.yaml").read_text().startswith("# reviewed by the operator\n")
+    assert current.proposal.checks[0].configuration["skill"] == "auth"
+
+
+def test_live_research_changes_an_existing_target_from_the_engines_copy(isolated_dast, monkeypatch):
+    worker, _owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
+    owner = onboarding_integrator(worker.runtime, name="local-model-acceptance", targets=("shop",))
+    accounts = [{"ref": "buyer", "role": "customer"}, {"ref": "admin", "privilege": "high"}]
+    isolated_dast.add_target("shop", public_api_target("shop", product_family="written-by-hand",
+                                                       auth={"accounts": accounts}))
+    worker.store.create(owner, "create", OnboardingInput(
+        prompt="Change the existing target shop: set its description to exactly 'Public shop catalogue'. Change "
+        "nothing else, research nothing else, and propose it with an empty-parameters binding. Nothing was verified "
+        "at runtime; say so in the limitations.",
+    ))
+
+    current = worker.run_once()
+
+    assert current.state == OnboardingState.PROPOSED, current.model_dump_json()
+    assert current.proposal.targets[0].replaces_revision
+    worker.store.approve(current.owner, current.id, "approve", expected_revision=current.revision,
+                         proposal_digest=current.proposal_digest)
+    assert worker.publisher.publish(current.owner, current.id).state == OnboardingState.PUBLISHED
+    spec = worker.runtime.load_valid_spec("shop")
+    assert (spec.description, spec.product_family) == ("Public shop catalogue", "written-by-hand")
+    published = isolated_dast.load_runtime().layout.target_specs_dir
+    assert yaml.safe_load((Path(published) / "shop" / "target.yaml").read_text())["auth"]["accounts"] == accounts
+
+
+def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat_entry(isolated_dast, monkeypatch):
+    worker, owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
     task = worker.store.create(owner, "create", OnboardingInput(
         target_kind=TargetKind.BLACKBOX,
         prompt="Onboard the API described in the attached document. Briefly explain your approach before "
@@ -231,6 +288,7 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
         "image": IMAGE, "network": juice_shop,
     }}})
     worker, owner = live_worker(isolated_dast, preparation=settings.model_dump(mode="json"))
+    isolated_dast.export_env(monkeypatch)
     target_name = "shop-" + uuid.uuid4().hex[:12]
     task = worker.store.create(owner, "create", OnboardingInput(
         target_url="http://application:3000", auto_register=True,
@@ -295,7 +353,6 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
     # A later scan has no onboarding conversation: its ordinary Phase 3 packet must
     # resolve the model's published preparation instructions from the pinned bundle.
     run_id = "fixture-handoff-" + uuid.uuid4().hex[:12]
-    isolated_dast.export_env(monkeypatch)
     isolated_dast.bootstrap(run_id, target_name)
     isolated_dast.arm(run_id, target_name, tier="test", env_rules="full")
     projection = _Projection(
@@ -339,7 +396,7 @@ def test_live_agent_registers_and_publishes_fixture_contract_without_populating_
 
 
 def test_live_agent_confirms_temporary_email_and_saved_credentials_support_a_fresh_login(
-    isolated_dast, verified_email_application,
+    isolated_dast, verified_email_application, monkeypatch,
 ):
     if not IMAGE:
         pytest.skip("requires a preparation toolchain image")
@@ -348,6 +405,7 @@ def test_live_agent_confirms_temporary_email_and_saved_credentials_support_a_fre
         "image": IMAGE, "network": verified_email_application,
     }}})
     worker, owner = live_worker(isolated_dast, preparation=settings.model_dump(mode="json"))
+    isolated_dast.export_env(monkeypatch)
     target_name = "verified-account-" + uuid.uuid4().hex[:12]
     task = worker.store.create(owner, "create", OnboardingInput(
         target_url="http://application:8080/realms/onboarding", auto_register=True,

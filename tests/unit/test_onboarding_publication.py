@@ -2,7 +2,6 @@
 
 import json
 import sqlite3
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,6 +16,8 @@ from dastlib.onboarding.store import OnboardingStore
 from dastlib.registry.target_bundles import TargetBundleStore, read_bundle
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store import db_schema
+
+from tests.helpers.git_targets import git, track
 
 
 @pytest.fixture
@@ -194,26 +195,15 @@ def test_identical_unowned_existing_target_requires_explicit_replacement(publica
     assert "explicit replacement" in result.publication_error
 
 
-def _git(directory, *arguments):
-    return subprocess.run(["git", "-C", str(directory), *arguments], check=True, capture_output=True,
-                          text=True).stdout.strip()
-
-
 @pytest.fixture
 def instance_checkout(publication, tmp_path):
-    """The instance repository: a clone of its remote on `main`, targets under dast/targets."""
+    """The instance repository: tracking its remote on `main`, targets under dast/targets."""
     publisher, owner, database = publication
     remote = tmp_path / "remote.git"
-    _git(tmp_path, "init", "--bare", "--initial-branch", "main", str(remote))
     checkout = tmp_path / "instance"
-    _git(tmp_path, "clone", str(remote), str(checkout))
-    _git(checkout, "config", "user.name", "Operator")
-    _git(checkout, "config", "user.email", "operator@example.test")
     (checkout / "dast" / "targets" / "kept").mkdir(parents=True)
     (checkout / "dast" / "targets" / "kept" / "target.yaml").write_text("name: kept\n")
-    _git(checkout, "add", ".")
-    _git(checkout, "commit", "-m", "Existing targets")
-    _git(checkout, "push", "-u", "origin", "main")
+    track(checkout, remote)
     publisher.bundles = TargetBundleStore(
         tmp_path / "bundles", validate=lambda payload: [], active=checkout / "dast" / "targets", materialize=True,
     )
@@ -227,14 +217,14 @@ def test_git_publication_pushes_an_ordinary_target_beside_the_others(instance_ch
     task = _approve(publisher, owner, tmp_path)
     published = publisher.publish(task.owner, task.id)
     assert published.state == OnboardingState.PUBLISHED
-    assert published.storage_receipt == f"git:{_git(remote, 'rev-parse', 'main')}"
-    assert _git(remote, "ls-tree", "-r", "--name-only", "main", "dast/targets/example") == (
+    assert published.storage_receipt == f"git:{git(remote, 'rev-parse', 'main')}"
+    assert git(remote, "ls-tree", "-r", "--name-only", "main", "dast/targets/example") == (
         "dast/targets/example/target.yaml"
     )
-    saved = _git(remote, "show", "main:dast/targets/example/target.yaml")
+    saved = git(remote, "show", "main:dast/targets/example/target.yaml")
     assert yaml.safe_load(saved)["description"] == "First"
-    assert _git(remote, "log", "-1", "--format=%ae", "main") == "operator@example.test"
-    assert _git(checkout, "status", "--porcelain") == "?? notes.txt"
+    assert git(remote, "log", "-1", "--format=%ae", "main") == "operator@example.test"
+    assert git(checkout, "status", "--porcelain") == "?? notes.txt"
     assert not (checkout / "dast" / "targets" / "example").is_symlink()
     assert _access(database, owner) == ["example"]
 
@@ -243,7 +233,7 @@ def test_git_publication_refuses_a_target_path_with_uncommitted_operator_changes
     publisher, owner, _database, remote, checkout = instance_checkout
     first = _approve(publisher, owner, tmp_path)
     first = publisher.publish(first.owner, first.id)
-    head = _git(remote, "rev-parse", "main")
+    head = git(remote, "rev-parse", "main")
     edited = checkout / "dast" / "targets" / "example" / "target.yaml"
     edited.write_text("name: example\ndescription: operator draft\n")
     second = _approve(publisher, owner, tmp_path, description="Second", replaces=first.proposal.targets[0].revision)
@@ -251,7 +241,7 @@ def test_git_publication_refuses_a_target_path_with_uncommitted_operator_changes
     assert refused.state == OnboardingState.FAILED
     assert "uncommitted changes" in refused.publication_error
     assert edited.read_text().endswith("operator draft\n")
-    assert _git(remote, "rev-parse", "main") == head
+    assert git(remote, "rev-parse", "main") == head
 
 
 def test_git_publication_turns_a_linked_target_into_a_committed_directory(instance_checkout, tmp_path):
@@ -269,8 +259,8 @@ def test_git_publication_turns_a_linked_target_into_a_committed_directory(instan
     publisher.persistence.save(pointer, approval=task.approved_digest)
     assert not pointer.is_symlink()
     assert publisher.bundles.holds(manifest, expected_revision=None)
-    assert yaml.safe_load(_git(remote, "show", "main:dast/targets/example/target.yaml"))["description"] == "First"
-    assert _git(checkout, "status", "--porcelain") == ""
+    assert yaml.safe_load(git(remote, "show", "main:dast/targets/example/target.yaml"))["description"] == "First"
+    assert git(checkout, "status", "--porcelain") == ""
 
 
 def test_git_publication_replaces_a_committed_target_with_the_approved_revision(instance_checkout, tmp_path):
@@ -278,8 +268,8 @@ def test_git_publication_replaces_a_committed_target_with_the_approved_revision(
     first = publisher.publish(*_owner_and_id(_approve(publisher, owner, tmp_path)))
     second = _approve(publisher, owner, tmp_path, description="Second", replaces=first.proposal.targets[0].revision)
     assert publisher.publish(second.owner, second.id).state == OnboardingState.PUBLISHED
-    assert yaml.safe_load(_git(remote, "show", "main:dast/targets/example/target.yaml"))["description"] == "Second"
-    assert _git(checkout, "status", "--porcelain") == ""
+    assert yaml.safe_load(git(remote, "show", "main:dast/targets/example/target.yaml"))["description"] == "Second"
+    assert git(checkout, "status", "--porcelain") == ""
     assert sorted(path.name for path in (checkout / "dast" / "targets").iterdir()) == ["example", "kept"]
 
 
@@ -293,29 +283,29 @@ def test_git_publication_replaces_a_target_still_linked_from_local_storage(insta
     second = _approve(publisher, owner, tmp_path, description="Second", replaces=first.proposal.targets[0].revision)
     assert publisher.publish(second.owner, second.id).state == OnboardingState.PUBLISHED
     assert not (checkout / "dast" / "targets" / "example").is_symlink()
-    assert yaml.safe_load(_git(remote, "show", "main:dast/targets/example/target.yaml"))["description"] == "Second"
+    assert yaml.safe_load(git(remote, "show", "main:dast/targets/example/target.yaml"))["description"] == "Second"
 
 
 def test_git_publication_refuses_to_carry_the_operators_unpushed_commits(instance_checkout, tmp_path):
     publisher, owner, database, remote, checkout = instance_checkout
     (checkout / "notes.txt").write_text("local only\n")
-    _git(checkout, "add", "notes.txt")
-    _git(checkout, "commit", "-m", "Operator work")
-    head = _git(remote, "rev-parse", "main")
+    git(checkout, "add", "notes.txt")
+    git(checkout, "commit", "-m", "Operator work")
+    head = git(remote, "rev-parse", "main")
     refused = publisher.publish(*_owner_and_id(_approve(publisher, owner, tmp_path)))
     assert refused.state == OnboardingState.FAILED
     assert "unpushed commits" in refused.publication_error
-    assert _git(remote, "rev-parse", "main") == head
+    assert git(remote, "rev-parse", "main") == head
     assert _access(database, owner) == []
 
 
 def test_git_publication_refuses_when_the_upstream_moved_ahead(instance_checkout, tmp_path):
     publisher, owner, database, remote, checkout = instance_checkout
     other = tmp_path / "other"
-    _git(tmp_path, "clone", str(remote), str(other))
-    _git(other, "-c", "user.name=Other", "-c", "user.email=other@example.test",
+    git(tmp_path, "clone", str(remote), str(other))
+    git(other, "-c", "user.name=Other", "-c", "user.email=other@example.test",
          "commit", "--allow-empty", "-m", "Ahead")
-    _git(other, "push", "origin", "main")
+    git(other, "push", "origin", "main")
     refused = publisher.publish(*_owner_and_id(_approve(publisher, owner, tmp_path)))
     assert refused.state == OnboardingState.FAILED
     assert "behind its upstream" in refused.publication_error
@@ -325,20 +315,20 @@ def test_git_publication_refuses_when_the_upstream_moved_ahead(instance_checkout
 def test_an_interrupted_push_is_retried_without_a_second_commit(instance_checkout, tmp_path, monkeypatch):
     publisher, owner, database, remote, checkout = instance_checkout
     task = _approve(publisher, owner, tmp_path)
-    git = GitDescriptions._git
+    online = GitDescriptions._git
 
     def offline_push(self, directory, *arguments):
         if arguments[0] == "push":
             raise OSError("description Git operation 'push' failed")
-        return git(self, directory, *arguments)
+        return online(self, directory, *arguments)
 
     monkeypatch.setattr(GitDescriptions, "_git", offline_push)
     assert publisher.publish(task.owner, task.id).state == OnboardingState.PUBLISHING
     assert _access(database, owner) == []
-    local_commit = _git(checkout, "rev-parse", "HEAD")
-    monkeypatch.setattr(GitDescriptions, "_git", git)
+    local_commit = git(checkout, "rev-parse", "HEAD")
+    monkeypatch.setattr(GitDescriptions, "_git", online)
     assert publisher.publish(task.owner, task.id).state == OnboardingState.PUBLISHED
-    assert _git(remote, "rev-parse", "main") == local_commit
+    assert git(remote, "rev-parse", "main") == local_commit
     assert _access(database, owner) == ["example"]
 
 
@@ -346,22 +336,22 @@ def test_an_unpushed_publication_delays_the_next_one_instead_of_failing_it(insta
     publisher, owner, _database, remote, _checkout = instance_checkout
     first = _approve(publisher, owner, tmp_path, target="first")
     second = _approve(publisher, owner, tmp_path, target="second")
-    git = GitDescriptions._git
+    online = GitDescriptions._git
 
     def offline_push(self, directory, *arguments):
         if arguments[0] == "push":
             raise OSError("description Git operation 'push' failed")
-        return git(self, directory, *arguments)
+        return online(self, directory, *arguments)
 
     monkeypatch.setattr(GitDescriptions, "_git", offline_push)
     assert publisher.publish(first.owner, first.id).state == OnboardingState.PUBLISHING
-    monkeypatch.setattr(GitDescriptions, "_git", git)
+    monkeypatch.setattr(GitDescriptions, "_git", online)
     waiting = publisher.publish(second.owner, second.id)
     assert waiting.state == OnboardingState.PUBLISHING
     assert "another target's unpushed publication" in waiting.publication_error
     assert publisher.publish(first.owner, first.id).state == OnboardingState.PUBLISHED
     assert publisher.publish(second.owner, second.id).state == OnboardingState.PUBLISHED
-    assert _git(remote, "ls-tree", "--name-only", "main", "dast/targets/").split() == [
+    assert git(remote, "ls-tree", "--name-only", "main", "dast/targets/").split() == [
         "dast/targets/first", "dast/targets/kept", "dast/targets/second",
     ]
 

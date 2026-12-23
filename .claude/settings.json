@@ -79,6 +79,15 @@
             "command": "python3 \"$CLAUDE_PROJECT_DIR/dast/engine/boundary_guard.py\""
           }
         ]
+      },
+      {
+        "matcher": "StructuredOutput",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"$DAST_ONBOARDING_CLAIM\" ] || \"$CLAUDE_PROJECT_DIR/dast/bin/dast\" onboarding check-hand-in"
+          }
+        ]
       }
     ],
     "PostToolUse": [

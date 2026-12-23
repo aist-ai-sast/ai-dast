@@ -222,6 +222,8 @@ class OnboardingTask(BaseModel):
     approved_digest: str = ""
     approval_request_id: str = ""
     published_targets: list[ProposedTarget] = Field(default_factory=list)
+    #: Put in the catalog by a publication that has not completed: not saved or not granted yet.
+    activated_targets: list[ProposedTarget] = Field(default_factory=list, exclude_if=lambda items: not items)
     published_bindings: list[PublishedBinding] = Field(default_factory=list)
     publication_error: str = ""
     storage_receipt: str = ""
@@ -242,6 +244,15 @@ class OnboardingTask(BaseModel):
         if isinstance(value, dict):
             value = {key: item for key, item in value.items() if key != "access"}
         return value
+
+    def placed_revisions(self, target: str) -> tuple[str, ...]:
+        """The revisions of `target` this task put in the catalog itself."""
+        return tuple(item.revision for item in (*self.published_targets, *self.activated_targets)
+                     if item.target == target)
+
+    def replaces_other(self, target: str, current: str | None) -> bool:
+        """Whether publishing over `current` replaces what this task did not put there, which needs access to it."""
+        return current is not None and current not in self.placed_revisions(target)
 
 
 class OnboardingClaim(BaseModel):

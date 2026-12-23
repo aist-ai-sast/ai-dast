@@ -16,7 +16,6 @@ then written to the activity trail as refused-before-execution, after the refusa
 cannot be written costs the record and never the refusal.
 """
 
-import json
 import os
 import re
 import shlex
@@ -26,7 +25,7 @@ from dataclasses import dataclass
 try:
     # Standard library only, on any Python: enough to tell whether this session armed a run.
     from dastlib import current_run as current_run_mod
-    from dastlib.hook_payload import HookEvent, HookPayload
+    from dastlib.hook_payload import HookPayload, denial
     from dastlib.layout import resolve_project_layout
 
     _LAYOUT = resolve_project_layout(module_file=__file__)
@@ -187,13 +186,7 @@ def main():
         return 2
     if not reason:
         return 0
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": HookEvent.PRE_TOOL_USE.value,
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        }
-    }), flush=True)
+    print(denial(reason), flush=True)
     from dastlib import message_blocks
 
     if call.payload.tool_name in message_blocks.SHELL_TOOLS:

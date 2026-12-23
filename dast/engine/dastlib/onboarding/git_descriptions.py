@@ -35,7 +35,7 @@ class GitDescriptions:
         return root, directory.absolute().relative_to(root).as_posix()
 
     def admit(self, directory: Path, *, approved_in_place: bool) -> None:
-        """Refuse to publish over uncommitted changes that are not this publication's own."""
+        """Refuse to publish over uncommitted changes the approved version was not made from."""
         root, relative = self._repository(directory)
         if self._git(root, "status", "--porcelain", "--untracked-files=all", "--", relative) and not approved_in_place:
             raise ValueError(f"{relative} has uncommitted changes; commit or discard them before publishing")

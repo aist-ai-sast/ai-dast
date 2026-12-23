@@ -1,18 +1,27 @@
-"""Operator recovery commands over the same durable onboarding state as the gateway."""
+"""Host commands over the same durable onboarding state as the gateway: the worker, recovery, and the ones a
+research session runs under its claim."""
 
 import json
+import os
+import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from dastlib.domain.onboarding_models import OnboardingState
+from dastlib.domain.onboarding_models import OnboardingClaim, OnboardingState
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceKind, ResourceUploadCommand
 from dastlib.gateway.integrators import check_onboarding_access
+from dastlib.hook_payload import HookPayload, denial
+from dastlib.onboarding.admission import ProposalAdmission
+from dastlib.onboarding.research_models import parse_research_result
+from dastlib.onboarding.research_session import CLAIM_ENVIRONMENT, REFUSAL_FILE, draft_repair
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.runtime import publisher_for_runtime
+from dastlib.onboarding.store import turn_workspace
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.session_pool import SessionPool
+from dastlib.workflow.agent_result_models import AgentResultInvalid
 
 
 class OnboardingAction(StrEnum):
@@ -21,6 +30,8 @@ class OnboardingAction(StrEnum):
     PUBLISH_PENDING = "publish-pending"
     WORK = "work"
     ATTACH = "attach"
+    START_DRAFT = "start-draft"
+    CHECK_HAND_IN = "check-hand-in"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +72,50 @@ def _attach_arguments(parser):
     parser.add_argument("--replaces", default="", help="replace an attachment in this conversation")
 
 
+def _claimed_research(runtime):
+    """The research turn whose session runs this command."""
+    claim = OnboardingClaim.model_validate_json(os.environ[CLAIM_ENVIRONMENT])
+    admission = ProposalAdmission(runtime, publisher_for_runtime(runtime))
+    return admission, claim, admission.store.current_claim(claim)
+
+
+def _check_hand_in(_args, runtime):
+    """The `PreToolUse` hook on a research session's hand-in: every refusal goes back while the session can fix it.
+
+    The worker judges the same result again when the session ends, so a claim that no longer holds, or a hook
+    that could not run, lets the hand-in through to that decision.
+    """
+    admission, claim, task = _claimed_research(runtime)
+    refused = turn_workspace(runtime.layout, task, claim) / REFUSAL_FILE
+    try:
+        result = parse_research_result(
+            HookPayload.read(sys.stdin).tool_input, create_binding=task.request.create_binding,
+        )
+        admission.admit(claim, result, redact=admission.store.redactor)
+    except AgentResultInvalid as error:
+        refusal = admission.store.redactor(str(error))
+        refused.write_text(refusal)
+        print(denial(f"This result was not handed in:\n{refusal}\n\n{draft_repair(admission.drafts_directory(task))}"))
+    else:
+        refused.unlink(missing_ok=True)
+    return 0
+
+
+def _start_draft_arguments(parser):
+    parser.add_argument("target")
+
+
+def _start_draft(args, runtime):
+    """Give the research session an editable copy of an existing target."""
+    admission, _claim, task = _claimed_research(runtime)
+    try:
+        print(admission.start_draft(task, args.target))
+    except ValueError as error:
+        print(admission.store.redactor(str(error)), file=sys.stderr)
+        return 1
+    return 0
+
+
 def _work_arguments(parser):
     parser.add_argument("--once", action="store_true", help="process one research turn and current publications")
 
@@ -68,8 +123,6 @@ def _work_arguments(parser):
 def _check_owner(args, runtime):
     with runtime.open_connection() as connection:
         check_onboarding_access(connection, integrator_id=int(args.owner), now=runtime.now())
-
-
 
 
 def _attach(args, runtime):
@@ -133,5 +186,11 @@ _SUBCOMMANDS = {
     OnboardingAction.WORK: _Subcommand("process research turns and approved publications", _work, _work_arguments),
     OnboardingAction.ATTACH: _Subcommand(
         "attach a host-provided file to an authorized conversation", _attach, _attach_arguments
+    ),
+    OnboardingAction.START_DRAFT: _Subcommand(
+        "copy an existing target into this research turn's drafts", _start_draft, _start_draft_arguments
+    ),
+    OnboardingAction.CHECK_HAND_IN: _Subcommand(
+        "judge a research session's result before it is handed in (the hook runs this)", _check_hand_in
     ),
 }

@@ -1,4 +1,4 @@
-"""What a harness hook receives on stdin about one tool call, read once into a typed record.
+"""What a harness hook receives on stdin about one tool call, read once into a typed record, and how it refuses one.
 
 Standard library only, on any Python: the hooks read it for every tool call of every session, armed or not.
 """
@@ -68,3 +68,14 @@ class HookPayload:
             tool_response=data.get("tool_response"),
             error=_text(data.get("error")),
         )
+
+
+def denial(reason: str) -> str:
+    """A `PreToolUse` hook's answer that stops the call and gives the session the reason."""
+    return json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": HookEvent.PRE_TOOL_USE.value,
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    })

@@ -85,6 +85,85 @@ def creation_document() -> OnboardingDocument:
     return _seal(document)
 
 
+def _proposal_view(proposal) -> tuple[list[DocumentBlock], dict]:
+    """What the operator approves: the exact targets, checks, review and bindings."""
+    blocks, data = [], {}
+    if proposal.descriptions:
+        blocks.append(
+            DocumentBlock(
+                id="descriptions",
+                kind="table",
+                title="Target descriptions",
+                data_key="descriptions",
+                required=True,
+                columns={
+                    "target": "Target",
+                    "publication": "Publication",
+                    "description": "Description",
+                    "scenario": "Type",
+                    "component_type": "Component",
+                },
+            )
+        )
+        replaced = {item.target for item in proposal.targets if item.replaces_revision is not None}
+        data["descriptions"] = [
+            {**item.model_dump(mode="json"),
+             "publication": "Replaces the existing target" if item.target in replaced else "New target"}
+            for item in proposal.descriptions
+        ]
+    if proposal.checks:
+        blocks.append(
+            DocumentBlock(
+                id="checks",
+                kind="checks",
+                title="Checks in this exact proposal",
+                data_key="checks",
+                required=True,
+                columns={
+                    "target": "Target",
+                    "asset": "Asset",
+                    "category": "Floor / exploration",
+                    "id": "Check",
+                    "skill": "Method",
+                    "scope": "Scope",
+                    "configuration": "Parameters",
+                },
+            )
+        )
+        data["checks"] = [
+            {**item.model_dump(mode="json"), "configuration": {
+                key: value for key, value in item.configuration.items()
+                if key not in {"id", "skill", "scope"}
+            }}
+            for item in proposal.checks
+        ]
+    blocks.extend(
+        (
+            DocumentBlock(id="proposal", kind="text", title="Proposed targets", data_key="proposal", required=True),
+            DocumentBlock(
+                id="review", kind="text", title="Checks, access and fixtures", data_key="review", required=True
+            ),
+            DocumentBlock(
+                id="limitations", kind="text", title="Coverage limitations", data_key="limitations", required=True
+            ),
+            DocumentBlock(
+                id="bindings", kind="text", title="Project binding parameters", data_key="bindings", required=True
+            ),
+        )
+    )
+    data.update(
+        proposal=proposal.summary,
+        review=proposal.review,
+        limitations=list(proposal.limitations),
+        bindings=[
+            {"target": target.target, **target.binding.model_dump(mode="json")}
+            for target in proposal.targets
+            if target.binding is not None
+        ],
+    )
+    return blocks, data
+
+
 def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...] = ()) -> OnboardingDocument:
     blocks = [
         DocumentBlock(id="state", kind="text", title="Investigation status", data_key="state"),
@@ -215,73 +294,9 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
             )
         )
     if task.proposal is not None:
-        if task.proposal.descriptions:
-            blocks.append(
-                DocumentBlock(
-                    id="descriptions",
-                    kind="table",
-                    title="Target descriptions",
-                    data_key="descriptions",
-                    required=True,
-                    columns={
-                        "target": "Target",
-                        "description": "Description",
-                        "scenario": "Type",
-                        "component_type": "Component",
-                    },
-                )
-            )
-            data["descriptions"] = [item.model_dump(mode="json") for item in task.proposal.descriptions]
-        if task.proposal.checks:
-            blocks.append(
-                DocumentBlock(
-                    id="checks",
-                    kind="checks",
-                    title="Checks in this exact proposal",
-                    data_key="checks",
-                    required=True,
-                    columns={
-                        "target": "Target",
-                        "asset": "Asset",
-                        "category": "Floor / exploration",
-                        "id": "Check",
-                        "skill": "Method",
-                        "scope": "Scope",
-                        "configuration": "Parameters",
-                    },
-                )
-            )
-            data["checks"] = [
-                {**item.model_dump(mode="json"), "configuration": {
-                    key: value for key, value in item.configuration.items()
-                    if key not in {"id", "skill", "scope"}
-                }}
-                for item in task.proposal.checks
-            ]
-        blocks.extend(
-            (
-                DocumentBlock(id="proposal", kind="text", title="Proposed targets", data_key="proposal", required=True),
-                DocumentBlock(
-                    id="review", kind="text", title="Checks, access and fixtures", data_key="review", required=True
-                ),
-                DocumentBlock(
-                    id="limitations", kind="text", title="Coverage limitations", data_key="limitations", required=True
-                ),
-                DocumentBlock(
-                    id="bindings", kind="text", title="Project binding parameters", data_key="bindings", required=True
-                ),
-            )
-        )
-        data.update(
-            proposal=task.proposal.summary,
-            review=task.proposal.review,
-            limitations=list(task.proposal.limitations),
-            bindings=[
-                {"target": target.target, **target.binding.model_dump(mode="json")}
-                for target in task.proposal.targets
-                if target.binding is not None
-            ],
-        )
+        proposal_blocks, proposal_data = _proposal_view(task.proposal)
+        blocks.extend(proposal_blocks)
+        data.update(proposal_data)
     retry_publication = (
         task.state == OnboardingState.FAILED
         and bool(task.publication_error)

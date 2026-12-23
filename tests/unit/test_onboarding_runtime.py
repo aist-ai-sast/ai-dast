@@ -11,7 +11,6 @@ from dastlib.domain.onboarding_models import (
     ProposedBinding,
     ProposedTarget,
 )
-from dastlib.gateway import integrators
 from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.runtime import TargetPublicationSettings, publisher_for_runtime
 from dastlib.registry.target_bundles import BundleInvalid
@@ -19,6 +18,8 @@ from dastlib.registry.target_catalog import build_target_catalog
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.scenarios.registry import launch_requirements_for
 from pydantic import ValidationError
+
+from tests.helpers.onboarding_targets import onboarding_integrator, public_api_target
 
 
 @pytest.mark.parametrize("aws_profile", [None, "probe-test"])
@@ -32,24 +33,10 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     publisher = publisher_for_runtime(runtime)
     draft = tmp_path / "draft"
     draft.mkdir()
-    payload = {
-        "name": "onboarded", "description": "Locally published target", "component_type": "api-backend",
-        "product_family": "synthetic", "scenario_type": "blackbox",
-        "environments": {
-            "default_tier": "local",
-            "local": {"addresses": {"api": "https://example.test"}, "rules": "full"},
-        },
-        "assets": [{"id": "api", "required_checks": [{"id": "AUTHN", "skill": "auth", "scope": "session handling"}]}],
-        "integration": {
-            "enabled": True, "scenarios": ["autonomous"], "autonomous": {"enabled": False},
-            "parameters": {"schema": {"$schema": "https://json-schema.org/draft/2020-12/schema",
-                                      "type": "object", "additionalProperties": False, "properties": {}},
-                           "defaults": {}},
-        },
-    }
+    payload = public_api_target("onboarded")
     limitation = "AWS discovery unavailable; cloud deployment identity was not verified. HTTP checks remain available."
     if aws_profile:
-        payload["environments"]["local"]["aws_profile"] = aws_profile
+        payload["environments"]["test"]["aws_profile"] = aws_profile
     # No live AWS calls belong to publication, including when the agreed draft names a profile.
     aws_bin = tmp_path / "bin"
     aws_bin.mkdir()
@@ -67,12 +54,8 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     proposed = ProposedTarget(target="onboarded", revision=manifest.revision, binding=ProposedBinding(
         capability_revision=catalog[0].capability_revision, schema_digest=catalog[0].schema_digest,
     ))
-    with runtime.open_connection() as connection:
-        owner, _token, _changed = integrators.ensure(
-            connection, name="onboarding-test", cidrs=[], targets=[], policy=integrators.merge_policy({}),
-            expires_at=None, now=runtime.now(), capabilities=["targets:onboard"],
-        )
-    task = publisher.store.create(str(owner["id"]), "create", OnboardingInput(
+    owner = onboarding_integrator(runtime)
+    task = publisher.store.create(owner, "create", OnboardingInput(
         target_url="https://example.test", prompt="Investigate the blackbox target",
     ))
     claim = publisher.store.claim(lease_seconds=30)

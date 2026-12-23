@@ -170,11 +170,18 @@ def resume_job_launch_command(command: list[str]) -> list[str]:
     return resumed
 
 
-def build_correction_input(refusals) -> str:
+RESULT_REPAIR = (
+    "Do not run commands and do not revisit your conclusions. Return the same result through "
+    "StructuredOutput with only the refused parts corrected."
+)
+
+
+def build_correction_input(refusals, *, repair: str = RESULT_REPAIR) -> str:
     """The sole message a resumed session is given: repair the result, do not repeat the work.
 
     Without the second sentence the session re-reads its assignment and probes the target again, which is
-    the cost this path exists to avoid.
+    the cost this path exists to avoid. `repair` says where the refused parts are corrected; by default
+    the result itself holds them.
     """
     listed = [str(value).strip() for value in refusals if str(value).strip()]
     if not listed:
@@ -182,9 +189,7 @@ def build_correction_input(refusals) -> str:
     return (
         "Your structured result was refused:\n"
         + "\n".join(f"- {value}" for value in listed)
-        + "\n\nThe work is accepted and no new work is required. Do not run commands and do not revisit "
-        "your conclusions. Return the same result through StructuredOutput with only the refused parts "
-        "corrected.\n"
+        + "\n\nThe work is accepted and no new work is required. " + repair + "\n"
     )
 
 

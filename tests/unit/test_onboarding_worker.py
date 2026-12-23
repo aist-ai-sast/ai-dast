@@ -14,28 +14,41 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 from dastlib import claude_backend, model_acceptance
 from dastlib.credentials_store import load_credentials_store
-from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, OnboardingTask, TargetKind
+from dastlib.domain.onboarding_models import (
+    OnboardingClaim,
+    OnboardingInput,
+    OnboardingState,
+    OnboardingTask,
+    TargetKind,
+)
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.gateway import integrators
 from dastlib.gateway.onboarding_descriptor import task_document
-from dastlib.onboarding.research_models import ResearchResult
-from dastlib.onboarding.research_session import ResearchResultInvalid, ResearchSession, ResearchSessionSettings
+from dastlib.onboarding.research_models import parse_research_result
+from dastlib.onboarding.research_session import (
+    REFUSAL_FILE,
+    ResearchSession,
+    ResearchSessionError,
+    ResearchSessionSettings,
+    ResearchTurn,
+)
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.store import task_storage_key
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.container import ContainerExecutor
 from dastlib.preparation.executor import operation_directory
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest, PreparationSettings
-from dastlib.registry.spec_models import SourcePin
 from dastlib.scenarios import registry as scenarios
-from dastlib.scenarios.blackbox.spec_models import BlackboxTargetSpec
-from dastlib.scenarios.source_driven.spec_models import SourceDrivenTargetSpec
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import agent_input_context, agent_input_projection, facts
+from dastlib.workflow.agent_result_models import AgentResultInvalid
 from git import Actor, Repo
+
+from tests.helpers.onboarding_targets import onboarding_integrator, public_api_target
 
 
 @pytest.fixture
@@ -47,20 +60,37 @@ def tmp_path():
 
 
 class Researcher:
-    # The default draft is a blackbox target, so it is read under the blackbox contract: a deployed
-    # product's `assets` and per-tier `addresses` are not part of the scenario-neutral base model.
-    def __init__(self, result, during=None, result_model=ResearchResult[BlackboxTargetSpec]):
-        self.result = result_model.model_validate(result)
+    """A session that writes its drafts to disk and hands in an answer the way the real one does."""
+
+    def __init__(self, result, during=None):
+        self.result = result
         self.during = during
         self.packets = []
 
-    def investigate(self, task, workspace, *, guard, resources=(), accept=None, progress=None):
-        guard()
-        self.packets.append(task)
+    def hand_in(self, task, drafts, accept):
+        answer = dict(self.result)
+        for draft in answer.get("drafts", ()):
+            directory = drafts / draft["target"]["name"]
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "target.yaml").write_text(yaml.safe_dump(draft["target"], sort_keys=False))
+            for name, content in draft.get("files", {}).items():
+                (directory / name).write_text(content)
+        if "drafts" in answer:
+            answer |= {"review": {}, "limitations": answer.get("limitations", []), "drafts": [
+                {**{key: value for key, value in draft.items() if key != "files"}, "target": draft["target"]["name"]}
+                for draft in answer["drafts"]
+            ]}
+        return accept(
+            parse_research_result({"result": answer}, create_binding=task.request.create_binding), lambda text: text,
+        )
+
+    def investigate(self, turn):
+        turn.guard()
+        self.packets.append(turn.task)
         if self.during:
-            self.during(task)
-        guard()
-        return accept(self.result) if accept else self.result
+            self.during(turn.task)
+        turn.guard()
+        return self.hand_in(turn.task, turn.drafts, turn.accept)
 
 
 def test_deletion_retries_unsettled_build_cleanup_before_erasing_evidence(isolated_dast):
@@ -250,20 +280,10 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
 def _task(isolated_dast, session):
     isolated_dast.own_project()
     runtime = isolated_dast.load_runtime()
-    with runtime.open_connection() as connection:
-        owner, _token, _changed = integrators.ensure(
-            connection,
-            name="research-worker",
-            cidrs=[],
-            targets=[],
-            policy=integrators.merge_policy({}),
-            expires_at=None,
-            now=runtime.now(),
-            capabilities=["targets:onboard"],
-        )
+    owner = onboarding_integrator(runtime)
     worker = OnboardingWorker(runtime, session=session)
     task = worker.store.create(
-        str(owner["id"]),
+        owner,
         "create",
         OnboardingInput(
             prompt="Investigate the example application",
@@ -273,38 +293,12 @@ def _task(isolated_dast, session):
     return worker, task, owner
 
 
+def _claim(task):
+    return OnboardingClaim(task_id=task.id, owner=task.owner, token="turn", input_revision=task.input_revision)
+
+
 def _draft():
-    return {
-        "target": {
-            "name": "researched",
-            "description": "A researched target",
-            "component_type": "api-backend",
-            "product_family": "synthetic",
-            "scenario_type": "blackbox",
-            "environments": {
-                "default_tier": "test",
-                "test": {"addresses": {"api": "https://example.test"}, "rules": "full"},
-            },
-            "assets": [
-                {"id": "api", "required_checks": [{"id": "AUTHN", "skill": "auth", "scope": "session identity"}]},
-            ],
-            "integration": {
-                "enabled": True,
-                "scenarios": ["autonomous"],
-                "autonomous": {"enabled": False},
-                "parameters": {
-                    "schema": {
-                        "$schema": "https://json-schema.org/draft/2020-12/schema",
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {},
-                    },
-                    "defaults": {},
-                },
-            },
-        },
-        "binding": {"parameters": {}},
-    }
+    return {"target": public_api_target("researched"), "binding": {"parameters": {}}}
 
 
 def test_research_continues_after_restart_and_only_exact_approval_activates(isolated_dast):
@@ -368,28 +362,27 @@ def test_onboarding_reuses_host_source_checkouts_and_publishes_existing_location
     draft["binding"]["source_repo_key"] = "application"
 
     class SourceResearcher(Researcher):
-        def investigate(self, task, workspace, *, guard, resources=(), accept=None, progress=None):
-            assert not resources
+        def hand_in(self, task, drafts, accept):
+            target = self.result["drafts"][0]["target"]
             for name in repository_names:
                 checkout = Path(worker.runtime.layout.target_sources_dir) / locations[name]
                 assert (checkout / ".git").is_dir()
                 assert (checkout / "app.py").read_text() == "print('local changes')\n"
-            self.result.drafts[0].target.repos["application"] = "unrelated/application"
-            with pytest.raises(ResearchResultInvalid, match="repository|checkout|directory|Git|git"):
-                accept(self.result)
-            self.result.drafts[0].target.repos["application"] = "shared/application"
-            original = self.result.drafts[0].target
-            self.result.drafts[0].target = original.model_copy(update={"source_pin": [SourcePin.model_validate({
+            target["repos"]["application"] = "unrelated/application"
+            with pytest.raises(AgentResultInvalid, match="application"):
+                super().hand_in(task, drafts, accept)
+            target["repos"]["application"] = "shared/application"
+            target["source_pin"] = [{
                 "repo": "application", "resolve_from": {"repo": "other-target", "file": "revision.txt"},
                 "resolve_pattern": "(.*)",
-            })]})
-            with pytest.raises(ResearchResultInvalid, match="other-target"):
-                accept(self.result)
-            self.result.drafts[0].target = original
-            return super().investigate(task, workspace, guard=guard, resources=resources, accept=accept)
+            }]
+            with pytest.raises(AgentResultInvalid, match="other-target"):
+                super().hand_in(task, drafts, accept)
+            del target["source_pin"]
+            return super().hand_in(task, drafts, accept)
 
     session = SourceResearcher({"decision": "propose", "message": "Review source coverage", "notes": "Source inspected",
-                                "drafts": [draft]}, result_model=ResearchResult[SourceDrivenTargetSpec])
+                                "drafts": [draft]})
     worker, task, _owner = _task(isolated_dast, session)
     commits = {}
     for name, location in locations.items():
@@ -426,8 +419,7 @@ def test_archive_publication_survives_intake_removal_and_feeds_a_fresh_source_ru
         "artifact": "application", "path": ".", "role": "application source",
     }])
     session = Researcher({"decision": "propose", "message": "Review archive-based coverage",
-                          "notes": "Snapshot inspected; deployed correspondence unverified", "drafts": [draft]},
-                         result_model=ResearchResult[SourceDrivenTargetSpec])
+                          "notes": "Snapshot inspected; deployed correspondence unverified", "drafts": [draft]})
     worker, task, _owner = _task(isolated_dast, session)
     task = worker.store.configure(task.owner, task.id, "source-mode", expected_revision=task.revision,
                                  request=task.request.model_copy(update={"target_kind": TargetKind.SOURCE}))
@@ -440,7 +432,7 @@ def test_archive_publication_survives_intake_removal_and_feeds_a_fresh_source_ru
         request_id="archive", expected_revision=task.revision,
         values=ResourceInput(name="application.zip", kind="source", provenance="Operator supplied release snapshot"),
     ), content)
-    session.result.drafts[0].source_archives = {"application": attachment.id}
+    draft["source_archives"] = {"application": attachment.id}
     ready = worker.run_once()
     assert ready.state == OnboardingState.PROPOSED, ready.research_error
     worker.store.approve(task.owner, task.id, "approve", expected_revision=ready.revision,
@@ -540,6 +532,7 @@ def test_operator_change_or_revocation_stops_the_old_research_turn(isolated_dast
             worker.store.cancel(task.owner, task.id, "cancel", expected_revision=current.revision)
         else:
             with worker.runtime.open_connection() as connection:
+                owner = integrators.get_by_name(connection, "research")
                 integrators.update(connection, owner["token_public_id"], capabilities=[], now=worker.runtime.now())
 
     session.during = during
@@ -570,7 +563,8 @@ def test_unaccepted_draft_fails_without_activation(isolated_dast, defect):
     elif defect == "binding":
         draft.pop("binding")
     elif defect == "credential_ref":
-        draft["target"]["auth"] = {"accounts": [{"ref": "customer", "credential_ref": "other-task"}]}
+        draft["target"]["auth"] = {"accounts": [{"ref": "customer", "role": "customer", "required": True,
+                                                "credential_ref": "other-task"}]}
     elif defect == "auth.setup":
         draft["target"]["auth"] = {"accounts": [{"ref": "customer", "role": "customer", "required": True}]}
     else:
@@ -670,12 +664,8 @@ def test_deferred_account_contract_reaches_phase_one_without_inventing_credentia
     assert not load_credentials_store(worker.preparation.creds_path)
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
-@pytest.mark.parametrize("corrected", [True, False])
-@pytest.mark.parametrize("linger", [False, True], ids=["natural-exit", "post-result-notification"])
-def test_research_repairs_output_in_the_same_session_without_repeating_research(
-    tmp_path, corrected, linger, monkeypatch,
-):
+def _scripted_session(tmp_path, monkeypatch, script):
+    """A research session whose model client is `script`."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.setenv("HOME", str(workspace))
@@ -683,7 +673,33 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
     corpus.mkdir()
     (corpus / "onboarding-research.md").write_text("Investigate the assigned target.")
     executable = tmp_path / "model-transport"
-    executable.write_text("#!/usr/bin/python3\n" + textwrap.dedent(f"""
+    executable.write_text("#!/usr/bin/python3\n" + textwrap.dedent(script))
+    executable.chmod(0o755)
+    settings = ResearchSessionSettings(scan_cli=str(executable), stop_grace_seconds=0.05, poll_seconds=0.01)
+    return ResearchSession(settings, corpus=corpus, redactor=ProjectRedactor([], []),
+                           history_dir=tmp_path / "history"), workspace
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+def test_a_session_that_ends_on_a_refused_hand_in_reports_the_refusal(tmp_path, monkeypatch):
+    session, workspace = _scripted_session(tmp_path, monkeypatch, """
+        import json, sys
+        sys.stdin.read()
+        print(json.dumps({'type': 'result', 'subtype': 'error_max_structured_output_retries'}), flush=True)
+    """)
+    (workspace / REFUSAL_FILE).write_text("shop: target belongs to another integration")
+    task = OnboardingTask(id="refused", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"))
+    with pytest.raises(ResearchSessionError, match="belongs to another integration"):
+        session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None))
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@pytest.mark.parametrize("corrected", [True, False])
+@pytest.mark.parametrize("linger", [False, True], ids=["natural-exit", "post-result-notification"])
+def test_research_repairs_output_in_the_same_session_without_repeating_research(
+    tmp_path, corrected, linger, monkeypatch,
+):
+    session, workspace = _scripted_session(tmp_path, monkeypatch, f"""
         import json, os, sys, time
         from pathlib import Path
         instruction = sys.stdin.read()
@@ -691,7 +707,7 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
         result = {{'decision': 'question', 'message': 'Which deployment address?'}}
         if '--resume' in sys.argv:
             assert sys.argv[sys.argv.index('--resume') + 1] == json.loads(state.read_text())['id']
-            assert 'notes' in instruction and 'Do not run commands' in instruction
+            assert 'notes' in instruction and {str(tmp_path / 'drafts')!r} in instruction
             assert '--session-id' not in sys.argv
             if {corrected!r}:
                 result['notes'] = 'Previously researched evidence retained'
@@ -704,25 +720,24 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
         if {linger!r}:
             print(json.dumps({{'type': 'user', 'message': 'background task completed'}}), flush=True)
             time.sleep(60)
-    """))
-    executable.chmod(0o755)
-    session = ResearchSession(ResearchSessionSettings(scan_cli=str(executable), stop_grace_seconds=0.05,
-                                                     poll_seconds=0.01), corpus=corpus,
-                              redactor=ProjectRedactor([], []), history_dir=tmp_path / "history")
+    """)
     task = OnboardingTask(id="correction", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"))
     accepted = []
 
-    def accept(result):
+    (tmp_path / "drafts").mkdir()
+
+    def accept(result, _redact):
         accepted.append(result)
         return result
 
+    turn = ResearchTurn(_claim(task), task, workspace, tmp_path / "drafts", lambda: None, accept=accept)
     if corrected:
-        result = session.investigate(task, workspace, guard=lambda: None, accept=accept)
+        result = session.investigate(turn)
         assert result.notes == "Previously researched evidence retained"
         assert accepted == [result]
     else:
-        with pytest.raises(ResearchResultInvalid, match="then after correction.*notes"):
-            session.investigate(task, workspace, guard=lambda: None, accept=accept)
+        with pytest.raises(AgentResultInvalid, match="then after correction.*notes"):
+            session.investigate(turn)
         assert accepted == []
 
 
@@ -755,6 +770,9 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
             [
                 "import json, os, sys",
                 "packet = json.load(sys.stdin)",
+                "assert json.loads(os.environ['DAST_ONBOARDING_CLAIM'])['task_id'] == 'synthetic'",
+                "assert 'assets' in json.load(open(packet['target_schema']))['properties']",
+                "open(packet['drafts_directory'] + '/written', 'w').close()",
                 "assert os.environ['UNRELATED_PRIVATE_VALUE'] == 'another-task'",
                 "assert '--restricted' not in sys.argv and '--tools' not in sys.argv",
                 "assert 'Bash' in sys.argv[sys.argv.index('--allowedTools') + 1]",
@@ -800,7 +818,7 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
         research_notes="Prior research survives",
     )
     checks = threading.Event()
-    result = session.investigate(task, workspace, guard=checks.set)
+    result = session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, checks.set))
     assert result.notes == task.research_notes
     assert checks.is_set()
     assert result.decision == "question"

@@ -43,6 +43,16 @@ def task_storage_key(task) -> str:
     return kernel.canonical_digest((task.owner, task.id)).removeprefix("sha256:")
 
 
+def task_directory(layout, task) -> Path:
+    """Everything the host keeps for one task; deleting the task removes it."""
+    return Path(layout.onboarding_host_dir) / task_storage_key(task)
+
+
+def turn_workspace(layout, task, claim) -> Path:
+    """One research turn's private directory."""
+    return task_directory(layout, task) / "research" / claim.token
+
+
 class OnboardingStore:
     def __init__(
         self, database: str | Path, *, redactor: ProjectRedactor, now=time.time,
@@ -217,16 +227,26 @@ class OnboardingStore:
             ).fetchall()
         return [OnboardingTask.model_validate_json(row[0]) for row in rows]
 
+    @staticmethod
+    def _target_owned(connection, owner, target) -> bool:
+        existing = connection.execute(
+            "SELECT owner FROM onboarding_target_owners WHERE target=?", (target,)
+        ).fetchone()
+        if existing is not None and existing[0] != owner:
+            raise OnboardingConflict("target belongs to another integration")
+        return existing is not None
+
+    def check_target_owner(self, owner, target):
+        """Refuse a name another integration published, before anything is proposed under it."""
+        with self._transaction() as connection:
+            self._target_owned(connection, owner, target)
+
     def reserve_publication_targets(self, task: OnboardingTask, *, active_targets):
         with self._transaction() as connection:
             for target in task.proposal.targets:
-                existing = connection.execute(
-                    "SELECT owner FROM onboarding_target_owners WHERE target=?", (target.target,)
-                ).fetchone()
-                if existing is None and target.target in active_targets and target.replaces_revision is None:
+                owned = self._target_owned(connection, task.owner, target.target)
+                if not owned and target.target in active_targets and target.replaces_revision is None:
                     raise OnboardingConflict("existing target requires an explicit replacement revision")
-                if existing is not None and existing[0] != task.owner:
-                    raise OnboardingConflict("target belongs to another integration")
                 connection.execute(
                     "INSERT INTO onboarding_target_owners(target, owner) VALUES (?, ?) ON CONFLICT(target) DO NOTHING",
                     (target.target, task.owner),

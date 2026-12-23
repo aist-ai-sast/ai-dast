@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from dastlib.scan_launch import build_correction_input, resume_job_launch_command
+from dastlib.scan_launch import RESULT_REPAIR, build_correction_input, resume_job_launch_command
 
 Accepted = TypeVar("Accepted")
 
@@ -18,11 +18,13 @@ class CorrectionResult(Generic[Accepted]):
     answered: bool = False
 
 
-def correct_in_session(*, command, refusal, launch: Callable, accept: Callable, invalid_result) -> CorrectionResult:
+def correct_in_session(
+    *, command, refusal, launch: Callable, accept: Callable, invalid_result, repair: str = RESULT_REPAIR,
+) -> CorrectionResult:
     """Reuse the held session and its evidence; transport and publication stay with their owners."""
     try:
         resumed = resume_job_launch_command(command)
-        instruction = build_correction_input([refusal])
+        instruction = build_correction_input([refusal], repair=repair)
     except (TypeError, ValueError) as error:
         return CorrectionResult(False, refusal=str(error))
     outcome = launch(resumed, instruction)

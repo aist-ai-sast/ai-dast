@@ -40,9 +40,9 @@ runbooks and sibling targets live, and a run holds it through the live-spec drif
 a bundle reference, so the next paragraph applies to linked bundles only. The onboarding worker then
 commits only that directory in the checkout that holds the catalog and pushes it to the checked-out
 branch's upstream with the host's own git identity and credentials. Uncommitted changes under that
-directory, unpushed commits of the operator's own, or an upstream that moved ahead refuse the
-publication; the integrator's grant follows the push, and a transport fault leaves the task
-publishing and retries. The default, `storage: local`, keeps the link and stores nothing outside the
+directory which the approved version was not made from, unpushed commits of the operator's own, or an
+upstream that moved ahead refuse the publication; the integrator's grant follows the push, and a
+transport fault leaves the task publishing and retries. The default, `storage: local`, keeps the link and stores nothing outside the
 instance.
 
 At workflow launch the engine records the bundle reference beside the spec's authority seal. Later
@@ -275,12 +275,29 @@ accounting. The research transport also shares `OneShotStream`, `parse_structure
 `result_correction.correct_in_session` with the check runner. A schema or proposal
 refusal resumes the same Claude session with the existing `build_correction_input`:
 correct the refused output while retaining the investigation and its evidence.
-Onboarding validates the candidate bundle and credential bindings
-before accepting a proposal, and only then makes it available for operator approval.
+Research keeps each target as an ordinary target directory in the task's private draft
+directory, which survives between turns; its answer names the directory and carries no file
+contents. `onboarding/admission.py` is the one judgement of those drafts. It reports
+together the problems of the specification, accounts, tracker transport, file contents,
+name ownership and access; source repositories, dependencies and the project binding are
+judged through the specification, so theirs follow once it is valid.
+A `PreToolUse` hook on the session's hand-in runs it (`dast onboarding check-hand-in`), so
+the session edits the refused lines and hands in again without ending its turn. The worker
+runs the same judgement on the result it receives, and only that acceptance makes a
+proposal available for operator approval. A session that ends without handing in reports the
+hook's last refusal.
 If the correction is also refused, the task reports failure through its existing
 retry action. Broken transport is not interpreted as an output-format correction.
 The durable operator conversation remains the authority across worker restarts;
 CLI session state is needed only for the correction of that research turn.
+
+A change to an existing target starts with `dast onboarding start-draft`, which writes an
+editable copy and records the revision it was taken from. A directory written or edited by
+hand is kept as a revision first, so its content, committed or not, is carried into the draft and
+published with it. Accounts and source archives the draft keeps unchanged stay approved. A proposal
+replaces only the revision its draft was made from: when the target has changed since, the
+hand-in is refused, and publication compares it again. The operator sees "new" or
+"replaces" before approving.
 
 The request explicitly selects whether publication includes a project binding.
 The engine returns an incomplete or unwanted binding to research for correction.

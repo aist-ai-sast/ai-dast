@@ -206,15 +206,19 @@ class ResourceStore:
 
     def retain_sources(
         self, task: OnboardingTask, sources: Sequence[SourceEntry], bindings: Mapping[str, str], *, project_root: str,
+        approved: Sequence[SourceArchive] = (),
     ) -> list[SourceEntry]:
-        """Bind only active task attachments; research cannot invent a host source identity."""
+        """Bind only active task attachments; research cannot invent a host source identity.
+
+        An archive in `approved` belongs to the revision this target was started from, and stays as it is.
+        """
         active = {resource.id: resource for resource in self.for_task(task) if resource.kind == ResourceKind.SOURCE}
         names = {source.artifact for source in sources if source.artifact}
         if not bindings.keys() <= names:
             raise ValueError("source archive binding must name a declared sources[].artifact")
         retained = []
         for source in sources:
-            if source.archive is not None:
+            if source.archive is not None and source.archive not in approved:
                 raise ValueError("source archive identities are assigned by the engine from attached resources")
             resource_id = bindings.get(source.artifact)
             if resource_id is not None:
