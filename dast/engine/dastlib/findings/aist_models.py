@@ -91,7 +91,6 @@ class GenericFinding(domain_base_mod.ArtifactModel):
     item: str = ""
     target: str = ""
     check_id: str = ""
-    program: str = ""
     prod_status: str | None = None
     impact: list | None = None
     mitigation: str | None = None

@@ -1828,7 +1828,7 @@ def test_filing_a_run_samples_its_tokens_again_as_a_run_that_is_over(tmp_path, m
     token_usage.write(runtime.layout.runs_dir, run_id, include_economy=False)
     assert token_usage.read(runtime.layout.runs_dir, run_id).by_job["held"].running.output == 90
     envelope, _errors = aist_export.assemble_curated_envelope(
-        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir, triage_host="triage.invalid")
+        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir)
     aist_export.write_report(runtime.layout.runs_dir, run_id, envelope)
 
     application.finalize_run(runtime, run_id, callables=_stage_table(), facts=StageFacts())
@@ -1852,7 +1852,7 @@ def test_spend_that_cannot_be_read_never_stops_a_run_being_filed(tmp_path, monke
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
     envelope, _errors = aist_export.assemble_curated_envelope(
-        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir, triage_host="triage.invalid")
+        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir)
     aist_export.write_report(runtime.layout.runs_dir, run_id, envelope)
     monkeypatch.setattr(aist_export if failing == "published_token_usage" else token_usage, failing, unreadable)
 

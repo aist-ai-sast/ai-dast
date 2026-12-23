@@ -8,6 +8,7 @@ import os
 import re
 
 import jinja2
+from markdown_it import MarkdownIt
 from markupsafe import Markup
 from pygments import highlight as _pygments_highlight
 from pygments.formatters import HtmlFormatter
@@ -17,13 +18,13 @@ from pygments.util import ClassNotFound
 from dastlib import kernel as kernel_mod
 
 # classprefix is required: finding.css already defines bare .c/.k (see "code,.c,.k,.inl" in it, which
-# styles the inline highlighted terms `hilite` produces) and that collides with Pygments' default short
+# styles inline code) and that collides with Pygments' default short
 # class names — without a prefix every keyword/comment token would inherit that inline-code pill style.
 _PYGMENTS_FORMATTER = HtmlFormatter(nowrap=True, style="native", nobackground=True, classprefix="pyg-")
 
-_HILITE = re.compile(r'(/[A-Za-z][\w./{}:-]+|\b[\w-]+\.(?:py|js|ts|tsx|xml|json|html|cmake|conf|ini|yaml)\b'
-                     r'|\bsettings\.\w+|\b[A-Z][a-zA-Z0-9]+(?:Service|View|Handler|Authorizer|Serializer|Error|Middleware)\b'
-                     r'|\bAccess-Control-[A-Za-z-]+\b|\bHTTP/\d(?:\.\d)?\b|\b[0-9a-f]{10,40}\b)')
+#: Renders a finding's authored Markdown fields. Raw HTML and images are off, so captured markup shows as text and
+#: a page loads nothing it quotes; a single newline is a line break, as on the importing platform.
+_MARKDOWN = MarkdownIt("commonmark", {"html": False, "breaks": True}).disable("image")
 
 _EMOJI_RE = re.compile(
     "[\U0001F300-\U0001FAFF☀-➿️‍]"
@@ -41,18 +42,14 @@ def _finalize(value):
     return value if hasattr(value, "__html__") else Markup(escape(value))
 
 
-def hilite(text):
-    """Escape prose, then wrap code-ish tokens (paths, files, settings.X, ClassNames, headers, HTTP, hashes)
-    in <code> for readability."""
-    highlight_matches = list(_HILITE.finditer(text or ""))
-    last_index = 0
-    fragments = []
-    for match in highlight_matches:
-        fragments.append(escape(text[last_index:match.start()]))
-        fragments.append("<code>" + escape(match.group(0)) + "</code>")
-        last_index = match.end()
-    fragments.append(escape((text or "")[last_index:]))
-    return Markup("".join(fragments))
+def markdown(text):
+    """A finding's Markdown field as block HTML."""
+    return Markup(_MARKDOWN.render(text or ""))
+
+
+def markdown_inline(text):
+    """One line of a finding's Markdown, with no paragraph around it."""
+    return Markup(_MARKDOWN.renderInline(text or ""))
 
 
 def highlight(code, language=""):
@@ -97,7 +94,8 @@ def environment(templates_dir):
         trim_blocks=True,
         lstrip_blocks=True,
     )
-    jinja_environment.filters["hilite"] = hilite
+    jinja_environment.filters["markdown"] = markdown
+    jinja_environment.filters["markdown_inline"] = markdown_inline
     jinja_environment.filters["highlight"] = highlight
     return jinja_environment
 

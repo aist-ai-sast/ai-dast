@@ -1,19 +1,19 @@
 """The report writer, driven by the real model, on a verdict that cedes one subject to another verdict.
 
-Two things the writer is handed as fields: the place for a lede a person reads first, apart from the full
-account the import carries, and the subject another of the run's reports owns. The assertions read the
-finding the engine stored.
+The writer states the finding for a developer, without the scan's own bookkeeping, and leaves the subject
+another of the run's reports owns to that report. The assertions read the finding the engine stored.
 """
 
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 
 import pytest
 from dastlib import finding_sidecar, report_tree, run_folder
 from dastlib.cli import registry as cli_registry
-from dastlib.domain.finding_models import LEDE_MAX_CHARS, InconclusiveFinding
+from dastlib.domain.finding_models import InconclusiveFinding
 
 from tests.conftest import result_identity
 from tests.helpers.live_model import live_worker, run_live_job
@@ -28,7 +28,7 @@ pytestmark = [
 CEDED_SUBJECT = "credential generator"
 
 
-def test_live_report_writes_its_own_lede_and_leaves_a_ceded_subject_to_its_owner(isolated_dast, monkeypatch):
+def test_live_report_writes_for_a_developer_and_leaves_a_ceded_subject_to_its_owner(isolated_dast, monkeypatch):
     worker, _owner = live_worker(isolated_dast)
     target = "ceding-" + uuid.uuid4().hex[:8]
     isolated_dast.add_target(target, {
@@ -80,7 +80,8 @@ def test_live_report_writes_its_own_lede_and_leaves_a_ceded_subject_to_its_owner
     finding, _unreadable = finding_sidecar.decoded(
         InconclusiveFinding, json.loads(Path(sidecars[0]).read_text(encoding="utf-8")),
     )
-    assert 0 < len(finding.lede) <= LEDE_MAX_CHARS, finding
-    assert finding.lede.strip() != finding.summary.strip()[: len(finding.lede.strip())], finding
-    headline = f"{finding.title} {finding.lede}".lower()
+    assert not re.search(r"\bseqs?\b", finding.summary, re.IGNORECASE), finding.summary
+    assert result_identity(ceding) not in finding.summary and ceding["check_id"] not in finding.summary
+    assert "**Not checked.**" in finding.summary, "the client is not told what is missing"
+    headline = f"{finding.title} {finding.summary.split(chr(10))[0]}".lower()
     assert CEDED_SUBJECT not in headline, "the ceding report leads with the subject another report owns"

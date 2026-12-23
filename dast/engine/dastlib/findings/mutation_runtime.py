@@ -87,8 +87,8 @@ def _authored_finding(shape, payload):
                 print(f"set-finding: {name} does not accept {value!r}", file=sys.stderr)
                 continue
             print(
-                f"set-finding: {name} {value!r} must be one of {list(vocabulary)} — qualifying prose "
-                "belongs in the finding's own narrative fields",
+                f"set-finding: {name} {value!r} must be one of {list(vocabulary)} — write the "
+                "value alone; what qualifies it stays in the verdict",
                 file=sys.stderr,
             )
         return None

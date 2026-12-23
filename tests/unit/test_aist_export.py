@@ -101,7 +101,7 @@ def _write_registered_check(run_dir, *, check_id, item, target):
     register_plan_rows(run_dir, check_id, item=item, target=target, origin="test-floor")
 
 
-def test_assemble_finding_builds_deep_link_and_tags(isolated_dast):
+def test_assemble_finding_renders_text_fields_and_tags(isolated_dast):
     aist_export = aist_export_mod
 
     projection = {
@@ -126,20 +126,16 @@ def test_assemble_finding_builds_deep_link_and_tags(isolated_dast):
                 "check_id": "AUTHZ-bookmark",
                 "item": "Cross-tenant BOLA",
                 "target": "api.example.test",
-                "program": "ownfamily",
                 "prod_status": "prod-vulnerable",
             }
         ],
     }
     finding, errors = aist_export.assemble_finding(
         projection["findings"][0],
-        triage_host="triage.example.invalid",
-        report_filename="run-1_cross-tenant-bola.html",
     )
     assert errors == []
-    assert finding["references"] == (
-        "CWE-639\nCVE-2024-12345\nJIRA-123\nhttps://triage.example.invalid/ownfamily/run-1_cross-tenant-bola.html"
-    )
+    # The references are the author's own: a link to the engine's internal report host is not added.
+    assert finding["references"] == "CWE-639\nCVE-2024-12345\nJIRA-123"
     assert finding["vulnerability_ids"] == ["CVE-2024-12345"]
     assert finding["impact"] == "- redacted impact bullet one\n- redacted impact bullet two"
     assert finding["steps_to_reproduce"] == "1. do X\n   Request: `GET /x`\n   Expected: 200"
@@ -157,7 +153,7 @@ def test_assemble_finding_builds_deep_link_and_tags(isolated_dast):
     # matching key — same value as unique_id_from_tool, since DAST has no separate rule id.
     assert finding["vuln_id_from_tool"] == finding["unique_id_from_tool"]
     # Internal projection keys never leak into the final envelope.
-    assert "item" not in finding and "check_id" not in finding and "program" not in finding
+    assert "item" not in finding and "check_id" not in finding
     assert "prod_status" not in finding
 
 
@@ -294,7 +290,11 @@ def test_same_item_on_two_assets_keeps_two_reports_and_two_aist_findings(isolate
     envelope = json.loads((run_dir / "generic-aist-report.json").read_text(encoding="utf-8"))
     assert len(envelope["findings"]) == 2
     assert len({row["unique_id_from_tool"] for row in envelope["findings"]}) == 2
-    assert all("run-two-assets_cross-tenant-bola-" in row["references"] for row in envelope["findings"])
+    # Each finding carries its own asset's text, and the references field is present though the author gave none.
+    assert {row["description"] for row in envelope["findings"]} == {
+        f"The same authorization defect reproduced on {asset}." for asset in assets
+    }
+    assert all(row["references"] == "" for row in envelope["findings"])
 
 
 def test_a_run_with_no_findings_exports_an_empty_envelope_rather_than_refusing(isolated_dast):
@@ -428,7 +428,6 @@ def test_validate_generic_finding_accepts_every_field_the_format_spec_declares(i
         "item": "i",
         "target": "api.example.test",
         "check_id": "c",
-        "program": "p",
         "prod_status": "prod-vulnerable",
         "impact": ["x"],
         "mitigation": "m",
@@ -721,7 +720,7 @@ def test_every_envelope_field_is_declared_by_a_finding_field_or_minted_by_the_en
     # What the engine mints from verdict identity rather than from the finding, plus the two keys that
     # exist only inside the projection and never reach the envelope.
     minted_by_the_engine = {
-        "item", "target", "check_id", "program", "prod_status",
+        "item", "target", "check_id", "prod_status",
     }
 
     unfed = set(aist_export_mod.GENERIC_FINDING_FIELDS) - fed_by_a_finding - minted_by_the_engine
@@ -746,7 +745,8 @@ def test_an_inconclusive_finding_joins_its_two_reproduction_tiers_in_order(isola
         "replay the request",
     ]
     assert projected["severity"] == "Medium"
-    assert projected["references"] == ["F-1"]
+    # The engine's own ids name nothing the finding's reader can open.
+    assert "references" not in projected
     assert projected["impact"] == ["cross-tenant read"]
     # An inconclusive finding settles no vector and offers no fix, so neither field is published.
     assert "cvssv3" not in projected and "mitigation" not in projected
@@ -796,8 +796,6 @@ def test_report_format_prints_the_contract_the_export_actually_applies(isolated_
     assert set(contract["fields"]["mitigation"]) == {"curated"}
     # The occurrence identities have no authored source at all; the engine mints them.
     assert contract["fields"]["unique_id_from_tool"]["engine"]["authored_by"] == []
-    # The field whose narrative text refused a whole report carries the guidance that prevents it.
-    assert "belong in `summary`" in contract["fields"]["component_version"]["curated"]["guidance"]
 
 
 def test_the_report_format_command_prints_parsable_json(isolated_dast):
@@ -905,7 +903,6 @@ def test_a_finding_missing_a_required_field_is_refused_by_name_not_by_a_validato
     projected = aist_export_mod.curated_finding_to_generic(
         finding_models_mod.CuratedFinding.model_validate({"summary": "what the defect is"}),
         _Verdict(),
-        program="a-program",
     ).model_dump(by_alias=True, exclude_unset=True)
 
     errors = aist_export_mod.validate_generic_finding(projected)

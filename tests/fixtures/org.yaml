@@ -35,11 +35,6 @@ aws:
     probe-prod: {source: sso}
     probe-audit: {source: access-key}
 
-# Where a published finding's deep link points. `export-findings` refuses without it, so the suite needs
-# one — a name that resolves nowhere, since no case may reach the board this organisation runs.
-triage:
-  host: "triage.example.invalid"
-
 # Which mechanical issue-tracker transport a case drives. Its paging is the engine's own and is left to
 # it. A target owns its queries and asset aliases, so nothing here names a project, a filter or a site.
 tracker:

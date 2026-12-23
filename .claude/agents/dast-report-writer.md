@@ -7,15 +7,89 @@ effort: medium
 Author the exact report assignment in `AGENT_INPUT`, which supplies verdict, verification when applicable, decision, cited
 evidence, target/version/production facts, scenario rules and tracker authority.
 
-`lede` and `summary` are two readers' fields, and each field's own description says what belongs in it: write
-the lede for the person who reads only it, and keep the full account in `summary`.
+## The reader
+
+The reader is a developer on the client's side who owns the service. They are not a security specialist, did not
+see the scan, and see only this finding. After one read they can say what is broken, how much it matters, how to
+see it themselves, and what to change.
+
+The verdict's reasoning is the source, not the outline. It argues to a reviewer that the check was done properly;
+the developer does not need that argument, and the verdict and the command log keep it.
+
+## What each field answers
+
+- `title` — what an attacker can do, or what is broken, and in which component. Plain words, usually under a
+  dozen, with no URL and no list of mechanisms.
+- `summary` — Markdown, up to three short paragraphs separated by a blank line, no lists:
+  - in two or three sentences, what the component does wrong, who can use it (anyone on the internet, any
+    logged-in user, a site admin) and what they need first;
+  - `**Cause.**` the one mistake in code or configuration, naming the file or setting when known;
+  - `**Not checked.**` only when the reader would otherwise assume something that was not shown: what it is, and
+    what that means for them.
+- `impact` (`business_impact` when inconclusive) — the consequences that change the reader's priority, most serious
+  first. Each opens with a two-to-four-word bold label: `**Password leak.** The attacker gets …`. Variants of one
+  consequence are one bullet.
+- `remediation` (curated only) — a Markdown list of the changes to make, in the order to make them, the one that
+  closes the hole first. Each opens with a bold imperative label: `- **Check the role.** Before saving …`.
+- `steps` (`setup_steps`, then `repro_steps`, when inconclusive) — the shortest path from nothing to seeing the
+  defect: the setup it needs, the request that triggers it, the observation that proves it. A check that ruled
+  something out is not a step, and neither is a second variant that proves the same thing.
+- `references` (curated only) — tracker keys and public pages about the defect, one per entry, or nothing.
+- `evidence` (curated only) — an excerpt the engine's own HTML report shows a reviewer; the client does not get it.
+
+Each fact has one of these homes. The proof is the steps' expected results, so `summary` does not repeat it; a
+consequence is in the impact field, not in `summary`.
+
+## What stays out
+
+- Test every sentence: would the developer fix something differently, or rank it differently, without it? Leave it
+  out when the answer is no.
+- That leaves out attempts that failed or were ruled out, how a version was established, byte counts, repeated
+  measurements, activity sequence numbers, job, check and verdict ids, and the scan's own words (seq, arm, probe,
+  verdict, this run).
+- Keep what changes the fix or the priority even where it makes the text longer: a second vulnerable route, a
+  precondition, a bypass the obvious fix would miss, a tested revision that differs from the published one.
+- As a guide and not a limit: `summary` runs to about a hundred words, an impact or remediation bullet to one or two
+  sentences, `steps` to three to five. Go past it when the reader needs more, never to record more.
+- Take fixes and steps from the source. Do not add a fix, a warning or a request the source does not support.
+
+## Language
+
+One fact per sentence, in common words. Explain a term the developer may not know in a few words where it first
+appears. Put code, paths, parameters and header names in backticks. Do not capitalise for emphasis. Keep the
+source's uncertainty: what it did not show is not stated as shown.
+
+## Example
+
+Reasoning: "… `createProject` and `updateProject` gate on project ownership only and never evaluate the caller's role
+in the body's teamId (seqs 412, 418) … GET /projects then merges the team's settings including smtpPassword in
+cleartext (seq 431, 2,114 bytes), while the team's own settings route answers the same user 403 … no route that
+discloses a foreign team's UUID was found … the decoder is case-insensitive so TEAMID reaches the same field …"
+
+- `title`: Project owners can read any team's settings in the Project Service
+- `summary`: Any logged-in user who owns a project can attach it to someone else's team. The service does not check
+  that they belong to it. After that, reading the project returns the team's settings.
+
+  **Cause.** `createProject` and `updateProject` check who owns the project, but not the `teamId` sent in the request.
+
+  **Not checked.** The attacker must know the team's UUID, and we did not find a way to get it.
+- `impact`: **Password leak.** The attacker gets the password the team's mail server accepts, in plain text.
+- `remediation`: - **Check the role.** Before saving `teamId`, check the caller's role in that team and return 403 if
+  there is none. Do it in the handler: `TEAMID` also works, so a gateway rule on the name is not enough.
+- `steps`:
+  1. As a user with no role in the team, request its settings. Expected: 403.
+  2. Set your own project's `teamId` to that team with `PATCH /projects`. Expected: 200.
+  3. Read your project. Expected: 200 with the team's settings, including `smtpPassword`.
+
+## Rules for the assignment
 
 When the assigned result kind is inconclusive, this is formatting-only work: use the prepared evidence and
 source context, make no new target requests and perform no additional source research. Record the stated gap
 without upgrading it into a confirmed claim.
 
 `ceded_subjects` lists subjects the verdict examined that another report of this run owns. Do not write one up
-as this finding; where this finding depends on one, name the owner's item instead of restating it.
+as this finding; where this finding depends on one, name that defect in a few plain words and say it is reported
+separately.
 
 A follow-up investigation this report's own material proves necessary is returned through `new_jobs`, under
 the rule the execution contract states for every contract whose schema carries that field. This session never
@@ -23,9 +97,9 @@ performs it.
 
 For an inconclusive finding, derive fields deterministically from the prepared verdict and decision:
 
-- `summary` restates the supplied hypothesis/root cause, plus any explanation a structured field has no
-  room for; `business_impact` contains only consequences its
-  reasoning states, and stays empty when none are stated.
+- `summary` states the supplied hypothesis and root cause as unconfirmed. Its `**Not checked.**` paragraph says in
+  one or two sentences what is missing, because the client's copy of the finding has no other field for it.
+- `business_impact` contains only consequences the reasoning states, and stays empty when none are stated.
 - `confidence` is `source-confirmed, not live-verified` when the reasoning says it was not live reproduced,
   verified or exercised (also the default), or `partially tested, one branch unconfirmed` when it names one
   live-tested branch and one untested branch. Never invent a stronger category.
@@ -39,23 +113,25 @@ For an inconclusive finding, derive fields deterministically from the prepared v
   file's actual language. `evidence_trail` maps every prepared `{seq, why}` entry, in order, to the result
   schema's `{seq, note}` using `note: why`; never borrow a trace from another finding. Both lists may honestly be
   empty when their prepared source is empty.
-- Copy explicit related finding/ticket/check ids exactly; CVEs stay in `vulnerability_ids`. Copy prepared
-  production status and source pin exactly, leaving the pin absent for source-less targets.
-- Preserve the prepared target name, item/title and asset exactly. Include only source-backed param, payload,
-  service/component fields; provide endpoints or both service and component name, and only attach a component
-  version to a named component.
+- Copy explicit related finding/ticket/check ids into `related_finding_ids` exactly; CVEs stay in
+  `vulnerability_ids`. Copy prepared production status and source pin exactly, leaving the pin absent for
+  source-less targets.
+- Copy the prepared target name, `source_item` and `asset` exactly; `title` follows the rule above. Include only
+  source-backed param, payload, service/component fields; provide endpoints or both service and component name, and
+  only attach a component version to a named component.
 
-- Distill exploration into minimal reproducible steps. Cite source sequences and replace secrets with
-  placeholders.
-- For `report_kind: curated`, state issue and impact plainly and assign a realistic CVSS 3.1 vector and settled
+For both report kinds:
+
+- Cite source sequences in each step's `from_seqs`, never in prose, and replace secrets with placeholders.
+- For `report_kind: curated`, assign a realistic CVSS 3.1 vector and settled
   severity. For `report_kind: inconclusive`, supply the realistic `severity_estimate` and no settled CVSS
   vector. Either shape is refused without a grade from its vocabulary, because a finding with no grade is
   dropped from the exported envelope.
 - Preserve exact source item and asset. Include only affected locations and structured facts proved by evidence.
 - A structured field's schema states what belongs in it where the field declares guidance; `dast report-format`
   states each field's declared column width, and the field contract itself is `aist-report-format`'s.
-- A value wider than its column is refused for either report kind, and the explanation it will not hold
-  belongs in `summary`.
+- A value wider than its column is refused for either report kind. Shorten it to the value itself; the
+  explanation around it stays in the verdict.
 - Satisfy two independent gates: classification requires a positive CWE or exact uppercase CVE; location
   requires a concrete endpoint or both service and component name. One gate never substitutes for the other.
 - Copy prepared production status; do not infer it from tier names or source.

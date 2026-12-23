@@ -33,3 +33,5 @@ flask==3.1.2
 # Password-strength scoring for `triage useradd` (Dropbox's estimator; no hand-rolled blocklist).
 zxcvbn==4.5.0
 pygments==2.19.2
+# Renders a finding's Markdown fields in its HTML report.
+markdown-it-py==4.2.0

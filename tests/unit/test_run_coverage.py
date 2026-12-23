@@ -109,7 +109,7 @@ def test_the_export_envelope_and_its_copy_on_disk_carry_the_coverage(isolated_da
     _write_run_state(runs_dir, "run-cov", _RECORD)
 
     envelope, errors = aist_export_mod.assemble_curated_envelope(
-        "run-cov", runs_dir=runs_dir, reports_dir=isolated_dast.reports_dir, triage_host="triage.invalid"
+        "run-cov", runs_dir=runs_dir, reports_dir=isolated_dast.reports_dir
     )
     metadata = aist_export_mod.compute_run_metadata("run-cov", runs_dir=runs_dir)
 

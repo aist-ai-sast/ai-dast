@@ -579,55 +579,60 @@ def test_a_finding_is_published_although_its_cited_tool_output_contains_an_emoji
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("lede", ["Any tenant's bearer reads another tenant's metadata.", ""])
-def test_a_report_leads_with_its_lede_and_presents_the_full_account_as_the_description(isolated_dast, lede):
-    """The long account is what the import needs and cannot be shortened, so the page a person reads shows
-    the lede the author wrote for them first, with the account below it as the Description. A finding with
-    no lede renders its account under Description alone."""
-    run_id = f"2026-08-20_prod_deep_acme-lede-{'with' if lede else 'without'}"
+def test_a_report_renders_its_markdown_and_keeps_the_verdicts_argument_collapsed(isolated_dast):
+    """A developer reads the description, impact and fix as formatted text; the verdict's own reasoning is
+    there for a reviewer to open, and a URL inside prose survives rendering."""
+    run_id = "2026-08-20_prod_deep_acme-markdown"
     _logged, finding_json = _logged_vuln(
         isolated_dast, run_id,
         command="curl -s http://169.254.169.254/latest/meta-data/",
         output="ami-id",
         evidence_text="ami-id\n",
-        finding_name="lede-finding.json",
-        summary="The handler trusts the caller's bearer alone.\n\nIt never compares the tenant.",
-        **({"lede": lede} if lede else {}),
+        finding_name="markdown-finding.json",
+        summary="Any tenant reads https://api.example.test/qa/v2 of another.\n\n**Cause.** `load()` skips <b>it</b>.",
+        impact=["**Data leak.** Metadata is exposed."],
+        remediation="- **Check the tenant.** Compare it first.\n- **Log it.** Record refusals.",
     )
-    isolated_dast.run("reindex")
     isolated_dast.run("set-finding", run_id, "--file", str(finding_json))
 
-    page = BeautifulSoup(
-        next(isolated_dast.reports_dir.glob(f"*/{run_id}_*.html")).read_text(encoding="utf-8"), "html.parser"
-    )
+    page = _parse_html(next(isolated_dast.reports_dir.glob(f"*/{run_id}_*.html")))
+    headings = [heading.get_text() for heading in page.find_all("h2")]
     sections = {heading.get_text(): heading for heading in page.find_all("h2")}
 
-    description = sections["Description"].find_next_siblings("p", limit=2)
-    assert [paragraph.get_text() for paragraph in description] == [
-        "The handler trusts the caller's bearer alone.", "It never compares the tenant.",
-    ]
-    if lede:
-        assert sections["Summary"].find_next_sibling("p").get_text() == lede
-    else:
-        assert "Summary" not in sections
+    first, cause = sections["Description"].find_next_siblings("p", limit=2)
+    assert first.get_text() == "Any tenant reads https://api.example.test/qa/v2 of another."
+    assert (cause.strong.get_text(), cause.code.get_text()) == ("Cause.", "load()")
+    assert "<b>it</b>" in cause.get_text(), "captured markup was rendered instead of shown"
+    assert sections["Impact"].find_next("li").strong.get_text() == "Data leak."
+    assert len(sections["Remediation"].find_next_sibling("ul").find_all("li")) == 2
+    assert headings.index("Remediation") < headings.index("Steps to reproduce")
+    analysis = page.find("summary", string="▸ Full analysis for reviewers")
+    assert "open" not in analysis.parent.attrs
+    assert analysis.find_next_sibling("div").get_text() == "the fictional owner's label was returned"
 
 
 @pytest.mark.integration
-def test_an_inconclusive_report_leads_with_its_lede_and_presents_the_full_account_too(isolated_dast, tmp_path):
-    """The inconclusive page is read the same way the curated one is: lede first, the account below it."""
+def test_an_inconclusive_report_renders_its_markdown_too(isolated_dast, tmp_path):
     _armed(isolated_dast, RUN)
+    reasoning = "The payload {\"__proto__\": 1} reaches `loads`.\n# no broker answered ![x](https://a.example/x)"
+    isolated_dast.run(
+        "check", "--run-id", RUN, "--target", HOST, "--item", INCONCLUSIVE_TITLE,
+        "--check-id", "AUTHZ", "--status", "inconclusive", "--reasoning", reasoning,
+    )
     finding_json = tmp_path / "inconclusive-finding.json"
     _inconclusive_finding_json(
         finding_json,
-        lede="A queued payload reaches pickle on the worker.",
-        summary="worker.py unpickles what the queue hands it.\n\nNothing checks who wrote it.",
+        source_item=INCONCLUSIVE_TITLE,
+        asset=HOST,
+        summary="The worker unpickles what the queue hands it.\n\n**Not checked.** Nobody queued a payload.",
     )
 
     isolated_dast.run("set-inconclusive-finding", RUN, "--file", str(finding_json))
 
     page = _parse_html(sorted((isolated_dast.reports_dir / PROGRAM).glob("*_inconclusive.html"))[0])
     sections = {heading.get_text(): heading for heading in page.find_all("h2")}
-    assert sections["Summary"].find_next_sibling("p").get_text() == "A queued payload reaches pickle on the worker."
-    assert [paragraph.get_text() for paragraph in sections["Description"].find_next_siblings("p", limit=2)] == [
-        "worker.py unpickles what the queue hands it.", "Nothing checks who wrote it.",
-    ]
+    assert "Summary" not in sections
+    assert sections["Description"].find_next_siblings("p", limit=2)[1].strong.get_text() == "Not checked."
+    # Evidence is not Markdown: a reviewer reads the characters the check recorded, and the page loads nothing.
+    assert page.find("summary", string="▸ Full analysis for reviewers").find_next_sibling("div").get_text() == reasoning
+    assert page.find("img") is None

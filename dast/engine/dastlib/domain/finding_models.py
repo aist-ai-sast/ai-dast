@@ -58,7 +58,7 @@ class FindingSeverity(ArtifactModel):
         Grade,
         name="severity",
         max_chars=200,
-        guidance="One grade from this field's vocabulary and nothing else. Qualifying prose belongs in `summary`.",
+        guidance="One grade from this field's vocabulary and nothing else. Qualifying prose stays in the verdict.",
     ) = ""
     #: `Any`, because a score is a number in a report an agent wrote and a string in an older one, and the report
     #: renderer prints whichever it finds rather than deciding.
@@ -129,10 +129,6 @@ class FindingEndpoint(ArtifactModel):
     fragment: EndpointFragment = ""
 
 
-#: How long a finding's `lede` may be: room for two or three sentences, and no more.
-LEDE_MAX_CHARS = 600
-
-
 class BaseFinding(ArtifactModel):
     """Fields shared by the two primary finding shapes and their AIST projection."""
 
@@ -141,22 +137,14 @@ class BaseFinding(ArtifactModel):
         Text,
         name="title",
         max_chars=511,
-        guidance="One line naming the defect and where it is.",
+        guidance="What an attacker can do or what is broken, and in which component, in plain words. No URL.",
     ) = ""
     asset: Text = ""
-    #: The human report's summary and nothing else: it is not published, because the importing platform
-    #: reads the whole account from `summary` and has no field for a lede.
-    lede: Text = Field(
-        default="",
-        max_length=LEDE_MAX_CHARS,
-        description="Two or three sentences a triager reads first: what the defect is, where it is, and why it "
-        "matters. Its own sentences, not the opening of `summary`, which keeps the full account.",
-    )
     summary: published(
         Text,
         name="description",
-        guidance="What the defect is, in prose. Every explanation the structured fields have no room for "
-        "belongs here, including how a version or revision was established.",
+        guidance="What is broken, who can use it and what causes it, in up to three short Markdown paragraphs "
+        "for a developer who did not see the scan. Proof belongs in the steps and consequences in the impact.",
     ) = ""
     source_item: Text = ""
     source_verdict_id: OmitWhenBlank[Text] = ""
@@ -193,7 +181,7 @@ class BaseFinding(ArtifactModel):
         guidance="The version or revision identifier alone, such as `4.6.0` or `origin/<branch> @ 88b6e8dfccd2`. "
         "Abbreviate a revision to twelve characters; the full value is published in the run's own "
         "`source_commits`. How the revision was established, how a deployed build differs from a pinned one, "
-        "and why no version is available are prose and belong in `summary`.",
+        "and why no version is available are prose and stay in the verdict.",
     ) = ""
 
     #: Where this shape's author writes its grade, dotted from the finding. Declared beside the value
@@ -225,11 +213,18 @@ class ReportKind(StrEnum):
 class CuratedFinding(BaseFinding):
     grade_path: ClassVar[str] = "severity.label"
     severity: FindingSeverity = Field(default_factory=FindingSeverity)
-    impact: published(Bullets, name="impact", guidance="One consequence per bullet.") = []
+    impact: published(
+        Bullets, name="impact", guidance="One consequence per bullet, opening with a short bold label."
+    ) = []
     steps: published(Rows[FindingStep], name="steps_to_reproduce") = []
     evidence: Rows[FindingEvidence] = []
     prod_status: ProdStatus = ""
-    remediation: published(Text, name="mitigation", guidance="The specific fix, then generic advice.") = ""
+    remediation: published(
+        Text,
+        name="mitigation",
+        guidance="A Markdown list of the changes to make, the one that closes the hole first, each opening with a "
+        "short bold label.",
+    ) = ""
     references: published(Bullets, name="references") = []
 
     @property
@@ -259,7 +254,10 @@ class InconclusiveFinding(BaseFinding):
     #: vocabulary's three values reach the envelope.
     prod_status: ProdStatus = ""
     business_impact: published(
-        Bullets, name="impact", guidance="One consequence per bullet, and only consequences the reasoning states."
+        Bullets,
+        name="impact",
+        guidance="One consequence per bullet, opening with a short bold label, and only consequences the reasoning "
+        "states.",
     ) = []
     why_not_confirmed: Text = ""
     blocking_precondition: Bullets = []
@@ -267,7 +265,8 @@ class InconclusiveFinding(BaseFinding):
     repro_steps: published(Rows[FindingStep], name="steps_to_reproduce") = []
     citations: Rows[FindingCitation] = []
     evidence_trail: Rows[FindingSeqNote] = []
-    related_finding_ids: published(Bullets, name="references") = []
+    #: The engine's own ids, for overlap between reports. Not published: they name nothing a client can open.
+    related_finding_ids: Bullets = []
     related_note: Text = ""
 
     grade_path: ClassVar[str] = "severity_estimate"
@@ -294,7 +293,7 @@ def authored_vocabulary_errors(finding: BaseFinding) -> tuple[str, ...]:
     if finding.authored_grade not in GRADES:
         errors.append(
             f"{type(finding).grade_path} {finding.authored_grade!r} must be one of {list(GRADES)} — "
-            "qualifying prose belongs in the finding's own narrative fields"
+            "write the grade alone; what qualifies it stays in the verdict"
         )
     # A value the consuming platform cannot store refuses the whole report at import, so it is caught
     # here, where the author is still in session to shorten it.

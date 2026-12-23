@@ -237,7 +237,7 @@ def authored_width_errors(finding: BaseModel) -> list[str]:
         if len(value) > mark.max_chars:
             errors.append(
                 f"{name} is {len(value)} characters, and the platform stores at most {mark.max_chars} "
-                f"in {mark.name} — explanatory text belongs in the finding's own prose"
+                f"in {mark.name} — shorten it to the value itself; the explanation stays in the verdict"
             )
     return errors
 

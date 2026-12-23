@@ -113,7 +113,7 @@ unless asked. When writing findings, use this structure:
 Asset
 <URL and component>
 Summary
-<2-3 sentences a triager can grok in 10 seconds — a stored finding's `lede`; its full account is `summary`>
+<What is broken, who can use it and the cause, in up to three short paragraphs — a stored finding's `summary`>
 Impact
 <Concrete: "Allows X to do Y, leading to Z.">
 CVSS 3.1 base score
@@ -125,7 +125,7 @@ Steps to reproduce
 Proof
 <Curl commands, screenshots, response excerpts, sensitive data exfiltrated, achieved impact>
 Suggested remediation
-<Specific fix plus generic advice.>
+<The changes to make, the one that closes the hole first>
 
 ## Tools available on this box
 

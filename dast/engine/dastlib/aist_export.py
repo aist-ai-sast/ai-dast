@@ -58,7 +58,6 @@ _INTERNAL_PROJECTION_KEYS = {
     "item",
     "target",
     "check_id",
-    "program",
     "prod_status",
 }
 _PRIMARY_REPAIR_CODES = frozenset(
@@ -183,19 +182,13 @@ def _render_steps(steps):
     return "\n".join(lines)
 
 
-def _render_references(references, *, deep_link):
-    """Render references and append the curated report link."""
-    body = "\n".join(str(r) for r in references)
-    return f"{body}\n{deep_link}" if body else deep_link
-
-
-def curated_finding_to_generic(finding, verdict, *, program):
+def curated_finding_to_generic(finding, verdict):
     """Project authored finding content and verdict identity into the existing GFI shape.
 
-    What each authored field becomes in the envelope is declared on the field itself, so this adds only
-    what the engine owns: the verdict's identity, the program the report sits in, and the production
-    verdict, which travels as a tag rather than as an envelope field and is published only in its own
-    vocabulary — a verdict written as a sentence says nothing about production at all.
+    What each authored field becomes in the envelope is declared on the field itself, so this adds only what the
+    engine owns: the verdict's identity and the production verdict, which travels as a tag rather than as an
+    envelope field and is published only in its own vocabulary — a verdict written as a sentence says nothing
+    about production at all.
     """
     payload = aist_envelope_mod.project(finding)
     # The three keys the envelope requires are present even when blank, so a blank one is refused by
@@ -209,7 +202,6 @@ def curated_finding_to_generic(finding, verdict, *, program):
             "item": verdict.item,
             "target": verdict.target,
             "check_id": verdict.check_id,
-            "program": program,
             "prod_status": analysis_models_mod.stated_prod_status(finding.prod_status) or None,
         }
     )
@@ -219,8 +211,6 @@ def curated_finding_to_generic(finding, verdict, *, program):
 def assemble_finding(
     generic_finding,
     *,
-    triage_host,
-    report_filename,
     inconclusive=False,
     finding_key="",
 ):
@@ -232,10 +222,6 @@ def assemble_finding(
     finding = GenericFinding.model_validate(generic_finding)
     item = finding.item or finding.title
 
-    if not isinstance(report_filename, str) or not report_filename.strip():
-        return None, ["the exact curated report filename is required"]
-    deep_link = f"https://{triage_host}/{finding.program}/{report_filename}"
-
     assembled = {k: v for k, v in generic_finding.items() if k not in _INTERNAL_PROJECTION_KEYS and v is not None}
 
     if finding.impact is not None:
@@ -243,8 +229,8 @@ def assemble_finding(
     if finding.steps_to_reproduce is not None:
         assembled["steps_to_reproduce"] = _render_steps(finding.steps_to_reproduce)
 
-    references = finding.references or []
-    assembled["references"] = _render_references(references, deep_link=deep_link)
+    # The engine's own report is not linked: the finding's reader is outside the network that serves it.
+    assembled["references"] = "\n".join(str(reference) for reference in finding.references or [])
 
     if finding.cvssv3_score is not None:
         assembled["cvssv3_score"] = float(finding.cvssv3_score)
@@ -521,14 +507,13 @@ def _load_curated_finding(source, verdict):
     return finding_models_mod.CuratedFinding.model_validate(source_payload)
 
 
-def _project_curated_finding(finding, verdict, source, *, triage_host, redactor):
+def _project_curated_finding(finding, verdict, source, *, redactor):
     finding_errors = finding_models_mod.integration_signal_errors(finding)
     if finding_errors:
         raise ValueError("; ".join(finding_errors))
     generic = curated_finding_to_generic(
         finding,
         verdict,
-        program=source.program,
     ).model_dump(by_alias=True, exclude_unset=True)
     if redactor is not None:
         public = redactor.payload(generic)
@@ -538,15 +523,13 @@ def _project_curated_finding(finding, verdict, source, *, triage_host, redactor)
         generic = public
     return assemble_finding(
         generic,
-        triage_host=triage_host,
-        report_filename=f"{source.base}.html",
         inconclusive=isinstance(finding, finding_models_mod.InconclusiveFinding),
         finding_key=verdict.finding_key,
     )
 
 
 def _assemble_curated_verdict(
-    verdict, provenance, *, sources, run_id, reports_dir, triage_host, redactor, results
+    verdict, provenance, *, sources, run_id, reports_dir, redactor, results
 ):
     """One qualifying verdict as a published finding, given the registered work it came from."""
     provenance_error = result_identity_mod.registered_check_mismatch(
@@ -575,7 +558,6 @@ def _assemble_curated_verdict(
             finding,
             verdict,
             source,
-            triage_host=triage_host,
             redactor=redactor,
         )
     except (AttributeError, TypeError, ValueError) as error:
@@ -594,7 +576,6 @@ def _assemble_curated_findings(
     *,
     runs_dir,
     reports_dir,
-    triage_host,
     redactor,
     repository_keys,
 ) -> CuratedAssembly:
@@ -614,7 +595,6 @@ def _assemble_curated_findings(
             sources=sources,
             run_id=run_id,
             reports_dir=reports_dir,
-            triage_host=triage_host,
             redactor=redactor,
             results=results,
         )
@@ -631,7 +611,6 @@ def assemble_curated_envelope(
     *,
     runs_dir,
     reports_dir,
-    triage_host,
     redactor=None,
 ):
     """Build the production envelope from curated reports plus engine-owned verdict facts."""
@@ -640,7 +619,6 @@ def assemble_curated_envelope(
         run_id,
         runs_dir=runs_dir,
         reports_dir=reports_dir,
-        triage_host=triage_host,
         redactor=redactor,
         repository_keys=repository_keys,
     )
@@ -695,15 +673,10 @@ def assemble_curated_envelope(
 def export_findings(run_id, *, settings):
     """Publish the run's Generic Findings Import envelope through the production path."""
     layout = settings.layout
-    triage_host = (settings.org.get("triage") or {}).get("host", "")
-    if not triage_host:
-        raise ValueError("dast/config/org.yaml has no triage.host set — cannot build the deep-link")
-
     envelope, errors = assemble_curated_envelope(
         run_id,
         runs_dir=layout.runs_dir,
         reports_dir=layout.reports_dir,
-        triage_host=triage_host,
         # This is the boundary that publishes, so this is where the redactor is supplied.
         redactor=secret_scrub_mod.project_redactor(layout.project_root, layout.database_path),
     )

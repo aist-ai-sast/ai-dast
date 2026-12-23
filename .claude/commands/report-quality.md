@@ -39,6 +39,8 @@ Answer three questions explicitly:
 - **What data/access is exposed** — specific fields, systems, capabilities.
 - **Effort required** — no auth, 1 request / low-effort script / significant but feasible.
 
+In a DAST finding, who can use the defect and what they need first go in `summary`; `impact` holds the consequences.
+
 ## False-positive / by-design / scope framing
 
 - **"N/A — by design"** — add a "why this isn't by design" argument. E.g. "While the parameter is

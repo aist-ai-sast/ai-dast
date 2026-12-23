@@ -1272,11 +1272,11 @@ def test_backfill_derives_authored_trace_from_curated_report(isolated_dast):
                 "source_item": "SSRF via image proxy",
                 "severity": {"label": "Medium", "score": 6.5, "cvss_vector": ""},
                 "summary": "The image-proxy endpoint fetches attacker URLs with no egress filter.",
-                "impact": ["An attacker reaches cloud metadata (169.254.169.254) and steals IAM creds."],
+                "impact": ["**Credential theft.** An attacker reaches `169.254.169.254` and steals IAM creds."],
                 "prod_status": "prod-vulnerable",
                 "steps": [
                     {
-                        "action": "POST /proxy with url=http://169.254.169.254/latest/meta-data/",
+                        "action": "**Send** `POST /proxy/**/a` with url=http://169.254.169.254/latest/meta-data/",
                         "from_seqs": [7],
                         "expect": "200 with IAM role JSON",
                     }
@@ -1300,7 +1300,8 @@ def test_backfill_derives_authored_trace_from_curated_report(isolated_dast):
     assert trace.prod_status == "prod-vulnerable"
     assert trace.flow[0].seq == 7
     assert trace.flow[0].observed == "200 with IAM role JSON"
-    assert trace.conclusion.startswith("Medium —")
+    assert trace.flow[0].why == "Send POST /proxy/**/a with url=http://169.254.169.254/latest/meta-data/"
+    assert trace.conclusion == "Medium — Credential theft. An attacker reaches 169.254.169.254 and steals IAM creds."
     assert trace.is_adequate_for_finding()
 
 

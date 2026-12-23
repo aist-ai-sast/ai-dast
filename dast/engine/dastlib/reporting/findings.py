@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from dastlib import report_tree, templating as templating_mod
 from dastlib.domain import finding_models as finding_models_mod
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.reporting import evidence as evidence_mod
 from dastlib.run import activity_writer as activity_writer_mod
 
@@ -61,9 +62,10 @@ def _run_report_href(reports_dir, run_id, out_dir):
     return os.path.relpath(report_tree.run_index(reports_dir, run_id), out_dir)
 
 
-def _paragraphs(text):
-    """A prose field as the paragraphs its author separated with a blank line."""
-    return [paragraph for paragraph in str(text or "").split("\n\n") if paragraph.strip()]
+def _verdict_reasoning(runs_dir, run_id, finding):
+    """The reasoning of the verdict this finding was written from, blank when the run records no such verdict."""
+    recorded = check_publication_mod.recorded_results(runs_dir, run_id)
+    return next((row.reasoning for row in recorded.rows if row.identity == finding.source_verdict_id), "")
 
 
 def render_finding(db_connection, run_id, finding_payload, out_dir, *, layout):
@@ -78,9 +80,9 @@ def render_finding(db_connection, run_id, finding_payload, out_dir, *, layout):
         layout.report_templates_dir,
         "finding.html.j2",
         finding=finding,
+        reasoning=_verdict_reasoning(layout.runs_dir, run_id, finding),
         severity_label=severity_label,
         severity_class=_GRADE_CLASSES.get(finding.authored_grade.lower(), _UNGRADED_CLASS),
-        summary_paragraphs=_paragraphs(finding.summary),
         steps=_logged_steps(db_connection, run_id, layout.runs_dir, finding.steps),
         run_report_href=_run_report_href(layout.reports_dir, run_id, out_dir),
     )
@@ -98,9 +100,8 @@ def render_inconclusive_finding(db_connection, run_id, finding_payload, out_dir,
         "inconclusive.html.j2",
         finding=finding,
         run_id=run_id,
+        reasoning=_verdict_reasoning(layout.runs_dir, run_id, finding),
         severity_class=_GRADE_CLASSES.get(finding.authored_grade.lower(), _UNGRADED_CLASS),
-        summary_paragraphs=_paragraphs(finding.summary),
-        why_paragraphs=_paragraphs(finding.why_not_confirmed),
         setup_steps=_logged_steps(db_connection, run_id, layout.runs_dir, finding.setup_steps),
         repro_steps=_logged_steps(db_connection, run_id, layout.runs_dir, finding.repro_steps),
         run_report_href=_run_report_href(layout.reports_dir, run_id, out_dir),

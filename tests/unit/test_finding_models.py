@@ -90,7 +90,7 @@ def test_a_single_impact_sentence_reaches_the_report_as_a_bullet(isolated_dast):
         json.dumps(
             {
                 "target": "finding-web",
-                "title": "Bare-string impact reaches the report",
+                "title": "Bare-string impact reaches the triager's report",
                 "asset": "https://fixture.example.invalid",
                 "severity": {"label": "Medium", "score": 6.5, "cvss_vector": ""},
                 "summary": "One impact sentence, written as a string.",
@@ -123,13 +123,12 @@ def test_a_single_impact_sentence_reaches_the_report_as_a_bullet(isolated_dast):
     assert stored["references"] == ["CWE-284"]
     assert stored["steps"][0]["from_seqs"] == [41]
     rendered = written.with_suffix(".html").read_text(encoding="utf-8")
-    # The spelling is the assertion, not an accident of it. `dastlib.templating` escapes through
-    # `html.escape(..., quote=True)` rather than through jinja2's autoescape, because every report this
-    # engine has published carries `&#x27;` where markupsafe writes `&#39;` — and while this read as a
-    # disjunction accepting either, deleting `finalize=_finalize` left the suite green.
-    assert "An attacker reads another tenant&#x27;s finding reports." in rendered, (
-        "the impact sentence did not reach the rendered report in the escaping every published report carries"
+    assert "<li>An attacker reads another tenant's finding reports.</li>" in rendered, (
+        "the impact sentence did not reach the rendered report as a bullet"
     )
+    # A plain value is escaped by `html.escape(..., quote=True)`, so an apostrophe is `&#x27;`; jinja2's
+    # autoescape alone would write `&#39;`.
+    assert "<h1>Bare-string impact reaches the triager&#x27;s report</h1>" in rendered
 
 
 def test_an_inconclusive_report_decodes_its_row_models_and_keeps_an_integer_seq(isolated_dast):
@@ -245,7 +244,7 @@ def test_an_ungraded_finding_is_refused_by_the_name_its_own_author_writes(isolat
     the turn. A production verdict is the neighbouring vocabulary and is not required the same way,
     because a target with no production tier has none to give.
     """
-    hint = "qualifying prose belongs in the finding's own narrative fields"
+    hint = "write the grade alone; what qualifies it stays in the verdict"
     vocabulary = list(finding_models_mod.GRADES)
 
     curated = finding_models_mod.authored_vocabulary_errors(_finding(severity={}))
@@ -284,7 +283,7 @@ def test_a_version_carrying_its_own_provenance_sentence_is_refused_at_authoring(
 
     assert errors and f"component_version is {len(narrated)} characters" in errors[0]
     # The author is told where the sentence belongs rather than having it moved for them.
-    assert "prose" in errors[0]
+    assert "stays in the verdict" in errors[0]
 
 
 def test_a_width_declared_on_a_nested_field_is_enforced_from_the_finding(isolated_dast):

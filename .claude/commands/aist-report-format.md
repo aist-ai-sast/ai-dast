@@ -21,7 +21,7 @@ The exporter selects a `vuln` verdict unless its `check_id` starts with `PRODVAL
 selects an `inconclusive` verdict under that same exclusion when either `hypothesis` or `reasoning` is
 nonblank. `safe`, `not-tested`, and unreasoned inconclusive rows are not findings. Each selected verdict
 must carry one nonblank, registered `check_id` and join exactly one curated sidecar by exact `source_item`
-and `asset`. The exporter validates the existing report model, builds the deep link, and writes
+and `asset`. The exporter validates the existing report model and writes
 `generic-aist-report.json`.
 
 The required top-level envelope is exactly the normal Generic Findings Import identity plus this extension:
@@ -55,7 +55,7 @@ that is provenance, and the envelope is the integration surface.
 
 A revision is the recorded head of the run's own clone. Where a check reads a branch WITHOUT checking it
 out — which a target whose pin names one repository has to do for the others — the section's `version` is
-not the revision that check read, and the finding's own prose is what states which it was.
+not the revision that check read, and the finding's `component_version` is what states which it was.
 
 A section needs a revision, and an unread head is an ordinary state of an unsynced clone. Rather than
 send a sectioned report the platform would refuse whole, the export falls back to the flat shape with
@@ -68,10 +68,11 @@ owes is `onboard-target`'s.
 
 ## Where the field contract lives
 
-Which authored field becomes which envelope field, what belongs in each, which vocabulary it admits, and
-how many characters the platform stores it in are declared on the finding field that holds the value, and
-nowhere else. A table here would be a second copy of that, and the field a shape adds without amending it
-is exactly the one that would travel undeclared.
+Which authored field becomes which envelope field, what belongs in each, which vocabulary it admits, and how
+many characters the platform stores it in are declared on the finding field that holds the value, and
+nowhere else; how the prose in them is written for its reader is `dast-report-writer`'s. A table here would
+be a second copy of that, and the field a shape adds without amending it is exactly the one that would
+travel undeclared.
 
 Ask the engine instead: **`dast report-format`** prints the whole contract — every envelope field, and under
 it each shape that publishes into it, with that shape's authored field, its guidance where one is declared,
@@ -92,7 +93,7 @@ The declaration does not say these, because they are the engine's own:
 - `dynamic_finding` is always `true`.
 - `tags` are `dast`, plus `inconclusive` for an inconclusive finding, plus a valid `prod_status` when
   present — which is the only way a production verdict travels.
-- `references` additionally carries the existing curated-report deep link.
+- `references` carries the author's own entries only; the engine's report host is internal and is not linked.
 - The verdict supplies the mandatory `check_id`; it is not duplicated in the primary finding. The curated
   finding does carry `source_item` and `asset`, because those exact values are the join key to the verdict.
 
@@ -103,8 +104,7 @@ that gate existed is excluded under `INVALID_FIELD_VALUE`. That code reaches the
 may rewrite only the structured integration fields — so an over-width `service`, `component_name`,
 `component_version` or `vulnerability_ids` entry is repaired and re-exported, while an over-width `title`,
 `severity` or `cvssv3` is a conclusion a repair may not touch and stays an exclusion for a person to settle.
-A repair shortens the value in place: the finding's prose is already published and immutable to it, so the
-guidance about moving an explanation into `summary` is for an author in session, not for a repair.
+A repair shortens the value in place: the finding's prose is already published and immutable to it.
 
 Two kinds of value are unstorable. One is wider than its column, which the authoring gate names in the
 refusal it raises; the printout states every declared column width.

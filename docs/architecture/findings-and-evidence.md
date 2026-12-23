@@ -99,23 +99,22 @@ reports failure rather than rendering a clean result.
 
 ## What a report contains
 
-A finding report is written to be read by somebody triaging dozens of them:
+A finding report is written for the developer who owns the service and did not see the scan:
 
 - what and where — the asset and the component
-- a summary a triager can take in at a glance — two or three sentences of its own, not the opening of
-  the description, shown first when the report carries one
-- a description: the full account, in paragraphs
+- a short description: what is broken, who can use it and what causes it, and what was not checked where
+  the reader would otherwise assume it was
 - the concrete impact: what an attacker can do, to whom, and what follows
 - a severity, scored on the standard CVSS base metrics, and not inflated
 - the shortest reproduction that works, step by step
 - the proof: requests, responses, what was actually achieved
-- a specific remediation, not generic advice
+- the changes to make, the one that closes the hole first
 
 Each reproduction step is linked back to the exact recorded command it came from. That is the
 difference between a report a reader has to believe and one they can check.
 
-The short summary belongs to the report alone. The report delivered to the integrator carries the full
-account as the finding's description, and has no field for the summary.
+The verdict's full reasoning is for a reviewer. The HTML report keeps it in a collapsed section, and the
+report delivered to the integrator does not carry it.
 
 A defect should be written up once. When a verdict [left part of what it
 examined](check-lifecycle.md#why-the-same-thing-is-not-tested-twice--and-not-wrongly-skipped) to

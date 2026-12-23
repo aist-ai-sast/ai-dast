@@ -273,6 +273,7 @@ apt_tools_required:
   - python3-jsonschema
   - python3-pygments
   - python3-jinja2
+  - python3-markdown-it
   - python3-markupsafe
   - python3-werkzeug
   - python3-pydantic

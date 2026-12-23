@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 
 from dastlib import kernel as kernel_mod, report_tree, run_folder
 from dastlib.domain import (
@@ -52,6 +53,15 @@ def _backfill_seqs_for_verdict(evidence_seqs, asset, item, check_id, agent_index
     return [str(seq) for seq in run_insights_mod.verdict_evidence_seqs(asset, item, check_id or None, agent_index)][:5]
 
 
+def _plain(markdown):
+    """The first paragraph of an authored Markdown field as text, for a trace its readers print verbatim."""
+    return re.sub(
+        r"`([^`]+)`|\*\*(.+?)\*\*",
+        lambda span: span[1] or span[2].replace("`", ""),
+        markdown.strip().split("\n\n")[0],
+    )
+
+
 def _authored_trace_from_finding(finding):
     """Turn a curated finding report (hand-authored steps) into an authored-quality decision trace.
     The report's numbered steps ARE a threadFlow: action=why, from_seqs=seq, expect=observed.
@@ -64,8 +74,8 @@ def _authored_trace_from_finding(finding):
         flow.append(
             analysis_models_mod.DecisionFlowStep(
                 seq=int(seqs[0]),
-                why=step.action.strip()[:200],
-                observed=step.expect.strip().replace("|", " ")[:140],
+                why=_plain(step.action)[:200],
+                observed=_plain(step.expect).replace("|", " ")[:140],
             )
         )
         if len(flow) >= 8:
@@ -73,12 +83,12 @@ def _authored_trace_from_finding(finding):
     if not flow:
         return None
     label = finding.severity.label.strip()
-    lede = (finding.lede or finding.summary).strip()
-    impact_line = (finding.impact[0] if finding.impact else lede).strip()
+    summary = _plain(finding.summary)
+    impact_line = _plain(finding.impact[0]) if finding.impact else summary
     conclusion = (f"{label} — {impact_line}" if label else impact_line)[:280] or "confirmed"
     return analysis_models_mod.DecisionTrace(
-        verdict="vuln",
-        summary=lede[:220],
+        verdict=VerdictStatus.VULN,
+        summary=summary[:220],
         flow=flow,
         conclusion=conclusion,
         origin=analysis_models_mod.ORIGIN_AUTHORED,
@@ -163,7 +173,7 @@ def _authored_traces_from_reasoning(runs_dir, history_db, run_id, traces, assets
         traces.set(
             key,
             analysis_models_mod.DecisionTrace(
-                verdict="vuln",
+                verdict=VerdictStatus.VULN,
                 summary=reasoning.strip()[:220],
                 flow=flow,
                 conclusion=_first_sentence(reasoning),
