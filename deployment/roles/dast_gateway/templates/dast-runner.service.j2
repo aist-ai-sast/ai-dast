@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# A tool the kernel kills for memory ends alone; systemd's default would stop this whole unit with it.
+OOMPolicy=continue
+Slice={{ dast_workload_slice }}
 User={{ dast_runner_user }}
 # Scan and onboarding share the instance configuration and the runner's toolchain PATH.
 # TMPDIR/TMP/TEMP pin scratch outside the service's private /tmp, as explained beside KillMode.

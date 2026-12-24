@@ -87,3 +87,5 @@ dast_gateway_engine_locations:
   DAST_INSTANCE_ROOT: "{{ dast_runner_instance_root }}"
   DAST_HIST: "{{ dast_gateway_runs_root | dirname }}"
   DAST_ORG_CONFIG: "{{ dast_gateway_org_config }}"
+# The systemd slice both host services and the containers they create run in.
+dast_workload_slice: dast.slice  # noqa: var-naming[no-role-prefix]

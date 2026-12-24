@@ -88,6 +88,16 @@ dast_runner_restart_seconds: 5  # noqa: var-naming[no-role-prefix]
 # rather than listed here. What this bound buys is those — reports, repairs and the two skill-review
 # contracts — running beside that one session and beside each other.
 dast_runner_session_capacity: 5  # noqa: var-naming[no-role-prefix]
+# What the host keeps for itself while DAST works: cores and a share of memory the workload slice never
+# uses, so the gateway, the journal and a login stay responsive under any command an agent runs. Two cores
+# where at least eight exist, one from four, none below that: there the CPU weight alone gives the host
+# precedence.
+dast_host_reserved_cpus: >-  # noqa: var-naming[no-role-prefix]
+  {{ [2, ansible_facts['processor_vcpus'] | int // 4] | min }}
+dast_host_reserved_memory_percent: 15  # noqa: var-naming[no-role-prefix]
+# The slice's CPU weight against the host's other top-level slices, which weigh 100 each by default; the
+# services of `system.slice` share that one weight. It matters only while they compete: an otherwise idle host gives the slice all the cores it may use.
+dast_workload_cpu_weight: 20  # noqa: var-naming[no-role-prefix]
 # Shared SQLite history, git mirrors, and the AWS SSO session are all engine-wide, so this can
 # be raised but never removed entirely (H7/D3).
 dast_gateway_max_concurrent_runs: 1

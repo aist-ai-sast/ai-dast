@@ -194,7 +194,7 @@ not a reduced mode. Two differences:
 | Each finding report | as it is stored, with its severity; with the production verdict when only one is new; titled for two or three; summarised by grade beyond that |
 | Progress | milestones, recorded coverage, and what each step spent at the model |
 | Why something did not happen | a step's failure output, a refused tool call with the platform's own denial message, a gate degraded with its reason, a session waiting out a rate limit |
-| Liveness | an immediate warning for a failed shell action, and a five-minute heartbeat naming the active assignment, phase-job completion, durable action and evidence counters, and settled verdicts |
+| Liveness | an immediate warning for a failed shell action, one for a process killed for memory once an activity record shows it, and a five-minute heartbeat naming the active assignment, phase-job completion, durable action and evidence counters, and settled verdicts |
 | One closing line | how the run ended, what it decided, how many findings reached the integrator report |
 
 **It does not carry** one line per probe call, or a model's hidden reasoning. A run makes thousands of

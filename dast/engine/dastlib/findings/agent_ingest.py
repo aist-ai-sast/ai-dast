@@ -6,6 +6,7 @@ import os
 from dastlib import run_folder, secret_scrub as secret_scrub_mod
 from dastlib.domain.workflow_models import OperatorClassification, OperatorImpact
 from dastlib.findings import transcript_reader as transcript_reader_mod
+from dastlib.hook_payload import MAIN_AGENT
 from dastlib.run import (
     activity_writer as activity_writer_mod,
     operator_actions as operator_actions_mod,
@@ -181,7 +182,7 @@ def ingest_run_transcripts(layout, run_id):
             layout,
             run_id,
             transcript_path,
-            str(row.agent_id or "main"),
+            str(row.agent_id or MAIN_AGENT),
             str(row.agent_type or ""),
         )
         if appended:

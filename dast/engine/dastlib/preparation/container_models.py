@@ -35,6 +35,8 @@ class ContainerState(BaseModel):
     running: bool = Field(alias="Running")
     exit_code: int = Field(alias="ExitCode")
     started_at: str = Field(alias="StartedAt")
+    #: Set for any process of the container the kernel killed for memory, its main one or not.
+    memory_killed: bool = Field(default=False, alias="OOMKilled")
 
 
 class ContainerInspection(ObjectInspection):

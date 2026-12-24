@@ -37,8 +37,8 @@ def _wanted_sequences(raw):
 #: integrity handle for the output it quotes; the rest of a row is bulk the caller already has, since a
 #: `command` is routinely a multi-kilobyte heredoc the agent wrote itself and `evidence_file` names where the
 #: full output lives.
-_ANSWER_FIELDS = ("seq", "ts", "tool", "agent", "exit_code", "failed", "output_signals", "out_bytes",
-                  "out_sha1", "evidence_file")
+_ANSWER_FIELDS = ("seq", "ts", "tool", "agent", "exit_code", "failed", "output_signals", "memory_killed",
+                  "out_bytes", "out_sha1", "evidence_file")
 
 
 def _looks_failed(record):

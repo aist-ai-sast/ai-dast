@@ -3,13 +3,24 @@
 import dataclasses
 import io
 import json
+import os
+import re
+import subprocess
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import activity_logger
 import pytest
-from dastlib.run import hook_activity as hook_activity_mod, session_registry as session_registry_mod
+from dastlib import current_run
+from dastlib.run import (
+    hook_activity as hook_activity_mod,
+    memory_kills,
+    session_registry as session_registry_mod,
+)
 from dastlib.secret_scrub import ProjectRedactor
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
@@ -195,6 +206,129 @@ def test_a_clean_command_carries_no_failure_signature(hook_run, monkeypatch, cap
     assert "signature" not in context
 
 
+def _refuse_to_write(*_args, **_kwargs):
+    raise OSError("no space left on device")
+
+
+class _KilledScanner:
+    """One session's tool calls through the hook, over a kill counter the test moves."""
+
+    def __init__(self, hook_run, monkeypatch, capsys):
+        self._hook_run, self._capsys = hook_run, capsys
+        self.counter = memory_kills.KillCount(group=1, kills=4)  # an earlier session's kills
+        monkeypatch.setattr(memory_kills, "current", lambda: self.counter)
+        _provenance(monkeypatch, session_registry_mod.SessionRecord())
+
+    def kill(self):
+        self.counter = memory_kills.KillCount(self.counter.group, self.counter.kills + 1)
+
+    def before(self, agent="", tool="Bash"):
+        self._drive("PreToolUse", agent, tool)
+
+    def after(self, agent="", tool="Bash"):
+        """Whether the agent was told of a kill in the answer to this call."""
+        return "lack of memory" in self._drive("PostToolUse", agent, tool)
+
+    def rows(self):
+        lines = (self.run_dir / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines]
+
+    def _drive(self, event, agent, tool):
+        self.run_dir = self._hook_run("run-memory", {
+            "hook_event_name": event, "tool_name": tool, "tool_use_id": uuid.uuid4().hex, "agent_id": agent,
+            "session_id": "session-7", "tool_input": {"command": "scanner | jq ."}, "tool_response": {"stdout": ""},
+        })
+        return self._capsys.readouterr().out
+
+
+@pytest.fixture
+def scanner(hook_run, monkeypatch, capsys):
+    return _KilledScanner(hook_run, monkeypatch, capsys)
+
+
+def test_a_tool_killed_for_memory_is_told_once_to_the_agent_whose_empty_output_hides_it(scanner):
+    scanner.before()
+    scanner.kill()
+    assert scanner.after()
+    scanner.before()
+    assert not scanner.after()
+    assert [(row["memory_killed"], row["output_signals"]) for row in scanner.rows()] == [(True, []), (False, [])]
+
+
+def test_every_agent_running_during_a_kill_is_told_and_one_that_starts_later_is_not(scanner):
+    """Both subagents' first commands overlap the kill, and the one whose tool died answers last."""
+    for agent in ("", "sub-1", "sub-2"):
+        scanner.before(agent)
+    scanner.kill()
+    assert scanner.after("sub-2") and scanner.after("sub-1") and scanner.after()
+    scanner.before("sub-3")
+    assert not scanner.after("sub-3")
+
+
+def test_a_background_kill_waits_out_a_refused_call_and_reaches_the_agent_on_any_tool(scanner):
+    scanner.before()
+    assert not scanner.after()
+    scanner.kill()
+    scanner.before()  # refused before it ran, so no answer follows
+    scanner.before(tool="Read")
+    assert scanner.after(tool="Read")
+    assert not scanner.after()
+    assert [row["memory_killed"] for row in scanner.rows()] == [False, True], "the trail shows it on the next row"
+
+
+def test_a_notice_survives_a_row_that_could_not_be_written(scanner, monkeypatch, capsys):
+    scanner.before()
+    scanner.kill()
+    with monkeypatch.context() as broken, pytest.raises(OSError):
+        broken.setattr(hook_activity_mod, "record", _refuse_to_write)
+        scanner.after()
+    assert "lack of memory" in capsys.readouterr().out
+    assert not scanner.after()
+    assert [row["memory_killed"] for row in scanner.rows()] == [True], "the next row that is written shows the kill"
+
+
+def test_marks_that_could_not_be_stored_leave_the_kill_to_the_next_call(scanner, monkeypatch):
+    scanner.before()
+    scanner.kill()
+    with monkeypatch.context() as full_disk:
+        full_disk.setattr(memory_kills.kernel, "atomic_jdump", _refuse_to_write)
+        assert not scanner.after()
+    assert scanner.after()
+
+
+def test_a_watch_that_cannot_be_kept_does_not_cost_the_row(scanner, monkeypatch):
+    monkeypatch.setattr(memory_kills, "news", _refuse_to_write)
+    assert not scanner.after()
+    assert len(scanner.rows()) == 1
+
+
+def test_a_counter_that_restarted_with_its_service_is_not_compared_with_the_old_one(scanner):
+    scanner.before()
+    scanner.kill()
+    assert scanner.after()
+    scanner.counter = memory_kills.KillCount(group=2, kills=scanner.counter.kills - 1)
+    scanner.before()
+    scanner.kill()  # back at the very number the old group ended with
+    assert scanner.after()
+
+
+def test_a_host_without_the_counter_reports_no_kill(scanner):
+    scanner.counter = None
+    scanner.before()
+    assert not scanner.after()
+
+
+def test_the_kill_count_is_read_from_the_callers_own_group(tmp_path):
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/dast.slice/dast-runner.service\n", encoding="utf-8")
+    group = tmp_path / "fs" / "dast.slice" / "dast-runner.service"
+    group.mkdir(parents=True)
+    (group / "memory.events").write_text("low 0\noom 2\noom_kill 3\noom_group_kill 0\n", encoding="utf-8")
+
+    assert memory_kills.current(membership, tmp_path / "fs").kills == 3
+    assert memory_kills.current(membership, tmp_path / "elsewhere") is None
+
+
 def test_concurrent_appends_return_unique_evidence_context(tmp_path):
     runs_dir = tmp_path / "runs"
     run_id = "run-concurrent"
@@ -269,3 +403,31 @@ def test_the_failed_filter_finds_a_failed_command_and_a_tool_that_never_ran(tmp_
     assert [json.loads(line)["command"] for line in printed.out.splitlines()] == [
         "httpx -u https://t", "curl -s https://closed"]
     assert "2 of 3 row(s)" in printed.err
+
+
+def test_the_shipped_hooks_tell_an_agent_of_a_kill_during_its_first_command(isolated_dast, monkeypatch, capsys):
+    """Runs what the product registers before a shell call, selected as Claude Code documents its matchers;
+    that Claude Code itself dispatches them is outside this test."""
+    baseline = memory_kills.current()
+    if baseline is None:
+        pytest.skip("this host keeps no kill counter")
+    current_run.write_session(str(isolated_dast.history_dir), "run-first", session="session-1")
+    call = {"tool_name": "Bash", "session_id": "session-1", "tool_use_id": "tool-1",
+            "tool_input": {"command": "scanner | jq ."}}
+    registered = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]
+    for entry in registered["PreToolUse"]:
+        if re.fullmatch(entry["matcher"] or ".*", "Bash"):
+            for hook in entry["hooks"]:
+                subprocess.run(["sh", "-c", hook["command"]], text=True, capture_output=True, timeout=30,
+                               input=json.dumps({**call, "hook_event_name": "PreToolUse"}),
+                               env={**os.environ, **isolated_dast.env, "CLAUDE_PROJECT_DIR": str(REPO_ROOT)})
+
+    monkeypatch.setattr(memory_kills, "current", lambda: memory_kills.KillCount(baseline.group, baseline.kills + 1))
+    monkeypatch.setattr(activity_logger, "_LAYOUT", dataclasses.replace(
+        activity_logger._LAYOUT, history_dir=str(isolated_dast.history_dir),
+        runs_dir=str(isolated_dast.history_dir / "runs"), database_path=str(isolated_dast.db_path)))
+    monkeypatch.setattr(activity_logger.sys, "stdin", io.StringIO(json.dumps(
+        {**call, "hook_event_name": "PostToolUse", "tool_response": {"stdout": ""}})))
+    activity_logger.main()
+
+    assert "lack of memory" in capsys.readouterr().out

@@ -282,9 +282,10 @@ its normal source synchronization and pinning mechanisms.
 
 ## Environment values
 
-A handful of values are set by the deployment on the processes it starts, and control only
-observability: where a process's structured records go, at what level, which environment label they
-carry, and which port — if any — serves metrics.
+The deployment sets a handful of values on the processes it starts. Some control observability: where a
+process's structured records go, at what level, which environment label they carry, and which port — if
+any — serves metrics. Others carry what the deployment decided about the host: where the installation's
+data lives, how many sessions may run, and which control group containers join.
 
 One default is deliberate and should stay: anything an agent invokes directly logs nowhere by
 default. A run captures the output of every command it executes into its own evidence, so a process

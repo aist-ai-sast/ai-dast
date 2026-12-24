@@ -138,6 +138,20 @@ argument_specs:
         description: Installation data root; defaults to the runner project for colocated installations.
         type: path
         required: false
+      dast_host_reserved_cpus:
+        description:
+          - Cores the DAST workload never uses; 0 reserves none.
+          - The default follows the host's core count and is composed in defaults/main.yml.
+        type: int
+        required: false
+      dast_host_reserved_memory_percent:
+        description: Share of the host's memory the DAST workload never uses.
+        type: int
+        required: false
+      dast_workload_cpu_weight:
+        description: CPU weight of the DAST workload, 1 to 10000, against the host's other top-level slices at 100 each.
+        type: int
+        required: false
       dast_runner_session_capacity:
         description:
           - Maximum number of independent agent sessions one DAST run may execute concurrently.

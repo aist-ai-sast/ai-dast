@@ -16,10 +16,23 @@ from dastlib.preparation.container_models import (
     ObjectInspection,
 )
 from dastlib.preparation.models import PreparationReceipt, PreparationSettings
-from dastlib.run import runner_host
+from dastlib.run import memory_kills, runner_host
 
 _IMAGE_INSPECTION = TypeAdapter(tuple[ObjectInspection], config=ConfigDict(hide_input_in_errors=True))
 _CONTAINER_INSPECTION = TypeAdapter(tuple[ContainerInspection], config=ConfigDict(hide_input_in_errors=True))
+
+
+#: Names the control group a deployment runs its DAST work in.
+CGROUP_PARENT_VARIABLE = "DAST_CONTAINER_CGROUP_PARENT"
+
+
+def cgroup_placement() -> tuple[str, ...]:
+    """The option that puts a container or a build into the deployment's control group, empty where it names none.
+
+    Both are the daemon's children rather than the caller's, so they join the group only by being created there.
+    """
+    parent = os.environ.get(CGROUP_PARENT_VARIABLE, "")
+    return ("--cgroup-parent", parent) if parent else ()
 
 
 class ContainerExecutor:
@@ -94,6 +107,7 @@ class ContainerExecutor:
             "--entrypoint",
             request.argv[0],
         ]
+        arguments.extend(cgroup_placement())
         if profile.platform:
             arguments.extend(("--platform", profile.platform))
         if profile.memory:
@@ -150,7 +164,11 @@ class ContainerExecutor:
                     update={
                         "state": OperationState.COMPLETED if exit_code == 0 else OperationState.FAILED,
                         "exit_code": exit_code,
-                        "detail": "Container recipe finished; interpret its evidence before claiming readiness.",
+                        "memory_killed": state.memory_killed,
+                        "detail": " ".join(filter(None, (
+                            "Container recipe finished; interpret its evidence before claiming readiness.",
+                            memory_kills.OPERATION_NOTICE if state.memory_killed else "",
+                        ))),
                     }
                 )
             elif maximum is not None and time.time() - receipt.started_at >= maximum:

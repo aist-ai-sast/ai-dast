@@ -88,6 +88,10 @@ class ActivityRow:
     exit_code: int | str | None = None
     #: The call failed, as the platform or the host that ran it reported. The platform gives no `exit_code` then.
     failed: bool = False
+    #: The kernel killed a process for memory that no earlier row of this agent shows; calls that end together may
+    #: both show it. It may have been a neighbouring session's, so it is a fact beside the command and never a
+    #: failure signal of it.
+    memory_killed: bool = False
     source: ActivitySource = ActivitySource.LIVE_HOOK
 
     def published(self) -> dict[str, Any]:
@@ -122,6 +126,28 @@ class ActivityEvidence:
             job_id=str(row.get("job_id") or ""),
             attempt=attempt if type(attempt) is int else None,
             phase=str(row.get("phase") or ""),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityAlert:
+    """What one stored trail row gives an operator's log line."""
+
+    seq: int
+    job_id: str
+    description: str
+    signals: tuple[str, ...]
+    memory_killed: bool
+
+    @classmethod
+    def of(cls, row: dict[str, Any]) -> ActivityAlert:
+        seq = row.get("seq")
+        return cls(
+            seq=seq if type(seq) is int else 0,
+            job_id=str(row.get("job_id") or ""),
+            description=str(row.get("description") or ""),
+            signals=tuple(row.get("output_signals") or ()),
+            memory_killed=bool(row.get("memory_killed")),
         )
 
 

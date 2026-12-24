@@ -59,10 +59,12 @@ defaults on for x86-64 and off for other architectures; `apt_pins_strict` can ov
 | `step-ca` | private ACME CA, so the edge can hold a browser-trusted cert for an internal name | — |
 | `caddy-gateway` | the HTTPS edge, the only container publishing a host port | `<bind_address>:<edge_port>` → 443 in-container |
 
-Plus two host-level units, because a scan cannot run inside the locked-down container:
+Plus host-level units, because a scan cannot run inside the locked-down container:
 
 - `dast-runner.service` — executes scans as `dast_runner_user`, the account holding the
   authenticated Claude Code CLI and the AWS SSO session.
+- `dast-onboarding.service` — prepares target declarations, where `targets:onboard` is granted.
+- `dast.slice` — holds both services and keeps cores and memory for the rest of the host.
 - `aws-sso-keepalive@<profile>.timer` — one per profile in `dast_gateway_aws_sso_profiles`, firing
   every 20 minutes, under the one-hour SSO token lifetime.
 

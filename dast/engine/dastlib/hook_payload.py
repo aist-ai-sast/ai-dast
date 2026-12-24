@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+#: The name a session's own agent is recorded under; the harness names only its subagents.
+MAIN_AGENT = "main"
+
 
 class HookEvent(str, Enum):  # noqa: UP042 - StrEnum needs 3.11; this module loads on any Python
     """The harness events the engine's hooks answer (`str, Enum` rather than `StrEnum`: this module loads on

@@ -98,6 +98,7 @@ Subcommand inventory — **derived from `cli.registry.build_parser()`, not maint
 | Entry point | Owner | Notes |
 |---|---|---|
 | `dast-runner.service` (systemd, template) | C8 | host-side scan runner, operator's own user, outside the gateway container |
+| `dast.slice` (systemd, template) | C8 | control group of both host services, their processes, and the containers and builds the engine asks Docker for; reserves cores and memory for the host. Exceptions: `deployment/gateway/README.md` |
 | `dast-onboarding.service` (systemd, template) | C8 | host-side onboarding worker, enabled with onboarding capability; shares model connection, confined execution and preparation owners |
 | `aws-sso-keepalive@.service` + `.timer` (systemd, templates) | C9 | credential session upkeep |
 | gunicorn `integration_gateway:app` on `:8771` | C7 | `Dockerfile.gateway` CMD |
@@ -159,7 +160,7 @@ against the DEPLOYED tree.
 | Entry point | Owner | Notes |
 |---|---|---|
 | `PreToolUse` hook → `boundary_guard.py` | C12 | refuses a shell, fetch or script-write call naming a host the run's engagement excludes; fails closed inside an armed run |
-| `PostToolUse` and `PostToolUseFailure` hooks → `activity_logger.py` | C12 | product logging (shell calls: Bash, Monitor); ground-truth trail for verdict rejection |
+| `PreToolUse`, `PostToolUse` and `PostToolUseFailure` hooks → `activity_logger.py` | C12 | product logging (shell calls: Bash, Monitor); ground-truth trail for verdict rejection; before a call it only starts that agent's watch for processes killed for memory, and after any call it tells the agent of one |
 | `SubagentStop` hook → `activity_logger_subagent.py` | C12 | product logging — **out of scope for review triggers per I4** |
 | `/monthly-dast` | C13 | the orchestrator an operator runs; dispatches to a scenario contract |
 | 22 further top-level skills | C13 | |

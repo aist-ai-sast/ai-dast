@@ -28,6 +28,16 @@ def operation_directory(root: Path, namespace: str, key: str) -> Path:
     return root / hashlib.sha256(namespace.encode()).hexdigest() / hashlib.sha256(key.encode()).hexdigest()
 
 
+#: Present in an operation's directory when `PreparationReceipt.memory_killed`.
+_MEMORY_KILLED = "memory-killed"
+
+
+def _stored_receipt(directory: Path) -> PreparationReceipt:
+    """The receipt one operation left, with the fact kept beside it."""
+    receipt = PreparationReceipt.model_validate(_regular_json(directory / "receipt.json"))
+    return receipt.model_copy(update={"memory_killed": (directory / _MEMORY_KILLED).exists()})
+
+
 def _regular_json(path: Path):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor) as source:
@@ -117,9 +127,8 @@ class PreparationExecutor:
 
     def interrupt(self, namespace, request, *, guard):
         with self._held_operation(namespace, request.key, guard=guard) as directory:
-            path = directory / "receipt.json"
-            if path.exists():
-                receipt = PreparationReceipt.model_validate(_regular_json(path))
+            if (directory / "receipt.json").exists():
+                receipt = _stored_receipt(directory)
                 if receipt.state in {OperationState.COMPLETED, OperationState.FAILED, OperationState.UNCERTAIN}:
                     self._retire_completed(directory, receipt)
                     return receipt
@@ -158,6 +167,8 @@ class PreparationExecutor:
             shutil.rmtree(directory)
 
     def _save_receipt(self, directory, receipt):
+        if receipt.memory_killed:
+            (directory / _MEMORY_KILLED).touch(mode=0o600)
         kernel.atomic_jdump(str(directory / "receipt.json"), receipt.model_dump(mode="json"), mode=0o600, durable=True)
         self._retire_completed(directory, receipt)
 
@@ -182,9 +193,8 @@ class PreparationExecutor:
         request = intent.request
         # Hash the frozen representation: newly added optional model defaults must not change old operation identities.
         digest = kernel.canonical_digest(_regular_json(directory / "intent.json"))
-        receipt_path = directory / "receipt.json"
-        if receipt_path.exists():
-            receipt = PreparationReceipt.model_validate(_regular_json(receipt_path))
+        if (directory / "receipt.json").exists():
+            receipt = _stored_receipt(directory)
             if receipt.digest != digest:
                 raise ValueError("operation key already identifies a different recipe, profile or input")
             return receipt

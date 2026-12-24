@@ -26,9 +26,13 @@ down.
 
 ```bash
 systemctl status dast-runner.service --no-pager
+systemd-cgls --unit dast.slice --no-pager      # the runner, and the onboarding worker when enabled
 systemctl list-timers 'aws-sso-keepalive@*'
 systemctl status fluent-bit --no-pager        # only where log shipping is configured
 ```
+
+A service missing from `dast.slice` runs without the reserve that keeps the host responsive during a scan;
+the deployment refuses to finish in that state.
 
 A timer can report itself perfectly healthy while the command it fires fails every time, so if
 cloud-backed runs are failing, check the unit's own recent status rather than the timer's.

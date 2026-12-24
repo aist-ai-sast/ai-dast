@@ -34,6 +34,45 @@
     quiet: true
   when: tools_home is defined
 
+- name: Check that the host reserve leaves the workload cores and memory
+  ansible.builtin.assert:
+    that:
+      - dast_host_reserved_cpus | int in range(0, ansible_facts['processor_vcpus'] | int)
+      - dast_host_reserved_memory_percent | int in range(0, 100)
+      - dast_workload_cpu_weight | int in range(1, 10001)
+    fail_msg: >-
+      dast_host_reserved_cpus={{ dast_host_reserved_cpus }} of {{ ansible_facts['processor_vcpus'] }} cores,
+      dast_host_reserved_memory_percent={{ dast_host_reserved_memory_percent }} and
+      dast_workload_cpu_weight={{ dast_workload_cpu_weight }}: the reserve must leave DAST at least one core and
+      some memory, and the weight is 1 to 10000.
+    quiet: true
+
+# systemd leaves a restarted service in the group it had while any process of its previous start is alive,
+# whatever its `Slice=` says, so a runner that predates the slice enters it only once nothing of it is left.
+- name: Preflight — list what an earlier runner start left running outside the slice
+  ansible.builtin.shell: |
+    set -o pipefail
+    unit=$(systemctl show -p ControlGroup --value dast-runner.service 2>/dev/null)
+    main=$(systemctl show -p MainPID --value dast-runner.service 2>/dev/null)
+    case "$unit" in ''|/{{ dast_workload_slice }}/*) exit 0 ;; esac
+    { find "/sys/fs/cgroup$unit" -name cgroup.procs -exec cat {} + 2>/dev/null || true; } | while read -r pid; do
+      [ "$pid" = "$main" ] || ps -o pid=,etime=,comm= -p "$pid" || true
+    done
+  args:
+    executable: /bin/bash
+  register: dast_gateway_runner_leftovers
+  changed_when: false
+
+- name: Require the runner to be free to enter the slice
+  ansible.builtin.assert:
+    that: dast_gateway_runner_leftovers.stdout | trim | length == 0
+    fail_msg: >-
+      dast-runner.service still has processes besides its own (pid, age, name):
+      {{ dast_gateway_runner_leftovers.stdout_lines | map('trim') | join('; ') }}. While one lives, the restarted runner
+      stays outside {{ dast_workload_slice }} and nothing keeps cores or memory for the host. Let a running scan
+      finish, stop what an ended one left behind, then deploy again.
+    quiet: true
+
 - name: Preflight — check whether the configured HTTPS edge port is already bound
   ansible.builtin.command:
     argv: [ss, -ltn]
@@ -1209,6 +1248,43 @@
   loop: [node, npm, npx]
   when: dast_runner_node_bin in dast_runner_path
 
+# As the account that runs the containers: its own Docker configuration may name another daemon, and only that
+# daemon's answer says how it takes a parent group. A rootless daemon's containers belong to the account's own
+# service manager, which this slice does not hold, and an account without Docker creates none.
+- name: Read how the runner account's Docker places containers
+  ansible.builtin.command:
+    argv: [docker, info, --format, "{{ '{{' }}.CgroupDriver{{ '}}' }} {{ '{{' }}.SecurityOptions{{ '}}' }}"]
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  environment:
+    HOME: "{{ dast_runner_home }}"
+  register: dast_gateway_runner_docker
+  changed_when: false
+  failed_when: false
+
+- name: Decide which control group the runner's containers are created in
+  ansible.builtin.set_fact:
+    dast_gateway_container_cgroup_parent: >-
+      {{ '' if dast_gateway_runner_docker.rc != 0 or 'name=rootless' in dast_gateway_runner_docker.stdout
+         else dast_workload_slice if dast_gateway_runner_docker.stdout.split()[0] == 'systemd'
+         else '/' ~ dast_workload_slice }}
+
+- name: Say that preparation containers run without the host reserve
+  ansible.builtin.debug:
+    msg: >-
+      Containers of {{ dast_runner_user }} are created outside {{ dast_workload_slice }}: its Docker is rootless,
+      absent or did not answer ({{ dast_gateway_runner_docker.stderr | default('') | trim | default('rootless', true) }}).
+      If it should have answered, deploy again.
+  when: not dast_gateway_container_cgroup_parent
+
+- name: Render the slice that holds every DAST process
+  ansible.builtin.template:
+    src: dast.slice.j2
+    dest: "/etc/systemd/system/{{ dast_workload_slice }}"
+    owner: root
+    group: root
+    mode: "0644"
+
 - name: Render the shared scan and onboarding instance environment
   ansible.builtin.template:
     src: runner.env.j2
@@ -1238,14 +1314,16 @@
 
 # The two host services are restarted when something they run with changed, and left running otherwise.
 # What they run with: their unit and environment (above); the runner's code in the application tree
-# (synced above); the engine code the onboarding worker imports from the project root, compared through a
-# content fingerprint recorded at the last restart (the tree may change without a new revision); and the
-# account's groups, which a running process keeps from its start (group changes in other roles included).
-- name: Fingerprint the engine code the host services import
+# (synced above); the engine code the onboarding worker imports from the project root and the slice's limits,
+# compared through a content fingerprint recorded at the last restart (the tree may change without a new
+# revision, and a deploy that stopped before the restart leaves a slice file that no longer reads as changed);
+# and the account's groups, which a running process keeps from its start (group changes in other roles included).
+- name: Fingerprint the engine code and the limits the host services run with
   ansible.builtin.shell: |
     set -o pipefail
     cd "{{ dast_runner_project_root }}/dast/engine"
-    find . -type f -name '*.py' -not -path '*/__pycache__/*' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+    { find . -type f -name '*.py' -not -path '*/__pycache__/*' -print0 | sort -z | xargs -0 sha256sum
+      sha256sum "/etc/systemd/system/{{ dast_workload_slice }}"; } | sha256sum | cut -d' ' -f1
   args:
     executable: /bin/bash
   register: dast_gateway_engine_fingerprint
@@ -1332,6 +1410,19 @@
       {{ item.item }} is {{ item.status.ActiveState }} with
       {{ item.status.NRestarts }} restart(s) since this deploy: it is not staying up.
       Read `journalctl -u {{ item.item }}` on the target host.
+  loop: "{{ dast_gateway_worker_states.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# Read from the running unit rather than its settings: a service restarted while a process of its previous
+# start is still alive stays in the control group it had, whatever `Slice=` says.
+- name: Confirm each enabled worker runs inside the workload slice
+  ansible.builtin.assert:
+    that: item.status.ControlGroup.startswith('/' ~ dast_workload_slice ~ '/')
+    fail_msg: >-
+      {{ item.item }} runs in {{ item.status.ControlGroup }}, outside {{ dast_workload_slice }}, so nothing
+      keeps cores or memory for the host. A process of its previous start is still alive: see
+      `systemctl status {{ item.item }}`, end what is left of an ended scan, stop the unit and deploy again.
   loop: "{{ dast_gateway_worker_states.results }}"
   loop_control:
     label: "{{ item.item }}"

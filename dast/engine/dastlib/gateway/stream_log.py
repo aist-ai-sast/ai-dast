@@ -17,6 +17,7 @@ from dastlib.message_blocks import BlockType
 from dastlib.observability import token_usage as token_usage_mod
 from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
 from dastlib.run import session_registry as session_registry_mod
+from dastlib.run.activity_writer import ActivityAlert
 
 # Core milestones; scenario milestones are added from the registry.
 _CORE_MILESTONES = (
@@ -153,29 +154,29 @@ def activity_alert_lines(runs_dir, run_id, counter=None):
     """Publish newly-observed shell actions whose tool did not do its work, without waiting for the next heartbeat.
 
     A recognised failure signature makes one, not the exit status alone: a probe of a closed port, a `grep`
-    with no match and a `test` all exit non-zero as their ordinary answer.
+    with no match and a `test` all exit non-zero as their ordinary answer. A kill for memory makes its own
+    line, which does not call the command failed: the process may have been a neighbouring session's.
     """
     seen = counter.activity_alert_sequences if counter is not None else set()
     lines = []
     try:
         for row, _raw in kernel_mod.jsonl_rows(run_folder.activity_log_file(runs_dir, run_id)):
-            try:
-                sequence = int(row.get("seq") or 0) if row is not None else 0
-            except (TypeError, ValueError):
+            alert = ActivityAlert.of(row or {})
+            if not alert.seq or alert.seq in seen:
                 continue
-            if not sequence or sequence in seen:
-                continue
-            seen.add(sequence)
-            signals = row.get("output_signals") or ()
-            if not signals:
-                continue
-            job_id = _one_line(row.get("job_id"), _VALUE_CHARS)
-            description = _one_line(row.get("description"), _DETAIL_CHARS)
+            seen.add(alert.seq)
+            job_id = _one_line(alert.job_id, _VALUE_CHARS)
             subject = f"job {job_id}" if job_id else "current job"
+            if alert.memory_killed:
+                lines.append(log_line(EventLevel.WARN, f"{subject}: the kernel killed a DAST process for lack of "
+                                                       f"memory before evidence seq {alert.seq} was recorded"))
+            if not alert.signals:
+                continue
+            description = _one_line(alert.description, _DETAIL_CHARS)
             suffix = f" — {description}" if description else ""
             lines.append(
-                log_line(EventLevel.WARN, f"{subject}: shell action failed at evidence seq {sequence} "
-                                         f"({', '.join(signals)}){suffix}")
+                log_line(EventLevel.WARN, f"{subject}: shell action failed at evidence seq {alert.seq} "
+                                         f"({', '.join(alert.signals)}){suffix}")
             )
     except OSError:
         pass

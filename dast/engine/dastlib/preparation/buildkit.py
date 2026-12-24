@@ -5,6 +5,7 @@ import time
 from pathlib import PurePosixPath
 
 from dastlib.domain.operation_models import OperationState
+from dastlib.preparation.container import cgroup_placement
 
 
 class BuildKit:
@@ -102,6 +103,8 @@ class BuildKit:
             "--metadata-file",
             str(self.directory / "build-metadata.json"),
             "--provenance=mode=max",
+            # A builder that is a container of its own is placed where the operator created it.
+            *cgroup_placement(),
         ]
         if profile.platform:
             arguments.extend(("--platform", profile.platform))

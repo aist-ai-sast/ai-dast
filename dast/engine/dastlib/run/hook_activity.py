@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from dastlib import current_run as current_run_mod, message_blocks, secret_scrub as secret_scrub_mod
 from dastlib.domain.workflow_models import OperatorClassification, OperatorImpact
+from dastlib.hook_payload import MAIN_AGENT
 from dastlib.run import (
     activity_writer as activity_writer_mod,
     operator_actions as operator_actions_mod,
@@ -31,6 +32,8 @@ class HookedCall:
     exit_code: int | str | None = None
     #: As `ActivityRow.failed`.
     failed: bool = False
+    #: As `ActivityRow.memory_killed`.
+    memory_killed: bool = False
 
 
 def record(layout, run_id, payload, call, *, source=activity_writer_mod.ActivitySource.LIVE_HOOK):
@@ -57,7 +60,7 @@ def record(layout, run_id, payload, call, *, source=activity_writer_mod.Activity
         phase=provenance.phase or "",
         # "applied" or "unavailable": an unredacted log must be visible, not assumed clean.
         redaction=redactor.status,
-        agent=payload.agent_id or "main",
+        agent=payload.agent_id or MAIN_AGENT,
         agent_type=payload.agent_type,
         tool=payload.tool_name or message_blocks.ToolName.BASH,
         tool_use_id=payload.tool_use_id,
@@ -66,6 +69,7 @@ def record(layout, run_id, payload, call, *, source=activity_writer_mod.Activity
         output=output,
         exit_code=call.exit_code,
         failed=call.failed,
+        memory_killed=call.memory_killed,
         source=source,
     )
     result = activity_writer_mod.append(

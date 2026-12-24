@@ -71,6 +71,9 @@ def _complete_answers(target_name):
         "/home/operator/dast-workspace",  # runner engine checkout
         "",                            # instance root -> engine checkout
         "",                            # in-run agent session capacity -> default 5
+        "",                            # reserved cores -> blank, the role computes them
+        "",                            # reserved memory -> blank, role default
+        "",                            # CPU weight -> blank, role default
         "",                            # callback relay host -> blank, no relay
         "",                            # callback relay ssh user -> default root
         "",                            # callback relay zone -> blank
@@ -217,6 +220,13 @@ def test_a_complete_session_writes_a_config_the_validator_accepts(tmp_path, repo
         module.GatewayDeploymentConfig.from_mapping({**written, flag: False})
         with pytest.raises(module.DeploymentConfigError, match=f"{flag} must be a boolean"):
             module.GatewayDeploymentConfig.from_mapping({**written, flag: "false"})
+    for name, accepted, refused in (("dast_host_reserved_cpus", 0, -1),
+                                    ("dast_host_reserved_memory_percent", 25, 100),
+                                    ("dast_workload_cpu_weight", 10000, 0)):
+        module.GatewayDeploymentConfig.from_mapping({**written, name: accepted})
+        for value in (refused, "2", True):
+            with pytest.raises(module.DeploymentConfigError, match=name):
+                module.GatewayDeploymentConfig.from_mapping({**written, name: value})
 
 
 def test_targets_are_found_in_the_instance_the_operator_names_not_in_the_engine_checkout(tmp_path, repository_root):
@@ -403,6 +413,24 @@ def test_the_triage_stack_can_be_configured_through_the_one_config(repository_ro
     _module("deployment_config").GatewayDeploymentConfig.from_mapping(config)
 
 
+def test_a_reserve_written_earlier_is_kept_by_enter_and_returned_to_the_role_by_a_dash(repository_root):
+    prompts = _prompts()
+    answers = _complete_answers(OPTED_IN_TARGET)
+    place = [question.name for question in prompts.QUESTIONS if question.asked_when is None].index(
+        "dast_host_reserved_cpus")
+    answers[place + 1] = "-"
+    ask, remaining = _scripted_operator(answers)
+
+    config = prompts.run_interactive_session(
+        ask=ask, emit=[].append, facts=_healthy_facts(prompts), repository_root=repository_root,
+        previous={"dast_host_reserved_cpus": 2, "dast_host_reserved_memory_percent": 30},
+    )
+
+    assert not remaining
+    assert config["dast_host_reserved_cpus"] == 2
+    assert "dast_host_reserved_memory_percent" not in config, "the role's default applies again"
+
+
 def test_an_identity_provider_takes_its_name_from_the_relay_zone_it_sits_under(repository_root):
     """The certificate the listener presents is the relay zone's wildcard, and a CA issues those one
     level deep — so an operator who answers the zone must not have to work out the name themselves.
@@ -411,7 +439,8 @@ def test_an_identity_provider_takes_its_name_from_the_relay_zone_it_sits_under(r
     answers = _complete_answers(OPTED_IN_TARGET)
     # The relay block, by the comments in `_complete_answers`: host, ssh user, zone, public address,
     # contact; then six listener questions and the staging keys; then the identity provider's own two.
-    relay = answers.index("", 14)
+    # No conditional question before it is asked here, so its place among the others is its place in the answers.
+    relay = [question.name for question in prompts.QUESTIONS if question.asked_when is None].index("oob_relay_host")
     answers[relay:relay + 5] = [
         "198.51.100.7", "", "cdn.example.com", "198.51.100.7", "soc@example.com",
     ]

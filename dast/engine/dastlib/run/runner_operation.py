@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from dastlib import current_run, kernel, run_folder, secret_scrub
 from dastlib.domain.operation_models import OperationExecution
 from dastlib.preparation.models import PreparationRequest
-from dastlib.run import activity_writer, runner_host, session_registry, session_sandbox
+from dastlib.run import activity_writer, memory_kills, runner_host, session_registry, session_sandbox
 from dastlib.workflow.operations import stop_requested
 
 OUTPUT_LIMIT = 64 * 1024 * 1024
@@ -85,26 +85,35 @@ def execute(store, run_id, job_id, claim_token, *, attempt, layout, popen=subpro
         from dastlib.run.runner_preparation import RunPreparation
 
         result = RunPreparation(store, run_id, job_id, claim_token, attempt=attempt).execute(operation)
+        # The container has a group of its own; its receipt says what was killed there, and its detail says so.
+        memory_killed = result.preparation.memory_killed
+        detail = result.detail
     else:
+        kills_before = memory_kills.current()
         result = _execute_process(store, run_id, job_id, claim_token, attempt=attempt, layout=layout,
                                   operation=operation, job=job, redactor=redactor,
                                   popen=popen, sandbox_builder=sandbox_builder)
+        kills_after = memory_kills.current()
+        memory_killed = None not in (kills_before, kills_after) and kills_after.rose_since(kills_before)
+        detail = " ".join(filter(None, (result.detail, memory_kills.OPERATION_NOTICE if memory_killed else "")))
     command = redactor(shlex.join(operation.request.argv))
     record = activity_writer.ActivityRow(
-        ts=kernel.now_iso(), agent=operation.operation_id, agent_type="host-operation",
+        ts=kernel.now_iso(), agent=operation.operation_id,
+        agent_type=activity_writer.ActivitySource.HOST_OPERATION.value,
         session=operation.operation_id, job_id=job_id, attempt=attempt, phase=phase,
         command=command, output=result.output, description=redactor(operation.request.description),
         redaction=redactor.status, exit_code=result.exit_code, failed=result.exit_code != 0,
-        tool_use_id=operation.operation_id, source=activity_writer.ActivitySource.HOST_OPERATION,
+        tool_use_id=operation.operation_id, memory_killed=memory_killed,
+        source=activity_writer.ActivitySource.HOST_OPERATION,
     )
     receipt = activity_writer.append(layout.runs_dir, run_id, record,
-                                     evidence_text=f"$ {command}\n\n{result.output}\n{result.detail}")
+                                     evidence_text=f"$ {command}\n\n{result.output}\n{detail}")
     if not receipt.appended:
         raise RuntimeError("operation evidence was not durably recorded")
     if stop_requested(layout.runs_dir, run_id, job):
         store.request_operation_stop(run_id, job_id, reason="run stop requested")
     store.finish_operation(run_id, job_id, claim_token, operation_id=operation.operation_id,
-                           exit_code=result.exit_code, evidence_seq=receipt.seq, detail=result.detail,
+                           exit_code=result.exit_code, evidence_seq=receipt.seq, detail=detail,
                            uncertain=result.uncertain, preparation=result.preparation)
 
 
@@ -135,7 +144,8 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             session_registry.register(
                 layout.runs_dir, run_id, session_id=operation.operation_id,
                 facts=session_registry.SessionUpdate(
-                    job_id=job_id, attempt=attempt, phase=phase, agent_type="host-operation",
+                    job_id=job_id, attempt=attempt, phase=phase,
+                    agent_type=activity_writer.ActivitySource.HOST_OPERATION.value,
                     process_id=process.pid, process_state=session_registry.ProcessState.RUNNING,
                 ),
             )

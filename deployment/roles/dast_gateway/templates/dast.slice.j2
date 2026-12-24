@@ -1,0 +1,16 @@
+[Unit]
+Description=DAST scan and onboarding workloads
+
+# The kernel keeps a process and all its descendants, detached ones included, in the unit that started
+# them, so this one slice holds whatever a check or an agent runs without that command taking part. Work
+# handed to another daemon is that daemon's: the engine names this slice for the containers and builds it asks for.
+#
+# The host keeps cores and memory of its own instead of the work being throttled. A CPU quota freezes every
+# thread of the slice at once, which spreads requests a race check must release together; a per-session
+# memory or process ceiling makes a scanner die inside a pipe that then reads as an empty, clean result.
+[Slice]
+{% if dast_host_reserved_cpus | int > 0 %}
+AllowedCPUs={{ dast_host_reserved_cpus | int }}-{{ ansible_facts['processor_vcpus'] | int - 1 }}
+{% endif %}
+CPUWeight={{ dast_workload_cpu_weight }}
+MemoryMax={{ 100 - dast_host_reserved_memory_percent | int }}%

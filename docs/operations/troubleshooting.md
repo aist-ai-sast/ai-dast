@@ -64,6 +64,17 @@ it.
 If the host cannot be asked whether a scan is running, that is also a refusal — not an assumption
 that nothing is.
 
+A deployment also refuses, before it changes the gateway stack, while an earlier runner start still has processes
+outside `dast.slice`. It names them: wait for a running scan, stop what an ended one left behind.
+
+## A run says a process was killed for memory
+
+The kernel ended a process that had no memory left to use. The run goes on; the session was told not to trust
+an output that ends early. If it recurs, find the tool and the limit it met in `journalctl -k | grep -i oom`:
+
+- `dast.slice` — give the host more memory or lower `dast_runner_session_capacity`;
+- a preparation container — raise `memory` in its execution profile.
+
 ## A change on the host disappeared
 
 Each release re-syncs a fixed set of subtrees in the deployed code tree and deletes what those

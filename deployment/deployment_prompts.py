@@ -281,6 +281,15 @@ def _parse_int(value: str) -> int:
         raise DeploymentConfigError(msg) from error
 
 
+#: Returns a field to the role where Enter would keep the value an earlier config wrote.
+_TO_ROLE = "-"
+
+
+def _or_role(parse: Callable[[str], Any]) -> Callable[[str], Any]:
+    """`parse` for a field the role answers when the config leaves it out."""
+    return lambda value: "" if value.strip() in ("", _TO_ROLE) else parse(value)
+
+
 def _parse_bool(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in {"y", "yes", "true", "1"}:
@@ -415,8 +424,8 @@ QUESTIONS: tuple[Question, ...] = (
     ),
     Question(
         "dast_runner_path",
-        "PATH for the runner unit and the scan sessions it launches (blank for the role's own default)",
-        _parse_text,
+        "PATH for the runner unit and the scan sessions it launches (blank: the role's own; -: drop the value shown)",
+        _or_role(_parse_text),
         note=(
             "A scan resolves its tools through PATH at run time, and systemd supplies a minimal one "
             "that omits the runner account's own bin directories. Without them an autonomous run "
@@ -455,6 +464,24 @@ QUESTIONS: tuple[Question, ...] = (
             "governs is how many of the contracts exempt from that reservation — reports, repairs "
             "and the two skill reviews, none of which reach a target — overlap."
         ),
+    ),
+    # The three below are blank by default rather than showing the role's value: it follows the host's size, and
+    # a value written into the config stays when the host is resized.
+    Question(
+        "dast_host_reserved_cpus",
+        "Cores the host keeps for itself while DAST works (blank: the role's own; -: drop the value shown)",
+        _or_role(_parse_int),
+        note="The role reserves two cores of eight or more, one of four to seven, none below that.",
+    ),
+    Question(
+        "dast_host_reserved_memory_percent",
+        "Percent of memory the host keeps for itself while DAST works (blank: the role's own; -: drop the value shown)",
+        _or_role(_parse_int),
+    ),
+    Question(
+        "dast_workload_cpu_weight",
+        "CPU weight of DAST, against 100 for the host's other work (blank: the role's own; -: drop the value shown)",
+        _or_role(_parse_int),
     ),
     # The out-of-band callback relay. Every field is optional and empty by default: a deployment with
     # no relay leaves them blank and the `oob` play is simply never asked for.
@@ -808,7 +835,7 @@ def run_interactive_session(
         message = aws_profile_help(
             profile,
             facts.aws_profiles.get(profile, ProfileState.UNKNOWN.value),
-            runner_user=str(answers["dast_runner_user"]),
+            runner_user=str(answers.get("dast_runner_user", "")),
         )
         if message:
             emit(message)

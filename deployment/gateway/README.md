@@ -109,6 +109,10 @@ The accepted keys are defined by `deployment/roles/dast_gateway/meta/argument_sp
   reviews — which run beside it and beside each other.
   The engine persists the same value in the run execution policy and still serializes jobs with a matching
   opaque concurrency key. Raise it only after sizing the scanning host; it is not a model time/turn limit.
+- `dast_host_reserved_cpus`, `dast_host_reserved_memory_percent`, `dast_workload_cpu_weight` — optional; what
+  the host keeps for itself while DAST works, and DAST's CPU weight against the host's other work, which weighs
+  100. By default the cores follow the host's size, memory is 15% and the weight 20; see
+  [Host-side scan runner](#host-side-scan-runner).
 - `dast_runner_user`, `dast_runner_home` — the operator's own, already-existing login account
   that runs scans on the host and its home directory. Must be distinct from
   `dast_gateway_service_user`: the scan needs an authenticated Claude Code CLI and the
@@ -200,6 +204,26 @@ carries that half, running as `dast_runner_user` (never root, never the gateway'
 systemctl status dast-runner.service --no-pager
 journalctl -u dast-runner.service -f
 ```
+
+Both host services run in `dast.slice` with everything they start, detached processes included; the engine
+also creates its preparation containers and builds there. The slice leaves the host two cores (one below
+eight, none below four) and 15% of its memory, and yields CPU to the host's other work. It sets no CPU quota
+and no ceiling per session or command.
+
+Outside the slice, and so without a reserve for the host:
+
+- a container a session starts with `docker run` itself, and a package installation;
+- a build on a BuildKit builder that is a container of its own, unless the operator created it with
+  `--driver-opt cgroup-parent=dast.slice` (`/dast.slice` where Docker uses the `cgroupfs` driver);
+- preparation where the runner account's Docker is rootless, or did not answer during the deployment: the
+  deployment says so, and the next one asks again;
+- any session an operator starts by hand.
+
+When the kernel kills a tool for memory, the service keeps running and a scan session is told that the output
+may be incomplete; so does the result of a delegated operation, a preparation container's only when it ran to
+its end. Sessions share the count, so one may be told of a neighbour's kill. An onboarding session is told only
+about its preparation containers. Nothing reports a kill inside an image build, a container a session starts
+with `docker run` itself, or a package installation.
 
 The gateway and the runner hand work off through files under `<runtime_root>/runs`
 (`dastlib.host_run_spool`) — the gateway publishes a run identity and target name, the runner picks

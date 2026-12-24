@@ -39,8 +39,8 @@ A question that times out is not answered. The run keeps waiting rather than cho
 |---|---|
 | a job's own account of its work, workflow transitions, each verdict and finding once durably taken | the caller's event stream, for a gateway-admitted run |
 | the same session stream | `dast/runtime/runs/<run id>/session.log`, for a hand-started run |
-| a five-minute heartbeat — active assignment, phase-job completion, action count, latest evidence sequence, settled verdicts | both |
-| a failed shell action, as soon as its activity record appears | both |
+| a five-minute heartbeat — active assignment, phase-job completion, action count, latest evidence sequence, settled verdicts | the caller's event stream |
+| a failed shell action, or a process the kernel killed for memory, as soon as an activity record shows it | the caller's event stream; for a hand-started run, that record in `activity.jsonl` |
 
 Probe commands and evidence are recorded by the activity hook, not narrated. Work goes out in bounded
 waves, and each wave's results are recorded before the next starts.

@@ -236,6 +236,11 @@ def activity_lock_file(runs_dir, run_id):
     return run_file(runs_dir, run_id, ".activity.lock")
 
 
+def memory_marks_file(runs_dir, run_id, session_id):
+    """Up to which kill for memory each agent of one session has been told (`run/memory_kills.py`)."""
+    return run_file(runs_dir, run_id, "work", "memory-marks", f"{session_id}.json")
+
+
 def evidence_dir(runs_dir, run_id):
     """The run's whole evidence tree — what the report bundle copies so it stands alone."""
     return run_file(runs_dir, run_id, "evidence")

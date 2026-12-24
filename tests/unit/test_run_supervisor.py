@@ -1620,6 +1620,18 @@ def test_failed_one_shot_activity_is_published_once_without_waiting_for_heartbea
     assert stream_log_mod.activity_alert_lines(str(tmp_path), run_id, counter) == ()
 
 
+def test_a_kill_for_memory_is_published_without_calling_the_command_failed(tmp_path):
+    """The killed process may have been a neighbouring session's, so the row's own command can be sound."""
+    run_id = "c" * 32
+    (tmp_path / run_id).mkdir()
+    (tmp_path / run_id / "activity.jsonl").write_text(
+        json.dumps({"seq": 3, "job_id": "secrets", "exit_code": 0, "memory_killed": True}) + "\n", encoding="utf-8")
+
+    (line,) = stream_log_mod.activity_alert_lines(str(tmp_path), run_id, stream_log_mod.StreamCounters())
+
+    assert line.startswith("[WARN] job secrets:") and "lack of memory" in line and "failed" not in line
+
+
 def test_the_reader_gives_each_run_record_to_the_phrase_that_reports_it(isolated_dast, monkeypatch, tmp_path):
     """The readers the reader thread binds have the same shape — same signature, same bound run — and are
     told apart only by which artifact they read. Swapped, the deferred phrases resolve to "" and the

@@ -60,6 +60,9 @@ _OPTIONAL_FIELDS = {
     "dast_runner_instance_root",
     "dast_runner_path",
     "dast_runner_session_capacity",
+    "dast_host_reserved_cpus",
+    "dast_host_reserved_memory_percent",
+    "dast_workload_cpu_weight",
     # The relay zone must equal `oob.interactsh_server`; the engine refuses other zones.
     "oob_relay_host",
     "oob_relay_ssh_user",
@@ -248,6 +251,7 @@ class _GatewayConfigParser:
         self._validate_stage_authorized_keys()
         identity = self._identity_values()
         self._validate_runner_path()
+        self._validate_host_reserve()
         network = self._network_values()
         access = self._access_values()
         self._validate_triage(network.edge_port)
@@ -363,6 +367,21 @@ class _GatewayConfigParser:
             runner_project_root=runner_project_root,
         )
 
+    def _validate_host_reserve(self):
+        """Check the ranges that hold on every host; whether the cores exist is the role's to check on this one."""
+        for name, lowest, highest in (("dast_host_reserved_cpus", 0, None),
+                                      ("dast_host_reserved_memory_percent", 0, 99),
+                                      ("dast_workload_cpu_weight", 1, 10000)):
+            if name in self.payload:
+                self._bounded_integer(name, self.payload[name], lowest, highest)
+
+    @staticmethod
+    def _bounded_integer(name, value, lowest, highest=None):
+        if type(value) is not int or value < lowest or (highest is not None and value > highest):
+            bound = f"from {lowest} to {highest}" if highest is not None else f"of at least {lowest}"
+            raise DeploymentConfigError(f"{name} must be an integer {bound}")
+        return value
+
     def _validate_runner_path(self):
         runner_path = self.payload.get("dast_runner_path")
         if runner_path is None:
@@ -415,9 +434,7 @@ class _GatewayConfigParser:
 
     def _port(self, name, *, default=None):
         value = self.payload[name] if default is None else self.payload.get(name, default)
-        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
-            raise DeploymentConfigError(f"{name} must be an integer from 1 to 65535")
-        return value
+        return self._bounded_integer(name, value, 1, 65535)
 
     def _access_values(self):
         integrator_name = _required_string(self.payload, "dast_gateway_integrator_name")
@@ -498,10 +515,7 @@ class _GatewayConfigParser:
         return policy
 
     def _positive_integer(self, name, default):
-        value = self.payload.get(name, default)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise DeploymentConfigError(f"{name} must be a positive integer")
-        return value
+        return self._bounded_integer(name, self.payload.get(name, default), 1)
 
     def _optional_positive_integer(self, name):
         """Validate a bound the deployment may leave to the role, without answering for the role."""
@@ -618,10 +632,7 @@ class _GatewayConfigParser:
                     "dast_gateway_runtime_root must not be inside the application tree, which is mounted read-only"
                 )
         for identity in ("dast_triage_uid", "dast_triage_gid"):
-            if identity in self.payload:
-                value = self.payload[identity]
-                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                    raise DeploymentConfigError(f"{identity} must be a positive integer")
+            self._optional_positive_integer(identity)
         if "dast_triage_runtime_root" in self.payload:
             _absolute_path(
                 self.payload,

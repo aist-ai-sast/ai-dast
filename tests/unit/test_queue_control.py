@@ -441,6 +441,35 @@ def test_a_delegated_experiment_answers_for_its_own_run_and_not_the_one_armed_la
     assert current_run.read(layout.history_dir) == "a-later-run"
 
 
+def test_a_kill_for_memory_during_an_operation_reaches_the_job_that_asked_for_it(queue, tmp_path, monkeypatch):
+    """The killed tool sits in a pipe, so the operation itself ends with a clean exit and an empty output."""
+    from types import SimpleNamespace
+
+    from dastlib.run import memory_kills, runner_operation
+    from dastlib.workflow import operations
+
+    counts = iter((memory_kills.KillCount(1, 2), memory_kills.KillCount(1, 3)))
+    monkeypatch.setattr(memory_kills, "current", lambda: next(counts))
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    store.wait_for_operation(
+        run_id, held.job_id, held.claim_token, attempt=held.attempt,
+        request={"argv": ["true"], "deadline": _deadline(store), "description": "Scan and filter"},
+    )
+    assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
+
+    runner_operation.execute(
+        store, run_id, held.job_id, held.claim_token, attempt=held.attempt,
+        layout=instance_layout(tmp_path, runs_dir=store.runs_dir),
+        sandbox_builder=lambda argv, **_kwargs: SimpleNamespace(command=tuple(argv)),
+    )
+
+    operation = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id).operations[-1]
+    assert operation.exit_code == 0 and "lack of memory" in operation.detail
+    trail = Path(store.runs_dir, run_id, "activity.jsonl").read_text(encoding="utf-8")
+    assert json.loads(trail)["memory_killed"] is True
+
+
 def _freeze_handoff_authority(
     store, run_id, database, *, owner="one", tier="external", started_at=None, scenario_type="network",
 ):

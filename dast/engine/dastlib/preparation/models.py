@@ -136,6 +136,9 @@ class PreparationReceipt(BaseModel):
     detail: str = ""
     artifacts: dict[str, str] = Field(default_factory=dict)
     credential_refs: tuple[str, ...] = ()
+    #: The kernel killed a process of the container for memory; its exit code can still be zero. Kept out of the
+    #: stored receipt, which an engine without this field would refuse: the executor stores it beside the receipt.
+    memory_killed: bool = Field(default=False, exclude=True)
 
 
 class PreparationIntent(BaseModel):
