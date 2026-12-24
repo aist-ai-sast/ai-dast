@@ -14,7 +14,7 @@
 <h2>Business impact <span class=pill style='font-weight:400;color:#5b6b7d'>(if this reproduces live)</span></h2><ul>{% for line in finding.business_impact %}<li>{{ line|markdown_inline }}</li>{% endfor %}</ul>
 {% endif %}
 {% if finding.why_not_confirmed %}
-<h2>Why this was not confirmed live</h2><div class='callout evidence-text'>{{ finding.why_not_confirmed }}</div>
+<h2>Why this was not confirmed live</h2><div class=callout>{{ finding.why_not_confirmed|markdown }}</div>
 {% endif %}
 {% if finding.blocking_precondition %}
 <h2>Blocking precondition — what's needed to close this out</h2><ul>{% for line in finding.blocking_precondition %}<li>{{ line|markdown_inline }}</li>{% endfor %}</ul>

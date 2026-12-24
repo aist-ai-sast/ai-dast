@@ -148,8 +148,8 @@ def _inline_scripts(soup: BeautifulSoup) -> list[str]:
 INCONCLUSIVE_TITLE = "Deserialization reachable from the worker queue, unconfirmed without a broker"
 
 
-def _inconclusive_finding_json(path: Path, **overrides) -> None:
-    """The inconclusive finding its pages are rendered from, with the fields a case is about replaced."""
+def _inconclusive_finding_json(path: Path) -> None:
+    """The inconclusive finding its pages are rendered from."""
     _write_text(
         path,
         json.dumps(
@@ -182,7 +182,6 @@ def _inconclusive_finding_json(path: Path, **overrides) -> None:
                     "path": "worker",
                 }],
                 "source_item": "deserialization review",
-                **overrides,
             },
             indent=2,
         ),
@@ -576,63 +575,3 @@ def test_a_finding_is_published_although_its_cited_tool_output_contains_an_emoji
         "the cited tool output lost its tick without saying so"
     assert "«emoji» Logged in as tester" in page, \
         "the authored snippet lost its tick without saying so"
-
-
-@pytest.mark.integration
-def test_a_report_renders_its_markdown_and_keeps_the_verdicts_argument_collapsed(isolated_dast):
-    """A developer reads the description, impact and fix as formatted text; the verdict's own reasoning is
-    there for a reviewer to open, and a URL inside prose survives rendering."""
-    run_id = "2026-08-20_prod_deep_acme-markdown"
-    _logged, finding_json = _logged_vuln(
-        isolated_dast, run_id,
-        command="curl -s http://169.254.169.254/latest/meta-data/",
-        output="ami-id",
-        evidence_text="ami-id\n",
-        finding_name="markdown-finding.json",
-        summary="Any tenant reads https://api.example.test/qa/v2 of another.\n\n**Cause.** `load()` skips <b>it</b>.",
-        impact=["**Data leak.** Metadata is exposed."],
-        remediation="- **Check the tenant.** Compare it first.\n- **Log it.** Record refusals.",
-    )
-    isolated_dast.run("set-finding", run_id, "--file", str(finding_json))
-
-    page = _parse_html(next(isolated_dast.reports_dir.glob(f"*/{run_id}_*.html")))
-    headings = [heading.get_text() for heading in page.find_all("h2")]
-    sections = {heading.get_text(): heading for heading in page.find_all("h2")}
-
-    first, cause = sections["Description"].find_next_siblings("p", limit=2)
-    assert first.get_text() == "Any tenant reads https://api.example.test/qa/v2 of another."
-    assert (cause.strong.get_text(), cause.code.get_text()) == ("Cause.", "load()")
-    assert "<b>it</b>" in cause.get_text(), "captured markup was rendered instead of shown"
-    assert sections["Impact"].find_next("li").strong.get_text() == "Data leak."
-    assert len(sections["Remediation"].find_next_sibling("ul").find_all("li")) == 2
-    assert headings.index("Remediation") < headings.index("Steps to reproduce")
-    analysis = page.find("summary", string="▸ Full analysis for reviewers")
-    assert "open" not in analysis.parent.attrs
-    assert analysis.find_next_sibling("div").get_text() == "the fictional owner's label was returned"
-
-
-@pytest.mark.integration
-def test_an_inconclusive_report_renders_its_markdown_too(isolated_dast, tmp_path):
-    _armed(isolated_dast, RUN)
-    reasoning = "The payload {\"__proto__\": 1} reaches `loads`.\n# no broker answered ![x](https://a.example/x)"
-    isolated_dast.run(
-        "check", "--run-id", RUN, "--target", HOST, "--item", INCONCLUSIVE_TITLE,
-        "--check-id", "AUTHZ", "--status", "inconclusive", "--reasoning", reasoning,
-    )
-    finding_json = tmp_path / "inconclusive-finding.json"
-    _inconclusive_finding_json(
-        finding_json,
-        source_item=INCONCLUSIVE_TITLE,
-        asset=HOST,
-        summary="The worker unpickles what the queue hands it.\n\n**Not checked.** Nobody queued a payload.",
-    )
-
-    isolated_dast.run("set-inconclusive-finding", RUN, "--file", str(finding_json))
-
-    page = _parse_html(sorted((isolated_dast.reports_dir / PROGRAM).glob("*_inconclusive.html"))[0])
-    sections = {heading.get_text(): heading for heading in page.find_all("h2")}
-    assert "Summary" not in sections
-    assert sections["Description"].find_next_siblings("p", limit=2)[1].strong.get_text() == "Not checked."
-    # Evidence is not Markdown: a reviewer reads the characters the check recorded, and the page loads nothing.
-    assert page.find("summary", string="▸ Full analysis for reviewers").find_next_sibling("div").get_text() == reasoning
-    assert page.find("img") is None

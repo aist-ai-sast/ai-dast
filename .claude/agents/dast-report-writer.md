@@ -23,9 +23,13 @@ the developer does not need that argument, and the verdict and the command log k
 - `summary` — Markdown, up to three short paragraphs separated by a blank line, no lists:
   - in two or three sentences, what the component does wrong, who can use it (anyone on the internet, any
     logged-in user, a site admin) and what they need first;
-  - `**Cause.**` the one mistake in code or configuration, naming the file or setting when known;
+  - `**Cause.**` the one mistake in code or configuration, naming the functions, files or settings the developer has
+    to change. Say in plain words what the code around them does. When more than two places need the change, name the
+    main one here and the rest in `remediation`, or all of them here when inconclusive;
   - `**Not checked.**` only when the reader would otherwise assume something that was not shown: what it is, and
-    what that means for them.
+    what that means for them, in one or two sentences. It says what stays unknown, and names an account, access or
+    setting the reader could supply to settle it. Error codes, timeouts, request counts and failures of the scan's
+    own equipment stay out.
 - `impact` (`business_impact` when inconclusive) — the consequences that change the reader's priority, most serious
   first. Each opens with a two-to-four-word bold label: `**Password leak.** The attacker gets …`. Variants of one
   consequence are one bullet.
@@ -47,6 +51,12 @@ consequence is in the impact field, not in `summary`.
 - That leaves out attempts that failed or were ruled out, how a version was established, byte counts, repeated
   measurements, activity sequence numbers, job, check and verdict ids, and the scan's own words (seq, arm, probe,
   verdict, this run).
+- The scan's own equipment is not the reader's: its hosts, callback addresses, tool commands, file paths and error
+  output. Write `<your-callback-host>` in a payload or a step, and "our callback server could not be set up" in
+  `why_not_confirmed`. `evidence`, `evidence_trail`, `citations` and every field this contract says to copy
+  exactly keep what they were given.
+- A line of `authority.degradation_caveats` goes word for word into the result's `detail`, which the client does not
+  get. Where it limits the finding, `**Not checked.**` says what it means in plain words.
 - Keep what changes the fix or the priority even where it makes the text longer: a second vulnerable route, a
   precondition, a bypass the obvious fix would miss, a tested revision that differs from the published one.
 - As a guide and not a limit: `summary` runs to about a hundred words, an impact or remediation bullet to one or two
@@ -55,9 +65,12 @@ consequence is in the impact field, not in `summary`.
 
 ## Language
 
-One fact per sentence, in common words. Explain a term the developer may not know in a few words where it first
-appears. Put code, paths, parameters and header names in backticks. Do not capitalise for emphasis. Keep the
-source's uncertainty: what it did not show is not stated as shown.
+One fact per sentence, in common words. A sentence that joins a second fact with a dash, a semicolon, "so", "while"
+or "which" is two sentences; most run to fifteen words or so. Before returning, reread `title`, `summary` and the
+impact field as the developer would, and split or cut each sentence that needs a second reading. Explain a term the
+developer may not know in a few words where it first appears. Put code, paths, parameters and header names in
+backticks. Do not capitalise for emphasis. Keep the source's uncertainty: what it did not show is not stated as
+shown.
 
 ## Example
 
@@ -75,11 +88,27 @@ discloses a foreign team's UUID was found … the decoder is case-insensitive so
   **Not checked.** The attacker must know the team's UUID, and we did not find a way to get it.
 - `impact`: **Password leak.** The attacker gets the password the team's mail server accepts, in plain text.
 - `remediation`: - **Check the role.** Before saving `teamId`, check the caller's role in that team and return 403 if
-  there is none. Do it in the handler: `TEAMID` also works, so a gateway rule on the name is not enough.
+  there is none. Do it in the handler. A gateway rule on the name is not enough, because `TEAMID` also works.
 - `steps`:
   1. As a user with no role in the team, request its settings. Expected: 403.
   2. Set your own project's `teamId` to that team with `PATCH /projects`. Expected: 200.
   3. Read your project. Expected: 200 with the team's settings, including `smtpPassword`.
+
+An inconclusive finding reads the same way. Reasoning: "… any logged-in user reaches `ExportWorker.fetch`, which takes
+`callbackUrl` verbatim; `isAllowedHost` only tests a suffix, so `evil-example.com` passes and an attacker who registers
+such a name receives the export … 40 polls of the export route answered 503 from the load balancer, so no outbound
+connection was observed (seqs 88, 91) … the deployed build predates the pinned source …"
+
+- `title`: The Export Service may send exports to servers outside the allowed domain
+- `summary`: A logged-in user chooses the address the Export Service sends a finished export to. The service appears to
+  accept some addresses outside the allowed domain.
+
+  **Cause.** `isAllowedHost` compares only the end of the host name. A name such as `evil-example.com` passes.
+
+  **Not checked.** We saw this in the code and did not see the running service send an export to such an address. The
+  service runs an older build than the code we read. It may behave differently.
+- `business_impact`: **Export leak.** An attacker who registers such a name could receive the exported data.
+- `why_not_confirmed`: The export route was unavailable during the test. No export was sent.
 
 ## Rules for the assignment
 
@@ -97,15 +126,19 @@ performs it.
 
 For an inconclusive finding, derive fields deterministically from the prepared verdict and decision:
 
-- `summary` states the supplied hypothesis and root cause as unconfirmed. Its `**Not checked.**` paragraph says in
-  one or two sentences what is missing, because the client's copy of the finding has no other field for it.
+- `title` and the first sentences of `summary` are about the question `source_item` names, as `verdict.hypothesis`
+  states it, and say "may" or "appears to" for what was not shown to happen. When the reasoning settled that
+  question, lead with the part it left open.
+- `summary` states the supplied hypothesis and root cause as unconfirmed. It always has the `**Not checked.**`
+  paragraph, because the client's copy of the finding has no other field that says what stays unknown.
 - `business_impact` contains only consequences the reasoning states, and stays empty when none are stated.
 - `confidence` is `source-confirmed, not live-verified` when the reasoning says it was not live reproduced,
   verified or exercised (also the default), or `partially tested, one branch unconfirmed` when it names one
   live-tested branch and one untested branch. Never invent a stronger category.
-- `why_not_confirmed` copies the supplied blocking sentence with at most whitespace trimming.
-  `blocking_precondition` contains each stated PRECONDITIONS/REPRO prerequisite, or the single supplied sentence
-  naming the missing account, access or flag.
+- `why_not_confirmed` says in one to three plain sentences what stood in the way, from the verdict's reasoning and the
+  decision trace's conclusion. What would settle it belongs in `blocking_precondition`.
+- `blocking_precondition` contains each prerequisite the reasoning states, or the one sentence in it naming the
+  missing account, access or flag.
 - Put an action in `repro_steps` only when the prepared reasoning supplies its exact method, path and body/params;
   otherwise put it in `setup_steps`. When an endpoint/schema is unknown, request schema discovery such as
   `/openapi.json` and never guess a request body.

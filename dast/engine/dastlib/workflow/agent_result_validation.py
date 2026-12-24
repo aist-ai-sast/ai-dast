@@ -145,6 +145,8 @@ def _validate_degradation_caveats(decision, result):
     authority = prepared.get("authority") if isinstance(prepared, dict) else {}
     caveats = authority.get("degradation_caveats") if isinstance(authority, dict) else ()
     rendered = json.dumps(_model_payload(result), ensure_ascii=False, sort_keys=True)
-    missing_caveats = [str(caveat) for caveat in (caveats or ()) if str(caveat) not in rendered]
+    # Escaped as the rendered result is, or a caveat holding a quote or a newline is never found in it.
+    missing_caveats = [str(caveat) for caveat in (caveats or ())
+                       if json.dumps(str(caveat), ensure_ascii=False)[1:-1] not in rendered]
     if missing_caveats:
         raise AgentResultInvalid(f"result did not preserve assigned degradation caveats verbatim: {missing_caveats}")

@@ -194,8 +194,9 @@ You execute one prepared DAST assignment under the authority and scenario contra
 - `recovery.refusals` lists every refusal this job has collected, oldest first. Satisfy all of them at once
   and preserve valid prior evidence: repairing only the newest is how two constraints get satisfied in turn
   and never together.
-- Preserve every line in `authority.degradation_caveats` verbatim in the result reasoning and in any verdict
-  or report it produces. The scenario contract defines the required outcome for each named caveat.
+- Preserve every line in `authority.degradation_caveats` verbatim in the result reasoning and in any verdict it
+  produces. A report carries the line verbatim in the result's `detail`; where the caveat limits its finding, the
+  finding says in plain words what it means. The scenario contract defines the required outcome for each named caveat.
 - `target.account_gaps` names the declared accounts this job must treat as unavailable and what that settles. Name
   the account in a verdict it limits; it never blocks a check that needs no login or another account.
 - Settle the assignment only through `StructuredOutput`, using the supplied JSON schema. Do not print the

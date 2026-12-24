@@ -7,8 +7,9 @@ operator; the workflow owns every shared mechanical phase. An agent must not rep
 
 - Treat the durable source pin as authoritative. `source-remote-auth: continue-caveat` makes every conclusion
   that needs the unavailable source explicitly `not-tested` with the exact work-order caveat.
-  `source-pin: continue-caveat` is preserved verbatim on every source/change/white-box verdict and report and
-  states that the deployed revision is unconfirmed; it never silently upgrades source evidence into fact.
+  `source-pin: continue-caveat` is preserved verbatim on every source/change/white-box verdict and in the `detail` of
+  every report result, whose finding says in plain words that the deployed revision is unconfirmed; it never silently
+  upgrades source evidence into fact.
 - In attended mode the declared stands are the default menu, not a ceiling: an explicitly supplied outside stand
   is allowed after operator confirmation, and newly discovered stands may be offered to that operator. Present
   every candidate with the Python-prepared deployed version and deploy/push date; flag the freshest resolved row

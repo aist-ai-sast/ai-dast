@@ -7937,7 +7937,7 @@ def test_agent_result_must_preserve_every_assigned_degradation_caveat(tmp_path):
     from dastlib.domain import agent_execution_models as execution_models
 
     agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
-    caveat = "source-pin: the source revision could not be independently verified"
+    caveat = 'source-pin: "git ls-remote" could not verify the source revision'
     # The handout this job was given, with one caveat added: the slots stay as the engine assigned
     # them, so this exercises the caveat rule rather than falling over on an unreserved publication.
     packet = execution_models.AgentExecutionInput.model_validate_json(decision.agent_input)
