@@ -211,6 +211,18 @@ def credential_store_path(project_root):
     return os.path.expanduser(str(creds_path)) if creds_path else ""
 
 
+def credential_store_is_present(project_root):
+    """Whether a credentials store is declared and its file is there to be read.
+
+    This separates a broken redactor from an absent one. An installation that declares no store has
+    none by design, and the network-facing gateway reads the shared organisation file while
+    deliberately not carrying the store; neither is a fault. A store that is present and still
+    unreadable is.
+    """
+    path = credential_store_path(project_root)
+    return bool(path) and os.path.exists(path)
+
+
 def secrets_for_project(project_root):
     """The credentials to redact for this installation, or None when the store cannot be read.
 

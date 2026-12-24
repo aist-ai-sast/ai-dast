@@ -10,7 +10,7 @@ import jsonschema
 from pydantic import ValidationError
 
 from dastlib.registry import spec_models, target_catalog as target_catalog_mod
-from dastlib.registry.target_spec import _ENVIRONMENT_METADATA_KEYS, TargetSpec
+from dastlib.registry.target_spec import TargetSpec, declared_tiers
 
 
 @functools.lru_cache(maxsize=4)
@@ -159,11 +159,7 @@ def _account_tier_problems(payload):
     accounts = (payload.get("auth") or {}).get("accounts") if isinstance(payload.get("auth"), dict) else None
     if not isinstance(environments, dict) or not isinstance(accounts, list):
         return []
-    declared = {
-        str(name)
-        for name, block in environments.items()
-        if name not in _ENVIRONMENT_METADATA_KEYS and isinstance(block, dict)
-    }
+    declared = {str(name) for name in declared_tiers(environments)}
     problems = []
     for account in accounts:
         tier = str((account or {}).get("tier") or "") if isinstance(account, dict) else ""

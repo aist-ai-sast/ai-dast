@@ -365,6 +365,11 @@
             "title": "Required Renderers",
             "type": "array"
           },
+          "status": {
+            "default": "",
+            "title": "Status",
+            "type": "string"
+          },
           "title": {
             "title": "Title",
             "type": "string"
@@ -375,6 +380,22 @@
         ],
         "title": "OnboardingDocument",
         "type": "object"
+      },
+      "OnboardingDocument.BlockKind": {
+        "description": "The renderers a document may ask its consumer for.",
+        "enum": [
+          "checks",
+          "conversation",
+          "facts",
+          "files",
+          "notice",
+          "points",
+          "stages",
+          "table",
+          "text"
+        ],
+        "title": "BlockKind",
+        "type": "string"
       },
       "OnboardingDocument.DocumentAction": {
         "additionalProperties": false,
@@ -460,6 +481,11 @@
             "title": "Method",
             "type": "string"
           },
+          "prominent": {
+            "default": false,
+            "title": "Prominent",
+            "type": "boolean"
+          },
           "transport": {
             "default": "json",
             "enum": [
@@ -488,11 +514,24 @@
         "additionalProperties": false,
         "properties": {
           "columns": {
-            "additionalProperties": {
-              "type": "string"
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OnboardingDocument.DocumentColumn"
             },
             "title": "Columns",
-            "type": "object"
+            "type": "array"
+          },
+          "count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Count"
           },
           "data_key": {
             "title": "Data Key",
@@ -503,13 +542,17 @@
             "type": "string"
           },
           "kind": {
-            "title": "Kind",
-            "type": "string"
+            "$ref": "#/components/schemas/OnboardingDocument.BlockKind"
           },
           "required": {
             "default": false,
             "title": "Required",
             "type": "boolean"
+          },
+          "tab": {
+            "default": "",
+            "title": "Tab",
+            "type": "string"
           },
           "title": {
             "title": "Title",
@@ -523,6 +566,25 @@
           "data_key"
         ],
         "title": "DocumentBlock",
+        "type": "object"
+      },
+      "OnboardingDocument.DocumentColumn": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label"
+        ],
+        "title": "DocumentColumn",
         "type": "object"
       },
       "OnboardingDocument.DocumentFileInput": {
@@ -604,6 +666,22 @@
         ],
         "title": "OnboardingTaskView",
         "type": "object"
+      },
+      "OnboardingTaskView.BlockKind": {
+        "description": "The renderers a document may ask its consumer for.",
+        "enum": [
+          "checks",
+          "conversation",
+          "facts",
+          "files",
+          "notice",
+          "points",
+          "stages",
+          "table",
+          "text"
+        ],
+        "title": "BlockKind",
+        "type": "string"
       },
       "OnboardingTaskView.DocumentAction": {
         "additionalProperties": false,
@@ -689,6 +767,11 @@
             "title": "Method",
             "type": "string"
           },
+          "prominent": {
+            "default": false,
+            "title": "Prominent",
+            "type": "boolean"
+          },
           "transport": {
             "default": "json",
             "enum": [
@@ -717,11 +800,24 @@
         "additionalProperties": false,
         "properties": {
           "columns": {
-            "additionalProperties": {
-              "type": "string"
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OnboardingTaskView.DocumentColumn"
             },
             "title": "Columns",
-            "type": "object"
+            "type": "array"
+          },
+          "count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Count"
           },
           "data_key": {
             "title": "Data Key",
@@ -732,13 +828,17 @@
             "type": "string"
           },
           "kind": {
-            "title": "Kind",
-            "type": "string"
+            "$ref": "#/components/schemas/OnboardingTaskView.BlockKind"
           },
           "required": {
             "default": false,
             "title": "Required",
             "type": "boolean"
+          },
+          "tab": {
+            "default": "",
+            "title": "Tab",
+            "type": "string"
           },
           "title": {
             "title": "Title",
@@ -752,6 +852,25 @@
           "data_key"
         ],
         "title": "DocumentBlock",
+        "type": "object"
+      },
+      "OnboardingTaskView.DocumentColumn": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label"
+        ],
+        "title": "DocumentColumn",
         "type": "object"
       },
       "OnboardingTaskView.DocumentFileInput": {
@@ -838,6 +957,11 @@
             },
             "title": "Required Renderers",
             "type": "array"
+          },
+          "status": {
+            "default": "",
+            "title": "Status",
+            "type": "string"
           },
           "title": {
             "title": "Title",

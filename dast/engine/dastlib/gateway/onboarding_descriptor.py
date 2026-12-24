@@ -1,20 +1,26 @@
 """DAST-owned onboarding fields; consumers supply their own visual components."""
 
 from datetime import UTC, datetime
+from enum import StrEnum
 from textwrap import shorten
 
 from dastlib import kernel
 from dastlib.domain.onboarding_models import (
+    BlockKind,
     DocumentAction,
     DocumentBlock,
     DocumentFileInput,
+    DocumentTab,
     MessageInput,
+    Notice,
+    NoticeLevel,
     OnboardingDocument,
     OnboardingInput,
     OnboardingState,
     OnboardingTask,
 )
 from dastlib.domain.onboarding_resources import OnboardingCreationInput, OnboardingResource, ResourceInput, ResourceKind
+from dastlib.gateway.onboarding_proposal import ProposalView, counted, publication_effect
 from dastlib.integration_contract import onboarding_href
 
 
@@ -85,117 +91,82 @@ def creation_document() -> OnboardingDocument:
     return _seal(document)
 
 
-def _proposal_view(proposal) -> tuple[list[DocumentBlock], dict]:
-    """What the operator approves: the exact targets, checks, review and bindings."""
+class StageState(StrEnum):
+    DONE = "done"
+    ACTIVE = "active"
+    WAITING = "waiting"
+    FAILED = "failed"
+
+
+_STAGES = ("Research", "Your review", "Publishing", "Available")
+
+
+def _status(task: OnboardingTask) -> str:
+    return {
+        OnboardingState.QUEUED: "Starting",
+        OnboardingState.RESEARCHING: "DAST is working",
+        OnboardingState.WAITING: "Your answer is needed",
+        OnboardingState.PROPOSED: "Your decision is needed",
+        OnboardingState.PUBLISHING:
+            "Retrying the publication" if task.publication_error else "Adding to the catalogue",
+        OnboardingState.PUBLISHED: "Available",
+        OnboardingState.CANCELLED: "Cancelled",
+        OnboardingState.FAILED: "Stopped by an error",
+        OnboardingState.DELETING: "Deleting",
+        OnboardingState.DELETED: "Deleted",
+    }[task.state]
+
+
+def _stages(task: OnboardingTask) -> list[dict]:
+    """How far the task is, or nothing once it was stopped."""
+    current = {
+        OnboardingState.QUEUED: 0, OnboardingState.RESEARCHING: 0, OnboardingState.WAITING: 0,
+        OnboardingState.PROPOSED: 1, OnboardingState.PUBLISHING: 2, OnboardingState.PUBLISHED: len(_STAGES),
+        OnboardingState.FAILED: 2 if task.publication_failed else 0,
+    }.get(task.state)
+    if current is None:
+        return []
+    active = StageState.FAILED if task.state == OnboardingState.FAILED else StageState.ACTIVE
+    return [
+        {"title": title, "detail": _status(task) if index == current else "",
+         "state": StageState.DONE if index < current else active if index == current else StageState.WAITING}
+        for index, title in enumerate(_STAGES)
+    ]
+
+
+def _approval(proposal) -> str:
+    """Exactly what the approval covers."""
+    targets = ", ".join(f"{target.target} ({publication_effect(target).lower()})" for target in proposal.targets)
+    return (f"I approve publishing {targets} with {counted(len(proposal.checks), 'check')}, "
+            f"{counted(len(proposal.limitations), 'known limitation')} and the files and launch settings shown here.")
+
+
+def _publication_notice(task: OnboardingTask) -> Notice:
+    if task.state == OnboardingState.PUBLISHING:
+        following = "DAST keeps retrying. Nothing is needed from you unless this stays."
+    elif task.publication_retryable:
+        following = ("Resolve the reason and retry: the publication continues where it stopped. "
+                     "Or send a message to change the proposal.")
+    else:
+        following = "Send a message: DAST will prepare the proposal again from what the target holds now."
+    published = [target.target for target in task.published_targets if target in task.proposal.targets]
+    return Notice(
+        level=NoticeLevel.ERROR, reason=task.publication_error, next=following,
+        done=f"Published: {', '.join(published)}." if published else "None of the targets is available yet.",
+    )
+
+
+def _materials(task: OnboardingTask, resources) -> tuple[list[DocumentBlock], dict]:
+    """What the investigation works from: attachments and the state of each prepared access."""
     blocks, data = [], {}
-    if proposal.descriptions:
-        blocks.append(
-            DocumentBlock(
-                id="descriptions",
-                kind="table",
-                title="Target descriptions",
-                data_key="descriptions",
-                required=True,
-                columns={
-                    "target": "Target",
-                    "publication": "Publication",
-                    "description": "Description",
-                    "scenario": "Type",
-                    "component_type": "Component",
-                },
-            )
-        )
-        replaced = {item.target for item in proposal.targets if item.replaces_revision is not None}
-        data["descriptions"] = [
-            {**item.model_dump(mode="json"),
-             "publication": "Replaces the existing target" if item.target in replaced else "New target"}
-            for item in proposal.descriptions
-        ]
-    if proposal.checks:
-        blocks.append(
-            DocumentBlock(
-                id="checks",
-                kind="checks",
-                title="Checks in this exact proposal",
-                data_key="checks",
-                required=True,
-                columns={
-                    "target": "Target",
-                    "asset": "Asset",
-                    "category": "Floor / exploration",
-                    "id": "Check",
-                    "skill": "Method",
-                    "scope": "Scope",
-                    "configuration": "Parameters",
-                },
-            )
-        )
-        data["checks"] = [
-            {**item.model_dump(mode="json"), "configuration": {
-                key: value for key, value in item.configuration.items()
-                if key not in {"id", "skill", "scope"}
-            }}
-            for item in proposal.checks
-        ]
-    blocks.extend(
-        (
-            DocumentBlock(id="proposal", kind="text", title="Proposed targets", data_key="proposal", required=True),
-            DocumentBlock(
-                id="review", kind="text", title="Checks, access and fixtures", data_key="review", required=True
-            ),
-            DocumentBlock(
-                id="limitations", kind="text", title="Coverage limitations", data_key="limitations", required=True
-            ),
-            DocumentBlock(
-                id="bindings", kind="text", title="Project binding parameters", data_key="bindings", required=True
-            ),
-        )
-    )
-    data.update(
-        proposal=proposal.summary,
-        review=proposal.review,
-        limitations=list(proposal.limitations),
-        bindings=[
-            {"target": target.target, **target.binding.model_dump(mode="json")}
-            for target in proposal.targets
-            if target.binding is not None
-        ],
-    )
-    return blocks, data
-
-
-def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...] = ()) -> OnboardingDocument:
-    blocks = [
-        DocumentBlock(id="state", kind="text", title="Investigation status", data_key="state"),
-        DocumentBlock(id="conversation", kind="conversation", title="Conversation", data_key="messages", required=True),
-    ]
-    data = {
-        "state": task.state.value,
-        "messages": [
-            {
-                "id": message.id,
-                "author": message.role.value,
-                "body": message.body,
-                "created_at": datetime.fromtimestamp(message.created_at, UTC).isoformat(),
-                **({"progress": message.progress.model_dump(mode="json")} if message.progress else {}),
-            }
-            for message in task.messages
-        ],
-    }
-    actions = []
-    attachment_schema = ResourceInput.model_json_schema()
-    _resource_labels(attachment_schema)
-    attachment_schema["properties"]["replaces"]["oneOf"] = [
-        {"const": "", "title": "Add a new attachment"},
-        *({"const": resource.id, "title": resource.name} for resource in resources),
-    ]
     if resources:
         blocks.append(
             DocumentBlock(
                 id="resources",
-                kind="table",
+                kind=BlockKind.TABLE,
                 title="Current attachments",
                 data_key="resources",
+                tab=DocumentTab.MATERIALS,
                 columns={"name": "File", "kind": "Type", "provenance": "Origin / revision"},
             )
         )
@@ -204,54 +175,62 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
         blocks.append(
             DocumentBlock(
                 id="preparation",
-                kind="table",
+                kind=BlockKind.TABLE,
                 title="Research operations and access verification",
                 data_key="preparation",
+                tab=DocumentTab.MATERIALS,
                 required=True,
                 columns={"description": "Operation", "state": "State", "detail": "Evidence / next step"},
             )
         )
         data["preparation"] = [item.model_dump(mode="json") for item in task.preparation]
+    return blocks, data
+
+
+def _notices(task: OnboardingTask) -> tuple[list[DocumentBlock], dict]:
+    """What the operator should know on every tab."""
+    blocks, data = [], {}
     if task.pending_preparation is not None:
         blocks.append(
             DocumentBlock(
-                id="active-preparation", kind="text", title="Current research operation", data_key="active_preparation"
+                id="active-preparation", kind=BlockKind.TEXT, title="Current research operation",
+                data_key="active_preparation",
             )
         )
         data["active_preparation"] = task.pending_preparation.description
-    if task.research_error:
-        blocks.append(
-            DocumentBlock(
-                id="research-error",
-                kind="text",
-                title="Investigation needs attention",
-                data_key="research_error",
-                required=True,
-            )
-        )
-        data["research_error"] = task.research_error
-    if task.publication_error:
-        blocks.append(
-            DocumentBlock(
-                id="publication-error",
-                kind="text",
-                title="Publication needs attention",
-                data_key="publication_error",
-                required=True,
-            )
-        )
-        data["publication_error"] = task.publication_error
-    if task.published_targets:
-        blocks.append(
-            DocumentBlock(
-                id="published-targets",
-                kind="table",
-                title="Published targets",
-                data_key="published_targets",
-                columns={"target": "Target", "revision": "Revision"},
-            )
-        )
-        data["published_targets"] = [target.model_dump(mode="json") for target in task.published_targets]
+
+    def notify(name, title, notice):
+        blocks.append(DocumentBlock(id=name, kind=BlockKind.NOTICE, title=title, data_key=name, required=True))
+        data[name] = notice.model_dump(mode="json")
+
+    if task.publication_failed or (task.state == OnboardingState.PUBLISHING and task.publication_error):
+        notify("publication_error", "The publication did not finish", _publication_notice(task))
+    elif task.state == OnboardingState.FAILED:
+        notify("research_error", "The investigation stopped", Notice(
+            level=NoticeLevel.ERROR, reason=task.research_error,
+            done="The conversation, the research notes and the target drafts are kept.",
+            next="Send a message to continue from there.",
+        ))
+    if task.proposal_reworked:
+        notify("reworked", "This is the previous proposal", Notice(
+            level=NoticeLevel.INFO, reason="It does not include your latest messages, so it cannot be approved.",
+            next="An updated proposal will replace it here.",
+        ))
+    return blocks, data
+
+
+def _attachment_schema(resources) -> dict:
+    schema = ResourceInput.model_json_schema()
+    _resource_labels(schema)
+    schema["properties"]["replaces"]["oneOf"] = [
+        {"const": "", "title": "Add a new attachment"},
+        *({"const": resource.id, "title": resource.name} for resource in resources),
+    ]
+    return schema
+
+
+def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[DocumentAction]:
+    actions = []
     context = {"expected_revision": task.revision}
     if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,
                           OnboardingState.DELETING, OnboardingState.DELETED}:
@@ -276,7 +255,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 href=onboarding_href("attach", task_id=task.id),
                 context=context,
                 transport="file",
-                form_schema=attachment_schema,
+                form_schema=_attachment_schema(resources),
             )
         )
         settings_schema = _input_schema(OnboardingInput, resources=resources,
@@ -293,28 +272,17 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                 ui_schema={"prompt": {"ui:widget": "textarea"}},
             )
         )
-    if task.proposal is not None:
-        proposal_blocks, proposal_data = _proposal_view(task.proposal)
-        blocks.extend(proposal_blocks)
-        data.update(proposal_data)
-    retry_publication = (
-        task.state == OnboardingState.FAILED
-        and bool(task.publication_error)
-        and task.proposal is not None
-        and task.approved_digest == task.proposal_digest
-    )
-    if task.state == OnboardingState.PROPOSED or retry_publication:
+    if approvable and (task.state == OnboardingState.PROPOSED or task.publication_retryable):
         actions.append(
             DocumentAction(
                 id="approve",
-                label="Retry this approved publication" if retry_publication else "Approve and publish",
+                label="Retry this approved publication" if task.publication_retryable else "Approve and publish",
                 href=onboarding_href("approve", task_id=task.id),
                 input_key="",
+                prominent=True,
                 form_schema={"type": "object", "additionalProperties": False},
                 context={**context, "proposal_digest": task.proposal_digest},
-                confirmation=(
-                    "I approve the displayed descriptions, checks, access evidence, limitations and binding parameters."
-                ),
+                confirmation=_approval(task.proposal),
             )
         )
     if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING, OnboardingState.PUBLISHED,
@@ -339,11 +307,61 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
                          "Any active investigation will be stopped. "
                          "Published targets and bindings will remain available.",
         ))
+    return actions
+
+
+def task_document(
+    task: OnboardingTask, resources: tuple[OnboardingResource, ...] = (), *, view: ProposalView,
+) -> OnboardingDocument:
+    stages = _stages(task)
+    blocks = [
+        DocumentBlock(id="stages", kind=BlockKind.STAGES, title="Progress", data_key="stages") if stages else
+        DocumentBlock(id="state", kind=BlockKind.TEXT, title="Investigation status", data_key="state"),
+        DocumentBlock(id="conversation", kind=BlockKind.CONVERSATION, title="Conversation", data_key="messages",
+                      required=True),
+    ]
+    data = {
+        "state": task.state.value,
+        "stages": stages,
+        "messages": [
+            {
+                "id": message.id,
+                "author": message.role.value,
+                "body": message.body,
+                "created_at": datetime.fromtimestamp(message.created_at, UTC).isoformat(),
+                **({"progress": message.progress.model_dump(mode="json")} if message.progress else {}),
+            }
+            for message in task.messages
+        ],
+    }
+    notice_blocks, notice_data = _notices(task)
+    blocks.extend(notice_blocks)
+    data.update(notice_data)
+    if task.published_targets:
+        blocks.append(
+            DocumentBlock(
+                id="published-targets",
+                kind=BlockKind.TABLE,
+                title="Published targets",
+                data_key="published_targets",
+                tab=DocumentTab.OVERVIEW,
+                columns={"target": "Target", "revision": "Revision"},
+            )
+        )
+        data["published_targets"] = [target.model_dump(mode="json") for target in task.published_targets]
+    proposal = view.render(task.proposal) if task.proposal is not None else None
+    if proposal is not None:
+        blocks.extend(proposal.blocks)
+        data.update(proposal.data)
+    material_blocks, material_data = _materials(task, resources)
+    blocks.extend(material_blocks)
+    data.update(material_data)
     return _seal(
         OnboardingDocument(
             title=(", ".join(target.target for target in task.proposal.targets) if task.proposal else
                    task.request.target_url or shorten(task.request.prompt, width=100, placeholder="…")
                    or "Target investigation"),
+            status=_status(task),
             description=task.request.target_url,
             poll_after_seconds=10
             if task.state
@@ -356,7 +374,7 @@ def task_document(task: OnboardingTask, resources: tuple[OnboardingResource, ...
             else None,
             required_renderers=tuple(dict.fromkeys(("form", "file", *(block.kind for block in blocks)))),
             blocks=tuple(blocks),
-            actions=tuple(actions),
+            actions=tuple(_actions(task, resources, approvable=proposal is not None and proposal.complete)),
             data=data,
         )
     )

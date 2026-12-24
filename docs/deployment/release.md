@@ -97,7 +97,11 @@ access database is no longer consulted.
 Proposal checks persist their configuration once; their display columns are derived
 on read. Existing proposal digests and approvals remain valid.
 
-An engine without support for this proposal representation, persisted progress,
+Release an integrator that renders the onboarding document before the engine that sends
+it: a consumer without one of the block kinds in `required_renderers` disables the form.
+
+An engine without support for this proposal representation (structured limitations,
+explanations of components and checks, `withheld_files`, `proposal_refused`), persisted progress steps,
 `deleting`/`deleted` task states or an unfinished publication's `activated_targets`
 cannot read those records. The last one is gone once that publication completes or its
 task is deleted, so settle unfinished publications before rolling back. Stop the worker and gateway before restoring a

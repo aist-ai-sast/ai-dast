@@ -27,8 +27,7 @@ from dastlib.domain.onboarding_models import (
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.gateway import integrators
-from dastlib.gateway.onboarding_descriptor import task_document
-from dastlib.onboarding.research_models import parse_research_result
+from dastlib.onboarding.research_models import NOTES_FILE, parse_research_result
 from dastlib.onboarding.research_session import (
     REFUSAL_FILE,
     ResearchSession,
@@ -48,7 +47,12 @@ from dastlib.workflow import agent_input_context, agent_input_projection, facts
 from dastlib.workflow.agent_result_models import AgentResultInvalid
 from git import Actor, Repo
 
-from tests.helpers.onboarding_targets import onboarding_integrator, public_api_target
+from tests.helpers.onboarding_targets import (
+    onboarding_document,
+    onboarding_integrator,
+    public_api_target,
+    write_proposal_text,
+)
 
 
 @pytest.fixture
@@ -69,6 +73,8 @@ class Researcher:
 
     def hand_in(self, task, drafts, accept):
         answer = dict(self.result)
+        if "notes" in answer:
+            (drafts / NOTES_FILE).write_text(answer.pop("notes"))
         for draft in answer.get("drafts", ()):
             directory = drafts / draft["target"]["name"]
             directory.mkdir(parents=True, exist_ok=True)
@@ -76,7 +82,8 @@ class Researcher:
             for name, content in draft.get("files", {}).items():
                 (directory / name).write_text(content)
         if "drafts" in answer:
-            answer |= {"review": {}, "limitations": answer.get("limitations", []), "drafts": [
+            write_proposal_text(drafts, answer.pop("limitations", ()))
+            answer |= {"drafts": [
                 {**{key: value for key, value in draft.items() if key != "files"}, "target": draft["target"]["name"]}
                 for draft in answer["drafts"]
             ]}
@@ -87,6 +94,7 @@ class Researcher:
     def investigate(self, turn):
         turn.guard()
         self.packets.append(turn.task)
+        self.notes = (turn.drafts / NOTES_FILE).read_text()
         if self.during:
             self.during(turn.task)
         turn.guard()
@@ -227,8 +235,9 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
         json.load(sys.stdin)
         subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        blocks = [{{'type':'thinking','thinking':'Research started'}},
-                  {{'type':'text','text':'Inspecting existing targets'}}]
+        blocks = [{{'type':'text','text':'Inspecting existing targets'}},
+                  {{'type':'tool_use','name':'Bash','input':{{'command':'ls','description':'List the targets'}}}},
+                  {{'type':'tool_use','name':'StructuredOutput','input':{{}}}}]
         print(json.dumps({{'type':'assistant','message':{{'content':blocks}}}}), flush=True)
         time.sleep(120)
     """))
@@ -248,23 +257,26 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
         deadline = time.monotonic() + 10
         while thread.is_alive() and time.monotonic() < deadline:
             current = worker.store.get(task.owner, task.id)
-            messages = task_document(current).data["messages"]
-            if marker.exists() and "Inspecting existing targets" in messages[-1].get("progress", {}).get("text", ""):
+            messages = onboarding_document(worker.runtime, current)["data"]["messages"]
+            if marker.exists() and any(
+                step["actions"] for step in messages[-1].get("progress", {}).get("steps", ())
+            ):
                 break
             time.sleep(.05)
         assert marker.exists(), results
         assert thread.is_alive()
         progress = messages[-1]
-        assert "Research started" in progress["progress"]["text"]
-        assert "Inspecting existing targets" in progress["progress"]["text"]
+        step, = progress["progress"]["steps"]
+        assert (step["text"], step["actions"], step["latest_action"]) == (
+            "Inspecting existing targets", 1, "List the targets")
         assert not progress["progress"]["completed_at"]
         current = worker.store.get(task.owner, task.id)
         worker.store.request_delete(task.owner, task.id, "delete", expected_revision=current.revision)
         thread.join(timeout=10)
         assert not thread.is_alive()
-        settled = task_document(worker.store.get(task.owner, task.id)).data["messages"][-1]
+        settled = onboarding_document(worker.runtime, task)["data"]["messages"][-1]
         assert settled["id"] == progress["id"]
-        assert settled["progress"]["text"] == progress["progress"]["text"]
+        assert settled["progress"]["steps"] == progress["progress"]["steps"]
         second = OnboardingWorker(worker.runtime)
         second.run_once()
         size = marker.stat().st_size
@@ -316,7 +328,7 @@ def test_research_continues_after_restart_and_only_exact_approval_activates(isol
     )
     restarted = OnboardingWorker(worker.runtime, session=next_session)
     question = restarted.run_once()
-    assert next_session.packets[0].research_notes == "Check session role"
+    assert next_session.notes == "Check session role"
     assert question.state == OnboardingState.WAITING
     restarted.store.add_message(
         task.owner,
@@ -704,13 +716,13 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
         from pathlib import Path
         instruction = sys.stdin.read()
         state = Path(os.environ['HOME']) / 'session.json'
-        result = {{'decision': 'question', 'message': 'Which deployment address?'}}
+        result = {{'decision': 'question'}}
         if '--resume' in sys.argv:
             assert sys.argv[sys.argv.index('--resume') + 1] == json.loads(state.read_text())['id']
-            assert 'notes' in instruction and {str(tmp_path / 'drafts')!r} in instruction
+            assert 'message' in instruction and {str(tmp_path / 'drafts')!r} in instruction
             assert '--session-id' not in sys.argv
             if {corrected!r}:
-                result['notes'] = 'Previously researched evidence retained'
+                result['message'] = 'Which deployment address?'
         else:
             assert not state.exists(), 'research was repeated instead of resumed'
             json.loads(instruction)
@@ -733,10 +745,10 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
     turn = ResearchTurn(_claim(task), task, workspace, tmp_path / "drafts", lambda: None, accept=accept)
     if corrected:
         result = session.investigate(turn)
-        assert result.notes == "Previously researched evidence retained"
+        assert result.message == "Which deployment address?"
         assert accepted == [result]
     else:
-        with pytest.raises(AgentResultInvalid, match="then after correction.*notes"):
+        with pytest.raises(AgentResultInvalid, match="then after correction.*message"):
             session.investigate(turn)
         assert accepted == []
 
@@ -789,9 +801,8 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
                 "assert open(prompt_path).read(), 'research prompt must be readable inside the sandbox'",
                 f"assert open({str(corpus / 'onboard-target.md')!r}).read(), 'onboarding contract must be readable'",
                 "print(json.dumps({'type': 'result', 'subtype': 'success', 'structured_output': "
-                "{'result': {'decision': 'question', 'message': 'Please provide the source archive', "
-                "'notes': packet['research_notes'], 'review': {'diagnostic': "
-                "os.environ.get('ANTHROPIC_AUTH_TOKEN', os.environ.get('ANTHROPIC_API_KEY'))}}}}))",
+                "{'result': {'decision': 'question', 'message': 'Provide the archive; my key is ' + "
+                "os.environ.get('ANTHROPIC_AUTH_TOKEN', os.environ.get('ANTHROPIC_API_KEY'))}}}))",
             ]
         )
     )
@@ -815,11 +826,9 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
         owner="1",
         updated_at=1,
         request=OnboardingInput(prompt="Inspect archive"),
-        research_notes="Prior research survives",
     )
     checks = threading.Event()
     result = session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, checks.set))
-    assert result.notes == task.research_notes
     assert checks.is_set()
     assert result.decision == "question"
     assert secret not in result.model_dump_json()
@@ -909,8 +918,8 @@ def test_optional_aws_uses_host_profile_and_unavailable_session_leaves_research_
     result = worker.run_once()
     assert result.state == OnboardingState.QUEUED
     assert called == ["host-session"]
-    assert "unavailable" in result.research_notes
-    assert "HTTP surface remains available" in result.research_notes
+    notes = worker.admission.prepare_notes(result).read_text()
+    assert "unavailable" in notes and "HTTP surface remains available" in notes
 
 
 def test_cleanup_failure_does_not_stop_unrelated_onboarding(isolated_dast, monkeypatch):

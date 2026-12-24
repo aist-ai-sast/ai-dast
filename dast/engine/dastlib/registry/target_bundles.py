@@ -308,6 +308,13 @@ class TargetBundleStore:
         """The target file of one kept revision."""
         return read_target_payload(self.revisions / _plain_name(name) / revision / TARGET_FILE)
 
+    def revision_files(self, name: str, revision: str) -> dict[str, str]:
+        """The text of each file one kept revision publishes, without the engine's own snapshots."""
+        directory = self.revisions / _plain_name(name) / revision
+        files = _materialized_files(read_bundle(directory, expected_revision=revision))
+        # A revision kept from a directory written by hand was never held to UTF-8.
+        return {path: (directory / path).read_text(encoding="utf-8", errors="replace") for path in sorted(files)}
+
     def checkout(self, name: str, destination: Path, *, known: tuple[str, ...] = ()) -> str:
         """Write an editable copy of what `name` holds now, without the engine's own snapshots.
 

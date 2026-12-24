@@ -3,7 +3,7 @@
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from dastlib.domain.plan_models import PlanSection
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
@@ -91,10 +91,23 @@ class ApproveOnboardingCommand(OnboardingMutation):
     proposal_digest: str = Field(min_length=1)
 
 
+class ProgressStep(BaseModel):
+    """One thing the session said it is doing, and the commands it ran before saying the next one."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    at: float
+    text: str
+    actions: int = 0
+    latest_action: str = ""
+
+
 class ResearchProgress(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    #: Read from older records only; a turn records steps.
     text: str = ""
+    steps: tuple[ProgressStep, ...] = ()
     completed_at: float | None = None
 
 
@@ -125,6 +138,8 @@ class ProposedTarget(BaseModel):
     revision: str
     replaces_revision: str | None = None
     binding: ProposedBinding | None = None
+    #: Files of the replaced revision whose text holds a credential value; None where nobody judged them.
+    withheld_files: tuple[str, ...] | None = Field(default=None, exclude_if=lambda files: files is None)
 
 
 class PublishedBinding(BaseModel):
@@ -148,6 +163,8 @@ class ProposalCheck(BaseModel):
     #: schema states the values inline.
     category: Literal[PlanSection.FLOOR, PlanSection.EXPLORE]
     configuration: dict[str, Any]
+    #: What is tried and what is at stake, for the operator; absent from older records.
+    purpose: str = Field(default="", exclude_if=lambda purpose: not purpose)
 
     @model_validator(mode="before")
     @classmethod
@@ -187,6 +204,13 @@ class ProposalCheck(BaseModel):
         return self.configuration.get("scope", "")
 
 
+class ProposalComponent(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    asset: str
+    purpose: str
+
+
 class ProposalDescription(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -194,6 +218,27 @@ class ProposalDescription(BaseModel):
     description: str
     scenario: str
     component_type: str
+    #: The target and its components explained to the operator; absent from older records.
+    summary: str = Field(default="", exclude_if=lambda summary: not summary)
+    components: tuple[ProposalComponent, ...] = Field(default=(), exclude_if=lambda components: not components)
+
+
+class LimitationImportance(StrEnum):
+    #: The operator should weigh it before approving.
+    DECISION = "decision"
+    #: Worth knowing, and does not change the decision.
+    NOTE = "note"
+
+
+class ProposalLimitation(BaseModel):
+    """One gap in what the target will cover, as research explains it to the operator."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    title: str
+    detail: str
+    importance: LimitationImportance = Field(
+        description="`decision` when the operator should weigh it before approving, otherwise `note`")
 
 
 class OnboardingProposal(BaseModel):
@@ -201,8 +246,10 @@ class OnboardingProposal(BaseModel):
 
     summary: str
     targets: tuple[ProposedTarget, ...] = Field(min_length=1)
-    review: dict[str, Any]
-    limitations: tuple[str, ...] = ()
+    #: Accepted so older records still load. Working notes, not written for the operator, so nothing shows it.
+    review: dict[str, Any] = Field(default_factory=dict)
+    #: Older records hold text alone.
+    limitations: tuple[ProposalLimitation | str, ...] = ()
     descriptions: tuple[ProposalDescription, ...] = ()
     checks: tuple[ProposalCheck, ...] = ()
 
@@ -226,10 +273,13 @@ class OnboardingTask(BaseModel):
     activated_targets: list[ProposedTarget] = Field(default_factory=list, exclude_if=lambda items: not items)
     published_bindings: list[PublishedBinding] = Field(default_factory=list)
     publication_error: str = ""
+    #: This proposal itself was refused, so publishing it again cannot succeed; only a new one can.
+    proposal_refused: bool = Field(default=False, exclude_if=lambda refused: not refused)
     storage_receipt: str = ""
     lease_token: str = ""
     lease_until: float = 0
     claimed_input_revision: int = 0
+    #: Read from older records only; research keeps its notes in a file beside the drafts.
     research_notes: str = ""
     research_error: str = ""
     research_turns: int = 0
@@ -244,6 +294,24 @@ class OnboardingTask(BaseModel):
         if isinstance(value, dict):
             value = {key: item for key, item in value.items() if key != "access"}
         return value
+
+    @property
+    def publication_failed(self) -> bool:
+        """Whether the task stopped in publication, rather than in research."""
+        return self.state == OnboardingState.FAILED and bool(self.publication_error) and self.proposal is not None
+
+    @property
+    def publication_retryable(self) -> bool:
+        """Whether publishing the approved proposal once more could succeed after its publication was refused."""
+        return (self.publication_failed and self.approved_digest == self.proposal_digest
+                and not self.proposal_refused)
+
+    @property
+    def proposal_reworked(self) -> bool:
+        """Whether research is replacing the proposal after newer operator input."""
+        return self.proposal is not None and not self.publication_failed and self.state in {
+            OnboardingState.QUEUED, OnboardingState.RESEARCHING, OnboardingState.WAITING, OnboardingState.FAILED,
+        }
 
     def placed_revisions(self, target: str) -> tuple[str, ...]:
         """The revisions of `target` this task put in the catalog itself."""
@@ -264,15 +332,74 @@ class OnboardingClaim(BaseModel):
     input_revision: int
 
 
+class BlockKind(StrEnum):
+    """The renderers a document may ask its consumer for."""
+
+    CHECKS = "checks"
+    CONVERSATION = "conversation"
+    FACTS = "facts"
+    FILES = "files"
+    NOTICE = "notice"
+    POINTS = "points"
+    STAGES = "stages"
+    TABLE = "table"
+    TEXT = "text"
+
+
+class DocumentTab(StrEnum):
+    OVERVIEW = "Overview"
+    CHECKS = "Checks"
+    FILES = "Files"
+    LIMITATIONS = "Limitations"
+    BINDING = "Project binding"
+    MATERIALS = "Materials"
+
+
+class NoticeLevel(StrEnum):
+    """How much a notice asks of the operator."""
+
+    ERROR = "error"
+    INFO = "info"
+
+
+class Notice(BaseModel):
+    """The content of a notice block: what happened, what is kept, and the operator's next step."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    level: NoticeLevel
+    reason: str
+    done: str = ""
+    next: str = ""
+
+
+class DocumentColumn(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    key: str
+    label: str
+
+
 class DocumentBlock(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str
-    kind: str
+    kind: BlockKind
     title: str
     data_key: str
+    #: Blocks naming the same tab are shown together under it; one without a tab is always in view.
+    tab: str = ""
+    #: How many entries the block holds, for its tab's heading.
+    count: int | None = None
     required: bool = False
-    columns: dict[str, str] = Field(default_factory=dict)
+    #: In reading order: a list, because neither JSON nor its readers keep the order of an object's keys.
+    columns: tuple[DocumentColumn, ...] = ()
+
+    @field_validator("columns", mode="before")
+    @classmethod
+    def _named_columns(cls, value):
+        """The engine writes columns as `{key: label}`."""
+        return [{"key": key, "label": label} for key, label in value.items()] if isinstance(value, dict) else value
 
 
 class DocumentFileInput(BaseModel):
@@ -299,6 +426,8 @@ class DocumentAction(BaseModel):
     context: dict[str, str | int] = Field(default_factory=dict)
     after_block: str = ""
     collapsed: bool = False
+    #: Kept in view while the operator reads the document.
+    prominent: bool = False
     file_name_field: str = ""
 
 
@@ -308,6 +437,8 @@ class OnboardingDocument(BaseModel):
     contract_version: Literal[1] = 1
     descriptor_digest: str = ""
     title: str
+    #: What the task is doing or needs from the operator, in words.
+    status: str = ""
     description: str = ""
     poll_after_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     required_renderers: tuple[str, ...] = ()

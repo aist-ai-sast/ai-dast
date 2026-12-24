@@ -3,29 +3,37 @@
 import io
 import json
 import os
+import shutil
+import sqlite3
 import zipfile
 from pathlib import Path
 
 import pytest
 import yaml
+from dastlib import kernel
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, TargetKind
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
-from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.admission import ProposalAdmission
 from dastlib.onboarding.research_models import parse_research_result
 from dastlib.onboarding.research_session import CLAIM_ENVIRONMENT, REFUSAL_FILE
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.runtime import publisher_for_runtime
 from dastlib.onboarding.store import turn_workspace
+from dastlib.registry.target_bundles import BundleInvalid
 from dastlib.workflow.agent_result_models import AgentResultInvalid
 
 from tests.helpers.git_targets import git, push_all, track
-from tests.helpers.onboarding_targets import onboarding_integrator, public_api_target
+from tests.helpers.onboarding_targets import (
+    onboarding_document,
+    onboarding_integrator,
+    public_api_target,
+    write_proposal_text,
+)
 
 
 def _hand_in(**draft):
     return {"result": {
-        "decision": "propose", "message": "Review the public surface", "notes": "", "review": {}, "limitations": [],
+        "decision": "propose", "message": "Review the public surface",
         "drafts": [{"target": "shop", "binding": {"parameters": {}}, **draft}],
     }}
 
@@ -43,6 +51,7 @@ class Research:
         owner = onboarding_integrator(runtime, name=name, targets=targets)
         self.task = self.store.create(owner, request_id, OnboardingInput(target_url="https://example.test", **request))
         self.draft = self.admission.drafts_directory(self.task) / "shop"
+        write_proposal_text(self.draft.parent)
         if provenance:
             content = io.BytesIO()
             with zipfile.ZipFile(content, "w") as archive:
@@ -63,6 +72,7 @@ class Research:
         (self.draft / "target.yaml").write_text(yaml.safe_dump(target))
         for name, content in files.items():
             (self.draft / name).write_bytes(content)
+        write_proposal_text(self.draft.parent)
 
     def admit(self, *, redact=lambda text: text, **draft):
         result = parse_research_result(_hand_in(**draft), create_binding=True)
@@ -76,7 +86,10 @@ class Research:
 
     def run(self, *command, stdin=None):
         self.workspace.env[CLAIM_ENVIRONMENT] = self.claim.model_dump_json()
-        return self.workspace.run("onboarding", *command, stdin=stdin, check=False)
+        answer = self.workspace.run("onboarding", *command, stdin=stdin, check=False)
+        if command[0] == "start-draft":
+            write_proposal_text(self.draft.parent)
+        return answer
 
     def hook(self):
         answer = self.run("check-hand-in", stdin=json.dumps({
@@ -172,7 +185,8 @@ def test_a_draft_replaces_only_the_version_it_was_made_from(isolated_dast, stora
     proposal = research.admit()
     ready = research.publish(proposal)
     assert ready.state == OnboardingState.PUBLISHED, ready.publication_error
-    assert task_document(ready).data["descriptions"][0]["publication"] == "Replaces the existing target"
+    assert onboarding_document(research.admission.runtime, ready)["data"]["target-shop"]["items"][0]["value"] == (
+        "Replaces the existing target")
     published = yaml.safe_load((existing / "target.yaml").read_text())
     assert (published["description"], published["product_family"]) == ("Edited on the host", "researched")
 
@@ -292,3 +306,197 @@ def test_an_existing_directory_that_is_no_target_is_the_operators_to_settle(isol
     (directory / "launch.md").symlink_to("/nowhere")
     refusal = research.run("start-draft", "shop").stderr
     assert "only the operator can settle" in refusal and os.fspath(directory) in refusal
+
+
+def test_the_operator_reads_what_changed_and_the_last_proposal_stays_while_it_is_reworked(isolated_dast):
+    isolated_dast.own_project()
+    accounts = {"accounts": [{"ref": "buyer", "role": "customer", "required": True}, {"ref": "viewer"}]}
+    existing = isolated_dast.add_target("shop", public_api_target("shop", auth=accounts, exclude=["old.example.test"]))
+    (existing / "setup.md").write_text("Start the shop\n")
+    research = Research(isolated_dast)
+    research.run("start-draft", "shop")
+    (research.draft / "setup.md").write_text("Start the shop and its database\n")
+    (research.draft / "fixtures.md").write_text("Create two orders\n")
+    write_proposal_text(research.draft.parent, ["Refunds are not covered"])
+    runtime = research.admission.runtime
+    ready = research.store.finish(research.claim, message="Review", proposal=research.admit())
+
+    document = onboarding_document(runtime, ready)
+
+    data = document["data"]
+    assert {row["name"]: (row["change"], row["before"], row["after"]) for row in data["files"]
+            if row["name"] != "target.yaml"} == {
+        "setup.md": ("changed", "Start the shop\n", "Start the shop and its database\n"),
+        "fixtures.md": ("added", None, "Create two orders\n"),
+    }
+    facts = {fact["icon"]: (fact["value"], fact["detail"]) for fact in data["target-shop"]["items"]}
+    assert facts["accounts"] == ("buyer, viewer", "Required: buyer")
+    assert facts["exclusions"] == ("1 host", "old.example.test")
+    assert facts["checks"] == ("1 check", "1 required, 0 exploration")
+    assert data["target-shop"]["description"] == "A shop people buy from"
+    assert data["components-shop"] == [{"asset": "api", "purpose": "Why api matters", "checks": 1}]
+    assert [check["purpose"] for check in data["checks"]] == ["Why AUTHN runs"]
+    assert all(check["title"] for check in data["checks"]), "each check is named in the words of the library"
+    assert [item["title"] for item in data["limitations"]] == ["Refunds are not covered"]
+    assert next(action for action in document["actions"] if action["id"] == "approve")["prominent"]
+
+    reworked = research.store.add_message(ready.owner, ready.id, "more", expected_revision=ready.revision,
+                                          body="Cover refunds too")
+    document = onboarding_document(runtime, reworked)
+    assert document["data"]["files"] == data["files"]
+    assert "reworked" in document["data"]
+    assert "approve" not in {action["id"] for action in document["actions"]}
+
+
+def test_an_old_file_with_a_stored_secret_is_never_sent_to_the_operator(isolated_dast):
+    isolated_dast.own_project()
+    existing = isolated_dast.add_target("shop", public_api_target("shop"))
+    (existing / "setup.md").write_text("Log in with stored-password\n")
+    (existing / "notes.md").write_text("Port 8080\n")
+    research = Research(isolated_dast)
+    research.run("start-draft", "shop")
+    (research.draft / "setup.md").write_text("Log in with the saved account\n")
+    (research.draft / "notes.md").write_text("Port 8081\n")
+    proposal = research.admit(redact=lambda text: text.replace("stored-password", "<redacted>"))
+    ready = research.store.finish(research.claim, message="Review", proposal=proposal)
+
+    # The gateway has no credential store, so it cannot recognise the value itself.
+    document = onboarding_document(research.admission.runtime, ready)
+
+    assert "stored-password" not in json.dumps(document)
+    before = {row["name"]: row["before"] for row in document["data"]["files"]}
+    assert "not shown" in before["setup.md"] and before["notes.md"] == "Port 8080\n"
+
+
+def test_earlier_files_nobody_could_judge_are_withheld(isolated_dast, monkeypatch):
+    isolated_dast.own_project()
+    store = isolated_dast.root / "accounts.json"
+    store.write_text("{}")
+    monkeypatch.setenv("DAST_ORG_CONFIG", str(isolated_dast.overlay_org(creds_path=str(store))))
+    existing = isolated_dast.add_target("shop", public_api_target("shop"))
+    (existing / "setup.md").write_text("Log in with an unknown password\n")
+    research = Research(isolated_dast)
+    research.run("start-draft", "shop")
+    (research.draft / "setup.md").write_text("Log in with the saved account\n")
+    store.write_text("damaged")
+    proposal = research.admit(redact=research.store.redactor)
+    ready = research.store.finish(research.claim, message="Review", proposal=proposal)
+
+    document = onboarding_document(research.admission.runtime, ready)
+
+    assert "unknown password" not in json.dumps(document)
+
+
+def test_a_proposal_saved_by_an_earlier_version_is_read_and_published_as_approved(isolated_dast):
+    isolated_dast.own_project()
+    research = Research(isolated_dast)
+    research.write(public_api_target("shop"))
+    ready = research.store.finish(research.claim, message="Review", proposal=research.admit())
+    saved = ready.model_dump(mode="json")
+    saved["proposal"].update(review={"evidence": "The API was reachable"}, limitations=["Refunds are not covered"])
+    for target in saved["proposal"]["targets"]:
+        target.pop("withheld_files", None)
+    for item in (*saved["proposal"]["descriptions"], *saved["proposal"]["checks"]):
+        for added in ("summary", "components", "purpose"):
+            item.pop(added, None)
+    saved["proposal_digest"] = kernel.canonical_digest(saved["proposal"])
+    with sqlite3.connect(research.store.database) as connection:
+        connection.execute("UPDATE onboarding_tasks SET document=? WHERE id=?", (json.dumps(saved), ready.id))
+
+    document = onboarding_document(research.admission.runtime, ready)
+
+    assert document["data"]["target-shop"]["description"] == saved["proposal"]["descriptions"][0]["description"]
+    assert [item["title"] for item in document["data"]["limitations"]] == ["Refunds are not covered"]
+    approval = next(action for action in document["actions"] if action["id"] == "approve")
+    research.store.approve(ready.owner, ready.id, "approve", expected_revision=ready.revision,
+                           proposal_digest=approval["context"]["proposal_digest"])
+    published = publisher_for_runtime(research.admission.runtime).publish(ready.owner, ready.id)
+    assert published.state == OnboardingState.PUBLISHED, published.publication_error
+
+
+@pytest.mark.parametrize(("error", "retry", "following"), [
+    (OSError("remote unavailable"), False, "keeps retrying"),
+    (ValueError("unsaved checkout"), True, "retry"),
+    (BundleInvalid("changed content"), False, "prepare the proposal again"),
+])
+def test_a_failed_publication_says_what_to_do_next(isolated_dast, error, retry, following):
+    isolated_dast.own_project()
+    research = Research(isolated_dast)
+    research.write(public_api_target("shop"))
+    ready = research.store.finish(research.claim, message="Review", proposal=research.admit())
+    approved = research.store.approve(ready.owner, ready.id, "approve", expected_revision=ready.revision,
+                                      proposal_digest=ready.proposal_digest)
+    publisher = publisher_for_runtime(research.admission.runtime)
+
+    class Refusing:
+        def admit(self, directory, *, approved_in_place):
+            raise error
+
+    publisher.persistence = Refusing()
+    publisher.publish(ready.owner, ready.id)
+
+    document = onboarding_document(research.admission.runtime, approved)
+    notice = document["data"]["publication_error"]
+    assert notice["reason"] == str(error) and following in notice["next"]
+    assert ("approve" in {action["id"] for action in document["actions"]}) is retry
+
+
+def test_a_failed_investigation_says_why_and_offers_the_chat(research):
+    failed = research.store.fail(research.claim, error="The model is unavailable")
+    document = onboarding_document(research.admission.runtime, failed)
+    assert document["data"]["research_error"]["reason"] == "The model is unavailable"
+    assert "message" in {action["id"] for action in document["actions"]}
+
+
+def test_a_stopped_task_promises_nothing(isolated_dast):
+    isolated_dast.own_project()
+    research = Research(isolated_dast)
+    research.write(public_api_target("shop"))
+    ready = research.store.finish(research.claim, message="Review", proposal=research.admit())
+    runtime = research.admission.runtime
+    assert "approve" in {action["id"] for action in onboarding_document(runtime, ready)["actions"]}
+
+    cancelled = research.store.cancel(ready.owner, ready.id, "cancel", expected_revision=ready.revision)
+
+    document = onboarding_document(runtime, cancelled)
+    assert not [block["id"] for block in document["blocks"] if block["kind"] == "notice"]
+    assert "approve" not in {action["id"] for action in document["actions"]}
+
+
+def test_a_proposal_whose_files_are_gone_cannot_be_approved(isolated_dast):
+    isolated_dast.own_project()
+    research = Research(isolated_dast)
+    research.write(public_api_target("shop"))
+    proposal = research.admit()
+    ready = research.store.finish(research.claim, message="Review", proposal=proposal)
+    shutil.rmtree(research.admission.bundles.revisions / "shop" / proposal.targets[0].revision)
+
+    document = onboarding_document(research.admission.runtime, ready)
+
+    notice = document["data"]["unreadable-shop"]
+    assert notice["level"] == "error" and notice["reason"]
+    assert str(research.admission.bundles.revisions) not in notice["reason"]
+    assert "approve" not in {action["id"] for action in document["actions"]}
+
+
+def test_a_proposal_explains_exactly_what_its_target_declares(research):
+    research.write(public_api_target("shop"))
+    text = research.draft.parent / "proposal.yaml"
+    written = text.read_text()
+    text.write_text(written.replace("AUTHN", "RETIRED"))
+    refusal = research.hook()["permissionDecisionReason"]
+    assert "does not explain AUTHN" in refusal and "explains RETIRED" in refusal
+    text.write_text("targets: {}\nlimitations: []\n")
+    assert "does not explain this target" in research.hook()["permissionDecisionReason"]
+    text.write_text(written)
+    assert research.hook() == {}
+
+
+def test_a_proposal_is_refused_until_its_limitations_can_be_read(research):
+    research.write(public_api_target("shop"))
+    (research.draft.parent / "proposal.yaml").write_text(
+        "targets: {}\nlimitations:\n- title: Refunds are not covered\n")
+    refusal = research.hook()["permissionDecisionReason"]
+    assert "limitations/0/detail" in refusal and "limitations/0/importance" in refusal
+    write_proposal_text(research.draft.parent, ["Refunds are not covered"])
+    assert research.hook() == {}

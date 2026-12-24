@@ -1,5 +1,6 @@
 ---
 name: auth
+description: Hunt session flaws on the assigned fixture
 arguments: [target_url]
 ---
 

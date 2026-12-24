@@ -4,6 +4,7 @@ import logging
 import shutil
 import threading
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -89,10 +90,7 @@ class OnboardingWorker:
                 detail = str(error) if isinstance(error, (ValueError, OSError, RuntimeError)) else type(error).__name__
             try:
                 if self.stopping.is_set():
-                    task = self.store.get(claim.owner, claim.task_id)
-                    return self.store.checkpoint(
-                        claim, notes=task.research_notes, message="Research paused for worker restart."
-                    )
+                    return self.store.checkpoint(claim, message="Research paused for worker restart.")
                 return self.store.fail(claim, error=f"Research did not finish: {detail}")
             except OnboardingConflict:
                 # Cancellation or a replacement worker owns the result; this worker cannot overwrite it.
@@ -143,46 +141,42 @@ class OnboardingWorker:
             receipt = self.preparation.execute(claim, task.pending_preparation, resources=resources, guard=guard)
             return self.store.checkpoint(
                 claim,
-                notes=task.research_notes,
                 message=f"Recovered preparation {receipt.key}: {receipt.state}. {receipt.detail}",
             )
+        self.admission.prepare_notes(task)
         accepted = self.session.investigate(ResearchTurn(
             claim, task, workspace, self.admission.drafts_directory(task), guard, resources,
             accept=lambda result, redact: AcceptedResearch(result, self.admission.admit(claim, result, redact=redact)),
-            progress=lambda text: self._progress(claim, text),
+            progress=partial(self._progress, claim),
         ))
         result = accepted.result
         guard()
         if result.decision == ResearchDecision.AWS:
             observation = investigate_aws(task, result.aws, guard=guard)
-            return self.store.checkpoint(
-                claim,
-                notes=result.notes + "\nAWS observation: " + observation.model_dump_json(exclude_none=True),
-                message=result.message + "\n" + observation.limitation,
-            )
+            self.admission.add_note(task, "AWS observation: " + observation.model_dump_json(exclude_none=True))
+            return self.store.checkpoint(claim, message=result.message + "\n" + observation.limitation)
         if result.decision == ResearchDecision.EXECUTE:
             try:
                 receipt = self.preparation.execute(claim, result.operation, resources=resources, guard=guard)
             except ValueError as error:
-                return self.store.checkpoint(claim, notes=result.notes, message=f"Preparation is unavailable: {error}")
+                return self.store.checkpoint(claim, message=f"Preparation is unavailable: {error}")
             return self.store.checkpoint(
                 claim,
-                notes=result.notes,
                 message=f"{result.message}\nPreparation {receipt.key}: {receipt.state}. {receipt.detail}",
             )
         return self._apply(claim, result, proposal=accepted.proposal)
 
-    def _progress(self, claim, text):
+    def _progress(self, claim, **step):
         try:
-            self.store.record_progress(claim, text)
+            self.store.record_progress(claim, **step)
         except OnboardingConflict:
             # Drain the process output after cancellation; the authority watcher owns its stop.
             return
 
     def _apply(self, claim, result: ResearchResult, *, proposal=None):
         if result.decision == ResearchDecision.CONTINUE:
-            return self.store.checkpoint(claim, notes=result.notes, message=result.message)
+            return self.store.checkpoint(claim, message=result.message)
         if result.decision == ResearchDecision.QUESTION:
-            return self.store.finish(claim, notes=result.notes, message=result.message)
+            return self.store.finish(claim, message=result.message)
         self._guard(claim)
-        return self.store.finish(claim, notes=result.notes, message=result.message, proposal=proposal)
+        return self.store.finish(claim, message=result.message, proposal=proposal)

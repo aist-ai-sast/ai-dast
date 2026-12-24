@@ -277,7 +277,10 @@ refusal resumes the same Claude session with the existing `build_correction_inpu
 correct the refused output while retaining the investigation and its evidence.
 Research keeps each target as an ordinary target directory in the task's private draft
 directory, which survives between turns; its answer names the directory and carries no file
-contents. `onboarding/admission.py` is the one judgement of those drafts. It reports
+contents. Two more files live beside them: `proposal.yaml`, what the operator
+reads (the target, its components and checks in plain words, and the coverage gaps), without which
+no proposal is accepted, and `notes.md`, what research hands to its next turn.
+`onboarding/admission.py` is the one judgement of those drafts. It reports
 together the problems of the specification, accounts, tracker transport, file contents,
 name ownership and access; source repositories, dependencies and the project binding are
 judged through the specification, so theirs follow once it is valid.

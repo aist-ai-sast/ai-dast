@@ -32,5 +32,5 @@ def test_research_goes_on_with_its_notes_when_a_recipe_names_an_unavailable_acco
     result = OnboardingWorker(worker.runtime, session=session).run_once()
 
     assert result.id == task.id and result.state != OnboardingState.FAILED
-    assert result.research_notes == "The login route is known"
+    assert worker.admission.prepare_notes(task).read_text() == "The login route is known"
     assert reason in result.model_dump_json()

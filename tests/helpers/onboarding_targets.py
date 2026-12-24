@@ -1,6 +1,8 @@
 """The target a research turn drafts and the integrator it works for, shared by every onboarding case."""
 
-from dastlib.gateway import integrators
+import yaml
+from dastlib.gateway import integrators, onboarding_service
+from dastlib.onboarding.research_models import PROPOSAL_FILE
 
 
 def public_api_target(name, **changes) -> dict:
@@ -28,3 +30,26 @@ def onboarding_integrator(runtime, *, name="research", targets=()) -> str:
             expires_at=None, now=runtime.now(), capabilities=["targets:onboard"],
         )
     return str(owner["id"])
+
+
+def onboarding_document(runtime, task) -> dict:
+    """The document the gateway serves the task's owner."""
+    owner = {"id": int(task.owner), "capabilities": ["targets:onboard"]}
+    return onboarding_service.read(runtime, owner, task.id)["document"]
+
+
+def write_proposal_text(drafts, limitations=()):
+    """What a research session tells the operator about the drafts it leaves beside this file."""
+    targets = {}
+    for file in drafts.glob("*/target.yaml"):
+        target = yaml.safe_load(file.read_text())
+        checks = [check for owner in (target, *target.get("assets", ()))
+                  for section in ("required_checks", "explore") for check in owner.get(section, ())]
+        targets[file.parent.name] = {
+            "summary": "A shop people buy from",
+            "components": {asset["id"]: f"Why {asset['id']} matters" for asset in target.get("assets", ())},
+            "checks": {check["id"]: f"Why {check['id']} runs" for check in checks},
+        }
+    (drafts / PROPOSAL_FILE).write_text(yaml.safe_dump({"targets": targets, "limitations": [
+        {"title": title, "detail": "What it leaves out", "importance": "note"} for title in limitations
+    ]}))

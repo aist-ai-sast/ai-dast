@@ -118,7 +118,7 @@ def test_running_gateway_discovers_and_refreshes_approved_instance_targets(isola
             target = public_api_target("application", description=description)
             (draft / "target.yaml").write_text(yaml.safe_dump(target))
             manifest = publisher.bundles.prepare(draft)
-            proposal = OnboardingProposal(summary=description, review={"coverage": "Public endpoints only"},
+            proposal = OnboardingProposal(summary=description,
                                            targets=(ProposedTarget(
                 target=manifest.target, revision=manifest.revision, replaces_revision=revision,
             ),))

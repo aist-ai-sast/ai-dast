@@ -19,15 +19,18 @@ from dastlib.domain.onboarding_models import (
     OnboardingProposal,
     OnboardingState,
     OnboardingTask,
+    ProgressStep,
     ResearchProgress,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind, ResourceUploadCommand
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
+from dastlib.registry.target_bundles import ActivationConflict
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.shared_files import create_directory, share_file
 
-# The chat keeps a bounded excerpt; the session log retains the complete redacted stream.
-PROGRESS_TEXT_LIMIT = 16 * 1024
+# The chat keeps the latest steps; the session log retains the complete redacted stream.
+PROGRESS_STEPS = 100
+PROGRESS_STEP_TEXT = 600
 
 
 class OnboardingNotFound(LookupError):
@@ -246,7 +249,7 @@ class OnboardingStore:
             for target in task.proposal.targets:
                 owned = self._target_owned(connection, task.owner, target.target)
                 if not owned and target.target in active_targets and target.replaces_revision is None:
-                    raise OnboardingConflict("existing target requires an explicit replacement revision")
+                    raise ActivationConflict("this name was taken by another target since the proposal was prepared")
                 connection.execute(
                     "INSERT INTO onboarding_target_owners(target, owner) VALUES (?, ?) ON CONFLICT(target) DO NOTHING",
                     (target.target, task.owner),
@@ -325,9 +328,10 @@ class OnboardingStore:
         task.messages.append(self._message(MessageRole.OPERATOR, body, resource_refs))
         task.input_revision += 1
         task.revision += 1
-        task.proposal = None
-        task.proposal_digest = task.approved_digest = task.approval_request_id = ""
-        task.research_error = ""
+        # The last proposal stays readable while it is reworked; without its approval it cannot be published.
+        task.approved_digest = task.approval_request_id = ""
+        task.research_error = task.publication_error = ""
+        task.proposal_refused = False
         if task.state != OnboardingState.RESEARCHING:
             task.state = OnboardingState.QUEUED
 
@@ -435,17 +439,27 @@ class OnboardingStore:
                 raise OnboardingConflict("operator input changed during research")
             return task
 
-    def record_progress(self, claim: OnboardingClaim, text: str):
+    def record_progress(self, claim: OnboardingClaim, *, said: str = "", did: str = ""):
+        """Add what the session said, or count a command it ran under what it said last."""
         with self._transaction() as connection:
             task = self._held(connection, claim)
             for index, message in enumerate(task.messages):
                 if message.id == claim.token and message.progress is not None:
-                    progress = message.progress.model_copy(update={
-                        "text": self.redactor((message.progress.text + "\n\n" + text).strip())[-PROGRESS_TEXT_LIMIT:],
+                    steps = message.progress.steps
+                    if said or not steps:
+                        steps = (*steps, ProgressStep(at=self.now(), text=self._progress_text(said or did)))
+                    if did:
+                        steps = (*steps[:-1], steps[-1].model_copy(update={
+                            "actions": steps[-1].actions + 1, "latest_action": self._progress_text(did),
+                        }))
+                    task.messages[index] = message.model_copy(update={
+                        "progress": message.progress.model_copy(update={"steps": steps[-PROGRESS_STEPS:]}),
                     })
-                    task.messages[index] = message.model_copy(update={"progress": progress})
                     self._write(connection, task)
                     break
+
+    def _progress_text(self, text):
+        return kernel.one_line(self.redactor(text), PROGRESS_STEP_TEXT)
 
     def _complete_progress(self, task, body=None):
         """Settle the existing turn message without flooding the conversation with stream fragments."""
@@ -459,8 +473,6 @@ class OnboardingStore:
                 found = True
         if body and not found:
             task.messages.append(self._message(MessageRole.DAST, body))
-
-
 
     def request_preparation(self, claim: OnboardingClaim, request: PreparationRequest):
         with self._transaction() as connection:
@@ -506,11 +518,10 @@ class OnboardingStore:
                 raise OnboardingConflict("this task resumed before cleanup")
             return self._record_preparation(connection, task, receipt)
 
-    def checkpoint(self, claim: OnboardingClaim, *, notes: str, message: str):
-        """Persist research before releasing the turn for the next worker invocation."""
+    def checkpoint(self, claim: OnboardingClaim, *, message: str):
+        """Record the turn's message and release the task for the next worker invocation."""
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            task.research_notes = self.redactor(notes)
             task.research_turns += 1
             task.research_error = ""
             self._complete_progress(task, message)
@@ -527,6 +538,7 @@ class OnboardingStore:
         with self._transaction() as connection:
             task = self._held(connection, claim)
             task.research_error = self.redactor(error)
+            task.publication_error = ""
             self._complete_progress(task)
             task.state = (
                 OnboardingState.QUEUED if task.input_revision != claim.input_revision else OnboardingState.FAILED
@@ -544,15 +556,12 @@ class OnboardingStore:
         *,
         message: str,
         proposal: OnboardingProposal | None = None,
-        notes: str | None = None,
     ):
         with self._transaction() as connection:
             task = self._held(connection, claim)
             self._complete_progress(task, message)
-            if notes is not None:
-                task.research_notes = self.redactor(notes)
             task.research_turns += 1
-            task.research_error = ""
+            task.research_error = task.publication_error = ""
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1
@@ -562,13 +571,11 @@ class OnboardingStore:
             elif proposal is None:
                 task.state = OnboardingState.WAITING
             else:
-                task.proposal = proposal.model_copy(
-                    update={
-                        "summary": self.redactor(proposal.summary),
-                        "review": self.redactor.payload(proposal.review),
-                        "limitations": tuple(self.redactor(value) for value in proposal.limitations),
-                    }
-                )
+                # The targets name what will be published; everything else is text for the operator.
+                task.proposal = OnboardingProposal.model_validate({
+                    **self.redactor.payload(proposal.model_dump(mode="json", exclude={"targets"})),
+                    "targets": proposal.targets,
+                })
                 task.proposal_digest = kernel.canonical_digest(task.proposal.model_dump(mode="json"))
                 task.state = OnboardingState.PROPOSED
             task.updated_at = self.now()
@@ -588,13 +595,8 @@ class OnboardingStore:
                 return repeated
             task = self._load(connection, owner, task_id)
             self._expected(task, expected_revision)
-            retry_publication = (
-                task.state == OnboardingState.FAILED
-                and bool(task.publication_error)
-                and task.approved_digest == proposal_digest
-            )
             if (
-                task.state != OnboardingState.PROPOSED and not retry_publication
+                task.state != OnboardingState.PROPOSED and not task.publication_retryable
             ) or task.proposal_digest != proposal_digest:
                 raise OnboardingConflict("this proposal is not available for approval")
             task.approved_digest = proposal_digest

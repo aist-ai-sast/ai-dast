@@ -25,6 +25,10 @@ class BlockType(StrEnum):
     TOOL_RESULT = "tool_result"
 
 
+#: The tool the client offers a session for returning its structured result.
+HAND_IN_TOOL = "StructuredOutput"
+
+
 class EventType(StrEnum):
     """The stream frames this engine decides on. A frame outside this set is one it reads nothing from."""
 

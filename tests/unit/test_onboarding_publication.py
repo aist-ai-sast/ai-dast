@@ -9,10 +9,10 @@ import yaml
 from dastlib import kernel
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingProposal, OnboardingState, ProposedTarget
 from dastlib.gateway import integrators
-from dastlib.gateway.onboarding_descriptor import task_document
+from dastlib.gateway.onboarding_proposal import ProposalView
 from dastlib.onboarding.git_descriptions import GitDescriptions
 from dastlib.onboarding.publication import OnboardingPublisher
-from dastlib.onboarding.store import OnboardingStore
+from dastlib.onboarding.store import OnboardingConflict, OnboardingStore
 from dastlib.registry.target_bundles import TargetBundleStore, read_bundle
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store import db_schema
@@ -46,8 +46,8 @@ def _approve(publisher, owner, tmp_path, *, description="First", replaces=None, 
         target_url="https://example.test", prompt="Investigate authentication and explain floor checks",
     ))
     task = publisher.store.finish(publisher.store.claim(lease_seconds=30), message="Ready", proposal=OnboardingProposal(
-        summary=description, review={}, targets=(ProposedTarget(target=target, revision=manifest.revision,
-                                                             replaces_revision=replaces),),
+        summary=description, targets=(
+            ProposedTarget(target=target, revision=manifest.revision, replaces_revision=replaces),),
     ))
     return publisher.store.approve(task.owner, task.id, f"approve-{task.id}", expected_revision=task.revision,
                                    proposal_digest=task.proposal_digest)
@@ -92,7 +92,9 @@ def test_saved_proposal_approval_survives_canonical_check_storage(publication, t
     published = publisher.publish(task.owner, task.id)
     assert published.state == OnboardingState.PUBLISHED
     assert published.approved_digest == approved
-    row, = task_document(published).data["checks"]
+    view = ProposalView(publisher.bundles, describe_check=lambda skill: f"Hunt {skill}", redact=str)
+    row, = view.render(published.proposal).data["checks"]
+    assert row["title"] == f"Hunt {configuration['skill']}"
     assert row["id"] == configuration.get("id", "") and row["skill"] == configuration["skill"]
     assert row["configuration"] == {key: value for key, value in configuration.items()
                                      if key not in {"id", "skill", "scope"}}
@@ -163,7 +165,7 @@ def test_another_integration_cannot_adopt_or_replace_owned_target(publication, t
     resumed = publisher.store.add_message(refused.owner, refused.id, "change-name", expected_revision=refused.revision,
                                          body="Use a different target name owned by this integration")
     assert resumed.state == OnboardingState.QUEUED
-    assert resumed.proposal is None
+    assert not resumed.publication_retryable and resumed.publication_error == ""
     assert read_bundle(publisher.bundles.active / "example").revision == task.proposal.targets[0].revision
 
 
@@ -192,7 +194,10 @@ def test_identical_unowned_existing_target_requires_explicit_replacement(publica
     publisher.bundles.activate(read_bundle(publisher.bundles.revisions / target.target / target.revision),
                                expected_revision=None)
     result = publisher.publish(task.owner, task.id)
-    assert "explicit replacement" in result.publication_error
+    assert "taken by another target" in result.publication_error
+    with pytest.raises(OnboardingConflict, match="not available for approval"):
+        publisher.store.approve(task.owner, task.id, "again", expected_revision=result.revision,
+                                proposal_digest=result.proposal_digest)
 
 
 @pytest.fixture

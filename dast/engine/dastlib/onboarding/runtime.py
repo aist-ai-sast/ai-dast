@@ -11,7 +11,7 @@ from dastlib.domain.onboarding_models import ProposedTarget
 from dastlib.layout import SHARED_RUNBOOKS
 from dastlib.onboarding.git_descriptions import GitDescriptions
 from dastlib.onboarding.publication import OnboardingPublisher
-from dastlib.onboarding.store import OnboardingStore
+from dastlib.onboarding.store import OnboardingConflict, OnboardingStore
 from dastlib.registry.target_bundles import TargetBundleStore
 from dastlib.registry.target_catalog import DastTargetCapability, build_target_catalog
 from dastlib.registry.target_spec import TargetSpec
@@ -59,16 +59,16 @@ def validate_binding_publication(bundles: TargetBundleStore, proposed: ProposedT
         binding.capability_revision != capability.capability_revision
         or binding.schema_digest != capability.schema_digest
     ):
-        raise ValueError("approved binding does not match the target capability")
+        raise OnboardingConflict("approved binding does not match the target capability")
     requires_repository = launch_requirements_for(spec.to_dict()).requires_repository()
     if (requires_repository and binding.source_repo_key not in capability.repository_keys) or (
         not requires_repository and binding.source_repo_key
     ):
-        raise ValueError("approved binding repository does not match the target scenario")
+        raise OnboardingConflict("approved binding repository does not match the target scenario")
     try:
         jsonschema.Draft202012Validator(capability.parameter_schema).validate(binding.parameter_snapshot)
     except jsonschema.ValidationError as error:
-        raise ValueError("approved binding parameters do not match the target schema") from error
+        raise OnboardingConflict("approved binding parameters do not match the target schema") from error
 
 
 def store_for_runtime(runtime) -> OnboardingStore:
@@ -80,18 +80,26 @@ def store_for_runtime(runtime) -> OnboardingStore:
     )
 
 
-def publisher_for_runtime(runtime) -> OnboardingPublisher:
+def _publication_storage(runtime) -> PublicationStorage:
+    return TargetPublicationSettings.model_validate(runtime.settings.org.get("target_publication") or {}).storage
+
+
+def bundles_for_runtime(runtime) -> TargetBundleStore:
+    """The gateway shows the same target versions the host worker prepares and publishes."""
     layout = runtime.layout
-    configuration = TargetPublicationSettings.model_validate(runtime.settings.org.get("target_publication") or {})
-    store = store_for_runtime(runtime)
-    bundles = TargetBundleStore(
+    return TargetBundleStore(
         layout.target_bundles_dir,
         active=layout.target_specs_dir,
         validate=runtime.validate_spec_payload,
         shared_runbooks=Path(layout.project_root) / SHARED_RUNBOOKS,
-        materialize=configuration.storage == PublicationStorage.GIT,
+        materialize=_publication_storage(runtime) == PublicationStorage.GIT,
     )
-    persistence = GitDescriptions() if configuration.storage == PublicationStorage.GIT else None
+
+
+def publisher_for_runtime(runtime) -> OnboardingPublisher:
+    layout = runtime.layout
+    store, bundles = store_for_runtime(runtime), bundles_for_runtime(runtime)
+    persistence = GitDescriptions() if _publication_storage(runtime) == PublicationStorage.GIT else None
     return OnboardingPublisher(
         store,
         bundles,

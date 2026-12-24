@@ -59,6 +59,12 @@ def _declared_rows(rows, model, label):
 _ENVIRONMENT_METADATA_KEYS = frozenset(("default_tier", "aws_discovery"))
 
 
+def declared_tiers(environments):
+    """The tiers of an `environments` section, in declaration order; its other keys describe no stand."""
+    return {name: block for name, block in (environments or {}).items()
+            if name not in _ENVIRONMENT_METADATA_KEYS and isinstance(block, dict)}
+
+
 @dataclass(frozen=True)
 class ResolvedEnvironment:
     """One tier as a run resolves it: where each of its assets lives, and the tier's rules.
@@ -227,9 +233,11 @@ class TargetSpec:
         return str((self.environments or {}).get("default_tier") or "test")
 
     def _tier_block(self, tier):
-        environments = self.environments or {}
-        block = environments.get(tier) if tier not in _ENVIRONMENT_METADATA_KEYS else None
-        return block if isinstance(block, dict) else {}
+        return declared_tiers(self.environments).get(tier, {})
+
+    def tier_names(self):
+        """Every declared environment tier, in declaration order."""
+        return tuple(declared_tiers(self.environments))
 
     def declared_addresses(self):
         """Every concrete `(asset id, address)` on any tier and declared stand, in declaration order."""
@@ -255,10 +263,8 @@ class TargetSpec:
         """Tier names that the target itself declares as production-capable."""
         return tuple(
             name
-            for name, block in (self.environments or {}).items()
-            if name not in _ENVIRONMENT_METADATA_KEYS
-            and isinstance(block, dict)
-            and block.get("rules") == EnvRules.CONTROLLED_WRITE
+            for name in self.tier_names()
+            if self._tier_block(name).get("rules") == EnvRules.CONTROLLED_WRITE
         )
 
     def sanitized_auth_methods(self):

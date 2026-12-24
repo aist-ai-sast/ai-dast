@@ -42,8 +42,9 @@ An empty configured list is valid and grants no target access by itself; `target
 opt-in capability. The onboarding publisher uses this grant operation after exact-proposal
 approval, with activation and revocation serialized by the same authorization transaction.
 Publication transport/storage failures remain recoverable. A policy, bundle-integrity or
-active-revision conflict returns the conversation to an actionable failed state; the operator
-can revise the request or retry the unchanged approved proposal after resolving the conflict.
+active-revision conflict returns the conversation to an actionable failed state. A refusal of the
+proposal itself, such as a target that changed since, needs a new proposal; after any other one the
+operator can also resolve the reason and retry the unchanged approved proposal.
 
 - **An integrator never declares its own authorisation.** What it sends is a request; authority stays
   on this side of the boundary.

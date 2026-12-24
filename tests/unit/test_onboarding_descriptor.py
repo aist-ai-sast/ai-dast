@@ -2,9 +2,11 @@
 
 import jsonschema
 import pytest
-from dastlib.domain.onboarding_models import OnboardingInput, OnboardingTask
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, OnboardingTask
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind
 from dastlib.gateway.onboarding_descriptor import creation_document, task_document
+from dastlib.gateway.onboarding_proposal import ProposalView
+from dastlib.registry.target_bundles import TargetBundleStore
 from pydantic import ValidationError
 
 
@@ -39,12 +41,18 @@ def test_target_address_starts_onboarding_without_requiring_repeated_instruction
     assert "credential_refs" not in schema["properties"]
 
 
-def test_task_forms_offer_attachments_and_selected_credential_references():
+@pytest.fixture
+def view(tmp_path):
+    return ProposalView(TargetBundleStore(tmp_path / "bundles", validate=lambda _spec: []),
+                        describe_check=str, redact=str)
+
+
+def test_task_forms_offer_attachments_and_selected_credential_references(view):
     task = OnboardingTask(id="task", owner="owner", updated_at=100,
                           request=OnboardingInput(target_url="https://example.test", credential_refs=["test-reader"]))
     resource = OnboardingResource(id="resource", task_id=task.id, name="instructions.txt",
                                   kind=ResourceKind.DOCUMENT, digest="digest", size=12)
-    actions = {action.id: action for action in task_document(task, (resource,)).actions}
+    actions = {action.id: action for action in task_document(task, (resource,), view=view).actions}
     schema = actions["configure"].form_schema
     jsonschema.Draft7Validator(schema).validate({"resource_refs": [resource.id], "credential_refs": ["test-reader"]})
     for values in ({"resource_refs": ["another-task-resource"]}, {"credential_refs": ["ungranted-account"]}):
@@ -53,3 +61,10 @@ def test_task_forms_offer_attachments_and_selected_credential_references():
     upload = actions["attach"]
     jsonschema.Draft7Validator(upload.form_schema).validate({"name": "access.json", "kind": "credentials"})
     assert upload.transport == "file" and upload.file_name_field == "name"
+
+
+@pytest.mark.parametrize("state", OnboardingState)
+def test_every_task_state_reaches_the_operator_in_words(state, view):
+    task = OnboardingTask(id="task", owner="owner", updated_at=100, state=state,
+                          request=OnboardingInput(target_url="https://example.test"))
+    assert task_document(task, (), view=view).status not in {"", state.value}

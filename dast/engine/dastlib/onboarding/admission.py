@@ -15,12 +15,22 @@ from dastlib.domain.onboarding_models import (
     OnboardingProposal,
     OnboardingTask,
     ProposalCheck,
+    ProposalComponent,
     ProposalDescription,
     ProposedBinding,
     ProposedTarget,
 )
 from dastlib.gateway.integrators import check_publication_access
-from dastlib.onboarding.research_models import ResearchAccount, ResearchDecision, ResearchDraft, ResearchResult
+from dastlib.onboarding.research_models import (
+    NOTES_FILE,
+    PROPOSAL_FILE,
+    ProposalText,
+    ResearchAccount,
+    ResearchDecision,
+    ResearchDraft,
+    ResearchResult,
+    TargetText,
+)
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.runtime import capability_for_binding, validate_binding_publication
 from dastlib.onboarding.store import task_directory
@@ -36,6 +46,7 @@ from dastlib.registry.target_bundles import (
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.run import snapshot_sources
 from dastlib.scenarios.registry import scenario_type_for
+from dastlib.secret_scrub import RedactionStatus, credential_store_is_present
 from dastlib.workflow.agent_result_models import AgentResultInvalid
 
 
@@ -63,6 +74,18 @@ class ProposalAdmission:
         directory = task_directory(self.runtime.layout, task) / "drafts"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         return directory
+
+    def prepare_notes(self, task: OnboardingTask) -> Path:
+        """Hand the notes research keeps to its next turn, without credential values a session may have written."""
+        notes = self.drafts_directory(task) / NOTES_FILE
+        text = notes.read_text(encoding="utf-8", errors="replace") if notes.exists() else task.research_notes
+        notes.write_text(self.store.redactor(text), encoding="utf-8")
+        return notes
+
+    def add_note(self, task: OnboardingTask, text: str) -> None:
+        """What the engine itself learned for the next turn."""
+        with (self.drafts_directory(task) / NOTES_FILE).open("a", encoding="utf-8") as stream:
+            stream.write(f"\n{self.store.redactor(text)}\n")
 
     def start_draft(self, task: OnboardingTask, target: str) -> Path:
         """An editable copy of an existing target, remembered with the revision it was taken from."""
@@ -97,9 +120,16 @@ class ProposalAdmission:
             return None
         task = self.store.current_claim(claim)
         refused, admitted = [], []
+        text = None
+        try:
+            text = self._proposal_text(task)
+        except ValueError as error:
+            refused.extend(str(error).splitlines())
         for draft in result.drafts:
             try:
-                admitted.append(self._propose(draft, self._judge(task, draft, redact)))
+                judged = self._judge(task, draft, redact)
+                if text is not None:
+                    admitted.append(self._propose(draft, judged, _explained(text, draft.target, judged), redact))
             except ValueError as error:
                 refused.extend(f"{draft.target}: {line}" for line in str(error).splitlines())
         if refused:
@@ -108,11 +138,18 @@ class ProposalAdmission:
         return OnboardingProposal(
             summary=result.message,
             targets=targets,
-            review=result.review,
-            limitations=result.limitations,
+            limitations=text.limitations,
             descriptions=descriptions,
             checks=tuple(check for group in checks for check in group),
         )
+
+    def _proposal_text(self, task) -> ProposalText:
+        try:
+            return ProposalText.model_validate(read_target_payload(self.drafts_directory(task) / PROPOSAL_FILE))
+        except TARGET_FILE_ERRORS as error:
+            raise ValueError(f"{PROPOSAL_FILE} cannot be read: {error}") from error
+        except ValidationError as error:
+            raise ValueError("\n".join(model_problems(error, PROPOSAL_FILE))) from error
 
     def _judge(self, task, draft: ResearchDraft, redact) -> _Judged:
         """Collect every refusal."""
@@ -146,7 +183,7 @@ class ProposalAdmission:
             raise ValueError("\n".join(dict.fromkeys(refused)))
         return _Judged(directory, published, published is not payload, replaces)
 
-    def _propose(self, draft: ResearchDraft, judged: _Judged):
+    def _propose(self, draft: ResearchDraft, judged: _Judged, text: TargetText, redact):
         """Freeze the judged draft and name it, its description and its checks for approval."""
         published = judged.published
         manifest = self.bundles.prepare(judged.directory, dependencies=self._dependencies(published),
@@ -161,13 +198,19 @@ class ProposalAdmission:
                 parameter_snapshot=draft.binding.parameters,
             )
         target = ProposedTarget(target=manifest.target, revision=manifest.revision,
-                                replaces_revision=judged.replaces, binding=binding)
+                                replaces_revision=judged.replaces, binding=binding,
+                                withheld_files=self._files_with_secrets(manifest.target, judged.replaces, redact))
         validate_binding_publication(self.bundles, target)
         description = ProposalDescription(
             target=manifest.target, description=published["description"],
             scenario=scenario_type_for(published), component_type=published["component_type"],
+            summary=text.summary,
+            components=[ProposalComponent(asset=asset, purpose=text.components[asset])
+                        for asset in _asset_ids(published)],
         )
-        return target, description, _proposal_checks(manifest.target, published)
+        checks = tuple(check.model_copy(update={"purpose": text.checks[check.id]})
+                       for check in _proposal_checks(manifest.target, published))
+        return target, description, checks
 
     def _identity_problems(self, task, draft, payload):
         if payload.get("name") != draft.target:
@@ -245,6 +288,16 @@ class ProposalAdmission:
         if redact(added) != added:
             yield "sources, with the attachments' provenance, contain a credential value"
 
+    def _files_with_secrets(self, target, revision, redact):
+        """Files of the replaced version that hold credential values, or None when nobody could judge them."""
+        if revision is None:
+            return ()
+        found = tuple(name for name, text in self.bundles.revision_files(target, revision).items()
+                      if redact(text) != text)
+        judged = (self.store.redactor.status == RedactionStatus.APPLIED
+                  or not credential_store_is_present(self.runtime.layout.project_root))
+        return found if judged else None
+
     def _replaced_revision(self, task, target):
         """What this name holds today, when this integrator may replace it and the draft was made from it."""
         known = self._known_revisions(task, target)
@@ -307,6 +360,29 @@ class ProposalAdmission:
                 raise BundleInvalid(f"dependency setup target {name!r} is unavailable")
             dependencies[name] = Path(spec.directory)
         return dependencies
+
+
+def _asset_ids(payload):
+    return [asset["id"] for asset in payload.get("assets") or ()]
+
+
+def _explained(text: ProposalText, target, judged: _Judged) -> TargetText:
+    """The target's explanations, when they cover exactly what the draft declares."""
+    explained = text.targets.get(target)
+    if explained is None:
+        raise ValueError(f"{PROPOSAL_FILE} does not explain this target under `targets`")
+    problems = []
+    for field, declared, written in (
+        ("components", _asset_ids(judged.published), explained.components),
+        ("checks", [check.id for check in _proposal_checks(target, judged.published)], explained.checks),
+    ):
+        if missing := [name for name in declared if name not in written]:
+            problems.append(f"{PROPOSAL_FILE} {field} does not explain {', '.join(missing)}")
+        if unknown := [name for name in written if name not in declared]:
+            problems.append(f"{PROPOSAL_FILE} {field} explains {', '.join(unknown)}, which {TARGET_FILE} lacks")
+    if problems:
+        raise ValueError("\n".join(problems))
+    return explained
 
 
 def _proposal_checks(target, payload):

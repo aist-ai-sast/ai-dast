@@ -2,11 +2,12 @@
 
 from enum import StrEnum
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model, model_validator
 
 from dastlib.domain.file_models import FileName
+from dastlib.domain.onboarding_models import ProposalLimitation
 from dastlib.onboarding.aws_research import AWSResearchRequest
 from dastlib.preparation.models import PreparationRequest
 from dastlib.registry.spec_models import Auth, AuthAccount
@@ -51,15 +52,49 @@ class ResearchDraft(BaseModel):
     binding: BindingSelection | None = None
 
 
+#: Beside the drafts, so neither is part of a target that gets published.
+PROPOSAL_FILE = "proposal.yaml"
+NOTES_FILE = "notes.md"
+
+
+class AuthoredLimitation(ProposalLimitation):
+    title: str = Field(min_length=1, max_length=90, description="The gap in one plain sentence")
+    detail: str = Field(min_length=1, description="What it changes in a run, and what would close it")
+
+
+Explanation = Annotated[str, Field(min_length=1, max_length=300)]
+
+
+class TargetText(BaseModel):
+    """One drafted target in the operator's words; `target.yaml` keeps the words a scan works by."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = Field(min_length=1, max_length=600, description="Two or three sentences: what the product does, "
+                         "who uses it, and the worst that could leak or break")
+    components: dict[str, Explanation] = Field(
+        default_factory=dict, description="Every asset id: one sentence on what it is for and what is feared there")
+    checks: dict[str, Explanation] = Field(
+        default_factory=dict, description="Every check id, required and exploration: one sentence on what is tried "
+        "and what it would mean if it works")
+
+
+class ProposalText(BaseModel):
+    """What research tells the operator about its proposal, kept in a file between turns."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    targets: dict[FileName, TargetText] = Field(description="Every drafted target by its directory name")
+    limitations: tuple[AuthoredLimitation, ...] = Field(
+        description="Coverage gaps and unverified prerequisites; an empty list only when none remain")
+
+
 class ResearchResult(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     decision: ResearchDecision
-    message: str = Field(min_length=1, description="Progress, a question, or the proposal explanation for the operator")
-    notes: str = Field(description="Research continuity: evidence, interpretations, open questions and next steps")
+    message: str = Field(min_length=1, description="Progress, a question, or a short proposal summary for the operator")
     drafts: tuple[ResearchDraft, ...] = ()
-    review: dict[str, JsonValue] = Field(default_factory=dict)
-    limitations: tuple[str, ...] = ()
     operation: PreparationRequest | None = None
     aws: AWSResearchRequest | None = None
 
@@ -97,9 +132,6 @@ def research_result_contract(*, create_binding: bool):
         __base__=ResearchResult,
         decision=(Literal[ResearchDecision.PROPOSE], ...),
         drafts=(tuple[draft_model, ...], Field(min_length=1)),
-        review=(dict[str, JsonValue], ...),
-        limitations=(tuple[str, ...], Field(description="Explicit coverage gaps and unverified prerequisites; "
-                                          "use an empty array only when none remain")),
     )
     action_model = create_model(
         f"{draft_model.__name__}ResearchAction",

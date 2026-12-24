@@ -702,6 +702,15 @@ def optional_arguments(skill_text: str) -> tuple[str, ...]:
     return _names(skill_text, "optional_arguments")
 
 
+def check_description(project_root: str, skill: str) -> str:
+    """What a check looks for, in its own words; blank for one this corpus does not hold."""
+    try:
+        with open(skill_path(project_root, skill), encoding="utf-8") as stream:
+            return str(_front_matter(stream.read()).get("description") or "").strip()
+    except (OSError, SkillArgumentError):
+        return ""
+
+
 def _names(skill_text: str, field: str) -> tuple[str, ...]:
     """Read a YAML-list or space-separated front-matter field in declaration order."""
     block = _front_matter(skill_text)

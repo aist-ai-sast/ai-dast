@@ -5,6 +5,7 @@ from dastlib.domain.onboarding_models import (
     OnboardingInput,
     OnboardingProposal,
     OnboardingState,
+    ProposalLimitation,
     ProposedTarget,
 )
 from dastlib.onboarding.store import OnboardingConflict, OnboardingNotFound, OnboardingStore
@@ -17,18 +18,29 @@ def test_progress_is_redacted_and_updates_one_turn_without_invalidating_actions(
     task = store.create("a", "create", _request())
     claim = store.claim(lease_seconds=30)
     revision = store.get("a", task.id).revision
-    store.record_progress(claim, "Inspecting existing targets")
-    store.record_progress(claim, "Credential private-password found")
+    store.record_progress(claim, said="Inspecting existing targets")
+    store.record_progress(claim, said="Credential private-password found")
     current = store.get("a", task.id)
     assert current.revision == revision
     assert len(current.messages) == 2
-    assert "Inspecting existing targets" in current.messages[-1].progress.text
+    assert "Inspecting existing targets" in current.messages[-1].progress.steps[0].text
     assert "private-password" not in current.model_dump_json()
     finished = store.finish(claim, message="Which environment should be investigated?")
     assert len(finished.messages) == 2
     assert finished.messages[-1].id == claim.token
     assert finished.messages[-1].progress.completed_at == 100
     assert finished.messages[-1].body == "Which environment should be investigated?"
+
+
+def test_a_limitation_that_redaction_lengthens_leaves_the_task_usable(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    title = "The checks sign in with private-password".ljust(90, ".")
+    ready = store.finish(store.claim(lease_seconds=30), message="Review", proposal=OnboardingProposal(
+        summary="Review", targets=(ProposedTarget(target="shop", revision="a" * 64),),
+        limitations=(ProposalLimitation(title=title, detail="Detail", importance="note"),)))
+    assert "private-password" not in ready.model_dump_json()
+    assert store.get("a", task.id).proposal == ready.proposal
 
 
 def test_delete_fences_worker_cleans_history_and_keeps_creation_retry_deleted(tmp_path):
@@ -100,7 +112,7 @@ def _request():
 
 
 def _proposal():
-    return OnboardingProposal(summary="Review account checks", review={"floor": ["AUTHN"]},
+    return OnboardingProposal(summary="Review account checks",
                               targets=(ProposedTarget(target="example", revision="a" * 64),))
 
 
@@ -149,15 +161,14 @@ def test_new_input_during_research_is_processed_before_proposal_can_be_approved(
     claim = store.claim(lease_seconds=30)
     store.add_message("a", task.id, "more", expected_revision=task.revision, body="Also test the viewer role")
     stale = store.finish(claim, message="Investigated owner role", proposal=_proposal())
-    assert stale.state == OnboardingState.QUEUED
-    assert stale.proposal is None
+    assert stale.state == OnboardingState.QUEUED and stale.proposal is None
     next_claim = store.claim(lease_seconds=30)
     proposed = store.finish(next_claim, message="Both roles investigated", proposal=_proposal())
     assert proposed.state == OnboardingState.PROPOSED
     revised = store.add_message("a", task.id, "more-again", expected_revision=task.revision,
                                 body="Please explain the floor checks")
     assert revised.messages[-1].body == "Please explain the floor checks"
-    assert revised.proposal is None
+    assert revised.proposal == proposed.proposal, "the last proposal stays readable while it is reworked"
     with pytest.raises(OnboardingConflict):
         store.add_message("a", task.id, "future", expected_revision=revised.revision + 1, body="Invalid future")
     with pytest.raises(OnboardingConflict):
@@ -192,8 +203,7 @@ def test_configuration_can_follow_research_progress_but_cannot_overwrite_new_ope
     assert changed.request.auto_register is False
     assert changed.input_revision == task.input_revision + 1
     stale = store.finish(claim, message="Earlier research", proposal=_proposal())
-    assert stale.state == OnboardingState.QUEUED
-    assert stale.proposal is None
+    assert stale.state == OnboardingState.QUEUED and stale.proposal is None
     with pytest.raises(OnboardingConflict, match="operator inputs changed"):
         store.configure("a", task.id, "overwrite", expected_input_revision=task.input_revision,
                         request=task.request)

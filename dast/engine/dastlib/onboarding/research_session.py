@@ -14,6 +14,8 @@ from dastlib import atlassian, message_blocks
 from dastlib.claude_backend import prepare_connection
 from dastlib.domain.onboarding_models import OnboardingClaim, OnboardingTask
 from dastlib.onboarding.research_models import (
+    NOTES_FILE,
+    ProposalText,
     ResearchResult,
     parse_research_result,
     research_result_contract,
@@ -43,8 +45,15 @@ REFUSAL_FILE = "refused-hand-in.txt"
 def draft_repair(drafts: Path) -> str:
     """How a session repairs a refused proposal: in the files, not by writing them again."""
     return (f"Where a file was refused, edit those lines under {drafts}; do not rewrite the file and do not revisit "
-            "your conclusions. Then hand in through StructuredOutput again. When only the operator can settle a "
-            "refusal, return a question instead.")
+            f"your conclusions. Then hand in through {message_blocks.HAND_IN_TOOL} again. When only the operator can "
+            "settle a refusal, return a question instead.")
+
+
+def _described(call) -> str:
+    """One tool call for the operator: its own description, else the tool and the file it works on."""
+    given = call.get("input") if isinstance(call.get("input"), dict) else {}
+    name = str(call.get("name") or "")
+    return str(given.get("description") or f"{name} {os.path.basename(str(given.get('file_path') or ''))}").strip()
 
 
 class ResearchSessionSettings(BaseModel):
@@ -80,7 +89,8 @@ class ResearchTurn:
     resources: tuple[ResourceMount, ...] = ()
     #: Given the answer and the redactor that knows this connection's secrets.
     accept: Callable[[ResearchResult, Callable[[str], str]], object] = lambda result, _redact: result
-    progress: Callable[[str], None] | None = None
+    #: Told what the session `said`, or what it `did`: one tool call in the words it was described with.
+    progress: Callable[..., None] | None = None
 
 
 class ResearchSession:
@@ -147,9 +157,10 @@ class ResearchSession:
                 ),
                 "target_schema": str(target_schema),
                 "drafts_directory": str(turn.drafts),
+                "proposal_schema": ProposalText.model_json_schema(),
                 "skill_catalog": self.skill_catalog,
                 "installation": {"tracker_site_configured": bool(atlassian.site_url(self.org))},
-                "research_notes": task.research_notes,
+                "notes_file": str(turn.drafts / NOTES_FILE),
                 "published_targets": [target.model_dump(mode="json") for target in task.published_targets],
                 "execution_profiles": self.execution_profiles,
                 "preparation": [item.model_dump(mode="json") for item in task.preparation],
@@ -157,7 +168,9 @@ class ResearchSession:
                     {**mount.resource.model_dump(mode="json"), "path": str(mount.source),
                      "recipe_path": mount.destination} for mount in turn.resources
                 ],
-                "conversation": [message.model_dump(mode="json") for message in task.messages],
+                # A settled turn is told by its message; one cut short left only its progress.
+                "conversation": [message.model_dump(mode="json", exclude={"progress"} if message.body else None)
+                                 for message in task.messages],
             },
             ensure_ascii=False,
         )
@@ -206,10 +219,10 @@ class ResearchSession:
             if isinstance(event, dict) and event.get("type") == message_blocks.EventType.ASSISTANT:
                 for block in message_blocks.content_blocks(event):
                     kind = block.get("type")
-                    if kind in {message_blocks.BlockType.TEXT, message_blocks.BlockType.THINKING}:
-                        text = block.get(kind)
-                        if isinstance(text, str) and text.strip():
-                            progress(text)
+                    if kind == message_blocks.BlockType.TOOL_USE and block.get("name") != message_blocks.HAND_IN_TOOL:
+                        progress(did=_described(block))
+                    elif kind == message_blocks.BlockType.TEXT and str(block.get(kind) or "").strip():
+                        progress(said=block[kind])
 
         request = ProcessRequest(
             command=list(command), project_root=str(self.project_root), instruction=packet,

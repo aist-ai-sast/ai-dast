@@ -8,10 +8,10 @@ from dastlib.domain.onboarding_models import (
     OnboardingInput,
     OnboardingProposal,
     OnboardingState,
+    ProposalLimitation,
     ProposedBinding,
     ProposedTarget,
 )
-from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.runtime import TargetPublicationSettings, publisher_for_runtime
 from dastlib.registry.target_bundles import BundleInvalid
 from dastlib.registry.target_catalog import build_target_catalog
@@ -19,7 +19,7 @@ from dastlib.registry.target_spec import TargetSpec
 from dastlib.scenarios.registry import launch_requirements_for
 from pydantic import ValidationError
 
-from tests.helpers.onboarding_targets import onboarding_integrator, public_api_target
+from tests.helpers.onboarding_targets import onboarding_document, onboarding_integrator, public_api_target
 
 
 @pytest.mark.parametrize("aws_profile", [None, "probe-test"])
@@ -34,7 +34,9 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     draft = tmp_path / "draft"
     draft.mkdir()
     payload = public_api_target("onboarded")
-    limitation = "AWS discovery unavailable; cloud deployment identity was not verified. HTTP checks remain available."
+    limitation = ProposalLimitation(title="The cloud deployment identity was not verified",
+                                    detail="AWS discovery is unavailable. HTTP checks remain available.",
+                                    importance="note")
     if aws_profile:
         payload["environments"]["test"]["aws_profile"] = aws_profile
     # No live AWS calls belong to publication, including when the agreed draft names a profile.
@@ -60,12 +62,13 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     ))
     claim = publisher.store.claim(lease_seconds=30)
     task = publisher.store.finish(claim, message="Review", proposal=OnboardingProposal(
-        summary="Review the session check", review={},
+        summary="Review the session check",
         targets=(proposed,), limitations=(limitation,) if aws_profile else (),
     ))
-    document = task_document(task)
-    assert any(action.id == "approve" for action in document.actions)
-    assert document.data["limitations"] == ([limitation] if aws_profile else [])
+    document = onboarding_document(runtime, task)
+    assert any(action["id"] == "approve" for action in document["actions"])
+    assert [item["title"] for item in document["data"].get("limitations", [])] == (
+        [limitation.title] if aws_profile else [])
     publisher.store.approve(task.owner, task.id, "approve", expected_revision=task.revision,
                             proposal_digest=task.proposal_digest)
     isolated_dast.run("onboarding", "publish-pending")
@@ -76,7 +79,7 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     published = publisher.store.get(task.owner, task.id)
     assert published.state == OnboardingState.PUBLISHED
     assert not aws_marker.exists()
-    assert task_document(published).data["limitations"] == document.data["limitations"]
+    assert onboarding_document(runtime, published)["data"].get("limitations") == document["data"].get("limitations")
     assert published.published_bindings[0].request_id == "approve"
     assert published.published_bindings[0].binding == proposed.binding
     assert published.published_bindings[0].proposal_digest == published.approved_digest
@@ -91,7 +94,7 @@ def test_approved_publication_is_loaded_by_the_ordinary_runtime_without_a_code_r
     ))
     claim = publisher.store.claim(lease_seconds=30)
     changed = publisher.store.finish(claim, message="Review", proposal=OnboardingProposal(
-        summary="Changed binding", review={}, targets=(invalid,),
+        summary="Changed binding",  targets=(invalid,),
     ))
     publisher.store.approve(changed.owner, changed.id, "approve-changed", expected_revision=changed.revision,
                             proposal_digest=changed.proposal_digest)

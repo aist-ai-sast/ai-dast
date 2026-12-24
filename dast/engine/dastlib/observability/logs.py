@@ -155,18 +155,6 @@ def _reject_unlisted_importables(config):
         )
 
 
-def _credential_store_is_present(project_root):
-    """Whether a credentials store is declared and its file is there to be read.
-
-    This is what separates a broken redactor from an absent one. A clone that declares no store has
-    none by design, and the network-facing gateway reads the shared organisation file while
-    deliberately not carrying the store — neither is a fault. A store that is present and still
-    unreadable is. Asked of the redactor's own resolver, so the two cannot disagree about which file.
-    """
-    path = secret_scrub_mod.credential_store_path(project_root)
-    return bool(path) and os.path.exists(path)
-
-
 def _resolve_target(env, block):
     target = str(env.get("DAST_LOG_TARGET") or block.get("target") or DEFAULT_TARGET).strip()
     if target not in TARGETS:
@@ -204,7 +192,7 @@ def configure(*, service, env, layout, org):
     logging.config.dictConfig(config)
 
     redactor = secret_scrub_mod.project_redactor(layout.project_root, layout.database_path)
-    if redactor.status != secret_scrub_mod.RedactionStatus.APPLIED and _credential_store_is_present(
+    if redactor.status != secret_scrub_mod.RedactionStatus.APPLIED and secret_scrub_mod.credential_store_is_present(
         layout.project_root
     ):
         raise LoggingConfigRejected(

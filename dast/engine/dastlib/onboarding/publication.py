@@ -15,7 +15,16 @@ from dastlib.domain.onboarding_models import OnboardingState, OnboardingTask, Pr
 from dastlib.gateway.integrators import check_publication_access, grant_published_target
 from dastlib.host_run_spool import validate_target
 from dastlib.onboarding.store import OnboardingConflict, OnboardingStore
-from dastlib.registry.target_bundles import BundleManifest, TargetBundleStore, read_bundle
+from dastlib.registry.target_bundles import (
+    ActivationConflict,
+    BundleInvalid,
+    BundleManifest,
+    TargetBundleStore,
+    read_bundle,
+)
+
+#: Refusals of the proposal itself. Any other one is about its surroundings, such as access or an unsaved checkout.
+_PROPOSAL_REFUSED = (ActivationConflict, BundleInvalid, OnboardingConflict)
 
 
 class DescriptionPersistence(Protocol):
@@ -182,6 +191,7 @@ class OnboardingPublisher:
                 state = OnboardingState.FAILED if isinstance(error, ValueError) else OnboardingState.PUBLISHING
                 if task.publication_error != detail or task.state != state:
                     task.publication_error = detail
+                    task.proposal_refused = isinstance(error, _PROPOSAL_REFUSED)
                     # Transport/storage outages remain recoverable. A policy, integrity or CAS
                     # refusal needs operator input; retrying it forever would imprison the dialogue.
                     task.state = state

@@ -17,7 +17,6 @@ from dastlib.domain.onboarding_models import OnboardingInput, OnboardingMutation
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
 from dastlib.domain.workflow_models import GrantedAuthority, WorkflowJob
 from dastlib.gateway import integrators, onboarding_service
-from dastlib.gateway.onboarding_descriptor import task_document
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.store import task_storage_key
 from dastlib.onboarding.worker import OnboardingWorker
@@ -31,7 +30,7 @@ from dastlib.workflow.agent_input_context import _Projection
 from dastlib.workflow.agent_input_projection import project_environment
 
 from tests.helpers.live_model import live_worker, recorded_corrections, run_live_job
-from tests.helpers.onboarding_targets import onboarding_integrator, public_api_target
+from tests.helpers.onboarding_targets import onboarding_document, onboarding_integrator, public_api_target
 
 IMAGE = os.environ.get("DAST_PREPARATION_TEST_IMAGE", "")
 pytestmark = [
@@ -122,7 +121,8 @@ def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_afte
         if current.state != OnboardingState.QUEUED:
             break
     assert current.state == OnboardingState.WAITING, current.model_dump_json()
-    progress = [message for message in task_document(current).data["messages"] if message.get("progress")]
+    messages = onboarding_document(runtime, current)["data"]["messages"]
+    progress = [message for message in messages if message.get("progress")]
     assert progress and all(message["progress"]["completed_at"] for message in progress)
     if delete_waiting:
         _delete_live_task(worker, current)
@@ -256,9 +256,10 @@ def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat
         deadline = time.monotonic() + 300
         while thread.is_alive() and time.monotonic() < deadline:
             current = worker.store.get(owner, task.id)
-            progress = [message for message in task_document(current).data["messages"] if message.get("progress")]
+            messages = onboarding_document(worker.runtime, current)["data"]["messages"]
+            progress = [message for message in messages if message.get("progress")]
             if (current.state == OnboardingState.RESEARCHING and progress
-                    and progress[0]["progress"]["text"] and progress[0]["progress"]["completed_at"] is None):
+                    and progress[0]["progress"]["steps"] and progress[0]["progress"]["completed_at"] is None):
                 sessions = runner_host.live_sessions_for_run(
                     str(namespace), f"onboarding-{task.id}", prompt_file=prompt,
                 )
@@ -266,7 +267,7 @@ def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat
                     break
             time.sleep(.1)
         assert sessions and thread.is_alive(), [row.model_dump_json() for row in results]
-        assert len(progress) == 1 and progress[0]["progress"]["text"]
+        assert len(progress) == 1 and progress[0]["progress"]["steps"]
         assert progress[0]["progress"]["completed_at"] is None
         current = worker.store.get(owner, task.id)
         assert current.state == OnboardingState.RESEARCHING
