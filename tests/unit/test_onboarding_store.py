@@ -8,7 +8,7 @@ from dastlib.domain.onboarding_models import (
     ProposalLimitation,
     ProposedTarget,
 )
-from dastlib.onboarding.store import OnboardingConflict, OnboardingNotFound, OnboardingStore
+from dastlib.onboarding.store import STOPPED, OnboardingConflict, OnboardingNotFound, OnboardingStore
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
 from dastlib.secret_scrub import ProjectRedactor
 
@@ -234,3 +234,56 @@ def test_target_only_onboarding_keeps_the_address_in_the_conversation_after_rest
     assert loaded.id == task.id
     assert loaded.messages[0].body == "https://example.test"
     assert loaded.request.prompt == ""
+
+
+def _stop(store, task, request_id="stop"):
+    return store.stop("a", task.id, request_id, expected_revision=task.revision)
+
+
+@pytest.mark.parametrize("written", [None, "before", "after"])
+def test_stopped_work_waits_for_the_operator_unless_they_already_wrote(tmp_path, written):
+    clock = [100]
+    store = _store(tmp_path, now=lambda: clock[0])
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    if written == "before":
+        store.add_message("a", task.id, "more", expected_revision=task.revision, body="Only the viewer role")
+    stopping = _stop(store, task)
+    assert stopping.state == OnboardingState.RESEARCHING and stopping.stopped and not stopping.stoppable
+    assert _stop(store, task) == stopping, "a retried command changes nothing"
+    if written == "after":
+        store.add_message("a", task.id, "more", expected_revision=task.revision, body="Only the viewer role")
+    settled = store.checkpoint(claim, message="")
+    turn = next(message for message in settled.messages if message.progress)
+    assert turn.stopped and turn.progress.completed_at
+    if written:
+        assert settled.state == OnboardingState.QUEUED and not settled.stopped and turn.body == ""
+    else:
+        assert settled.state == OnboardingState.WAITING and settled.stopped and turn.body == STOPPED
+        clock[0] += 10 ** 7
+        assert store.claim(lease_seconds=30) is None, "nothing but the operator resumes stopped work"
+        resumed = store.add_message("a", task.id, "more", expected_revision=task.revision, body="Go on")
+        assert resumed.state == OnboardingState.QUEUED and not resumed.stopped
+    assert store.claim(lease_seconds=30) is not None
+
+
+def test_a_stop_between_two_turns_starts_no_next_one_and_after_the_last_changes_nothing(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    assert not task.stoppable, "a task nothing has read yet is waiting for research, not doing it"
+    store.checkpoint(store.claim(lease_seconds=30), message="Read the documents")
+    stopped = _stop(store, task)
+    assert stopped.state == OnboardingState.WAITING and stopped.messages[-1].body == STOPPED
+    store.add_message("a", task.id, "more", expected_revision=task.revision, body="Go on")
+    asked = store.finish(store.claim(lease_seconds=30), message="Which address?")
+    late = _stop(store, task, "late")
+    assert (late.state, late.stopped, late.revision) == (OnboardingState.WAITING, False, asked.revision)
+
+
+def test_an_answer_that_beats_the_stop_stands(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    _stop(store, task)
+    proposed = store.finish(claim, message="Ready", proposal=_proposal())
+    assert proposed.state == OnboardingState.PROPOSED and not proposed.stopped

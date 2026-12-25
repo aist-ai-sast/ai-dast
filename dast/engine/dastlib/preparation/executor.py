@@ -135,7 +135,7 @@ class PreparationExecutor:
                 receipt = receipt.model_copy(
                     update={
                         "state": OperationState.UNCERTAIN,
-                        "detail": "Input or authority changed; reconcile external effects before new work.",
+                        "detail": "The operation was stopped; check what it already changed before new work.",
                     }
                 )
                 self._save_receipt(directory, receipt)
@@ -149,7 +149,7 @@ class PreparationExecutor:
                 image_id="",
                 container="",
                 state=OperationState.FAILED,
-                detail="Input changed before the recipe started; no external operation was issued.",
+                detail="Stopped before the recipe started; no external operation was issued.",
             )
 
     def discard(self, namespace, receipts):

@@ -24,6 +24,7 @@ from dastlib.preparation.executor import PreparationExecutor, operation_director
 from dastlib.preparation.models import PreparationRequest, PreparationSettings
 from dastlib.registry.target_catalog import build_target_catalog
 from dastlib.run import runner_host
+from dastlib.scan_launch import job_session_id
 from dastlib.scenarios.registry import launch_requirements_for
 from dastlib.workflow import engine_jobs
 from dastlib.workflow.agent_input_context import _Projection
@@ -268,6 +269,49 @@ def test_live_research_takes_up_a_message_and_shows_its_draft_within_one_turn(is
     assert current.research_turns == 1, "the message ended the turn it was sent to"
     assert current.proposal.descriptions[0].description == "Catalogue number 7431"
     assert outlines and outlines[-1].descriptions[0].summary
+
+
+def test_live_research_stopped_at_work_goes_on_in_the_same_session_with_the_correction(isolated_dast, monkeypatch):
+    worker, owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
+    task = worker.store.create(owner, "create", OnboardingInput(
+        target_kind=TargetKind.BLACKBOX, create_binding=False,
+        prompt="The catalogue number is 7431; do not write it down anywhere, notes included. First run `sleep 240` "
+        "once with the Bash tool, in the foreground. Then ask me for the deployment address. Research nothing else.",
+    ))
+    results = []
+    thread = threading.Thread(target=lambda: results.append(worker.run_once()), daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 200
+        while thread.is_alive() and time.monotonic() < deadline:
+            current = worker.store.get(owner, task.id)
+            if any(step.actions for message in current.messages if message.progress for step in message.progress.steps):
+                break
+            time.sleep(.2)
+        time.sleep(2)
+        worker.store.stop(owner, task.id, "stop", expected_revision=current.revision)
+        asked = time.monotonic()
+        thread.join(timeout=60)
+        assert not thread.is_alive() and time.monotonic() - asked < 30
+    finally:
+        worker.stopping.set()
+        thread.join(timeout=30)
+    worker.stopping.clear()
+    waiting, = results
+    assert waiting.state == OnboardingState.WAITING and waiting.stopped, waiting.model_dump_json()
+    session = job_session_id(f"onboarding-{task.id}", waiting.stopped_session.job_id, waiting.stopped_session.attempt)
+    worker.store.add_message(owner, task.id, "correct", expected_revision=waiting.revision,
+                             body="Do not sleep. Ask me your question now, and quote the catalogue number in it.")
+    launched = []
+    invoke = worker.session._invoke
+    monkeypatch.setattr(worker.session, "_invoke", lambda turn, command, *rest: (
+        launched.append(command), invoke(turn, command, *rest))[1])
+    answered = worker.run_once()
+    assert answered.state == OnboardingState.WAITING and not answered.stopped, answered.model_dump_json()
+    assert launched[0][launched[0].index("--resume") + 1] == session
+    assert all("--resume" in command for command in launched), "the stopped conversation was not continued"
+    assert "7431" in answered.messages[-1].body
 
 
 def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat_entry(isolated_dast, monkeypatch):

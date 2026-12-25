@@ -151,8 +151,8 @@ def build_job_input(agent_input: str) -> str:
     )
 
 
-def resume_job_launch_command(command: list[str]) -> list[str]:
-    """The same argv, continuing the session it opened rather than opening another.
+def resume_job_launch_command(command: list[str], session: str = "") -> list[str]:
+    """The same argv, continuing the session it opened, or the named earlier one, rather than opening another.
 
     Every other element is carried unchanged on purpose: the session's cached prompt prefix is keyed on
     the system prompt these flags produce, and a correction that rewrites that prefix costs what a fresh
@@ -164,12 +164,14 @@ def resume_job_launch_command(command: list[str]) -> list[str]:
         # Already continuing its session, so this is the answer. Idempotent because two callers ask for
         # it independently and one can follow the other: a handout that continues a session is launched
         # through here, and a refused result from that same turn is repaired through here again.
-        return resumed
-    try:
+        index = resumed.index("--resume")
+    elif "--session-id" in resumed:
         index = resumed.index("--session-id")
-    except ValueError:
-        raise ValueError("only a launch carrying --session-id can be resumed") from None
-    resumed[index] = "--resume"
+        resumed[index] = "--resume"
+    else:
+        raise ValueError("only a launch carrying --session-id can be resumed")
+    if session:
+        resumed[index + 1] = session
     return resumed
 
 

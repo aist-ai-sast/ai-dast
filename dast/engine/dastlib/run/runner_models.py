@@ -75,6 +75,12 @@ class SessionOutcome:
     #: The session stated a cause and never spoke the protocol; set from `OneShotStream.launch_refused`.
     launch_refused: bool = False
 
+    #: The job's owner stopped the session at work; set from `OneShotStream.interrupted`.
+    interrupted: bool = False
+
+    #: The session ended before the model took a turn, as one does whose conversation cannot be resumed.
+    took_no_turn: bool = False
+
     @property
     def repeat_is_futile(self) -> bool:
         """Whether another attempt would reproduce this outcome, for `RetryPolicy`'s bound.

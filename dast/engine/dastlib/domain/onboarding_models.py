@@ -125,6 +125,8 @@ class OnboardingMessage(BaseModel):
     input_revision: int = Field(default=0, exclude_if=lambda revision: not revision)
     #: It changes files or settings a turn is started with, so only a new turn can take it up.
     changes_inputs: bool = Field(default=False, exclude_if=lambda changes: not changes)
+    #: The operator stopped the work this message reports on.
+    stopped: bool = Field(default=False, exclude_if=lambda stopped: not stopped)
 
 
 class ProposedBinding(BaseModel):
@@ -266,6 +268,17 @@ class OnboardingProposal(ProposalOutline):
     review: dict[str, Any] = Field(default_factory=dict)
 
 
+class StoppedSession(BaseModel):
+    """A session the operator stopped, named by the turn that opened it; the next turn continues it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: str
+    attempt: int
+    #: The newest operator input it had read.
+    input_revision: int
+
+
 class OnboardingTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -294,6 +307,9 @@ class OnboardingTask(BaseModel):
     lease_until: float = 0
     #: The newest operator input the current or last research turn has read.
     claimed_input_revision: int = 0
+    #: The operator stopped the work: what is under way ends, and nothing starts until they write.
+    stopped: bool = Field(default=False, exclude_if=lambda stopped: not stopped)
+    stopped_session: StoppedSession | None = Field(default=None, exclude_if=lambda session: session is None)
     #: Read from older records only; research keeps its notes in a file beside the drafts.
     research_notes: str = ""
     research_error: str = ""
@@ -320,6 +336,12 @@ class OnboardingTask(BaseModel):
         """Whether the operator can still write to this task or change what it works from."""
         return self.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,
                                   OnboardingState.DELETING, OnboardingState.DELETED}
+
+    @property
+    def stoppable(self) -> bool:
+        """Whether there is work to stop: a turn under way, or what a task between two turns goes on with."""
+        return not self.stopped and (self.state == OnboardingState.RESEARCHING or self.state == OnboardingState.QUEUED
+                                     and (not self.input_unread or self.pending_preparation is not None))
 
     @property
     def unread_messages(self) -> list[OnboardingMessage]:

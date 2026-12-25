@@ -11,6 +11,7 @@ import textwrap
 import time
 from functools import partial
 
+import pytest
 from dastlib import claude_backend
 from dastlib.run import runner_one_shot, session_registry
 from dastlib.run.session_messages import SessionInbox, SessionMessage
@@ -37,7 +38,8 @@ _CLIENT = textwrap.dedent('''
 
 
 class Inbox(SessionInbox):
-    def __init__(self, *messages, broken=0, refusals=0):
+    def __init__(self, *messages, broken=0, refusals=0, stop_after=None):
+        self.stop_after = stop_after
         self.messages = [SessionMessage(text, text) for text in messages]
         self.read = []
         self.broken = broken
@@ -49,6 +51,9 @@ class Inbox(SessionInbox):
             raise OSError("database is locked")
         return [message for message in self.messages if message.id not in self.read]
 
+    def stopped(self):
+        return self.stop_after is not None and len(self.read) >= self.stop_after
+
     def mark_read(self, message_id):
         if self.refusals:
             self.refusals -= 1
@@ -57,10 +62,10 @@ class Inbox(SessionInbox):
         self.read = ids[:ids.index(message_id) + 1]
 
 
-def _run(tmp_path, script, inbox, redactor=None):
+def _run(tmp_path, script, inbox, redactor=None, grace_seconds=120):
     request = runner_one_shot.ProcessRequest(
         command=[sys.executable, "-c", _CLIENT + textwrap.dedent(script)], project_root=str(tmp_path),
-        instruction="packet\nof two lines", inbox=inbox, grace_seconds=120, poll_seconds=0.02,
+        instruction="packet\nof two lines", inbox=inbox, grace_seconds=grace_seconds, poll_seconds=0.02,
         attribution=session_registry.SessionAttribution(job_id="job", attempt=1),
     )
     started = time.monotonic()
@@ -154,3 +159,79 @@ def test_a_job_without_an_inbox_reads_plain_text_to_the_end_of_its_input(tmp_pat
             register=lambda **_facts: None, requested=lambda: False,
         )
     assert outcome.structured_output == {"text": "packet", "arguments": []}
+
+
+_STOPPED = """
+    def stopped():
+        frame = json.loads(sys.stdin.readline())
+        assert frame["type"] == "control_request"
+        assert frame["request"] == {"subtype": "interrupt", "cancel_queued": True}
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": frame["request_id"]}})
+    begin = lambda: emit({"type": "system", "subtype": "init"})
+    aborted = {"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 2}
+"""
+
+
+def _stopping(script):
+    return textwrap.dedent(_STOPPED) + textwrap.dedent(script)
+
+
+def test_a_stopped_session_ends_without_an_answer_and_says_so(tmp_path):
+    inbox = Inbox("first", stop_after=1)
+    late = SessionMessage("late", "written after the stop")
+    unread = inbox.unread
+    inbox.unread = lambda: [*unread(), *([late] if inbox.stopped() else [])]
+    outcome, elapsed = _run(tmp_path, _stopping("""
+        begin(); take(); stopped(); emit(aborted)
+        open("sent-after-the-stop", "w").write(sys.stdin.read())
+        sys.exit(1)
+    """), inbox)
+    assert (tmp_path / "sent-after-the-stop").read_text() == ""
+    assert outcome.interrupted and outcome.structured_output is None
+    assert inbox.read == ["first"]
+    assert elapsed < PROMPT
+
+
+def test_a_stop_waits_until_the_session_has_begun_its_turn(tmp_path):
+    outcome, _elapsed = _run(tmp_path, _stopping("""
+        import select
+        early = bool(select.select([sys.stdin], [], [], 0.5)[0])
+        begin(); stopped()
+        if not early:
+            emit(aborted)
+        else:
+            answer()
+    """), Inbox(stop_after=0))
+    assert outcome.interrupted
+
+
+def test_an_answer_that_was_on_its_way_when_the_stop_came_stands(tmp_path):
+    outcome, _elapsed = _run(tmp_path, _stopping("begin(); stopped(); answer()"), Inbox(stop_after=0))
+    assert not outcome.interrupted
+    assert outcome.structured_output == {"taken": ["packet\nof two lines"]}
+
+
+@pytest.mark.parametrize(("script", "began"), [
+    ("begin(); stopped(); time.sleep(300)", True),
+    ("time.sleep(300)", False),
+], ids=["ignores-it", "never-begins"])
+def test_a_session_that_does_not_end_when_stopped_is_ended_after_its_grace(tmp_path, script, began):
+    outcome, elapsed = _run(tmp_path, _stopping(script), Inbox(stop_after=0), grace_seconds=1)
+    assert outcome.interrupted
+    assert outcome.took_no_turn != began
+    assert elapsed < PROMPT
+
+
+def test_a_client_that_reads_nothing_is_stopped_all_the_same(tmp_path):
+    request = runner_one_shot.ProcessRequest(
+        command=[sys.executable, "-c", "import time; time.sleep(300)"], project_root=str(tmp_path),
+        instruction="x" * 1_000_000, inbox=Inbox(stop_after=0), grace_seconds=1, poll_seconds=0.02,
+        attribution=session_registry.SessionAttribution(job_id="job", attempt=1),
+    )
+    started = time.monotonic()
+    with (tmp_path / "stream.jsonl").open("w") as log:
+        outcome = runner_one_shot.invoke_process(
+            request, claude_backend.ClaudeConnection(dict(os.environ), None, ProjectRedactor((), ())), log,
+            register=lambda **_facts: None, requested=lambda: False,
+        )
+    assert outcome.took_no_turn and time.monotonic() - started < PROMPT

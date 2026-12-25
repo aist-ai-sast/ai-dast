@@ -29,3 +29,6 @@ class OperatorInbox(SessionInbox):
 
     def mark_read(self, message_id):
         self._store.mark_read(self._claim, message_id)
+
+    def stopped(self):
+        return self._store.held_task(self._claim).stopped

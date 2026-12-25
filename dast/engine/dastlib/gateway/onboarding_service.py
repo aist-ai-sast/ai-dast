@@ -112,6 +112,13 @@ def configure(runtime, integrator, task_id, command):
         )
 
 
+def stop(runtime, integrator, task_id, command):
+    with _store(runtime, integrator) as store:
+        return _view(store.stop(
+            str(integrator["id"]), task_id, command.request_id, expected_revision=command.expected_revision,
+        ), store, runtime)
+
+
 def cancel(runtime, integrator, task_id, command):
     with _store(runtime, integrator) as store:
         return _view(

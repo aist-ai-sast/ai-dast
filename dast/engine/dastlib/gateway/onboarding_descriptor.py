@@ -29,6 +29,9 @@ from dastlib.domain.onboarding_resources import (
 from dastlib.gateway.onboarding_proposal import ProposalView, counted, publication_effect
 from dastlib.integration_contract import onboarding_href
 
+#: The form of an action that asks for nothing.
+_NO_INPUT = {"type": "object", "additionalProperties": False}
+
 
 def _seal(document: OnboardingDocument) -> OnboardingDocument:
     return document.model_copy(
@@ -111,9 +114,10 @@ _WORKING_UNREAD = "DAST is working, your message is next"
 
 def _status(task: OnboardingTask) -> str:
     return {
-        OnboardingState.QUEUED: "Starting",
-        OnboardingState.RESEARCHING: _WORKING_UNREAD if task.input_unread else "DAST is working",
-        OnboardingState.WAITING: "Your answer is needed",
+        OnboardingState.QUEUED: "Stopping" if task.stopped else "Starting",
+        OnboardingState.RESEARCHING:
+            "Stopping" if task.stopped else _WORKING_UNREAD if task.input_unread else "DAST is working",
+        OnboardingState.WAITING: "Waiting for you" if task.stopped else "Your answer is needed",
         OnboardingState.PROPOSED: "Your decision is needed",
         OnboardingState.PUBLISHING:
             "Retrying the publication" if task.publication_error else "Adding to the catalogue",
@@ -276,9 +280,24 @@ def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[Docum
                 href=onboarding_href("message", task_id=task.id),
                 context=context,
                 form_schema=_input_schema(MessageInput, resources=resources),
-                ui_schema={"body": {"ui:widget": "textarea"}},
+                ui_schema={"body": {
+                    "ui:widget": "textarea",
+                    **({"ui:placeholder": "What should DAST do instead?"} if task.stopped else {}),
+                }},
             )
         )
+        if task.stoppable:
+            actions.append(
+                DocumentAction(
+                    id="stop",
+                    after_block="conversation",
+                    label="Stop",
+                    href=onboarding_href("stop", task_id=task.id),
+                    context=context,
+                    input_key="",
+                    form_schema=_NO_INPUT,
+                )
+            )
         actions.append(
             DocumentAction(
                 id="attach",
@@ -335,7 +354,7 @@ def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[Docum
                 href=onboarding_href("approve", task_id=task.id),
                 input_key="",
                 prominent=True,
-                form_schema={"type": "object", "additionalProperties": False},
+                form_schema=_NO_INPUT,
                 context={**context, "proposal_digest": task.proposal_digest},
                 confirmation=_approval(task.proposal),
             )
@@ -349,7 +368,7 @@ def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[Docum
                 href=onboarding_href("cancel", task_id=task.id),
                 context=context,
                 input_key="",
-                form_schema={"type": "object", "additionalProperties": False},
+                form_schema=_NO_INPUT,
                 confirmation="Stop this investigation. Previously published targets remain available.",
             )
         )
@@ -357,7 +376,7 @@ def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[Docum
         actions.append(DocumentAction(
             id="delete", label="Delete onboarding task", method="DELETE",
             href=onboarding_href("delete", task_id=task.id), context=context, input_key="",
-            form_schema={"type": "object", "additionalProperties": False},
+            form_schema=_NO_INPUT,
             confirmation="This deletes the onboarding task, its chat and attached inputs. "
                          "Any active investigation will be stopped. "
                          "Published targets and bindings will remain available.",
@@ -385,6 +404,7 @@ def task_document(
                 "body": message.body,
                 "created_at": datetime.fromtimestamp(message.created_at, UTC).isoformat(),
                 **({"progress": message.progress.model_dump(mode="json")} if message.progress else {}),
+                **({"stopped": True} if message.stopped else {}),
             }
             for message in task.messages
         ],

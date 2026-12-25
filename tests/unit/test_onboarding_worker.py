@@ -20,8 +20,10 @@ from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import (
     OnboardingClaim,
     OnboardingInput,
+    OnboardingMessage,
     OnboardingState,
     OnboardingTask,
+    StoppedSession,
     TargetKind,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceUploadCommand, ResourceUploadInput
@@ -42,6 +44,9 @@ from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.container import ContainerExecutor
 from dastlib.preparation.executor import operation_directory
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest, PreparationSettings
+from dastlib.run.session_registry import SessionAttribution
+from dastlib.run.stopped_session import SessionStopped
+from dastlib.scan_launch import job_session_id
 from dastlib.scenarios import registry as scenarios
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import agent_input_context, agent_input_projection, facts
@@ -751,7 +756,7 @@ def test_a_wait_for_the_model_is_told_once_until_the_model_answers(tmp_path, mon
     turn = ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None,
                         progress=lambda **step: told.append(step))
 
-    session._invoke(turn, ["model"], None, "packet")
+    session._invoke(turn, ["model"], None, "packet", turn.attribution)
 
     waits = {"said": research_session_mod.WAITS_FOR_MODEL}
     assert told == [waits, {"said": "Reading the documents"}, waits]
@@ -1386,3 +1391,189 @@ def test_private_access_attachment_is_consumed_into_task_owned_secret_references
     assert set(imported.credential_refs).isdisjoint(current.credential_refs)
     assert load_credentials_store(credentials)[current.credential_refs[0]]["password"] == "replacement-test-password"
     assert replaced.input_revision == revised.input_revision
+
+
+def test_a_stopped_turn_hands_its_session_to_the_turn_the_operator_starts(isolated_dast):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "Which?", "notes": "n"}))
+
+    def stopped(_task):
+        worker.store.stop(owner, task.id, "stop", expected_revision=task.revision)
+        assert worker.session.turns[-1].inbox.stopped()
+        raise SessionStopped(SessionAttribution(job_id="opened", attempt=1), took_no_turn=False)
+
+    worker.session.during = stopped
+    waiting = worker.run_once()
+    assert (waiting.state, waiting.research_error) == (OnboardingState.WAITING, "")
+    assert worker.run_once() is None
+    worker.store.add_message(owner, task.id, "go", expected_revision=task.revision, body="Skip the admin console")
+
+    def restarted(_task):
+        worker.stopping.set()
+        raise RuntimeError("worker is stopping")
+
+    worker.session.during = restarted
+    worker.run_once()
+    worker.stopping.clear()
+    worker.session.during = None
+    worker.run_once()
+    expected = StoppedSession(job_id="opened", attempt=1, input_revision=task.input_revision)
+    assert [packet.stopped_session for packet in worker.session.packets] == [None, expected, expected]
+    assert worker.store.get(owner, task.id).stopped_session is None
+
+
+def test_a_stop_survives_the_death_of_its_worker(isolated_dast):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "m", "notes": "n"}))
+    worker.store.claim(lease_seconds=60)
+    worker.store.stop(owner, task.id, "stop", expected_revision=task.revision)
+    later = worker.store.now() + 120
+    worker.store.now = lambda: later
+    assert worker.run_once().state == OnboardingState.WAITING
+    assert not worker.session.packets
+
+
+def test_a_stop_ends_the_running_recipe_and_keeps_its_receipt(isolated_dast, monkeypatch):
+    worker, task, owner = _task(isolated_dast, Researcher({
+        "decision": "execute", "message": "Create the account", "notes": "n", "operation": {
+            "key": "account", "profile": "probe", "purpose": "provision", "description": "Create the account",
+            "argv": ["true"]}}))
+
+    def execute(_namespace, _request, *, guard, **_kwargs):
+        guard()
+        worker.store.stop(owner, task.id, "stop", expected_revision=task.revision)
+        guard()
+        pytest.fail("the recipe ran past the operator's stop")
+
+    monkeypatch.setattr(worker.preparation.executor, "prepare", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker.preparation.executor, "execute", execute)
+    monkeypatch.setattr(worker.preparation.executor, "interrupt", lambda _namespace, request, *, guard: (
+        PreparationReceipt(key=request.key, digest="d", purpose=request.purpose, description=request.description,
+                           profile=request.profile, image_id="", container="owned-container", state="uncertain")))
+    result = worker.run_once()
+    assert result.state == OnboardingState.WAITING and result.stopped
+    assert result.pending_preparation is None
+    assert [receipt.state for receipt in result.preparation] == ["uncertain"]
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@pytest.mark.parametrize("kept", [True, False], ids=["kept", "expired"])
+def test_a_stopped_session_is_continued_with_what_changed_or_replaced_once_it_is_gone(tmp_path, monkeypatch, kept):
+    opened = job_session_id("onboarding-stopped", "opened", 1)
+    session, workspace = _scripted_session(tmp_path, monkeypatch, f"""
+        import json, sys
+        packet = sys.stdin.read()
+        if '--resume' in sys.argv:
+            assert sys.argv[sys.argv.index('--resume') + 1] == {opened!r} and '--session-id' not in sys.argv
+            if not {kept!r}:
+                print(json.dumps({{'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                                  'num_turns': 0}}), flush=True)
+                sys.exit(1)
+            told = json.loads(packet[packet.index('{{'):])
+            assert [message['body'] for message in told['conversation']] == ['Skip the admin console']
+            assert {str(tmp_path)!r} in told['drafts_directory'] and 'target_scaffold' in told
+            answer = 'continued'
+        else:
+            told = json.loads(packet)
+            assert len(told['conversation']) == 2
+            answer = 'started again'
+        print(json.dumps({{'type': 'result', 'subtype': 'success', 'num_turns': 1, 'structured_output': {{
+            'result': {{'decision': 'question', 'message': answer}}}}}}), flush=True)
+    """)
+    task = OnboardingTask(
+        id="stopped", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"),
+        input_revision=2, claimed_input_revision=2,
+        stopped_session=StoppedSession(job_id="opened", attempt=1, input_revision=1),
+        messages=[OnboardingMessage(id=str(revision), role="operator", body=body, created_at=1, input_revision=revision)
+                  for revision, body in ((1, "Inspect target"), (2, "Skip the admin console"))],
+    )
+    result = session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None))
+    assert result.message == ("continued" if kept else "started again")
+
+
+@pytest.mark.parametrize("written", [False, True], ids=["silent", "corrected"])
+@pytest.mark.parametrize("left", ["claimed", "queued"])
+def test_a_stopped_recipe_never_runs_again_after_its_worker_is_gone(isolated_dast, monkeypatch, left, written):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "m", "notes": "n"}))
+    claim = worker.store.claim(lease_seconds=60)
+    worker.store.request_preparation(claim, PreparationRequest(
+        key="account", purpose="provision", description="Create it", profile="installed", argv=("make",)))
+    if left == "queued":
+        worker.store.checkpoint(claim, message="Research paused for worker restart.")
+    worker.store.stop(owner, task.id, "stop", expected_revision=task.revision)
+    if written:
+        worker.store.add_message(owner, task.id, "hint", expected_revision=task.revision, body="No new accounts")
+    monkeypatch.setattr(worker.preparation.executor, "prepare", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker.preparation.executor, "execute", lambda *_a, **_k: pytest.fail("the recipe ran"))
+    monkeypatch.setattr(worker.preparation.executor, "interrupt", lambda _namespace, request, *, guard: (
+        PreparationReceipt(key=request.key, digest="d", purpose=request.purpose, description=request.description,
+                           profile=request.profile, image_id="", container="owned-container", state="uncertain")))
+    later = worker.store.now() + 120
+    worker.store.now = lambda: later
+    settled = worker.run_once()
+    assert [receipt.state for receipt in settled.preparation] == ["uncertain"]
+    assert settled.pending_preparation is None
+    assert settled.state == (OnboardingState.QUEUED if written else OnboardingState.WAITING)
+    assert not worker.session.packets
+    if written:
+        worker.run_once()
+        assert "No new accounts" in [message.body for message in worker.session.packets[-1].read_messages]
+
+
+def test_a_recipe_that_could_not_be_stopped_is_not_run_by_the_next_message(isolated_dast, monkeypatch):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "m", "notes": "n"}))
+    worker.store.request_preparation(worker.store.claim(lease_seconds=60), PreparationRequest(
+        key="account", purpose="provision", description="Create it", profile="installed", argv=("make",)))
+    worker.store.stop(owner, task.id, "stop", expected_revision=task.revision)
+    monkeypatch.setattr(worker.preparation.executor, "execute", lambda *_a, **_k: pytest.fail("the recipe ran"))
+    monkeypatch.setattr(worker.preparation.executor, "interrupt", MagicMock(side_effect=RuntimeError("no daemon")))
+    later = worker.store.now() + 120
+    worker.store.now = lambda: later
+    assert worker.run_once().state == OnboardingState.FAILED
+    worker.store.add_message(owner, task.id, "hint", expected_revision=task.revision, body="Go on")
+    assert worker.run_once().state == OnboardingState.FAILED
+
+
+def test_a_stop_during_recovery_ends_the_recipe_and_waits(isolated_dast, monkeypatch):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "m", "notes": "n"}))
+    worker.store.request_preparation(worker.store.claim(lease_seconds=60), PreparationRequest(
+        key="account", purpose="provision", description="Create it", profile="installed", argv=("make",)))
+    # The next worker has already looked at the task when the operator stops it.
+    monkeypatch.setattr(worker.preparation.executor, "prepare", lambda *_a, **_k: worker.store.stop(
+        owner, task.id, "stop", expected_revision=task.revision))
+
+    def execute(_namespace, _request, *, guard, **_inputs):
+        guard()
+        pytest.fail("the recipe ran")
+
+    monkeypatch.setattr(worker.preparation.executor, "execute", execute)
+    monkeypatch.setattr(worker.preparation.executor, "interrupt", lambda _namespace, request, *, guard: (
+        PreparationReceipt(key=request.key, digest="d", purpose=request.purpose, description=request.description,
+                           profile=request.profile, image_id="", container="", state="uncertain")))
+    later = worker.store.now() + 120
+    worker.store.now = lambda: later
+    settled = worker.run_once()
+    assert settled.state == OnboardingState.WAITING and settled.pending_preparation is None
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+def test_a_stop_before_the_correction_begins_still_names_the_session(tmp_path, monkeypatch):
+    session, workspace = _scripted_session(tmp_path, monkeypatch, """
+        import json, sys, time
+        if '--resume' in sys.argv:
+            time.sleep(30)
+        print(json.dumps({'type': 'system', 'subtype': 'init'}), flush=True)
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 1,
+                          'structured_output': {
+            'result': {'decision': 'question', 'message': 'm'}}}), flush=True)
+    """)
+    answered = []
+
+    def refuse(result, _redact):
+        answered.append(result)
+        raise AgentResultInvalid("not like this")
+
+    task = OnboardingTask(id="corrected", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"))
+    turn = ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None, accept=refuse,
+                        inbox=MagicMock(unread=lambda: (), stopped=lambda: bool(answered)))
+    with pytest.raises(SessionStopped) as stopped:
+        session.investigate(turn)
+    assert stopped.value.attribution == turn.attribution and not stopped.value.took_no_turn

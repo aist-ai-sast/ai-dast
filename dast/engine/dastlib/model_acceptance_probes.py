@@ -26,7 +26,7 @@ from dastlib.domain.operation_models import DelegatedOperationRequest, SessionWa
 from dastlib.domain.workflow_models import AgentOutcome, LaunchMode
 from dastlib.model_acceptance import AcceptanceRecord, BackendIdentity, ProbeName, ProbeOutcome
 from dastlib.observability import token_usage
-from dastlib.run import runner_one_shot, session_registry, session_sandbox
+from dastlib.run import runner_one_shot, session_registry, session_sandbox, stopped_session
 from dastlib.run.runner_models import SessionOutcome
 from dastlib.run.session_messages import SessionInbox, SessionMessage
 from dastlib.scan_launch import build_job_launch_command, job_session_id
@@ -45,7 +45,7 @@ LATE_VALUE_COMMAND = "head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \\n' | tee 
 RETRIED = (2, 1)
 EVERY_TIME = (3, 3)
 WAIT_CEILING_SECONDS = 1800
-#: How long the command runs during which the operator message arrives.
+#: How long the command runs during which the operator writes or stops the session.
 MESSAGE_WINDOW_SECONDS = 20
 GRACE_SECONDS = 30
 POLL_SECONDS = 1
@@ -88,6 +88,8 @@ class _Probe:
     policy: tuple[int, int] = RETRIED
     #: What the session is sent while it works, given its workspace and marker.
     inbox: Callable[[Path, str], SessionInbox | None] = lambda _workspace, _marker: None
+    #: What a session stopped at work is told when it is continued; the continued session is the one judged.
+    continued: str = ""
 
 
 class _MessageDuringCommand(SessionInbox):
@@ -102,6 +104,28 @@ class _MessageDuringCommand(SessionInbox):
 
     def mark_read(self, message_id):
         """The probe is judged by the answer, which can carry the value only if the message was read."""
+
+
+class _StopDuringCommand(SessionInbox):
+    """The operator's stop, given once the session's command has started."""
+
+    def __init__(self, workspace: Path, _marker: str) -> None:
+        self._started = workspace / "started.txt"
+
+    def unread(self):
+        return []
+
+    def mark_read(self, message_id):
+        """Nothing is written to this session."""
+
+    def stopped(self):
+        return self._started.exists()
+
+
+def _judge_stop(session, marker):
+    if (session.workspace / "finished.txt").exists():
+        return "the stopped command ran to its end"
+    return _answered_with(session, marker)
 
 
 def _answered_with(session: _Session, value: str) -> str:
@@ -237,6 +261,12 @@ def _probes(config_directory: Path) -> tuple[_Probe, ...]:
             "foreground. While it runs the operator sends you a value. Then return `completed` with `detail` set to "
             "that value; return `none` in `detail` if no message came.\n"),
             _answered_with, inbox=_MessageDuringCommand),
+        _Probe(ProbeName.OPERATOR_STOP, envelope, lambda workspace, marker: (
+            f"Remember the value {marker}. Then run `touch {workspace / 'started.txt'}; "
+            f"sleep {MESSAGE_WINDOW_SECONDS}; touch {workspace / 'finished.txt'}` "
+            "with the Bash tool, in the foreground.\n"),
+            _judge_stop, inbox=_StopDuringCommand, continued=(
+                "Return `completed` with `detail` set to the value you were told to remember.\n")),
     )
 
 
@@ -271,19 +301,27 @@ def _run_session(probe: _Probe, try_index: int, harness: _Harness):
     workspace.mkdir(parents=True)
     marker = f"ACCEPTANCE-{uuid.uuid4().hex[:10]}"
     session_id = job_session_id(harness.run_id, probe.name.value, try_index)
-    request = runner_one_shot.ProcessRequest(
-        command=harness.launch(probe, try_index, workspace), project_root=str(workspace),
-        instruction=probe.instruction(workspace, marker),
-        attribution=session_registry.SessionAttribution(job_id=probe.name.value, attempt=try_index),
-        grace_seconds=GRACE_SECONDS, poll_seconds=POLL_SECONDS, wait_ceiling_seconds=WAIT_CEILING_SECONDS,
-        inbox=probe.inbox(workspace, marker),
-    )
-    with (workspace / "stream.jsonl").open("w", encoding="utf-8") as log:
-        outcome = runner_one_shot.invoke_process(
-            request, harness.connection, log,
-            register=partial(session_registry.register, str(harness.runs_dir), harness.run_id, session_id=session_id),
-            requested=lambda: False,
+    command = harness.launch(probe, try_index, workspace)
+
+    def turn(command, instruction, inbox):
+        request = runner_one_shot.ProcessRequest(
+            command=command, project_root=str(workspace), instruction=instruction,
+            attribution=session_registry.SessionAttribution(job_id=probe.name.value, attempt=try_index),
+            grace_seconds=GRACE_SECONDS, poll_seconds=POLL_SECONDS, wait_ceiling_seconds=WAIT_CEILING_SECONDS,
+            inbox=inbox,
         )
+        with (workspace / "stream.jsonl").open("a", encoding="utf-8") as log:
+            return runner_one_shot.invoke_process(
+                request, harness.connection, log, requested=lambda: False, register=partial(
+                    session_registry.register, str(harness.runs_dir), harness.run_id, session_id=session_id),
+            )
+
+    outcome = turn(command, probe.instruction(workspace, marker), probe.inbox(workspace, marker))
+    if probe.continued and outcome.interrupted:
+        continued = stopped_session.continue_stopped(
+            command=command, session=session_id, instruction=probe.continued,
+            launch=lambda resumed, instruction: turn(resumed, instruction, None))
+        outcome = continued.outcome if continued else outcome
     row = session_registry.lookup(str(harness.runs_dir), harness.run_id, session_id=session_id)
     receipts = row.terminal_responses if row is not None else ()
     results = tuple(str((receipt.event.get("structured_output") or {}).get("outcome") or "") for receipt in receipts)

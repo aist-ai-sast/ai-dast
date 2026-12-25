@@ -23,6 +23,7 @@ from dastlib.domain.onboarding_models import (
     ProgressStep,
     ProposalOutline,
     ResearchProgress,
+    StoppedSession,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind, ResourceUploadCommand
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
@@ -34,6 +35,8 @@ from dastlib.shared_files import create_directory, share_file
 PROGRESS_STEPS = 100
 PROGRESS_COMMAND_TEXT = 600
 _INPUTS = "-inputs"
+STOPPED = ("**DAST is waiting for you.** Its notes and drafts are kept. "
+           "Write what to change and it will continue from here.")
 
 
 class OnboardingNotFound(LookupError):
@@ -404,22 +407,27 @@ class OnboardingStore:
         task.proposal_refused = False
         if task.state != OnboardingState.RESEARCHING:
             task.state = OnboardingState.QUEUED
+            # A stopped preparation is ended before the message is taken up.
+            task.stopped = task.stopped and task.pending_preparation is not None
 
     def add_message(self, owner, task_id, request_id, *, expected_revision, body, resource_refs=()):
-        command = {
-            "operation": "message",
-            "task_id": task_id,
-            "revision": expected_revision,
-            "body": body,
-            "resource_refs": list(resource_refs),
-        }
+        return self._apply(
+            "message", owner, task_id, request_id, expected_revision, allow_earlier=True,
+            change=lambda task: self.append_input(task, body=body, resource_refs=resource_refs),
+            body=body, resource_refs=list(resource_refs),
+        )
+
+    def _apply(self, operation, owner, task_id, request_id, expected_revision, *, change, allow_earlier=False,
+               **values):
+        """Run one operator command once: a repeated request returns the task as it is."""
+        command = {"operation": operation, "task_id": task_id, "revision": expected_revision, **values}
         with self._transaction() as connection:
             repeated = self._command(connection, owner, request_id, command)
             if repeated is not None:
                 return repeated
             task = self._load(connection, owner, task_id)
-            self._expected(task, expected_revision, allow_earlier=True)
-            self.append_input(task, body=body, resource_refs=resource_refs)
+            self._expected(task, expected_revision, allow_earlier=allow_earlier)
+            change(task)
             return self._commit_command(connection, task, request_id, command)
 
     def configure(self, owner, task_id, request_id, *, request: OnboardingInput,
@@ -471,7 +479,9 @@ class OnboardingStore:
             task.state = OnboardingState.RESEARCHING
             task.lease_token = uuid.uuid4().hex
             task.lease_until = self.now() + lease_seconds
-            task.claimed_input_revision = task.input_revision
+            if not task.stopped:
+                # A stopped turn whose worker died only settles its stop; what the operator wrote is for the next one.
+                task.claimed_input_revision = task.input_revision
             self._complete_progress(task)
             task.messages.append(OnboardingMessage(
                 id=task.lease_token, role=MessageRole.DAST, body="", created_at=self.now(),
@@ -550,7 +560,7 @@ class OnboardingStore:
     def _command_text(self, text):
         return kernel.one_line(self.redactor(text), PROGRESS_COMMAND_TEXT)
 
-    def _complete_progress(self, task, body=None):
+    def _complete_progress(self, task, body=None, *, stopped=False):
         """Settle the existing turn message without flooding the conversation with stream fragments."""
         found = False
         for index, message in enumerate(task.messages):
@@ -558,17 +568,36 @@ class OnboardingStore:
                 values = {"progress": message.progress.model_copy(update={"completed_at": self.now()})}
                 if body is not None:
                     values["body"] = self.redactor(body)
+                if stopped:
+                    values["stopped"] = True
                 task.messages[index] = message.model_copy(update=values)
                 found = True
         if body and not found:
-            task.messages.append(self._message(MessageRole.DAST, body))
+            task.messages.append(self._message(MessageRole.DAST, body).model_copy(update={"stopped": stopped}))
+
+    def _settle_stop(self, task, message=""):
+        """End stopped work: it waits for the operator, unless they already wrote what to do next."""
+        if task.pending_preparation is not None:
+            # Its container is the worker's to end, which the next claim does.
+            self._complete_progress(task, message)
+            task.stopped, task.state = True, OnboardingState.QUEUED
+            return
+        waits = not task.input_unread
+        self._complete_progress(task, "\n\n".join(filter(None, (message, waits and STOPPED))), stopped=True)
+        task.state = OnboardingState.WAITING if waits else OnboardingState.QUEUED
+        task.stopped = waits
 
     def request_preparation(self, claim: OnboardingClaim, request: PreparationRequest):
         with self._transaction() as connection:
             task = self._held(connection, claim)
+            if task.pending_preparation == request:
+                # Taking up the pending recipe starts nothing new, so nothing written or stopped since refuses it.
+                return task
             if task.input_unread:
                 raise OnboardingConflict("the operator wrote something research has not read yet")
-            if task.pending_preparation is not None and task.pending_preparation != request:
+            if task.stopped:
+                raise OnboardingConflict("the operator stopped the work")
+            if task.pending_preparation is not None:
                 raise OnboardingConflict("the previous preparation must settle first")
             task.pending_preparation = request
             task.revision += 1
@@ -606,14 +635,21 @@ class OnboardingStore:
                 raise OnboardingConflict("this task resumed before cleanup")
             return self._record_preparation(connection, task, receipt)
 
-    def checkpoint(self, claim: OnboardingClaim, *, message: str):
-        """Record the turn's message and release the task for the next worker invocation."""
+    def checkpoint(self, claim: OnboardingClaim, *, message: str, stopped_session: StoppedSession | None = None):
+        """Record the turn's message and release the task for the next worker invocation.
+
+        `stopped_session` is the session that invocation continues.
+        """
         with self._transaction() as connection:
             task = self._held(connection, claim)
             task.research_turns += 1
             task.research_error = ""
-            self._complete_progress(task, message)
-            task.state = OnboardingState.QUEUED
+            task.stopped_session = stopped_session
+            if task.stopped:
+                self._settle_stop(task, message)
+            else:
+                self._complete_progress(task, message)
+                task.state = OnboardingState.QUEUED
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1
@@ -627,8 +663,12 @@ class OnboardingStore:
             task = self._held(connection, claim)
             task.research_error = self.redactor(error)
             task.publication_error = ""
+            # The stop of a preparation that could not be ended stands, so no later turn runs it.
+            task.stopped = task.stopped and task.pending_preparation is not None
+            task.stopped_session = None
             self._complete_progress(task)
-            task.state = OnboardingState.QUEUED if task.input_unread else OnboardingState.FAILED
+            task.state = (OnboardingState.QUEUED if task.input_unread and not task.stopped
+                          else OnboardingState.FAILED)
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1
@@ -646,6 +686,7 @@ class OnboardingStore:
         with self._transaction() as connection:
             task = self._held(connection, claim)
             self._complete_progress(task, message)
+            task.stopped, task.stopped_session = False, None
             task.research_turns += 1
             task.research_error = task.publication_error = ""
             task.lease_token = ""
@@ -670,18 +711,7 @@ class OnboardingStore:
             return task
 
     def approve(self, owner, task_id, request_id, *, expected_revision, proposal_digest):
-        command = {
-            "operation": "approve",
-            "task_id": task_id,
-            "revision": expected_revision,
-            "proposal_digest": proposal_digest,
-        }
-        with self._transaction() as connection:
-            repeated = self._command(connection, owner, request_id, command)
-            if repeated is not None:
-                return repeated
-            task = self._load(connection, owner, task_id)
-            self._expected(task, expected_revision)
+        def change(task):
             if (
                 task.state != OnboardingState.PROPOSED and not task.publication_retryable
             ) or task.proposal_digest != proposal_digest:
@@ -691,16 +721,26 @@ class OnboardingStore:
             task.storage_receipt = task.publication_error = ""
             task.state = OnboardingState.PUBLISHING
             task.revision += 1
-            return self._commit_command(connection, task, request_id, command)
+
+        return self._apply("approve", owner, task_id, request_id, expected_revision, change=change,
+                           proposal_digest=proposal_digest)
+
+    def stop(self, owner, task_id, request_id, *, expected_revision):
+        """Stop the work under way and keep the task for the operator's next message."""
+        def change(task):
+            self._require_accepting(task)
+            # Work that ended on its own meanwhile leaves nothing to stop, and that is what the operator asked for.
+            if task.stoppable:
+                if task.state == OnboardingState.RESEARCHING:
+                    task.stopped = True
+                else:
+                    self._settle_stop(task)
+                task.revision += 1
+
+        return self._apply("stop", owner, task_id, request_id, expected_revision, change=change, allow_earlier=True)
 
     def cancel(self, owner, task_id, request_id, *, expected_revision):
-        command = {"operation": "cancel", "task_id": task_id, "revision": expected_revision}
-        with self._transaction() as connection:
-            repeated = self._command(connection, owner, request_id, command)
-            if repeated is not None:
-                return repeated
-            task = self._load(connection, owner, task_id)
-            self._expected(task, expected_revision, allow_earlier=True)
+        def change(task):
             if task.state == OnboardingState.PUBLISHING:
                 raise OnboardingConflict("publication must settle before cancellation")
             if task.state in {OnboardingState.DELETING, OnboardingState.DELETED}:
@@ -710,20 +750,16 @@ class OnboardingStore:
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1
-            return self._commit_command(connection, task, request_id, command)
+
+        return self._apply("cancel", owner, task_id, request_id, expected_revision, change=change, allow_earlier=True)
 
     def request_delete(self, owner, task_id, request_id, *, expected_revision):
-        command = {"operation": "delete", "task_id": task_id, "revision": expected_revision}
-        with self._transaction() as connection:
-            repeated = self._command(connection, owner, request_id, command)
-            if repeated is not None:
-                return repeated
-            task = self._load(connection, owner, task_id)
-            self._expected(task, expected_revision, allow_earlier=True)
+        def change(task):
             if task.state != OnboardingState.DELETED:
                 task.state = OnboardingState.DELETING
                 task.revision += 1
-            return self._commit_command(connection, task, request_id, command)
+
+        return self._apply("delete", owner, task_id, request_id, expected_revision, change=change, allow_earlier=True)
 
     def delete(self, previous: OnboardingTask, *, cleanup):
         """Clean and erase a stopped task while its caller holds the task's exclusive host lock."""

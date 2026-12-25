@@ -277,8 +277,19 @@ and settings are fixed when a turn starts, so the session is asked to save its w
 return `continue`, and the next turn starts with them. An answer given before everything was
 read is kept in the conversation; it neither becomes the proposal nor starts a preparation,
 and the next turn takes up the rest. Such a message does not stop a preparation that has
-started. Ending the task stops it, and so does stopping the worker; the next worker recovers its
-recorded outcome, or stops it for good when an attachment it needs is gone. Scan jobs supply no inbox.
+started. The operator's stop does, ending the task does, and so does stopping the worker; the next worker recovers
+its recorded outcome, or stops it for good when an attachment it needs is gone. Scan jobs supply no inbox.
+
+The operator can also stop the work under way without ending the task. The same inbox tells the transport, which
+sends the client its own interrupt request and reports the turn as interrupted rather than answered; a client that
+does not end the turn within the grace is stopped. The task then waits for the operator, with no time limit and
+without holding the worker; a message they have already sent starts the next turn at once. That turn continues the
+stopped session (`run/stopped_session.py`, for any job) with the current packet and the messages since the stop. It
+starts a new session from the notes and drafts when there is none to continue: the client no longer has the
+conversation, the stop found a preparation running or no turn at all, or the worker died before the stop settled.
+A preparation that was running is stopped too: its
+receipt says so, and what it already changed outside stays changed. An answer that was complete before the stop
+reached the session stands.
 
 The researcher receives the current scenario's
 schema from the same Pydantic model the engine validates, rather than a separately

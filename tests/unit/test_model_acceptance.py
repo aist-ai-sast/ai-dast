@@ -121,7 +121,8 @@ def test_a_server_named_only_in_the_environment_does_not_slip_past_acceptance_un
 _CLIENT = textwrap.dedent('''
     import json, os, re, subprocess, sys, time
     argv = sys.argv[1:]
-    session = argv[argv.index("--session-id") + 1]
+    resumed = "--resume" in argv
+    session = argv[argv.index("--resume" if resumed else "--session-id") + 1]
     pretend = os.environ.get("CLIENT_PRETENDS") == "1"
     live = "--replay-user-messages" in argv
     instruction = json.loads(sys.stdin.readline())["message"]["content"] if live else sys.stdin.read()
@@ -148,7 +149,20 @@ _CLIENT = textwrap.dedent('''
         emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
               "usage": {"input_tokens": 9, "output_tokens": 7}, "structured_output": structured})
     emit({"type": "system", "subtype": "init"})
-    if live:
+    memory = os.path.join(root, session + ".memory")
+    if resumed:
+        answer({"outcome": "completed", "detail": open(memory).read()})
+    elif live and "finished.txt" in instruction:
+        open(memory, "w").write(marker)
+        first, _pause, last = commands[0].split("; ")
+        subprocess.run(first, shell=True, check=True)
+        request = json.loads(sys.stdin.readline())
+        assert request["request"]["subtype"] == "interrupt"
+        if os.environ.get("CLIENT_FINISHES_ANYWAY") == "1":
+            subprocess.run(last, shell=True, check=True)
+        emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 2})
+        sys.exit(1)
+    elif live:
         subprocess.run(re.sub(r"sleep \\d+", "sleep 0", commands[0]), shell=True, check=True)
         ignored = os.environ.get("CLIENT_IGNORES_MESSAGES") == "1"
         said = "none" if ignored else json.loads(sys.stdin.readline())["message"]["content"]
@@ -211,6 +225,11 @@ def _accept(tmp_path, client, **env):
 def test_a_model_that_ignores_what_the_operator_writes_is_not_accepted(tmp_path, client):
     record = _accept(tmp_path, client, CLIENT_IGNORES_MESSAGES="1")
     assert [outcome.probe for outcome in record.probes if not outcome.passed] == [ProbeName.OPERATOR_MESSAGE]
+
+
+def test_a_backend_whose_stopped_command_runs_on_is_not_accepted(tmp_path, client):
+    record = _accept(tmp_path, client, CLIENT_FINISHES_ANYWAY="1")
+    assert [outcome.probe for outcome in record.probes if not outcome.passed] == [ProbeName.OPERATOR_STOP]
 
 
 def test_a_backend_whose_model_really_uses_its_tools_is_accepted_on_every_probe(tmp_path, client):

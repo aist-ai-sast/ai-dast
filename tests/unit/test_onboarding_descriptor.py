@@ -69,3 +69,20 @@ def test_every_task_state_reaches_the_operator_in_words(state, view):
     task = OnboardingTask(id="task", owner="owner", updated_at=100, state=state,
                           request=OnboardingInput(target_url="https://example.test"))
     assert task_document(task, (), view=view).status not in {"", state.value}
+
+
+@pytest.mark.parametrize(("state", "stopped", "offered", "status"), [
+    (OnboardingState.RESEARCHING, False, True, "DAST is working"),
+    (OnboardingState.RESEARCHING, True, False, "Stopping"),
+    (OnboardingState.WAITING, True, False, "Waiting for you"),
+    (OnboardingState.WAITING, False, False, "Your answer is needed"),
+])
+def test_stop_is_offered_while_there_is_work_to_stop(state, stopped, offered, status, view):
+    task = OnboardingTask(id="task", owner="owner", updated_at=100, state=state, stopped=stopped,
+                          input_revision=1, claimed_input_revision=1,
+                          request=OnboardingInput(target_url="https://example.test"))
+    document = task_document(task, (), view=view)
+    actions = {action.id: action for action in document.actions}
+    assert document.status == status
+    assert ("stop" in actions) == offered
+    assert ("ui:placeholder" in actions["message"].ui_schema["body"]) == stopped

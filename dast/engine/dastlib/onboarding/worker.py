@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from dastlib.domain.onboarding_models import OnboardingProposal, OnboardingState
+from dastlib.domain.onboarding_models import OnboardingProposal, OnboardingState, StoppedSession
 from dastlib.domain.onboarding_resources import ResourceKind
 from dastlib.gateway.integrators import check_onboarding_access
 from dastlib.onboarding.admission import ProposalAdmission
@@ -30,6 +30,7 @@ from dastlib.onboarding.store import (
     turn_workspace,
 )
 from dastlib.run import runner_host
+from dastlib.run.stopped_session import SessionStopped
 from dastlib.shared_files import remove_tree
 from dastlib.workflow.skill_arguments import check_catalog
 
@@ -102,7 +103,8 @@ class OnboardingWorker:
                 detail = str(error) if isinstance(error, (ValueError, OSError, RuntimeError)) else type(error).__name__
             try:
                 if self.stopping.is_set():
-                    return self.store.checkpoint(claim, message="Research paused for worker restart.")
+                    return self.store.checkpoint(claim, message="Research paused for worker restart.",
+                                                 stopped_session=self.store.held_task(claim).stopped_session)
                 return self.store.fail(claim, error=f"Research did not finish: {detail}")
             except OnboardingConflict:
                 # Cancellation or a replacement worker owns the result; this worker cannot overwrite it.
@@ -180,21 +182,36 @@ class OnboardingWorker:
     def _investigate(self, claim, task, workspace, resources, guard):
         guard()
         if task.pending_preparation is not None:
-            receipt = self.preparation.execute(claim, task.pending_preparation, resources=resources, guard=guard)
+            if task.stopped:
+                receipt = self.preparation.stop(claim, task.pending_preparation, guard=guard)
+            else:
+                receipt = self.preparation.execute(claim, task.pending_preparation, resources=resources, guard=guard)
             return self.store.checkpoint(
                 claim,
                 message=f"Recovered preparation {receipt.key}: {receipt.state}. {receipt.detail}",
+                stopped_session=task.stopped_session,
             )
+        if task.stopped:
+            return self.store.checkpoint(claim, message="", stopped_session=task.stopped_session)
         self.admission.prepare_notes(task)
         outline = OutlineWatch(self.store, self.admission, claim, task)
-        accepted = self.session.investigate(ResearchTurn(
+        turn = ResearchTurn(
             claim, task, workspace, self.admission.drafts_directory(task), guard, resources,
             accept=lambda result, redact: AcceptedResearch(result, self.admission.admit(claim, result, redact=redact)),
             progress=partial(self._progress, claim, outline),
             inbox=OperatorInbox(self.store, claim),
             credentials=tuple(resource for resource in ResourceStore(self.store).for_task(task)
                               if resource.kind == ResourceKind.CREDENTIALS),
-        ))
+        )
+        try:
+            accepted = self.session.investigate(turn)
+        except SessionStopped as stopped:
+            outline.refresh()
+            return self.store.checkpoint(claim, message="", stopped_session=(
+                task.stopped_session if stopped.took_no_turn else StoppedSession(
+                    **stopped.attribution.model_dump(include={"job_id", "attempt"}),
+                    input_revision=self.store.held_task(claim).claimed_input_revision,
+                )))
         result = accepted.result
         guard()
         outline.refresh()

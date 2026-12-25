@@ -24,11 +24,16 @@ from dastlib.onboarding.research_models import (
     research_target_schema,
 )
 from dastlib.onboarding.resources import ResourceMount
-from dastlib.run import result_correction, runner_host, session_registry, session_sandbox
+from dastlib.run import result_correction, runner_host, session_registry, session_sandbox, stopped_session
 from dastlib.run.runner_one_shot import ProcessRequest, invoke_process
 from dastlib.run.session_messages import SessionInbox
 from dastlib.scaffold import scaffold_target_spec
-from dastlib.scan_launch import build_correction_input, build_job_launch_command, job_session_id, resolve_scan_cli
+from dastlib.scan_launch import (
+    build_correction_input,
+    build_job_launch_command,
+    job_session_id,
+    resolve_scan_cli,
+)
 from dastlib.scenarios.registry import resolve_spec_model
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.agent_result_models import AgentResultInvalid
@@ -56,6 +61,13 @@ def draft_repair(drafts: Path) -> str:
 WAITS_FOR_MODEL = (
     "The model service is at its limit. The research waits and continues by itself. "
     "If this outlasts the plan's limit, check the account's balance."
+)
+
+
+#: What a continued session needs to know about the rest of its instruction.
+CONTINUED = (
+    "The packet below replaces the earlier one, paths included. Its `conversation` holds only the operator's messages "
+    "since then, some of which you may have seen; take them up and go on with the research."
 )
 
 
@@ -106,6 +118,15 @@ class ResearchTurn:
     #: What the operator writes while the session works.
     inbox: SessionInbox | None = None
 
+    @property
+    def run_id(self) -> str:
+        return f"onboarding-{self.task.id}"
+
+    @property
+    def attribution(self) -> session_registry.SessionAttribution:
+        """Names the session this turn opens; the claim's own workspace keeps a repeated attempt apart."""
+        return session_registry.SessionAttribution(job_id=self.workspace.name, attempt=self.task.research_turns + 1)
+
 
 class ResearchSession:
     def __init__(
@@ -128,7 +149,7 @@ class ResearchSession:
         settings, task, workspace = self.settings, turn.task, turn.workspace
         executable = Path(resolve_scan_cli(settings.scan_cli)).resolve()
         command = build_job_launch_command(
-            f"onboarding-{task.id}", workspace.name, task.research_turns + 1,
+            turn.run_id, turn.attribution.job_id, turn.attribution.attempt,
             scan_cli=str(executable), agent_profile=None,
             result_schema=research_result_contract(create_binding=task.request.create_binding).model_json_schema(),
             prompt_file=str(self.corpus / "onboarding-research.md"),
@@ -139,7 +160,8 @@ class ResearchSession:
         for directory in dict.fromkeys((self.corpus, workspace, turn.drafts, *inputs)):
             command.extend(("--add-dir", str(directory)))
         connection = cleanup.enter_context(prepare_connection(
-            self.org, state_directory=workspace, acceptance_directory=self.history_dir,
+            # Beside the workspaces: a later turn may continue this one's session, which a separate client keeps here.
+            self.org, state_directory=workspace.parent, acceptance_directory=self.history_dir,
             inherited=os.environ, redactor=self.redactor, live_input=turn.inbox is not None,
         ))
         writable = [str(workspace), str(turn.drafts)]
@@ -165,42 +187,41 @@ class ResearchSession:
         command, connection = self._launch(turn, cleanup)
         target_schema = turn.workspace / "target.schema.json"
         target_schema.write_text(json.dumps(research_target_schema(resolve_spec_model(task.request.target_kind))))
-        packet = json.dumps(
-            {
-                "request": task.request.model_dump(mode="json", exclude={"prompt"}),
-                "target_scaffold": scaffold_target_spec(
-                    "replace-me", scenario_type=task.request.target_kind, integration=task.request.create_binding,
-                ),
-                "target_schema": str(target_schema),
-                "drafts_directory": str(turn.drafts),
-                "proposal_schema": ProposalText.model_json_schema(),
-                "skill_catalog": self.skill_catalog,
-                "installation": {
-                    "tracker_site_configured": bool(atlassian.site_url(self.org)),
-                    "lookup_sources": [
-                        {"name": source.name, "site": source.site, "query_language": source.query_language}
-                        for source in configured_sources(self.org)
-                    ],
-                },
-                "notes_file": str(turn.drafts / NOTES_FILE),
-                "published_targets": [target.model_dump(mode="json") for target in task.published_targets],
-                "execution_profiles": self.execution_profiles,
-                "preparation": [item.model_dump(mode="json") for item in task.preparation],
-                "resources": [
-                    {**mount.resource.model_dump(mode="json"), "path": str(mount.source),
-                     "recipe_path": mount.destination} for mount in turn.resources
+        packet = {
+            "request": task.request.model_dump(mode="json", exclude={"prompt"}),
+            "target_schema": str(target_schema),
+            "drafts_directory": str(turn.drafts),
+            "notes_file": str(turn.drafts / NOTES_FILE),
+            "published_targets": [target.model_dump(mode="json") for target in task.published_targets],
+            "preparation": [item.model_dump(mode="json") for item in task.preparation],
+            "resources": [
+                {**mount.resource.model_dump(mode="json"), "path": str(mount.source),
+                 "recipe_path": mount.destination} for mount in turn.resources
+            ],
+            "credentials": [
+                resource.model_dump(mode="json", include={"name", "provenance", "credential_refs", "problem"})
+                for resource in turn.credentials
+            ],
+            "target_scaffold": scaffold_target_spec(
+                "replace-me", scenario_type=task.request.target_kind, integration=task.request.create_binding,
+            ),
+            "proposal_schema": ProposalText.model_json_schema(),
+            "skill_catalog": self.skill_catalog,
+            "installation": {
+                "tracker_site_configured": bool(atlassian.site_url(self.org)),
+                "lookup_sources": [
+                    {"name": source.name, "site": source.site, "query_language": source.query_language}
+                    for source in configured_sources(self.org)
                 ],
-                "credentials": [
-                    resource.model_dump(mode="json", include={"name", "provenance", "credential_refs", "problem"})
-                    for resource in turn.credentials
-                ],
-                # A settled turn is told by its message; one cut short left only its progress. What arrived after
-                # the turn was claimed reaches the session through its inbox.
-                "conversation": [message.model_dump(mode="json", exclude={"progress"} if message.body else None)
-                                 for message in task.read_messages],
             },
-            ensure_ascii=False,
-        )
+            "execution_profiles": self.execution_profiles,
+            # A settled turn is told by its message; one cut short left only its progress. What arrived after
+            # the turn was claimed reaches the session through its inbox.
+            "conversation": [message.model_dump(
+                mode="json", exclude={"progress"} if message.body and not message.stopped else None,
+            ) for message in task.read_messages],
+        }
+
         def accept_result(raw):
             result = parse_research_result(
                 connection.redact.payload(raw), create_binding=task.request.create_binding,
@@ -208,10 +229,25 @@ class ResearchSession:
             turn.guard()
             return turn.accept(result, connection.redact)
 
-        def launch(argv, instruction):
-            return self._invoke(turn, argv, connection, instruction)
+        def launching(attribution, **facts):
+            return lambda argv, instruction: stopped_session.answer_or_stopped(
+                self._invoke(turn, argv, connection, instruction, attribution), attribution, **facts)
 
-        outcome = launch(command, packet)
+        opened, continued = turn.attribution, None
+        if (stopped := task.stopped_session) is not None:
+            earlier = session_registry.SessionAttribution(job_id=stopped.job_id, attempt=stopped.attempt)
+            since = [message.model_dump(mode="json") for message in task.read_messages
+                     if message.input_revision > stopped.input_revision]
+            continued = stopped_session.continue_stopped(
+                command=command, session=job_session_id(turn.run_id, earlier.job_id, earlier.attempt),
+                launch=launching(earlier),
+                instruction=CONTINUED + "\n\n" + json.dumps({**packet, "conversation": since}, ensure_ascii=False),
+            )
+        if continued is not None:
+            (command, outcome), opened = continued, earlier
+        else:
+            # Without that conversation the notes and drafts carry the research on.
+            outcome = launching(opened)(command, json.dumps(packet, ensure_ascii=False))
         if outcome.structured_output is None:
             refused = turn.workspace / REFUSAL_FILE
             reason = f"; its last hand-in was refused: {refused.read_text()}" if refused.exists() else ""
@@ -221,7 +257,7 @@ class ResearchSession:
         except AgentResultInvalid as error:
             refusal = connection.redact(str(error))
         corrected = result_correction.correct_in_session(
-            command=command, refusal=refusal, launch=launch, accept=accept_result,
+            command=command, refusal=refusal, launch=launching(opened, answered=True), accept=accept_result,
             invalid_result=(AgentResultInvalid,),
             compose=partial(build_correction_input, repair=draft_repair(turn.drafts)),
         )
@@ -231,12 +267,9 @@ class ResearchSession:
             ))
         return corrected.value
 
-    def _invoke(self, turn: ResearchTurn, command, connection, packet):
-        task, workspace, progress = turn.task, turn.workspace, turn.progress
+    def _invoke(self, turn: ResearchTurn, command, connection, packet, attribution):
+        workspace, progress, run_id = turn.workspace, turn.progress, turn.run_id
         turn.guard()
-        run_id = f"onboarding-{task.id}"
-        identity = job_session_id(run_id, workspace.name, task.research_turns + 1)
-
         waiting = False
 
         def record(line):
@@ -263,14 +296,15 @@ class ResearchSession:
 
         request = ProcessRequest(
             command=list(command), project_root=str(self.project_root), instruction=packet,
-            attribution=session_registry.SessionAttribution(job_id=workspace.name, attempt=task.research_turns + 1),
+            attribution=attribution,
             grace_seconds=self.settings.stop_grace_seconds,
             poll_seconds=min(self.settings.poll_seconds, self.settings.lease_seconds / 3), inbox=turn.inbox,
         )
         with runner_host.open_session_log(run_id, workspace.name) as log:
             outcome = invoke_process(
                 request, connection, log,
-                register=partial(session_registry.register, str(workspace.parent.parent), run_id, session_id=identity),
+                register=partial(session_registry.register, str(workspace.parent.parent), run_id,
+                                 session_id=job_session_id(run_id, attribution.job_id, attribution.attempt)),
                 requested=lambda: turn.guard() or False, record=record,
             )
         turn.guard()

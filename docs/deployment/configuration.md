@@ -205,7 +205,7 @@ capacity discovery described below.
 
 A compatible backend serves no session — scan job, correction or onboarding research —
 until it has passed acceptance; the plain `model-check` above refuses it too,
-and with `--onboarding` warns when only the probe onboarding needs is missing. Onboard a
+and with `--onboarding` warns when only the probes onboarding needs are missing. Onboard a
 model by running, as the runner account:
 
 ```sh
@@ -223,8 +223,9 @@ contract and the job session supervisor, and judges each probe by its effect:
   record says whether the model declared a wait or waited without one;
 - a result satisfies the check contract's full schema;
 - a subagent started with the `Task` tool runs its command and leaves its transcript;
-- a message the operator sends while a command runs is read and shapes the answer; only onboarding
-  research depends on this one, and a backend that fails it still serves scans;
+- a message the operator sends while a command runs is read and shapes the answer;
+- a session stopped while a command runs ends that command and, continued later, still knows what it was told; only
+  onboarding research depends on this probe and the one before it, and a backend that fails them still serves scans;
 - every probe session's input and output tokens are read back through the engine's own
   accounting.
 

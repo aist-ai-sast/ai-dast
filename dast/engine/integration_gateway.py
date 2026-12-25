@@ -601,6 +601,15 @@ def approve_onboarding_v2(task_id, json_data):
     return responses.v2_call(lambda: onboarding_service.approve(RUNTIME, g.integrator, task_id, json_data))
 
 
+@app.route(ONBOARDING_ADDRESSES["stop"].full_rule, methods=[ONBOARDING_ADDRESSES["stop"].method])
+@app.doc(operation_id="stopTargetOnboardingV2", security="BearerAuth",
+         description="Stop the work under way and keep the task waiting for the next message, which continues it.")
+@app.input(OnboardingMutation)
+@app.output(OnboardingTaskView, status_code=202)
+def stop_onboarding_v2(task_id, json_data):
+    return responses.v2_call(lambda: onboarding_service.stop(RUNTIME, g.integrator, task_id, json_data))
+
+
 @app.route(ONBOARDING_ADDRESSES["cancel"].full_rule, methods=[ONBOARDING_ADDRESSES["cancel"].method])
 @app.doc(operation_id="cancelTargetOnboardingV2", security="BearerAuth")
 @app.input(OnboardingMutation)

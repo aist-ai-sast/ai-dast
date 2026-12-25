@@ -127,6 +127,8 @@ class OneShotStream:
                  courier: MessageCourier | None = None) -> None:
         self._redactor = redactor
         self.courier = courier
+        #: The client has opened the session's turn.
+        self.working = False
         #: The session takes no more input: it answered, or its process ended.
         self.input_over = threading.Event()
         self._on_terminal = on_terminal
@@ -224,6 +226,9 @@ class OneShotStream:
             elif event.get("type") in (message_blocks.EventType.ASSISTANT, message_blocks.EventType.RESULT):
                 self.awaits_capacity = False
             if (event.get("type") == message_blocks.EventType.SYSTEM
+                    and event.get("subtype") == message_blocks.SystemSubtype.INIT):
+                self.working = True
+            elif (event.get("type") == message_blocks.EventType.SYSTEM
                     and event.get("subtype") == message_blocks.SystemSubtype.BACKGROUND_TASKS_CHANGED):
                 self.background_tasks = len(event.get("tasks") or ())
             elif event.get("type") == message_blocks.EventType.RESULT:
@@ -242,6 +247,10 @@ class OneShotStream:
         if self.terminal is not None or self.wait_ended:
             self.results_after_answer += 1
             return
+        if self.interrupted and (terminal.is_error or terminal.subtype != message_blocks.ResultSubtype.SUCCESS):
+            # The client reports an interrupted turn as an execution error; it is no answer.
+            self.input_over.set()
+            return
         declared = declared_session_wait(terminal.structured_output)
         if declared is not None:
             first = self.wait.first_declared_at if self.wait else datetime.datetime.now(datetime.UTC)
@@ -252,6 +261,16 @@ class OneShotStream:
         else:
             self.terminal = terminal
             self.input_over.set()
+
+    @property
+    def interrupted(self) -> bool:
+        """The owner stopped the session and it has not answered. An answer already on its way still counts."""
+        return (self.terminal is None and not self.blocked
+                and self.courier is not None and self.courier.stopping_for is not None)
+
+    def interruption_over(self, grace_seconds: float) -> bool:
+        """The interrupted turn has ended, or did not end in the time a client needs for it."""
+        return self.interrupted and (self.input_over.is_set() or self.courier.stopping_for > grace_seconds)
 
     @property
     def answered_before_reading(self) -> bool:
@@ -270,7 +289,8 @@ class OneShotStream:
 
         Its evidence is still in the session, so the same session can be asked to settle from it.
         """
-        return self.terminal is None and self.wait is not None and not (self.blocked or self.malformed)
+        return (self.terminal is None and self.wait is not None
+                and not (self.blocked or self.malformed or self.interrupted))
 
     @property
     def launch_refused(self) -> bool:
@@ -304,6 +324,8 @@ class OneShotStream:
             return f"session produced {self.malformed} non-protocol lines"
         if self.blocked:
             return self.blocked
+        if self.interrupted:
+            return "the session was stopped at its owner's request"
         if self.terminal is None and self.wait is not None:
             # A client with nothing left to run exits at once, often before the supervisor's next poll.
             unanswered = (self._idle_wait() if not self.wait.running_tasks else
@@ -480,7 +502,11 @@ class _StopPolicy:
             refusal = stream.wait_refusal(self._request.wait_ceiling_seconds, datetime.datetime.now(datetime.UTC))
             if refusal:
                 stream.note_wait_ended(refusal)
-        return bool(stream.blocked) or stream.terminal is not None or bool(stream.wait_ended)
+        if stream.courier is not None:
+            # Here as well as where messages are written: a client that takes no input is stopped all the same.
+            stream.courier.look_for_stop()
+        return (bool(stream.blocked) or stream.terminal is not None or bool(stream.wait_ended)
+                or stream.interruption_over(self._request.grace_seconds))
 
     def _run_stopped(self) -> bool:
         return bool(self._request.sentinel_path) and os.path.exists(self._request.sentinel_path)
@@ -503,7 +529,9 @@ class _StopPolicy:
             self._judge_idle()
         if self.authority_lost or stream.wait_ended or self.stopped_idle or stream.answered_before_reading:
             return 0
-        if stream.terminal is not None:
+        if stream.interrupted and not stream.input_over.is_set():
+            return 0
+        if stream.terminal is not None or stream.interrupted:
             return min(self._request.grace_seconds, RESULT_DRAIN_SECONDS)
         return self._request.grace_seconds
 
@@ -577,7 +605,9 @@ def invoke_process(
         logger.warning("%s: %d result frames after the answer were retained and settle nothing",
                        request.attribution.job_id, stream.results_after_answer)
     return SessionOutcome(status, structured, connection.redact(detail), wait_unanswered=stream.wait_unanswered,
-                          launch_refused=stream.launch_refused)
+                          launch_refused=stream.launch_refused, interrupted=stream.interrupted,
+                          took_no_turn=not stream.working if stream.interrupted else
+                          stream.terminal is not None and stream.terminal.took_no_turn)
 
 
 def _register_exit(process, stream: OneShotStream, policy: _StopPolicy, register, attribution) -> str:
@@ -661,6 +691,9 @@ def feed_session(process: Any, request: ProcessRequest, stream: OneShotStream) -
     try:
         send(user_frame(request.instruction) if stream.courier else request.instruction)
     except (OSError, ValueError) as error:
+        if stream.interrupted:
+            # Stopping a client that had not read its packet is what broke the pipe.
+            return
         stream.note_stream_failure(
             f"the job's packet could not be delivered to its session: {error}"
         )
@@ -669,7 +702,7 @@ def feed_session(process: Any, request: ProcessRequest, stream: OneShotStream) -
         # A session that ended while a message was being written has its own exit to report.
         with contextlib.suppress(OSError, ValueError):
             while stream.courier and not stream.input_over.wait(request.poll_seconds):
-                stream.courier.deliver(send)
+                stream.courier.deliver(send, working=stream.working)
         if stream.courier:
             stream.courier.record_receipts()
     finally:

@@ -22,6 +22,10 @@ from dastlib.preparation.models import PreparationInput
 logger = logging.getLogger(__name__)
 
 
+class _OperatorStop(Exception):
+    """The operator stopped the work while its recipe was running."""
+
+
 class OnboardingPreparation:
     def __init__(self, runtime, store):
         self.store = store
@@ -57,7 +61,10 @@ class OnboardingPreparation:
                     )
 
     def execute(self, claim, request, *, resources, guard):
-        """Run a recipe, or take up the pending one; an operator's message waits for it, as in the turn it began in."""
+        """Run a recipe, or take up the pending one.
+
+        An operator's message waits for it, as in the turn it began in; their stop ends it.
+        """
         task = self.store.held_task(claim)
         selected = [mount for mount in resources if mount.resource.id in request.resource_refs]
         if set(request.resource_refs) != {mount.resource.id for mount in selected}:
@@ -75,13 +82,28 @@ class OnboardingPreparation:
         inputs = [PreparationInput(mount.source, mount.destination, mount.resource.digest) for mount in selected]
         self.executor.prepare(namespace, request, inputs=inputs, guard=guard)
         self.store.request_preparation(claim, request)
-        receipt = self.executor.execute(
-            namespace,
-            request,
-            inputs=inputs,
-            credentials=credentials,
-            guard=guard,
-        )
+
+        def unless_stopped():
+            guard()
+            if self.store.held_task(claim).stopped:
+                raise _OperatorStop
+
+        try:
+            receipt = self.executor.execute(
+                namespace,
+                request,
+                inputs=inputs,
+                credentials=credentials,
+                guard=unless_stopped,
+            )
+        except _OperatorStop:
+            return self.stop(claim, request, guard=guard)
+        self.store.record_preparation(claim, receipt)
+        return receipt
+
+    def stop(self, claim, request, *, guard):
+        """End the operation the task has pending and keep its receipt."""
+        receipt = self.executor.interrupt(task_storage_key(self.store.held_task(claim)), request, guard=guard)
         self.store.record_preparation(claim, receipt)
         return receipt
 

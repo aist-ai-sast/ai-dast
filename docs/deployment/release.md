@@ -18,8 +18,8 @@ deployment/deploy release --config <config> \
 This ships the code as it stands in your working tree, rebuilds and restarts the stacks, and leaves
 the machine's own toolchain alone — that is a property of the machine, not of the revision.
 
-Onboarding on a compatible model backend needs an acceptance that covers messages sent while research works. When
-the backend was accepted by an engine without that probe, run `dast model-check --acceptance` as the runner account
+Onboarding on a compatible model backend needs an acceptance that covers messages sent while research works and
+stopping it. When the backend was accepted by an engine without either probe, run `dast model-check --acceptance` as the runner account
 after the release. Until then research turns stop with the name of the missing probe; scans keep the acceptance
 they have.
 
@@ -82,8 +82,8 @@ if the previous build cannot read the current schema, leave the stack down and r
 from the backup taken before the migration — see
 [Backup and recovery](../operations/backup-and-recovery.md).
 
-An engine without the operator-message probe cannot read an acceptance recorded with it, and the release checks
-the acceptance first. On a compatible backend accepted since that probe exists, move the runner checkout back, run
+An engine without the operator-message or operator-stop probe cannot read an acceptance recorded with it, and the release checks
+the acceptance first. On a compatible backend accepted since those probes exist, move the runner checkout back, run
 `dast model-check --acceptance` from it as the runner account, and then release. This is the one `dast` command to
 run before the release: it does not migrate the database.
 

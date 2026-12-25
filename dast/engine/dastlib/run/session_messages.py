@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import threading
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -38,6 +39,10 @@ class SessionInbox(ABC):
     def mark_read(self, message_id: str) -> None:
         """The session took this message, and those before it, into its work."""
 
+    def stopped(self) -> bool:
+        """Whether the session must stop what it is doing now. It ends without an answer and can be resumed."""
+        return False
+
 
 class MessageCourier:
     """Hands an inbox to one session process as protocol frames and reads back the client's receipts.
@@ -56,10 +61,34 @@ class MessageCourier:
         #: Messages go out on one thread and their receipts come back on another.
         self._lock = threading.Lock()
         self._unavailable = False
+        self._stop_seen_at: float | None = None
+        self._interrupt_sent = False
 
-    def deliver(self, send: Callable[[str], None]) -> None:
-        """Write each message this process has not been given."""
+    @property
+    def stopping_for(self) -> float | None:
+        """Seconds since the owner's stop was seen, or None."""
+        return None if self._stop_seen_at is None else time.monotonic() - self._stop_seen_at
+
+    def look_for_stop(self) -> None:
+        """Ask the owner once more; a stop is final for this process, whether or not it can be told of it."""
+        if self._stop_seen_at is None:
+            with self._outlasting_the_inbox():
+                if self._inbox.stopped():
+                    self._stop_seen_at = time.monotonic()
+
+    def deliver(self, send: Callable[[str], None], *, working: bool) -> None:
+        """Write each message this process has not been given, or tell it to stop.
+
+        `working` is whether the session has begun its turn: the client acknowledges an earlier interrupt and
+        works on.
+        """
         self.record_receipts()
+        self.look_for_stop()
+        if self._stop_seen_at is not None:
+            if working and not self._interrupt_sent:
+                self._interrupt_sent = True
+                send(interrupt_frame())
+            return
         unread: Sequence[SessionMessage] = ()
         with self._outlasting_the_inbox():
             unread = self._inbox.unread()
@@ -102,6 +131,17 @@ class MessageCourier:
             self._unavailable = True
         else:
             self._unavailable = False
+
+
+def interrupt_frame() -> str:
+    """The client's own request to end the turn under way, as its SDK sends it.
+
+    The messages queued in the client are dropped with the turn: their owner still holds them as unread.
+    """
+    return json.dumps({
+        "type": "control_request", "request_id": str(uuid.uuid4()),
+        "request": {"subtype": "interrupt", "cancel_queued": True},
+    }) + "\n"
 
 
 def user_frame(text: str, frame_id: str = "") -> str:

@@ -31,11 +31,12 @@ class ProbeName(StrEnum):
     CONTRACT_SCHEMA = "contract-schema"
     SUBAGENT = "subagent"
     OPERATOR_MESSAGE = "operator-message"
+    OPERATOR_STOP = "operator-stop"
     TOKEN_ACCOUNTING = "token-accounting"
 
 
 #: Probes only a session that takes messages while it works depends on.
-LIVE_INPUT_PROBES = frozenset({ProbeName.OPERATOR_MESSAGE})
+LIVE_INPUT_PROBES = frozenset({ProbeName.OPERATOR_MESSAGE, ProbeName.OPERATOR_STOP})
 
 
 class BackendIdentity(BaseModel):

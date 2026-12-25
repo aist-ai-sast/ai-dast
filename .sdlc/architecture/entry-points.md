@@ -74,7 +74,7 @@ to the metrics listener does not inherit it.
 
 | Entry point | Owner | Notes |
 |---|---|---|
-| `python dast/engine/dast_engine.py <subcommand>` | C1 | 90 top-level subcommands |
+| `python dast/engine/dast_engine.py <subcommand>` | C1 | 91 top-level subcommands |
 | `dast/bin/dast` | C1 | wrapper |
 | `dast/bin/dast-aws-creds` | C9 | a profile's `credential_process`, run by the AWS CLI; reads the private key and prints STS credentials on stdout |
 | `deployment/gateway/dast_runner.py drive <run_id>` | C8 | own `ArgumentParser` + `__main__`; the host driver `.claude/commands/monthly-dast.md` instructs an attended run to attach, and the loop the gateway's own `serve` runs |
