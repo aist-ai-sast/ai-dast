@@ -67,8 +67,7 @@ def prepare_mechanical_job(
     if row is None:
         return store.add_job(run_id, job)
     if row.status == JobStatus.COMPLETED and reopen_completed:
-        # A mechanical job opens no model session, so there is none to continue.
-        store.reopen(run_id, job.job_id, continues_session=False)
+        store.reopen(run_id, job.job_id)
         row = stage_row(store.ledger(run_id), job.job_id)
     if row is not None and row.status == JobStatus.RUNNING:
         store.recover(run_id, interrupted_before=interrupted_before, job_id=job.job_id)

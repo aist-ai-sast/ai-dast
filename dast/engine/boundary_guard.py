@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import sys
+import urllib.parse
 from dataclasses import dataclass
 
 try:
@@ -38,10 +39,11 @@ except Exception as unloaded:  # noqa: BLE001 - without them no session can be t
 #: included) or IPv4 address, an IPv6 address (IPv4-mapped included), an address with its `/prefix` — a range a
 #: scanner sweeps. Free text has no grammar to parse; each candidate is then read by `host_scope.canonical_host`,
 #: which refuses non-hosts. A URL's authority ends where shell syntax begins, so `http://h;echo` and
-#: `(curl http://h)` still name `h`.
+#: `(curl http://h)` still name `h`. A scheme and a first label are bounded, a label at DNS's 63 characters: a
+#: long unbroken token, such as encoded data, is otherwise read again from each of its characters.
 _HOST_TOKEN = re.compile(
-    r"[a-zA-Z][a-zA-Z0-9+.-]*://\[?[^\s/?#\]'\"`;|&()<>,{}$\\]+\]?"
-    r"|[\w*](?:[\w-]*\w)?(?:\.[\w-]+)+(?:/\d{1,3}(?!\w))?"
+    r"[a-zA-Z][a-zA-Z0-9+.-]{0,30}://\[?[^\s/?#\]'\"`;|&()<>,{}$\\]+\]?"
+    r"|[\w*](?:[\w-]{0,61}\w)?(?:\.[\w-]+)+(?:/\d{1,3}(?!\w))?"
     r"|\[?[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:\.\d{1,3}){0,3}\]?(?:/\d{1,3}(?!\w))?"
 )
 
@@ -98,8 +100,14 @@ def _engine_cli_argv(command):
 
 
 def _excluded_host(text, boundary):
-    """`(token, exclude entry)` for the first excluded host the text names, or `None`."""
-    for token in _HOST_TOKEN.findall(text):
+    """`(token, exclude entry)` for the first excluded host the text names, or `None`.
+
+    A client splits a URL before it decodes any part, so a URL's authority is read as written: decoding first
+    turns an escape in its user part (`p%5Bw@`) into URL syntax and hides the host. Everything else is read
+    decoded, as the server it reaches reads it: `q=%25.app.test` names `app.test`, not `25.app.test`.
+    """
+    as_written = [token for token in _HOST_TOKEN.findall(text) if "://" in token]
+    for token in (*as_written, *_HOST_TOKEN.findall(urllib.parse.unquote(text))):
         # A `/digits` after an address is a range, or a path on a bare address: both readings are judged.
         for candidate in dict.fromkeys((token, token.split("/", 1)[0])):
             if entry := boundary.exclusion_of(candidate):

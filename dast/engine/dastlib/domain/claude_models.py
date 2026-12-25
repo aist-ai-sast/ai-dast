@@ -47,7 +47,6 @@ class ClaudeBackend(BaseModel):
     auth_token_ref: str = ""
     auth_token_env: str = ""
     auth_directory: str = ""
-    environment_names: tuple[str, ...] = MODEL_ENVIRONMENT
 
     @model_validator(mode="after")
     def _connection(self):

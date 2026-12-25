@@ -45,6 +45,7 @@ class AgentInvocationServices:
     recovery_context: Callable[..., Any]
     callback_facts: Callable[..., Any]
     job_work_dir: Callable[..., str]
+    job_draft: Callable[..., str]
     digest: Callable[[Any], str]
     canonical: Callable[[Any], str]
 
@@ -177,6 +178,11 @@ class AgentInvocationBuilder:
             work_dir=(
                 self.services.job_work_dir(self.runs_dir, self.decision.run_id, self.job)
                 if self.contract.needs_work_dir
+                else ""
+            ),
+            draft_file=(
+                self.services.job_draft(self.runs_dir, self.project_root, self.decision.run_id, self.job)
+                if self.contract.needs_draft
                 else ""
             ),
         )

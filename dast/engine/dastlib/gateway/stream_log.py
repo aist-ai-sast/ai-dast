@@ -445,8 +445,30 @@ def _rate_limit_line(event, counter):
 
 
 def rate_limited(counter):
-    """Return whether the latest rate-limit event blocked model calls."""
+    """Return whether the backend blocks model calls: refused since any session's last answer."""
     return counter is not None and counter.rate_limited
+
+
+def _capacity_refusal_line(event, counter):
+    """Say once that the backend refuses calls for capacity: a compatible one sends no rate-limit event."""
+    error = message_blocks.capacity_refusal(event)
+    if counter is None or counter.rate_limited or not error:
+        return None
+    counter.rate_limited = True
+    status = _one_line(event.get("error_status"), 10)
+    return log_line(
+        EventLevel.WARN,
+        f"model backend refuses calls: {error}" + (f" (HTTP {status})" if status else "")
+        + "; the session waits and repeats the call. If this outlasts the plan's limit, check the account's balance",
+    )
+
+
+def _answered_line(counter):
+    """Say that the backend serves calls again, on the first answer after it refused them."""
+    if counter is None or not counter.rate_limited:
+        return None
+    counter.rate_limited = False
+    return log_line(EventLevel.INFO, "model backend answers calls again")
 
 
 def session_job(runs_dir, run_id, session_id):
@@ -581,6 +603,7 @@ _SYSTEM_LINES = {
     message_blocks.SystemSubtype.INIT: _session_start_line,
     message_blocks.SystemSubtype.TASK_STARTED: _task_started_line,
     message_blocks.SystemSubtype.TASK_NOTIFICATION: _task_notification_line,
+    message_blocks.SystemSubtype.API_RETRY: _capacity_refusal_line,
 }
 
 
@@ -620,7 +643,7 @@ def _assistant_lines(event, readers):
     then fails are all lost, and the call goes uncounted — a shorter log that reads exactly like a
     working one. The narration comes first because that is the order the session wrote them in.
     """
-    published = []
+    published = [line for line in (_answered_line(readers.counter),) if line]
     for block in message_blocks.content_blocks(event):
         if block.get("type") == BlockType.TEXT:
             line = _narration_line(event, block, readers.job_reader)

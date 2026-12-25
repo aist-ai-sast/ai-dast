@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import difflib
 import hashlib
 import json
 import os
@@ -117,6 +118,12 @@ def json_file_or_default(path, default):
 
 def jload(path, default=None):
     return json_file_or_default(path, {} if default is None else default)
+
+
+def text_diff(before, after, *, before_name, after_name):
+    """What changed between two texts, as one unified diff."""
+    return "".join(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True), fromfile=before_name, tofile=after_name))
 
 
 def jdump(path, obj):

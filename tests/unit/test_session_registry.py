@@ -7,7 +7,8 @@ import pytest
 from dastlib import message_blocks
 from dastlib.findings.transcript_reconciliation import transcript_reconciliation
 from dastlib.run import session_registry
-from dastlib.run.runner_one_shot import OneShotStream, recovered_response
+from dastlib.run.runner_one_shot import PUBLISHED_DETAIL_CHARS, OneShotStream, recovered_response
+from dastlib.secret_scrub import ProjectRedactor
 from pydantic import ValidationError
 
 RUN_ID = "run-late-answers"
@@ -69,7 +70,7 @@ def test_late_answers_are_retained_and_the_first_answer_settles(tmp_path, events
             facts=session_registry.SessionUpdate(job_id=job_id, attempt=1),
         )
 
-    stream = OneShotStream(lambda text: text, on_terminal=retain)
+    stream = OneShotStream(ProjectRedactor((), ()), on_terminal=retain)
     stream.consume(json.dumps(events[0]), lambda _line: None)
     assert session_registry.lookup(str(tmp_path), RUN_ID, session_id="session").terminal_responses[0].event == events[0]
     assert recovered_response(str(tmp_path), RUN_ID, session_id="session", attempt=1) is None
@@ -289,7 +290,7 @@ def test_a_writer_reporting_an_earlier_attempt_leaves_the_live_one_alone(tmp_pat
 
 def test_duplicate_notifications_do_not_invalidate_identical_results():
     event = TWO_ANSWERS[0]
-    stream = OneShotStream(lambda text: text)
+    stream = OneShotStream(ProjectRedactor((), ()))
     for _ in range(3):
         stream.consume(json.dumps(event), lambda _line: None)
     assert stream.settle(0) == (event["structured_output"], "")
@@ -301,7 +302,7 @@ def test_a_launch_the_cli_refused_is_not_retried_to_the_full_attempt_bound():
     Its cause answers the same way every attempt, so it counts against `RetryPolicy`'s futile bound
     instead of the attempt bound.
     """
-    stream = OneShotStream(lambda text: text)
+    stream = OneShotStream(ProjectRedactor((), ()))
     stream.note_diagnostic('Error: --json-schema is not a valid JSON Schema: unknown keyword "x"',
                            lambda _line: None)
 
@@ -310,25 +311,36 @@ def test_a_launch_the_cli_refused_is_not_retried_to_the_full_attempt_bound():
 
 def test_a_session_that_spoke_and_then_stumbled_keeps_its_whole_budget():
     """One stray non-protocol line mid-session is not a refused launch, and may well settle next time."""
-    stream = OneShotStream(lambda text: text)
+    stream = OneShotStream(ProjectRedactor((), ()))
     stream.consume(json.dumps({"type": "system", "subtype": "init"}), lambda _line: None)
     stream.consume("a stray warning that is not protocol", lambda _line: None)
 
     assert stream.launch_refused is False
 
 
+def test_a_reason_cut_to_length_never_publishes_part_of_a_credential():
+    """Cut first, the piece of the credential left at the end matches no known secret."""
+    secret = "sk-" + "S" * 40
+    stream = OneShotStream(ProjectRedactor([(secret, "account.token")], []))
+    words = "x" * (PUBLISHED_DETAIL_CHARS - 20) + " " + secret
+    stream.consume(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                               "num_turns": 1, "result": words, "errors": [words]}), lambda _line: None)
+
+    assert "sk-S" not in stream.settle(1)[1]
+
+
 def test_a_refused_launch_is_recorded_with_the_sentence_the_process_printed():
     """The stored failure names the cause where it is read, instead of counting unreadable lines."""
     published = []
-    stream = OneShotStream(lambda text: text.replace("sk-SECRET", "[redacted]"))
+    stream = OneShotStream(ProjectRedactor([("sk-SECRET", "account.token")], []))
     stream.note_diagnostic("Error: --json-schema is not a valid JSON Schema (token sk-SECRET)",
                            published.append)
 
     _structured, detail = stream.settle(1)
     assert "--json-schema is not a valid JSON Schema" in detail
-    assert "sk-SECRET" not in detail and "[redacted]" in detail
+    assert "sk-SECRET" not in detail and "«redacted:account.token»" in detail
     # The published session log is the artifact the incident needed; it carries the same redacted line.
-    assert published == ["Error: --json-schema is not a valid JSON Schema (token [redacted])"]
+    assert published == ["Error: --json-schema is not a valid JSON Schema (token «redacted:account.token»)"]
 
 
 def test_mid_session_output_is_counted_but_never_quoted_into_the_stored_result():
@@ -338,7 +350,7 @@ def test_mid_session_output_is_counted_but_never_quoted_into_the_stored_result()
     redactor cannot recognise a credential the target itself minted; a line printed after the session
     began may carry one, so only a refused launch — which precedes any target contact — is quoted.
     """
-    stream = OneShotStream(lambda text: text)
+    stream = OneShotStream(ProjectRedactor((), ()))
     stream.consume(json.dumps({"type": "system", "subtype": "init"}), lambda _line: None)
     stream.consume("Authorization: Bearer target-minted-value", lambda _line: None)
 

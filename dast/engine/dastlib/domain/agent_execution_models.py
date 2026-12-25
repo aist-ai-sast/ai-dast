@@ -337,6 +337,11 @@ class InconclusiveReportPayload(_ClosedModel):
 
 
 class SkillGrowthProposal(_ClosedModel):
+    """One replacement a closer proposes: `path` is the skill it replaces, never the draft that holds the body.
+
+    `content` is the host's: the session edits a draft, and the host reads the body from it.
+    """
+
     path: str
     content: str
     check_id: str
@@ -393,6 +398,8 @@ class SkillAuditPayload(_ClosedModel):
     """
 
     path: str
+    #: The digest of the file this body was compared with, which the host adds; "" in a ruling stored without one.
+    replaces: str = ""
     #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
     verdict: Literal[SkillAuditVerdict.ACCEPT, SkillAuditVerdict.REJECT]
     reason: str
@@ -571,8 +578,8 @@ class SkillAuditResult(_AgentExecutionResult):
 class SkillRevisionPayload(_ClosedModel):
     """One revised body for the proposal an audit rejected.
 
-    `content` is the whole file as it would stand, like the proposal it replaces: a revision expressed as
-    a patch would need a second applier, and the audit that follows reads a body rather than a diff.
+    `content` is the host's: the session edits the draft its packet names, because a check can be longer than
+    one model answer and a revision usually changes a few lines of it, and the host reads the body from there.
     """
 
     path: str
@@ -581,8 +588,6 @@ class SkillRevisionPayload(_ClosedModel):
 
     @model_validator(mode="after")
     def _a_revision_says_what_it_changed(self):
-        if not self.content.strip():
-            raise ValueError("a revision needs the complete replacement body")
         if any(not entry.strip() for entry in self.addressed):
             raise ValueError("each addressed defect names the rubric question it answers")
         return self

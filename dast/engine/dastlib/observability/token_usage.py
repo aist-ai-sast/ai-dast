@@ -250,10 +250,11 @@ class AgentSpend(BaseModel):
 class JobSpend(BaseModel):
     """One job's spend: the work it was, how many attempts it took, and what its settled and discarded ones cost.
 
-    An attempt is one session the job ran; a session continued after a delegated experiment or for a
-    correction is still that one attempt. Each session is charged by how the job ledger answers the attempt
-    it served: `accepted` — the one the job settled on, and one it completed and later reopened; `running`
-    — the one the job still holds while the run is not over; `discarded` — every other one.
+    `attempts` and `discarded_attempts` are the job ledger's; a handout that ended by giving the host a command
+    is part of the attempt it was continued by. Tokens are known per session, so each session is charged whole
+    by how the ledger answers the last attempt it served: `accepted` — the one the job settled on, and one it
+    completed and later reopened; `running` — the one the job still holds while the run is not over;
+    `discarded` — every other one.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")
@@ -283,8 +284,8 @@ class JobSpend(BaseModel):
 def _served_attempts(rows):
     """`(job id, session id) -> the attempt that session served`, over registry or spend rows.
 
-    One attempt is one session: a child agent's row and every claim that continued the session belong to
-    it, and the session served the latest attempt any of its rows records.
+    A child agent's row and every claim that continued the session belong to it, and its spend is judged by
+    the latest attempt any of its rows records: the one it was continued to settle.
     """
     served = {}
     for row in rows:
@@ -309,7 +310,7 @@ def session_outcomes(job, rows, *, run_over=False):
             for (_job_id, session_id), outcome in _outcomes(rows, {job.job_id: job}, run_over).items()}
 
 
-def _job_spend(runs_dir, run_id, agents, jobs, buckets):
+def _job_spend(runs_dir, run_id, agents, jobs, buckets, run_over):
     """`job id -> JobSpend` for every job a session spent on, joined with the job ledger and the plan; each
     session is charged to the bucket `_session_buckets` gave it."""
     plan = plan_persistence_mod.load_plan(runs_dir, run_id)
@@ -320,13 +321,13 @@ def _job_spend(runs_dir, run_id, agents, jobs, buckets):
             usage[(row.job_id, row.session_id)] = usage[(row.job_id, row.session_id)].plus(row.usage)
     spend = {}
     for job_id, session_id in usage:
-        held = spend.get(job_id) or _unspent_job(jobs.get(job_id), skills)
+        job = jobs.get(job_id)
+        held = spend.get(job_id) or _unspent_job(job, skills, run_over)
         bucket = buckets.get((job_id, session_id), spend_models_mod.SpendBucket.DISCARDED)
         spend[job_id] = held.model_copy(update={
-            "attempts": held.attempts + 1,
             bucket: getattr(held, bucket).plus(usage[(job_id, session_id)]),
-            **({"discarded_attempts": held.discarded_attempts + 1}
-               if bucket == spend_models_mod.SpendBucket.DISCARDED else {}),
+            # A job the ledger lacks has no attempts to ask for: its sessions are all that is known of it.
+            **({} if job else {"attempts": held.attempts + 1, "discarded_attempts": held.discarded_attempts + 1}),
         })
     return spend
 
@@ -362,11 +363,19 @@ def _run_over(runs_dir, run_id):
 _LIFECYCLE = TypeAdapter(plan_models_mod.Lifecycle)
 
 
-def _unspent_job(job, skills):
+def _attempt_buckets(job, run_over):
+    """The bucket of each attempt the ledger records for `job`, by the rule its sessions are charged by."""
+    return [_SPEND_BUCKET.get(job.attempt_outcome(attempt, run_over=run_over), spend_models_mod.SpendBucket.DISCARDED)
+            for attempt in range(1, job.attempt + 1) if attempt == job.attempt or attempt not in job.delegated_attempts]
+
+
+def _unspent_job(job, skills, run_over):
     """What the ledger says of one job, before any spend is added; a job the ledger lacks is described by none."""
     if job is None:
         return JobSpend()
+    attempts = _attempt_buckets(job, run_over)
     return JobSpend(
+        attempts=len(attempts), discarded_attempts=attempts.count(spend_models_mod.SpendBucket.DISCARDED),
         purpose=str(job.purpose), contract=job.agent_contract, phase=job.phase, status=str(job.status),
         checks=list(dict.fromkeys(skills[plan_row] for plan_row in job.plan_rows if plan_row in skills)),
         accepted_attempt=job.latest_accepted_attempt(),
@@ -620,9 +629,9 @@ def collect(runs_dir, run_id, *, include_economy=True, run_over=None):
     ledger = workflow_models_mod.JobLedger.model_validate(
         kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {}))
     jobs = {job.job_id: job for job in ledger.jobs}
+    run_over = _run_over(runs_dir, run_id) if run_over is None else run_over
     buckets = _session_buckets(
-        session_registry_mod.records(runs_dir, run_id), jobs,
-        _run_over(runs_dir, run_id) if run_over is None else run_over,
+        session_registry_mod.records(runs_dir, run_id), jobs, run_over,
     )
     by_phase_tokens = {}
     types, first, last = _agent_types(runs_dir, run_id)
@@ -682,7 +691,7 @@ def collect(runs_dir, run_id, *, include_economy=True, run_over=None):
                 "attempt": int(source.attempt or 0),
                 **spent.model_dump(),
             }))
-    by_job = _job_spend(runs_dir, run_id, agents, jobs, buckets)
+    by_job = _job_spend(runs_dir, run_id, agents, jobs, buckets, run_over)
     agents.sort(key=lambda row: -row.usage.cache_read)
     return TokenUsageReport(
         run_id=run_id,

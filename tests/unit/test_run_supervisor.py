@@ -849,6 +849,29 @@ def test_a_rate_limited_session_says_so_once_and_says_when_it_resumes(isolated_d
     assert stream_log_mod.rate_limited(counter) is False
 
 
+def test_a_backend_that_only_refuses_calls_is_reported_until_it_answers_one(isolated_dast):
+    """A compatible backend sends no rate-limit event: the client's repeated retry frames are all there is."""
+    _fresh_run_supervisor(isolated_dast)
+    counter = stream_log_mod.StreamCounters()
+
+    def lines(kind, session, **fields):
+        return stream_log_mod.map_stream_line(json.dumps({"type": kind, "session_id": session, **fields}), counter)
+
+    def refused(session, error="rate_limit", status=429):
+        return lines("system", session, subtype="api_retry", error=error, error_status=status)
+
+    assert refused("a", error="server_error", status=500) == ()
+    assert stream_log_mod.rate_limited(counter) is False
+    assert refused("a") == (
+        "[WARN] model backend refuses calls: rate_limit (HTTP 429); the session waits and repeats the call. "
+        "If this outlasts the plan's limit, check the account's balance",)
+    assert refused("b", error="overloaded", status=529) == ()
+    assert stream_log_mod.rate_limited(counter) is True
+    # Session a was killed while it waited and says nothing more; b's answer is what ends the refusal.
+    assert lines("assistant", "b", message={"content": []}) == ("[INFO] model backend answers calls again",)
+    assert stream_log_mod.rate_limited(counter) is False
+
+
 def test_only_the_subagent_fan_out_and_the_tasks_that_failed_are_published(isolated_dast):
     """A run starts hundreds of background commands and about twenty subagents. Publishing every task
     buried the log; publishing none hid both the width of a wave and the tasks that never returned."""

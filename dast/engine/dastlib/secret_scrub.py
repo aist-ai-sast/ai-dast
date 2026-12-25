@@ -6,6 +6,7 @@ non-replayable prefix so evidence can distinguish presented tokens without expos
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ from dastlib.credentials_store import (
     load_credentials_store as load_credentials_store,
 )
 from dastlib.domain.claude_models import ClaudeSettings
+from dastlib.domain.domain_base import redacted_value
 
 
 class RedactionStatus(StrEnum):
@@ -186,13 +188,19 @@ def credential_coverage(creds_path):
     }
 
 
+@functools.cache
+def _spellings(value):
+    """The spellings redaction looks for: the value itself, and as JSON escapes it."""
+    return tuple(dict.fromkeys((value, json.dumps(value, ensure_ascii=True)[1:-1],
+                                json.dumps(value, ensure_ascii=False)[1:-1])))
+
+
 def redact(text, secrets, *, token_patterns: tuple[re.Pattern[str], ...] = ()):
     """Return `text` with known credentials removed and token-shaped strings truncated."""
     if not text:
         return text
     for value, path in secrets or ():
-        for spelling in (value, json.dumps(value, ensure_ascii=True)[1:-1],
-                         json.dumps(value, ensure_ascii=False)[1:-1]):
+        for spelling in _spellings(value):
             if spelling in text:
                 text = text.replace(spelling, kernel_mod.engine_note(f"redacted:{path}"))
     for pattern in (*_TOKEN_PATTERNS, *token_patterns):
@@ -314,46 +322,54 @@ def minted_token_hashes(db_path):
     return frozenset(row[0] for row in rows if row[0])
 
 
-def redact_payload(value, redactor):
-    """Redact JSON string values before serialization can hide escaped credential characters."""
-    if isinstance(value, str):
-        return redactor(value)
-    if isinstance(value, dict):
-        return {key: redact_payload(item, redactor) for key, item in value.items()}
-    if isinstance(value, list):
-        return [redact_payload(item, redactor) for item in value]
-    return value
-
-
 class ProjectRedactor:
     """Apply credential-value and minted-token redaction as one operation.
 
     ``status`` reports only whether the credential store was readable. Target-issued
     secrets absent from both stores cannot be recognized by this redactor.
+
+    Credentials are created and rotated while a run writes, so their values are read again for each operation:
+    one text, one payload, one record, one stream frame. Minted-token digests are fixed at construction.
     """
 
     def __init__(self, secrets, minted_hashes, *, credential_store_read=None, credential_path="",
-                 credential_loader=None, additional_loader=None, token_patterns: tuple[re.Pattern[str], ...] = ()):
+                 additional_loader=None, token_patterns: tuple[re.Pattern[str], ...] = ()):
         self._secrets = secrets
         self._minted_hashes = minted_hashes
         self._credential_path = credential_path
-        self._credential_loader = credential_loader or load_credential_secrets
         self._additional_loader = additional_loader
         self._token_patterns = token_patterns
-        # Our store replaces files atomically. External providers can overwrite in place,
-        # including two same-sized writes inside one filesystem timestamp tick.
-        self._cache_credential_stat = credential_loader is None
+        # The engine's own store replaces its file atomically, so an unchanged stat means unchanged content.
+        # `additional_loader` has no such signature: a provider can overwrite in place, twice within one tick.
         self._credential_signature = object()
         self._refresh_lock = threading.Lock()
         store_read = secrets is not None if credential_store_read is None else credential_store_read
         self.status = RedactionStatus.APPLIED if store_read else RedactionStatus.UNAVAILABLE
 
     def __call__(self, text):
-        if not text:
-            return text
+        return self.operation()(text) if text else text
+
+    def operation(self):
+        """The redaction of everything one write holds, with the credential sources read once, here."""
         self._refresh_credentials()
-        scrubbed = redact(text, self._secrets, token_patterns=self._token_patterns)
-        return redact_minted_tokens(scrubbed, self._minted_hashes)
+        secrets = self._secrets
+
+        def scrub(text):
+            return redact_minted_tokens(redact(text, secrets, token_patterns=self._token_patterns), self._minted_hashes)
+
+        return scrub
+
+    def including(self, secrets, *, credential_path=""):
+        """This redactor with one session's own model credentials as a further source."""
+        def load():
+            found = self._additional_loader() if self._additional_loader else ()
+            return [*found, *(external_credential_secrets(credential_path) or () if credential_path else ())]
+
+        return ProjectRedactor(
+            (*(self._secrets or ()), *secrets), self._minted_hashes,
+            credential_store_read=self.status == RedactionStatus.APPLIED,
+            credential_path=self._credential_path, additional_loader=load, token_patterns=self._token_patterns,
+        )
 
     def _refresh_credentials(self):
         """Notice account creation/rotation before the next write, retaining old values for late output."""
@@ -367,9 +383,9 @@ class ProjectRedactor:
                 signature = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
             except OSError:
                 signature = None
-            if self._cache_credential_stat and signature == self._credential_signature:
+            if signature == self._credential_signature:
                 return
-            current = self._credential_loader(self._credential_path)
+            current = load_credential_secrets(self._credential_path)
             self._credential_signature = signature
             if current is None:
                 self.status = RedactionStatus.UNAVAILABLE
@@ -394,15 +410,14 @@ class ProjectRedactor:
             )
 
     def payload(self, value):
-        """Redact every string leaf without changing the JSON structure."""
-        return redact_payload(value, self)
+        """Redact every string leaf before serialization can hide escaped credential characters."""
+        return redacted_value(value, self.operation())
 
     def contains_known_secret(self, source):
         """Inspect an artifact without loading it into memory or corrupting its binary content."""
         self._refresh_credentials()
         patterns = {spelling.encode() for value, _path in self._secrets or ()
-                    for spelling in (value, json.dumps(value, ensure_ascii=True)[1:-1],
-                                     json.dumps(value, ensure_ascii=False)[1:-1]) if spelling}
+                    for spelling in _spellings(value) if spelling}
         overlap = max(map(len, patterns), default=1) - 1
         tail = b""
         while chunk := source.read(64 * 1024):

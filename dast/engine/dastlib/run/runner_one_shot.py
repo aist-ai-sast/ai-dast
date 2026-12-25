@@ -53,6 +53,9 @@ class ProcessRequest:
     grace_seconds: float
     poll_seconds: float
     sentinel_path: str = ""
+    #: Whether the run stop ends this session while it works. One that waits out the backend's limit without a
+    #: bound ends either way.
+    watches_stop: bool = True
     mirror_path: str = ""
     #: How long, in all, the session may wait on its own background work before answering; 0 offers none.
     wait_ceiling_seconds: float = 0
@@ -102,7 +105,10 @@ class OneShotServices:
 
 
 class OneShotStream:
-    """Settle on the session's answer — its first result that is not an interim wait — while publishing logs.
+    """Settle on the session's answer while publishing logs.
+
+    The answer is the first result that is neither an interim wait nor a frame for a turn the model took no
+    part in.
 
     The session writes on two channels and they are read as two: `consume` reads the protocol channel,
     where a line that is not a frame is corruption, and `note_diagnostic` reads the channel the CLI
@@ -113,7 +119,7 @@ class OneShotStream:
     nothing. A session that must wait for such work declares an interim wait instead of answering.
     """
 
-    def __init__(self, redactor: Callable[[str], str], *, on_terminal=None) -> None:
+    def __init__(self, redactor: secret_scrub.ProjectRedactor, *, on_terminal=None) -> None:
         self._redactor = redactor
         self._on_terminal = on_terminal
         self.terminal: message_blocks.TerminalEvent | None = None
@@ -126,6 +132,9 @@ class OneShotStream:
         self.background_tasks = 0
         self.wait: DeclaredWait | None = None
         self.wait_ended = ""
+        #: The client is repeating a call the backend refuses for capacity, so the session, which still owes its
+        #: answer, takes no turn.
+        self.awaits_capacity = False
 
     def note_stream_failure(self, reason: str) -> bool:
         """Record that the session's stream broke, and answer whether this is the cause it kept.
@@ -174,6 +183,10 @@ class OneShotStream:
         self._keep_cause(safe)
         sink(safe)
 
+    def _published(self, text: str) -> str:
+        """The session's own words as a reason carries them: redacted before the cut can split a credential."""
+        return kernel_mod.one_line(self._redactor(text), PUBLISHED_DETAIL_CHARS)
+
     def _keep_cause(self, safe: str) -> None:
         """Keep the first line that could explain a refusal; both channels are unbounded."""
         if not self.first_cause:
@@ -187,7 +200,7 @@ class OneShotStream:
             event = json.loads(line)
         except ValueError:
             event = None
-        safe = (json.dumps(secret_scrub.redact_payload(event, self._redactor), ensure_ascii=False)
+        safe = (json.dumps(self._redactor.payload(event), ensure_ascii=False)
                 if isinstance(event, dict) else self._redactor(line))
         if not isinstance(event, dict):
             self.malformed += 1
@@ -198,6 +211,10 @@ class OneShotStream:
                 self._keep_cause(safe)
         else:
             self.protocol_events += 1
+            if message_blocks.capacity_refusal(event):
+                self.awaits_capacity = self.terminal is None
+            elif event.get("type") in (message_blocks.EventType.ASSISTANT, message_blocks.EventType.RESULT):
+                self.awaits_capacity = False
             if (event.get("type") == message_blocks.EventType.SYSTEM
                     and event.get("subtype") == message_blocks.SystemSubtype.BACKGROUND_TASKS_CHANGED):
                 self.background_tasks = len(event.get("tasks") or ())
@@ -217,14 +234,14 @@ class OneShotStream:
         if declared is not None:
             first = self.wait.first_declared_at if self.wait else datetime.datetime.now(datetime.UTC)
             self.wait = DeclaredWait(declared, self.background_tasks, first)
-        elif self.wait is not None and not terminal.num_turns:
-            # The client settled a task notification without a model turn; the session still waits.
+        elif terminal.took_no_turn and (self.wait is not None or not terminal.explains_itself):
+            # The model has not spoken: a resumed session still owes its answer, and a waiting one still waits.
             return
         else:
             self.terminal = terminal
 
     def _wait_subject(self) -> str:
-        return kernel_mod.one_line(self.wait.wait.description, PUBLISHED_DETAIL_CHARS)
+        return self._published(self.wait.wait.description)
 
     def _idle_wait(self) -> str:
         return f"the session declared a wait for {self._wait_subject()} while none of its background tasks was running"
@@ -283,7 +300,7 @@ class OneShotStream:
         terminal = self.terminal
         if terminal.is_error or terminal.subtype != message_blocks.ResultSubtype.SUCCESS:
             return (f"session terminated as {terminal.subtype or 'error'}: "
-                    f"{kernel_mod.one_line(terminal.result, PUBLISHED_DETAIL_CHARS)}")
+                    f"{self._published(terminal.explanation)}")
         if not isinstance(terminal.structured_output, dict) or not terminal.structured_output:
             return "terminal result event carried no structured_output for the required schema"
         if not session_registry.completed_process_exit(session_registry.process_exit_event(status, reason=exit_reason)):
@@ -295,8 +312,7 @@ def recovered_response(runs_dir, run_id, *, session_id, attempt):
     """Replay transport validation only after a recorded completed namespace exit.
 
     Use the last host invocation of this attempt (a correction is a different invocation). Its receipts
-    are replayed through the same stream, so the answer recovered is the one that settled live: the first
-    result that is not an interim wait.
+    are replayed through the same stream, so the answer recovered is the one that settled live.
     """
     row = session_registry.lookup(runs_dir, run_id, session_id=session_id)
     if (row is None or row.process_state != session_registry.ProcessState.EXITED
@@ -306,7 +322,7 @@ def recovered_response(runs_dir, run_id, *, session_id, attempt):
     if not receipts:
         return None
     invocation = receipts[-1].invocation
-    stream = OneShotStream(lambda value: value)
+    stream = OneShotStream(secret_scrub.ProjectRedactor((), ()))
     for receipt in receipts:
         if receipt.invocation == invocation:
             stream.consume(json.dumps(receipt.event), lambda _line: None)
@@ -365,7 +381,7 @@ def _run_connected_session(request, services, cleanup):
     try:
         connection = request.connection or cleanup.enter_context(claude_backend.prepare_connection(
             org, state_directory=Path(layout.history_dir), acceptance_directory=Path(layout.history_dir),
-            inherited=os.environ, confined=False,
+            inherited=os.environ,
             redactor=services.project_redactor(layout.project_root, layout.database_path),
         ))
     except (ValueError, OSError) as error:
@@ -414,16 +430,19 @@ def _run_connected_session(request, services, cleanup):
 class _StopPolicy:
     """Why one session is stopped and how long it is owed first, judged at each poll of its watcher.
 
-    Lost authority and a run stop refuse the result. An answer is owed only the drain. A wait the policy
-    ends is owed nothing: the session takes no turn while it waits, and its evidence is settled by a
-    correction turn instead.
+    Lost authority and a run stop refuse the result. An answer is owed only the drain. A session that waits is
+    owed nothing, on its own background work as on the backend's limit: it takes no turn meanwhile. When the
+    policy itself ended the wait, a correction turn settles the evidence instead.
     """
 
-    def __init__(self, request: ProcessRequest, stream: OneShotStream, guard: Callable[[], bool]) -> None:
+    def __init__(self, request: ProcessRequest, stream: OneShotStream, guard: Callable[[], bool], *,
+                 waits_out_capacity: bool) -> None:
         self._request = request
+        self._waits_out_capacity = waits_out_capacity
         self._stream = stream
         self._guard = guard
         self.authority_lost = False
+        self.stopped_idle = False
         self.stop_signal = None
 
     def requested(self) -> bool:
@@ -435,7 +454,9 @@ class _StopPolicy:
         if lost:
             self.authority_lost = True
             stream.note_stream_failure("session authority was lost; the session was stopped")
-        elif self._request.sentinel_path and os.path.exists(self._request.sentinel_path):
+        elif (self._request.watches_stop or (self._waits_out_capacity and stream.awaits_capacity)
+              ) and self._run_stopped():
+            self._judge_idle()
             stream.note_stream_failure("the run was stopped; a result after the stop is not applied")
         else:
             refusal = stream.wait_refusal(self._request.wait_ceiling_seconds, datetime.datetime.now(datetime.UTC))
@@ -443,13 +464,26 @@ class _StopPolicy:
                 stream.note_wait_ended(refusal)
         return bool(stream.blocked) or stream.terminal is not None or bool(stream.wait_ended)
 
+    def _run_stopped(self) -> bool:
+        return bool(self._request.sentinel_path) and os.path.exists(self._request.sentinel_path)
+
+    def _judge_idle(self) -> None:
+        """Keep that the run stop found the session waiting: the wait may end before the session is stopped."""
+        stream = self._stream
+        if stream.waiting:
+            stream.note_stream_failure("the run was stopped while the session waited on its background work")
+        elif stream.awaits_capacity:
+            stream.note_stream_failure("the run was stopped while the session waited out the model backend's limit")
+        else:
+            return
+        self.stopped_idle = True
+
     def owed_grace(self, run_stop: bool) -> float:
         stream = self._stream
-        if stream.waiting and run_stop:
-            # The watcher stops asking `requested` once it sees the run stop, so the stop is judged here:
-            # a waiting session takes no turn and cannot settle cooperatively within the grace.
-            stream.note_stream_failure("the run was stopped while the session waited on its background work")
-        if self.authority_lost or stream.wait_ended or (stream.blocked and stream.waiting):
+        if run_stop:
+            # The watcher stops asking `requested` once it sees the run stop, so the stop is judged here.
+            self._judge_idle()
+        if self.authority_lost or stream.wait_ended or self.stopped_idle:
             return 0
         if stream.terminal is not None:
             return min(self._request.grace_seconds, RESULT_DRAIN_SECONDS)
@@ -470,12 +504,12 @@ def invoke_process(
     attribution = session_registry.SessionUpdate(**request.attribution.model_dump())
 
     def retain_terminal(terminal):
-        safe_frame = secret_scrub.redact_payload(terminal.payload, connection.redact)
+        safe_frame = connection.redact.payload(terminal.payload)
         register(facts=attribution, terminal_response=message_blocks.TerminalEvent.from_frame(safe_frame),
                  response_invocation=invocation)
 
     stream = OneShotStream(connection.redact, on_terminal=retain_terminal)
-    policy = _StopPolicy(request, stream, requested)
+    policy = _StopPolicy(request, stream, requested, waits_out_capacity=connection.waits_out_capacity)
 
     def publish(line):
         log_file.write(line + "\n")
@@ -499,7 +533,8 @@ def invoke_process(
             "process_id": process.pid, "process_state": session_registry.ProcessState.RUNNING,
         }))
         monitor = thread(target=watch_for_stop, kwargs={
-            "process": process, "sentinel_path": request.sentinel_path, "mirror_path": request.mirror_path,
+            "process": process, "sentinel_path": request.sentinel_path if request.watches_stop else "",
+            "mirror_path": request.mirror_path,
             "grace_seconds": request.grace_seconds, "poll_seconds": request.poll_seconds, "requested": policy.requested,
             "on_stopped": policy.stopped, "owed_grace": policy.owed_grace,
         }, daemon=True)

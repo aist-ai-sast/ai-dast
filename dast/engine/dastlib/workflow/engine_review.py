@@ -89,10 +89,8 @@ def _advance_review_loop(store, run_id, loop, subject, rows):
 
 
 def _reopen_for_another_round(store, run_id, job):
-    """Reopen a loop side using the contract's session-continuation policy."""
-    from dastlib.workflow.agent_contracts import contract_for
-
-    store.reopen(run_id, job.job_id, continues_session=not contract_for(job.agent_contract).methodology_invoked)
+    """Reopen a loop side in the session that already holds the subject it ruled on or revised."""
+    store.reopen(run_id, job.job_id)
 
 
 def _attempts_of(job):

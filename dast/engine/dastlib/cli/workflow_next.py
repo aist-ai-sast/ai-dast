@@ -95,7 +95,7 @@ class WorkflowNext:
         )
         target_name = launch.target
         self._validate_target_and_mode(launch, target_name)
-        if getattr(self.args, "recover_operations", False):
+        if self.args.operation_slot_free:
             self.store.recover_operations(self.args.run_id)
         try:
             spec = targets_mod.launch_spec(self.runtime.layout.runs_dir, self.args.run_id)
@@ -130,6 +130,7 @@ class WorkflowNext:
             load_spec=load_run_spec,
             closing=self.args.closing,
             operations_only=getattr(self.args, "operations_only", False),
+            operation_slot_free=self.args.operation_slot_free,
         )
         return PreparedDispatch(decision=decision, spec=spec, scenario=scenario)
 

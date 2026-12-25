@@ -30,7 +30,7 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
         probes=[model_acceptance.ProbeOutcome(probe=probe, passed=True) for probe in model_acceptance.ProbeName],
     ))
     with prepare_connection(org, state_directory=tmp_path / "model-state", inherited=os.environ,
-                            confined=False, redactor=ProjectRedactor((), ()),
+                            redactor=ProjectRedactor((), ()),
                             acceptance_directory=tmp_path / "history") as connection:
         sandbox = repair.prepare(
             ["/usr/bin/python3", "-c", (
@@ -43,7 +43,7 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
                 "else: raise AssertionError('repair modified authoritative evidence')\n"
             ), *connection.arguments],
             project_root=str(project), runs_dir=str(runs), run_id="test-run", job_id="repair-report",
-            attempt=1, writable_paths=(str(connection.config_directory),),
+            session_attempt=1, writable_paths=(str(connection.config_directory),),
         )
         completed = subprocess.run(sandbox.command, env=connection.environment, capture_output=True,
                                    text=True, timeout=30, check=False)

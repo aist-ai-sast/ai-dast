@@ -52,6 +52,7 @@ class JobSessionServices:
     build_session_sandbox: Callable[..., Any]
     record_terminal_issue: Callable[..., None]
     fail_prepared_job: Callable[..., None]
+    stop_requested: Callable[[str], bool]
     launch_one_shot_job: Callable[..., SessionOutcome]
     apply_agent_result: Callable[..., Any]
     job_layout: Callable[..., Any]
@@ -92,8 +93,10 @@ def run_job_session(
         try:
             connection = cleanup.enter_context(claude_backend.prepare_connection(
                 org_config.load_org_config(layout.instance_root), state_directory=Path(layout.history_dir),
-                acceptance_directory=Path(layout.history_dir), inherited=os.environ, confined=False,
+                acceptance_directory=Path(layout.history_dir), inherited=os.environ,
                 redactor=secret_scrub.project_redactor(layout.instance_root, layout.database_path),
+                # The operator ended the run: its closing job releases what it can now, within its own retries.
+                waits_out_capacity=not services.stop_requested(request.spool_dir),
             ))
         except (ValueError, OSError) as error:
             detail = f"Claude backend could not be configured: {error}"
@@ -281,7 +284,7 @@ def _prepare_repair_boundary(
             runs_dir=os.path.dirname(request.scan_run_dir),
             run_id=request.run_id,
             job_id=prepared.job_id,
-            attempt=prepared.attempt,
+            session_attempt=prepared.session_attempt or prepared.attempt,
             masked_paths=prepared.session_read_boundary,
             writable_paths=writable_paths,
         )

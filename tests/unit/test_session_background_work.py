@@ -19,6 +19,7 @@ from functools import partial
 import pytest
 from dastlib import claude_backend
 from dastlib.run import runner_one_shot, session_registry
+from dastlib.secret_scrub import ProjectRedactor
 
 RUN_ID = "run-session-background-work"
 #: The run-stop cooperative grace, far longer than anything a settled or expired session is owed.
@@ -49,7 +50,11 @@ def _waiting(seconds, description="nuclei over the assigned host"):
     return _result(outcome="waiting", operation={"deadline": deadline.isoformat(), "description": description})
 
 
-def _session(tmp_path, steps, *, wait_ceiling=600, sentinel=None):
+_REFUSED = {"type": "system", "subtype": "api_retry", "error": "rate_limit", "error_status": 429}
+_SPOKE = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Removing upload-1"}]}}
+
+
+def _session(tmp_path, steps, *, wait_ceiling=600, sentinel=None, watches_stop=True, waits_out_capacity=True):
     """Run a child that prints each frame (a number is a pause in seconds), then idles as a client would."""
     lines = ["import sys, time", "sys.stdin.read()"]
     for step in steps:
@@ -68,12 +73,14 @@ def _session(tmp_path, steps, *, wait_ceiling=600, sentinel=None):
         command=[sys.executable, "-c", "\n".join(lines)], project_root=str(tmp_path), instruction="packet",
         attribution=session_registry.SessionAttribution(job_id="job", attempt=1),
         grace_seconds=RUN_STOP_GRACE, poll_seconds=0.05, wait_ceiling_seconds=wait_ceiling,
-        sentinel_path=str(sentinel or ""),
+        sentinel_path=str(sentinel or ""), watches_stop=watches_stop,
     )
     started = time.monotonic()
     with (tmp_path / "stream.jsonl").open("w") as log:
         outcome = runner_one_shot.invoke_process(
-            request, claude_backend.ClaudeConnection(dict(os.environ), None, lambda value: value), log,
+            request, claude_backend.ClaudeConnection(
+                {**os.environ, claude_backend.WAIT_OUT_CAPACITY: "1" if waits_out_capacity else ""},
+                None, ProjectRedactor((), ())), log,
             register=partial(session_registry.register, str(tmp_path), RUN_ID, session_id="session"),
             requested=lambda: False,
         )
@@ -128,6 +135,55 @@ def test_a_declared_wait_keeps_the_session_until_its_work_wakes_it_and_the_answe
     assert row.terminal_event == session_registry.CLEAN_PROCESS_EXIT
 
 
+def _notification_settled(**facts):
+    """The client's own frame for a task that ended while no turn was open, as sessions have recorded it."""
+    return {"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "result": "",
+            "duration_api_ms": 0, "origin": {"kind": "task-notification"}, **facts}
+
+
+def test_a_resumed_session_settles_on_its_answer_not_on_the_task_its_stop_ended(tmp_path, short_drain):
+    """A turn that may not wait opens with the notification of the work stopped before it was resumed."""
+    final = _result(detail="settled from the evidence held")
+    outcome, elapsed, _row = _session(tmp_path, [
+        {"type": "system", "subtype": "init"}, _notification_settled(),
+        1, {"type": "system", "subtype": "init"}, final,
+    ], wait_ceiling=0)
+
+    assert (outcome.detail, outcome.structured_output) == ("", final["structured_output"])
+    assert elapsed < PROMPT
+    assert runner_one_shot.recovered_response(
+        str(tmp_path), RUN_ID, session_id="session", attempt=1) == final["structured_output"]
+
+
+def test_a_session_that_only_settled_a_notification_and_ended_is_refused(tmp_path):
+    outcome, elapsed, _row = _session(tmp_path, [_notification_settled(), "exit"], wait_ceiling=0)
+
+    assert outcome.structured_output is None
+    assert "without a terminal result event" in outcome.detail
+    assert elapsed < PROMPT
+
+
+def test_a_client_that_took_no_turn_and_says_why_settles_with_its_reason(tmp_path, short_drain):
+    outcome, elapsed, _row = _session(tmp_path, [
+        _notification_settled(subtype="error_during_execution", is_error=True, result="credit exhausted"),
+    ])
+
+    assert outcome.structured_output is None
+    assert "credit exhausted" in outcome.detail
+    assert elapsed < PROMPT
+
+
+def test_a_failed_wake_up_leaves_a_declared_wait_standing(tmp_path, short_drain):
+    final = _result(detail="nuclei finished")
+    outcome, _elapsed, _row = _session(tmp_path, [
+        _tasks("nuclei", "timer"), _waiting(60),
+        _notification_settled(subtype="error_during_execution", is_error=True, result="overloaded"),
+        1, _tasks(), final,
+    ])
+
+    assert (outcome.detail, outcome.structured_output) == ("", final["structured_output"])
+
+
 @pytest.mark.parametrize(("declared", "ceiling"), [(2, 600), (600, 2)], ids=["own-deadline", "operator-ceiling"])
 def test_a_wait_whose_work_never_ends_is_stopped_at_its_bound_and_left_for_correction(tmp_path, declared, ceiling):
     outcome, elapsed, _row = _session(tmp_path, [_tasks("nuclei"), _waiting(declared)], wait_ceiling=ceiling)
@@ -163,3 +219,34 @@ def test_a_run_stop_during_a_wait_stops_the_idle_session_without_the_cooperative
     assert not outcome.wait_unanswered
     assert outcome.detail == "the run was stopped while the session waited on its background work"
     assert elapsed < PROMPT, f"a waiting session was given {elapsed:.0f}s of run-stop grace it cannot use"
+
+
+@pytest.mark.parametrize("watches_stop", [True, False], ids=["research", "closing"])
+def test_a_run_stop_ends_any_session_that_waits_out_the_backend_s_limit(tmp_path, watches_stop):
+    """A limit can last days, and the runner drives no other run until this one has ended."""
+    sentinel = tmp_path / "stop"
+    outcome, elapsed, _row = _session(
+        tmp_path, [_SPOKE, _REFUSED, "stop-run"], sentinel=sentinel, watches_stop=watches_stop)
+
+    assert outcome.structured_output is None
+    assert outcome.detail == "the run was stopped while the session waited out the model backend's limit"
+    assert elapsed < PROMPT
+
+
+def test_a_closing_session_started_after_the_stop_repeats_a_refused_call_within_its_own_bound(tmp_path, short_drain):
+    sentinel = tmp_path / "stop"
+    answer = _result(detail="released")
+    outcome, _elapsed, _row = _session(
+        tmp_path, ["stop-run", _REFUSED, 1, _SPOKE, answer], sentinel=sentinel, watches_stop=False,
+        waits_out_capacity=False)
+
+    assert (outcome.detail, outcome.structured_output) == ("", answer["structured_output"])
+
+
+def test_a_run_stop_leaves_a_closing_session_that_works_to_finish(tmp_path, short_drain):
+    sentinel = tmp_path / "stop"
+    answer = _result(detail="released")
+    outcome, _elapsed, _row = _session(
+        tmp_path, [_REFUSED, _SPOKE, "stop-run", 1, answer, 0.3, _REFUSED], sentinel=sentinel, watches_stop=False)
+
+    assert (outcome.detail, outcome.structured_output) == ("", answer["structured_output"])

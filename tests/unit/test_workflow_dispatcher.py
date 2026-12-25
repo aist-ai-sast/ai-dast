@@ -26,6 +26,7 @@ from dastlib.domain.workflow_models import (
 )
 from dastlib.registry.targets import TargetSpec
 from dastlib.run import (
+    host_toolchain as host_toolchain_mod,
     operator_actions as operator_actions_mod,
     repair as repair_mod,
     skill_updates as skill_updates_mod,
@@ -3087,7 +3088,7 @@ def _run_with_one_proposal(tmp_path):
     return runs_dir, run_id, store, stages, _PROPOSED_SKILL
 
 
-def _settle_through_the_applicator(runs_dir, project_root, decision, payload):
+def _settle_through_the_applicator(runs_dir, project_root, decision, payload, *, prepared_context=None):
     """Settle one handout the way a real session does: the typed result through its own applicator.
 
     The loop's own facts — the ruling and the revision record, each named by the attempt that answered —
@@ -3097,9 +3098,10 @@ def _settle_through_the_applicator(runs_dir, project_root, decision, payload):
     from dastlib.workflow import agent_result as agent_result_mod
 
     layout = instance_layout(project_root, runs_dir=runs_dir)
+    packet = check_handout(runs_dir, decision.run_id, decision.work_order, prepared_context=prepared_context)
     agent_result_mod.apply_agent_result(
         layout=layout,
-        decision=decision.wire_dump(),
+        decision={**decision.wire_dump(), "agent_input": packet.model_dump_json()},
         raw_result={
             "schema_version": 1,
             "run_id": decision.run_id,
@@ -3119,7 +3121,6 @@ def _rule_on(runs_dir, project_root, decision, path, verdict, *, reason="ruled")
         project_root,
         decision,
         {
-            "path": path,
             "verdict": verdict,
             "reason": reason,
             "defects": []
@@ -3133,18 +3134,28 @@ def _rule_on(runs_dir, project_root, decision, path, verdict, *, reason="ruled")
                 }
             ],
         },
+        prepared_context={"replaces": "sha256:judged"},
     )
+    stored = skill_updates_mod.answered_rulings(str(runs_dir), decision.run_id, path)[-1]
+    assert stored.replaces == "sha256:judged", "the ruling lost the version it was made against"
+
+
+def _draft(runs_dir, project_root, decision, path):
+    return pathlib.Path(skill_updates_mod.open_draft(
+        runs_dir=str(runs_dir), project_root=str(project_root), run_id=decision.run_id, job_id=decision.job_id,
+        path=path))
 
 
 def _revise(runs_dir, project_root, decision, path, content="revised body\n"):
-    """The author's answer, settled through the engine's own result path."""
+    """The author's answer, settled through the engine's own result path: the body as a file, the rest typed."""
+    _draft(runs_dir, project_root, decision, path).write_text(content, encoding="utf-8")
     _settle_through_the_applicator(
         runs_dir,
         project_root,
         decision,
         {
-            "path": path,
-            "content": content,
+            # The host states the path: a session that names its draft instead does not lose its answer.
+            "path": "/work/ruling-1/checks/xss.md",
             "addressed": ["Q3: derived the routes"],
         },
     )
@@ -3195,6 +3206,11 @@ def test_a_rejected_body_is_revised_by_its_proposer_and_audited_again_within_a_b
 
     assert revision.work_order.agent_contract == "skill-revision"
     assert revision.work_order.inputs == [path]
+    draft = _draft(runs_dir, project_root, revision, path)
+    assert draft.read_text() == "body\n", "the author starts from the body the ruling rejected"
+    draft.write_text("half answered\n")
+    assert _draft(runs_dir, project_root, revision, path).read_text() == "half answered\n", (
+        "a repeated attempt lost the edits the last one made")
     _revise(runs_dir, project_root, revision, path, content="answered body\n")
 
     # The revision really replaced the body the next round reads.
@@ -3228,6 +3244,48 @@ def test_a_rejected_body_is_revised_by_its_proposer_and_audited_again_within_a_b
         "the loop ran past its bound"
     )
     assert [row["stage"] for row in settled.performed] == ["phase-9-teardown"]
+
+
+def test_a_revision_that_changes_nothing_is_refused_before_it_spends_a_ruling(tmp_path):
+    from dastlib.workflow.agent_result_models import AgentResultInvalid
+
+    runs_dir, run_id, store, stages, path = _run_with_one_proposal(tmp_path)
+    _rule_on(runs_dir, tmp_path, _advance(store, run_id, stages), path, "reject")
+    revision = _advance(store, run_id, stages)
+
+    with pytest.raises(AgentResultInvalid, match="is unchanged"):
+        _revise(runs_dir, tmp_path, revision, path, content="body\n")
+    refusals = [event for event in store.ledger(run_id).events if event.operation == "agent-result-refused"]
+    assert [(event.level, event.phase) for event in refusals] == [("WARN", "9")]
+    assert revision.job_id in refusals[0].message and "is unchanged" in refusals[0].message
+    _revise(runs_dir, tmp_path, revision, path, content="answered body\n")
+
+    assert _advance(store, run_id, stages).work_order.agent_contract == "skill-audit"
+
+
+def test_an_accepted_revision_is_published_after_its_draft_is_gone(tmp_path, monkeypatch):
+    """Drafts are not backed up, so a restored run replays the body from the accepted result."""
+    from dastlib.workflow import agent_result as agent_result_mod, agent_result_publication as publication_mod
+
+    runs_dir, run_id, store, stages, path = _run_with_one_proposal(tmp_path)
+    _rule_on(runs_dir, tmp_path, _advance(store, run_id, stages), path, "reject")
+    revision = _advance(store, run_id, stages)
+    layout = instance_layout(tmp_path, runs_dir=runs_dir)
+    packet = check_handout(runs_dir, run_id, revision.work_order).model_dump_json()
+    _stage_handout_packet(layout, revision.model_copy(update={"agent_input": packet}), revision)
+
+    def interrupted(**_fields):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(publication_mod.skill_updates_mod, "replace_proposal_body", interrupted)
+        _revise(runs_dir, tmp_path, revision, path, content="answered body\n")
+    _draft(runs_dir, tmp_path, revision, path).unlink()
+
+    assert agent_result_mod.replay_agent_result(
+        layout=layout, run_id=run_id, job_id=revision.job_id) == "completed"
+    growth = json.loads((runs_dir / run_id / "artifacts" / "skill-growth.json").read_text())
+    assert [row["content"] for row in growth["proposals"]] == ["answered body\n"]
 
 
 def test_a_ruling_that_cannot_be_read_back_refuses_instead_of_buying_another_session(tmp_path):
@@ -3809,7 +3867,8 @@ def test_the_decision_handed_out_carries_what_that_session_may_not_read(monkeypa
     try:
         status = registry_mod._run_workflow_next(
             argparse.Namespace(
-                run_id=run_id, target="", mode="unattended", closing=False, json=True, authority_fd=lease.fileno()
+                run_id=run_id, target="", mode="unattended", closing=False, json=True, authority_fd=lease.fileno(),
+                operation_slot_free=True,
             ),
             runtime,
         )
@@ -5187,6 +5246,29 @@ def test_a_repairing_attempt_is_given_every_refusal_its_job_has_collected(tmp_pa
         "agent result refused: check cannot return new_jobs",
         "agent result refused: missing required verdict",
     ]
+    assert [row["seq"] for row in recovery["activity"]] == [7], "what the first attempt did is still on the stand"
+
+
+def test_an_attempt_after_a_host_command_is_not_told_it_was_refused(tmp_path):
+    """The refusal still on the job is an older attempt's; the packet's `operations` state why this one runs."""
+    refused = {"execution_failure": True, "detail": "agent result refused: missing required verdict"}
+    job = WorkflowJob(
+        job_id="row-floor-AUTH-1", purpose="check", objective="Check login", phase="6", inputs=["AUTH-1"],
+        scope=["https://qa.example.test"], required_outputs=["verdicts:inputs"], plan_rows=["AUTH-1"],
+        agent_contract="check", agent_execution_version=1, status="running", attempt=3, session_attempt=1,
+        claim_token="claim-1", error_ref="work/results/row-floor-AUTH-1.json", env_rules="read-only",
+        operations=[{
+            "operation_id": "op-1", "attempt": 2, "state": "completed", "requested_at": "2026-11-28T00:00:00Z",
+            "request": {"argv": ["true"], "deadline": "2026-11-28T01:00:00Z", "description": "wait"},
+        }],
+    )
+
+    invocation, _secret = _prepared_check_invocation(
+        tmp_path, recovery_refusals=["an earlier one"], recovery_failure=refused, job=job)
+
+    packet = json.loads(invocation.agent_input)
+    assert "recovery" not in packet["prepared_context"]
+    assert [row["attempt"] for row in packet["operations"]] == [2]
 
 
 def test_unattended_prepared_packet_carries_exact_policy_overlay_and_registered_values(tmp_path):
@@ -5364,6 +5446,8 @@ def test_a_re_audit_is_handed_its_own_last_ruling_and_only_one_the_run_answered(
     )
 
     packet = json.loads(invocation.agent_input)
+    assert pathlib.Path(packet["prepared_context"]["draft_file"]).read_text() == "# revised body\n"
+    assert packet["prepared_context"]["changes"].splitlines()[-2:] == ["-# current body", "+# revised body"]
     ruling = packet["prepared_context"]["previous_ruling"]
     assert ruling["verdict"] == "reject", "the re-audit was not shown what its first round asked for"
     assert [row["question"] for row in ruling["defects"]] == ["Q3"]
@@ -6465,6 +6549,30 @@ def test_a_failed_close_with_a_defective_artifact_is_refused_for_correction_and_
     assert (held.status, held.failed_attempts) == ("running", 0)
 
 
+def test_a_close_whose_draft_is_missing_goes_back_for_the_draft_and_keeps_its_cleanup(tmp_path):
+    agent_result_mod, layout, _store, claim, decision = _claimed_contract_result_job(tmp_path, "close", phase="9")
+    skill = pathlib.Path(layout.project_root) / ".claude/commands/checks/idor.md"
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    skill.write_text("Compare two accounts\n", encoding="utf-8")
+    result = {
+        "run_id": decision.run_id,
+        "job_id": claim.job_id,
+        "attempt": claim.attempt,
+        "outcome": "completed",
+        "detail": "nothing to remove",
+        "payload": {
+            "cleanup": {"resources": []},
+            "skill_growth": {"version": 1, "run_id": decision.run_id, "proposals": [
+                {"path": ".claude/commands/checks/idor.md", "check_id": "AUTHZ"}]},
+        },
+    }
+
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="no readable draft"):
+        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+    kept = json.loads(pathlib.Path(run_folder.cleanup_file(layout.runs_dir, decision.run_id)).read_text())
+    assert (kept["job_id"], kept["attempt"]) == (claim.job_id, claim.attempt)
+
+
 def _sealed_launch(layout, run_id, *, mode="attended"):
     """Arm the run's Phase-0 authority, which is the baseline a settle's child jobs are measured against."""
     write_sealed_launch(layout.runs_dir, run_id, target="qa-target", mode=mode,
@@ -6970,7 +7078,8 @@ def test_every_contracts_agent_schema_omits_exactly_what_that_contract_refuses()
         if contract.withheld_payload_fields:
             # The sibling proves the walk reaches the payload model at all: without it, a schema that
             # declared no payload properties whatsoever would satisfy the assertion above.
-            sibling = "finding" if name == "report" else "new_checks"
+            sibling = {"report": "finding", "close": "check_id", "skill-revision": "addressed",
+                       "skill-audit": "defects"}.get(name, "new_checks")
             assert sibling in everywhere, (
                 f"{name}'s payload model is absent from the schema, so withholding proves nothing"
             )
@@ -8256,6 +8365,8 @@ def test_failed_agent_package_request_persists_typed_tool_growth_and_cannot_repe
         pathlib.Path(layout.runs_dir, decision.run_id, terminal_job.error_ref).read_text(encoding="utf-8")
     )
     assert terminal_error["execution_failure"] is True
+    # A failure that asks the host for nothing is not a malformed package request.
+    assert host_toolchain_mod.requested_packages(terminal_error) == ()
 
     wrong_attempt = _grouped_result(claim, attempt=claim.attempt + 1)
     wrong_attempt["run_id"] = decision.run_id

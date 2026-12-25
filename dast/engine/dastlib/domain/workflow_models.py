@@ -294,7 +294,7 @@ def occupies_research_environment(job) -> bool:
     """Whether this row holds the run's one research environment now: claimed, or due to resume the operation
     the host ran for it. The claim path admits no second one, so at most one row of a run answers true."""
     return holds_research_reservation(job) and (
-        job.status in HELD_JOB_STATUSES or (job.status == JobStatus.PENDING and bool(job.operations))
+        job.status in HELD_JOB_STATUSES or (job.status == JobStatus.PENDING and job.attempt in job.delegated_attempts)
     )
 
 
@@ -308,6 +308,11 @@ def running_agent_jobs(jobs):
     """
     return [row for row in jobs
             if row.executor == JobExecutor.AGENT and row.status == JobStatus.RUNNING]
+
+
+def concurrency_key_held(job, running) -> bool:
+    """Whether one of these running jobs holds the opaque key under which this job may not overlap another."""
+    return bool(job.concurrency_key) and any(row.concurrency_key == job.concurrency_key for row in running)
 
 
 class CoreJob(StrEnum):
@@ -448,6 +453,8 @@ class WorkflowOperation(StrEnum):
     OPERATION_WAIT = "operation-wait"
     OPERATION_COMPLETED = "operation-completed"
     AGENT_RESULT_NORMALIZED = "agent-result-normalized"
+    #: An agent's answer was returned to it with the reason, whether or not it then corrected it.
+    AGENT_RESULT_REFUSED = "agent-result-refused"
     REPAIR_PUBLISHED = "repair-published"
     TERMINAL_ISSUE = "terminal-issue"
     #: The finalizer filed the run's terminal verdict; work completed after it is what can outgrow it.
@@ -1028,6 +1035,33 @@ class WorkflowJob(ArtifactModel):
                     if self.attempt_outcome(attempt) == AttemptOutcome.ACCEPTED), default=0)
 
     @property
+    def draft_path(self) -> str:
+        """The skill whose draft this job works on, for a contract that `needs_draft`; `""` where it names none."""
+        return str(self.inputs[0]) if self.inputs else ""
+
+    @property
+    def delegated_attempts(self) -> frozenset[int]:
+        """The attempts that ended by handing the host a command, whose result the attempt after each resumes with."""
+        return frozenset(operation.attempt for operation in self.operations)
+
+    @property
+    def session_attempts(self) -> range:
+        """The attempts the current handout's session has served, this one included.
+
+        What one of them did, the session did: its activity, its evidence and its files are this handout's own.
+        """
+        return range(self.session_attempt or self.attempt, self.attempt + 1)
+
+    @property
+    def retry_continues_session(self) -> bool:
+        """Whether the retry of this failed work continues the session its failed handout opened.
+
+        Once per session: a handout that was itself a continuation is followed by a fresh one, so a session
+        that holds its own mistake, or can no longer be found, costs one handout.
+        """
+        return self.awaits_retry and self.exhausted_bound is None and self.session_attempt == self.attempt
+
+    @property
     def handed_out_again(self) -> bool:
         """Whether the dispatcher will hand this job out again without a person acting on it."""
         return self.status in OPEN_JOB_STATUSES or (self.awaits_retry and self.exhausted_bound is None)
@@ -1075,9 +1109,8 @@ class WorkflowJob(ArtifactModel):
     #: everything that addresses a session derives it from here: the launcher that opens or continues one,
     #: and the registry reader that decides which processes are live.
     #:
-    #: Set by the claim that opens the session, kept by a `reopen` whose caller says the next handout may
-    #: continue it, cleared when it may not or when the session is gone — failed or interrupted work, and
-    #: work whose contract delivers its methodology as a skill invocation, start over with a fresh one.
+    #: Set by the claim that opens the session; kept by a `reopen`, by a finished host operation and by the
+    #: retry `retry_continues_session` allows; cleared otherwise.
     session_attempt: Count = 0
     claimed_by: Identifier[Text] = ""
     #: The claim's own proof, which its holder presents back to settle the job: an altered copy releases
@@ -1118,8 +1151,8 @@ class ExecutionFailure(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    #: Whether the lost process may have acted on the stand. Carried with the job and reported; the next
-    #: attempt is handed out as it always is.
+    #: Whether the lost process may have acted on the stand. A process that never started also left no session
+    #: for the next attempt to continue.
     started: bool = True
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 import socket
@@ -59,9 +60,22 @@ def scope_naming(hosts):
     return ",".join(named_hosts(",".join(str(host) for host in hosts or () if host)))
 
 
-def _domain_name(value):
+#: A label DNS serves and a client therefore reaches, whether or not a host name may hold it: `my_app`, `www-`,
+#: an `xn--` one that decodes to nothing.
+_SERVED_LABEL = re.compile(r"[a-z0-9_-]{1,63}")
+
+
+@functools.lru_cache(maxsize=4096)
+def _domain_name(value, *, as_served=False):
+    """`value` as the ASCII name a resolver is asked for; `None` when it is no domain name.
+
+    An asset is a well-formed host name; `as_served` reads the wider set of names a client can reach.
+    Cached because one boundary's own hosts are read again for every host judged against them.
+    """
     try:
-        ascii_name = idna.encode(value, uts46=True, std3_rules=True).decode("ascii")
+        ascii_name = ".".join(
+            label if as_served and _SERVED_LABEL.fullmatch(label) else idna.alabel(label).decode("ascii")
+            for label in idna.uts46_remap(value, std3_rules=False).split("."))
     except idna.IDNAError:
         return None
     if len(ascii_name) > 253 or "." not in ascii_name:
@@ -139,8 +153,8 @@ def _canonical_ip(text):
 
 
 def canonical_host(text):
-    """`normalize_host` with one spelling per IP address, plus — in a URL — the shorthand IPv4 spellings a
-    resolver accepts (`http://2130706433/`, `http://0x7f.1/`).
+    """`normalize_host` with one spelling per IP address, plus the malformed names a client still reaches and —
+    in a URL — the shorthand IPv4 spellings a resolver accepts (`http://2130706433/`, `http://0x7f.1/`).
 
     For comparing a host read out of free text a tool will act on: curl contacts `http://2130706433/` at
     `127.0.0.1`, and `[2001:DB8::1]` is `2001:db8::1`. The shorthand is read only in a URL, where it names a
@@ -150,11 +164,13 @@ def canonical_host(text):
     if host:
         return _canonical_ip(host) if is_ip_or_cidr(host) and "/" not in host else host
     candidate = str(text or "").strip()
-    if "://" not in candidate:
-        return None
     try:
-        bare = urlsplit(candidate).hostname or ""
+        bare = split_address(candidate).hostname or ""
     except ValueError:
+        return None
+    if served := _domain_name(bare.rstrip(".").removeprefix("*."), as_served=True):
+        return served
+    if "://" not in candidate:
         return None
     try:
         return socket.inet_ntoa(socket.inet_aton(bare)) if bare else None

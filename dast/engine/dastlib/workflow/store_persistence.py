@@ -54,7 +54,7 @@ def _persist_ledger(
     ledger.updated_at = now()
     path = run_folder.workflow_jobs_file(runs_dir, run_id)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    payload = ledger.redacted_dump(redactor, by_alias=True, exclude_unset=False)
+    payload = ledger.redacted_dump(redactor.operation(), by_alias=True, exclude_unset=False)
     if validate is not None:
         validate(ledger, payload)
     kernel_mod.atomic_jdump(path, payload)

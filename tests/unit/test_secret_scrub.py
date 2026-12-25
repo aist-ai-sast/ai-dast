@@ -36,8 +36,7 @@ def test_provider_auth_refresh_redacts_old_and_new_session_tokens(tmp_path, monk
     original_stat, same_tick = secret_scrub.os.stat, path.stat()
     monkeypatch.setattr(secret_scrub.os, "stat", lambda candidate, *args, **kwargs:
                         same_tick if str(candidate) == str(path) else original_stat(candidate, *args, **kwargs))
-    redactor = secret_scrub.ProjectRedactor([], [], credential_path=str(path),
-                                           credential_loader=secret_scrub.external_credential_secrets)
+    redactor = secret_scrub.ProjectRedactor((), ()).including((), credential_path=str(path))
     assert before not in redactor(before)
     path.write_text(json.dumps({"claudeAiOauth": {"accessToken": after}}))
     recorded = redactor(before + " " + after)
@@ -67,6 +66,31 @@ def test_project_artifacts_hide_configured_model_credentials_after_rotation(tmp_
     for value in (before, after, "opaque-model-access-before", "opaque-model-access-after"):
         assert value not in json.dumps(output)
         assert redactor.contains_known_secret(io.BytesIO(value.encode()))
+
+
+def test_one_operation_reads_the_credential_sources_once_however_many_strings_it_holds():
+    """Reading per string would make a write's cost grow with the ledger."""
+    reads = []
+
+    def load():
+        reads.append(1)
+        return [("synthetic-provider-token", "provider.token")]
+
+    redactor = secret_scrub.ProjectRedactor((), (), additional_loader=load)
+
+    redacted = redactor.payload({"rows": [{"text": "synthetic-provider-token", "n": index} for index in range(50)]})
+
+    assert "synthetic-provider-token" not in json.dumps(redacted)
+    assert len(reads) == 1
+
+
+def test_a_session_redactor_covers_the_project_and_the_connection_in_one_operation():
+    project = secret_scrub.ProjectRedactor([("synthetic-project-secret", "shop.password")], [])
+    session = project.including([("synthetic-model-token", "model.token")])
+
+    assert session.payload(["synthetic-project-secret", "synthetic-model-token"]) == [
+        "«redacted:shop.password»", "«redacted:model.token»"]
+    assert project("synthetic-model-token") == "synthetic-model-token"
 
 
 def _hashes_for(*secrets):

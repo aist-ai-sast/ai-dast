@@ -98,6 +98,18 @@ def _job_work_dir(runs_dir, run_id, job):
     return path
 
 
+def _job_draft(runs_dir, project_root, run_id, job):
+    """This job's working copy of the skill body its first input names, opened."""
+    from dastlib.run import skill_updates as skill_updates_mod
+
+    try:
+        return skill_updates_mod.open_draft(
+            runs_dir=runs_dir, project_root=project_root, run_id=run_id, job_id=job.job_id,
+            path=job.draft_path)
+    except (OSError, ValueError) as error:
+        raise AgentInputBuildError(f"this job's draft could not be opened: {error}") from None
+
+
 def _callback_facts(runs_dir, run_id, job, project_root, redactor):
     """This job's callback facts for its packet — never an exception out of this module.
 
@@ -146,6 +158,7 @@ def build_agent_invocation(
         recovery_context=context_mod._recovery_context,
         callback_facts=_callback_facts,
         job_work_dir=_job_work_dir,
+        job_draft=_job_draft,
         digest=kernel_mod.canonical_digest,
         canonical=kernel_mod.canonical_json,
     )

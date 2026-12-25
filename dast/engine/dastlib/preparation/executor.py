@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from dastlib import kernel
+from dastlib import authored_files, kernel
 from dastlib.credentials_store import CredentialChanges, apply_credentials
 from dastlib.domain.execution_state import OperationState
 from dastlib.preparation.buildkit import BuildKit
@@ -118,8 +118,7 @@ class PreparationExecutor:
                     yield EvidenceFile(name, evidence, hashlib.file_digest(source, "sha256").hexdigest())
         for name, digest in receipt.artifacts.items():
             path = directory / "output" / name
-            if path.is_symlink() or not path.resolve().is_relative_to(directory / "output"):
-                raise ValueError("prepared artifact is no longer confined to its operation")
+            authored_files.regular_file_inside(directory / "output", path)
             with path.open("rb") as source:
                 if hashlib.file_digest(source, "sha256").hexdigest() != digest:
                     raise ValueError("prepared artifact content changed")

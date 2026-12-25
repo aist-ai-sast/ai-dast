@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from dastlib import (
+    kernel as kernel_mod,
     layout as layout_mod,
     org_config as org_config_mod,
     run_folder,
@@ -18,10 +19,6 @@ from dastlib.domain import (
     plan_models,
     resolved_target_models,
     runbook_artifact_models,
-)
-from dastlib.domain.workflow_models import (
-    answerable_attempts,
-    handouts_of,
 )
 from dastlib.findings import check_publication, run_insights as run_insights_mod
 from dastlib.run import (
@@ -89,7 +86,7 @@ def project_recon(p, job):
     launch = _launch_payload(p)
     methodology = {
         "recon-phase-0": p.text(
-            os.path.join(p.project_root, ".claude", "commands", "recon-orchestrator.md"),
+            os.path.join(skill_arguments.commands_dir(p.project_root), "recon-orchestrator.md"),
             required=True,
         )
     }
@@ -468,20 +465,12 @@ def _proposal_under_audit(p, job):
     One reader for both halves of the loop: the auditor and the reviser are given the same proposal, and
     two readers of one artifact are how they come to be given different bodies.
     """
-    proposed_path = str(job.inputs[0]) if job.inputs else ""
+    proposed_path = job.draft_path
     growth = p.json(run_folder.skill_growth_file(p.runs_dir, p.run_id), required=True)
-    proposals = growth.get("proposals") if isinstance(growth, dict) else None
-    named = [
-        row
-        for row in (proposals if isinstance(proposals, list) else [])
-        if isinstance(row, dict) and str(row.get("path") or "") == proposed_path
-    ]
-    if len(named) != 1:
-        raise AgentInputBuildError(
-            f"the skill audit loop needs one exact proposal for {proposed_path!r}, and the Phase 9 "
-            f"artifact carries {len(named)}"
-        )
-    proposal = named[0]
+    try:
+        proposal = skill_updates_mod.proposal_for(growth, proposed_path)
+    except ValueError as error:
+        raise AgentInputBuildError(str(error)) from None
     check_id = str(proposal.get("check_id") or "")
     verdicts = p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
     return (
@@ -497,54 +486,40 @@ def _proposal_under_audit(p, job):
 
 
 def _last_skill_ruling(p, proposed_path):
-    """The last ruling answered on one proposal, or `{}` before the first — what both halves of the loop
-    are answering.
-
-    Bounded by the attempts the REVIEW has had, whichever side is asking — a file naming any other
-    attempt is not a ruling this run produced, and a packet must not carry one to an agent that would act
-    on it. Both the bound and the lookup are the ledger's own, so this packet cannot disagree with the
-    loop about which ruling is the last one.
-    """
-    ledger = p.json(run_folder.workflow_jobs_file(p.runs_dir, p.run_id), default={})
-    answered = skill_updates_mod.rulings_for(
-        p.runs_dir,
-        p.run_id,
-        proposed_path,
-        answerable_attempts(handouts_of(ledger, skill_updates_mod.audit_job_id(proposed_path))),
-    )
+    """The last ruling answered on one proposal, or `{}` before the first: what both halves of the loop answer."""
+    answered = skill_updates_mod.answered_rulings(p.runs_dir, p.run_id, proposed_path)
     # The packet is JSON an agent reads, so the ruling leaves its model here and nowhere earlier:
     # every reader inside the engine asks the model, and only the serialization edge takes a dict.
     return answered[-1].model_dump(mode="json") if answered else {}
 
 
 def project_skill_audit(p, job):
-    """The one proposal this job rules on, beside the file it would replace.
+    """The one proposal this job rules on, whole, and what it changes in the file it would replace.
 
-    Both bodies in full: the rubric reads the file, and a summary of a replacement body is exactly what
-    an audit cannot work from. One job per proposal per round, so each is one file against one file.
+    One job per proposal per round, so each is one body against one file.
     """
     proposed_path, proposed_body, current_body, source_verdict = _proposal_under_audit(p, job)
     return ProjectionData(
         SkillAuditContext(
             proposed_path=proposed_path,
             proposed_body=proposed_body,
-            current_body=current_body,
+            draft_file=p.draft_file,
+            changes=kernel_mod.text_diff(
+                current_body, proposed_body, before_name="current", after_name="proposed"),
+            replaces=kernel_mod.canonical_digest(current_body),
             source_verdict=source_verdict,
-            # The file this job wrote on its last round, still holding that ruling: the applicator replaces
-            # it only when this round settles.
             previous_ruling=_last_skill_ruling(p, proposed_path),
         )
     )
 
 
 def project_skill_revision(p, job):
-    """The rejected body and the ruling that rejected it, for the proposer to answer.
+    """The rejected body as a file, and the ruling that rejected it, for the proposer to answer.
 
-    The ruling is read from the file the audit job wrote, addressed by that job's id. The dispatcher hands
-    this job out only after that audit settled, and reopens it when a newer ruling arrives, so the file
-    holds the ruling this revision owes an answer to.
+    The dispatcher hands this job out only after that audit settled, and reopens it when a newer ruling
+    arrives, so the last ruling is the one this revision owes an answer to.
     """
-    proposed_path, proposed_body, current_body, source_verdict = _proposal_under_audit(p, job)
+    proposed_path, _proposed_body, _current_body, source_verdict = _proposal_under_audit(p, job)
     ruling = _last_skill_ruling(p, proposed_path)
     if not ruling:
         raise AgentInputBuildError(
@@ -553,8 +528,7 @@ def project_skill_revision(p, job):
     return ProjectionData(
         SkillRevisionContext(
             proposed_path=proposed_path,
-            proposed_body=proposed_body,
-            current_body=current_body,
+            draft_file=p.draft_file,
             ruling=ruling,
             source_verdict=source_verdict,
         )

@@ -7,8 +7,6 @@ the run-owned resource ledger and real evidence sequence numbers, then independe
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -79,6 +77,8 @@ class ClosingJob:
     run_id: str
     job_id: str
     attempt: int
+    #: `WorkflowJob.session_attempts`: evidence of any of them is this closing session's own.
+    session_attempts: range
     env_rules: str
     redactor: ProjectRedactor
 
@@ -87,87 +87,72 @@ class ClosingJob:
         """The job a result-application context holds."""
         return cls(
             runs_dir=context.layout.runs_dir, project_root=context.layout.project_root, run_id=context.run_id,
-            job_id=context.job_id, attempt=context.job.attempt, env_rules=context.job.env_rules,
-            redactor=context.redactor,
+            job_id=context.job_id, attempt=context.job.attempt, session_attempts=context.job.session_attempts,
+            env_rules=context.job.env_rules, redactor=context.redactor,
         )
 
 
-def record_agent_artifacts(*, runs_dir, project_root, run_id, job_id, attempt, input_path, redactor):
-    """Ingest both agent-authored Phase-9 artifacts through the canonical write-time redaction seam."""
-    try:
-        with open(input_path, encoding="utf-8") as handle:
-            supplied = json.load(handle)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"cannot read complete Phase 9 result: {error}") from error
-    job = ClosingJob(
-        runs_dir=runs_dir, project_root=project_root, run_id=run_id, job_id=job_id, attempt=attempt,
-        env_rules=artifact_facts_mod.env_rules(runs_dir, run_id), redactor=redactor,
-    )
-    _store(job, _validated(job, supplied))
-    # The caller's scratch file is never a second durable copy of unredacted agent output. It goes once the
-    # result is recorded: a refused one is still the caller's only copy.
-    try:
-        os.unlink(input_path)
-    except OSError:
-        pass
-    return {"run_id": run_id, "job_id": job_id, "attempt": attempt, "recorded": True}
-
-
-def validate_close_result(context, payload) -> PreparedAgentArtifacts:
+def validate_close_result(context, payload, *, draft_fault="") -> PreparedAgentArtifacts:
     """One close result's two artifacts, checked against the job that produced them, as they are to be stored.
 
     Both routes a close result lands by take it: the applicator and the failed-close path. The typed payload
     becomes JSON here because redaction operates on the mapping and may change what it holds, so the artifacts
     are validated after it.
+
+    Each is judged on its own. A cleanup that holds is kept even when the answer goes back over a proposal:
+    what was removed stays removed, and `removed_before` reads it there for whichever attempt comes next.
     """
     job = ClosingJob.held_by(context)
-    prepared = _validated(job, {
-        "cleanup": payload.cleanup.model_dump(mode="json", by_alias=True),
-        "skill_growth": payload.skill_growth.model_dump(mode="json"),
-    })
+    cleanup = _validated_cleanup(job, payload)
+    try:
+        if draft_fault:
+            raise ValueError(draft_fault)
+        return PreparedAgentArtifacts(cleanup, _validated_growth(job, payload))
+    except ValueError:
+        _store_cleanup(job, cleanup)
+        raise
+
+
+def _validated_cleanup(job, payload) -> artifact_models_mod.CleanupArtifact:
+    """The redacted cleanup record of a close result, verified when it claims every resource settled."""
+    report, unreadable = _parsed(
+        artifact_models_mod.CleanupReport, job.redactor.payload(payload.cleanup.model_dump(mode="json", by_alias=True)))
+    if report is None:
+        raise ValueError(unreadable)
+    artifact = _cleanup_record(report, prepared_runbook.read(job.runs_dir, job.run_id), job)
     if payload.cleanup.complete:
         verification = verify_cleanup(
             job.runs_dir, job.run_id, job.env_rules,
-            job_id=job.job_id, attempt=job.attempt, raw=prepared.cleanup.model_dump(mode="json"),
+            job_id=job.job_id, attempt=job.attempt, raw=artifact.model_dump(mode="json"),
         )
         if not verification.ok:
             raise ValueError("cleanup postconditions failed: " + "; ".join(
                 f"{row.resource}: {row.detail}" for row in verification.outcomes if not row.ok
             ))
-    return prepared
+    return artifact
+
+
+def _validated_growth(job, payload) -> SkillGrowthArtifact:
+    from dastlib.run import skill_updates as skill_updates_mod
+
+    skill_growth = job.redactor.payload(payload.skill_growth.model_dump(mode="json"))
+    skill_updates_mod.validate_proposals(
+        runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id, payload=skill_growth,
+    )
+    return SkillGrowthArtifact.model_validate(skill_growth)
 
 
 def store_close_result(context, prepared: PreparedAgentArtifacts) -> artifact_models_mod.CleanupArtifact:
     """Persist the artifacts `validate_close_result` returned for this job, and return the cleanup record."""
-    _store(ClosingJob.held_by(context), prepared)
+    job = ClosingJob.held_by(context)
+    _store_cleanup(job, prepared.cleanup)
+    kernel_mod.jdump(
+        run_folder.skill_growth_file(job.runs_dir, job.run_id), prepared.skill_growth.model_dump(mode="json"))
     return prepared.cleanup
 
 
-def _store(job, prepared: PreparedAgentArtifacts) -> None:
-    kernel_mod.jdump(run_folder.cleanup_file(job.runs_dir, job.run_id), prepared.cleanup.model_dump(mode="json"))
-    kernel_mod.jdump(
-        run_folder.skill_growth_file(job.runs_dir, job.run_id), prepared.skill_growth.model_dump(mode="json"))
-
-
-def _validated(job, supplied) -> PreparedAgentArtifacts:
-    """Validate and redact both Phase-9 artifacts without publishing either one."""
-    if not isinstance(supplied, dict):
-        raise ValueError("Phase 9 result must be one JSON object")
-    payload = job.redactor.payload(supplied)
-    cleanup = payload.get("cleanup")
-    skill_growth = payload.get("skill_growth")
-    if not isinstance(cleanup, dict) or not isinstance(skill_growth, dict):
-        raise ValueError("Phase 9 result needs cleanup and skill_growth objects")
-    report, unreadable = _parsed(artifact_models_mod.CleanupReport, cleanup)
-    if report is None:
-        raise ValueError(unreadable)
-    artifact = _cleanup_record(report, prepared_runbook.read(job.runs_dir, job.run_id), job)
-    from dastlib.run import skill_updates as skill_updates_mod
-
-    skill_updates_mod.validate_proposals(
-        runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id, payload=skill_growth,
-    )
-    return PreparedAgentArtifacts(artifact, SkillGrowthArtifact.model_validate(skill_growth))
+def _store_cleanup(job, cleanup: artifact_models_mod.CleanupArtifact) -> None:
+    kernel_mod.jdump(run_folder.cleanup_file(job.runs_dir, job.run_id), cleanup.model_dump(mode="json"))
 
 
 def _cleanup_record(report, runbook, job):
@@ -180,10 +165,12 @@ def _cleanup_record(report, runbook, job):
     """
     recorded = artifact_models_mod.RecordedCleanupRow
     ids = {row.resource: row.resource_id for row in runbook.resources}
+    evidence = activity_evidence_mod.citable(job.runs_dir, job.run_id)
     reported = {
         **removed_before(job.runs_dir, job.run_id, job_id=job.job_id, attempt=job.attempt),
         **{row.resource: recorded.model_validate(
-            {**row.model_dump(), "attempt": job.attempt, "resource_id": ids.get(row.resource, "")},
+            {**row.model_dump(), "attempt": _proving_attempt(job, row, evidence),
+             "resource_id": ids.get(row.resource, "")},
         ) for row in report.resources},
     }
     settled_by_closer = {row.resource for row in runbook.removable(job.env_rules)}
@@ -201,6 +188,14 @@ def _cleanup_record(report, runbook, job):
     return artifact_models_mod.CleanupArtifact(
         run_id=job.run_id, job_id=job.job_id, attempt=job.attempt, resources=list(reported.values()),
     )
+
+
+def _proving_attempt(job, row, evidence) -> int:
+    """The attempt of this closing session whose evidence `row` cites; the current one when it cites none of them."""
+    cited = (evidence[seq] for seq in map(int, row.evidence_seqs) if seq in evidence)
+    return max(
+        (item.attempt for item in cited if item.job_id == job.job_id and item.attempt in job.session_attempts),
+        default=job.attempt)
 
 
 def _expected_resources(runbook):
@@ -259,8 +254,7 @@ def _created_resource_outcome(resource, row, evidence, *, removable, job_id, att
     if row is None:
         return CleanupOutcome(resource=resource, ok=False, detail="run-created resource has no cleanup outcome")
     cited = {int(seq) for seq in row.evidence_seqs}
-    if row.outcome == CleanupDisposition.CLEANED:
-        attempt = min(row.attempt or attempt, attempt)
+    attempt = min(row.attempt or attempt, attempt)
     failures = []
     if row.outcome == CleanupDisposition.CLEANED and not row.ownership_verified:
         failures.append("ownership was not re-verified")

@@ -30,7 +30,7 @@ def run_model_check(args, runtime):
         executable = resolve_scan_cli(args.scan_cli)
         with tempfile.TemporaryDirectory(prefix="dast-model-check-") as temporary, prepare_connection(
             runtime.settings.org, state_directory=Path(temporary), inherited=os.environ,
-            confined=False, redactor=redact, acceptance_directory=Path(runtime.layout.history_dir),
+            redactor=redact, acceptance_directory=Path(runtime.layout.history_dir),
         ) as connection:
             if not connection.environment.get("ANTHROPIC_BASE_URL"):
                 status = subprocess.run(

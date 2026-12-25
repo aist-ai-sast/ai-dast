@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from dastlib import kernel
 from dastlib.run import skill_updates
 from git import Actor, Repo
 
@@ -70,7 +71,7 @@ def _proposal(layout, proposals, *, audited=True):
             _ruling(layout, proposal["path"], "accept")
 
 
-def _ruling(layout, proposed_path, verdict, *, reason="audited", answering_attempt=1):
+def _ruling(layout, proposed_path, verdict, *, reason="audited", answering_attempt=1, replaces=""):
     """One ruling as the run holds it: the review's job in the ledger, handed out that many times, and the
     file that attempt answered. Both halves, because the gate reads a ruling only for an attempt the
     ledger accounts for — a file naming any other is not a ruling this run produced."""
@@ -88,6 +89,7 @@ def _ruling(layout, proposed_path, verdict, *, reason="audited", answering_attem
             "path": proposed_path,
             "verdict": verdict,
             "reason": reason,
+            "replaces": replaces,
             "defects": [] if verdict == "accept" else [
                 {"question": "Q3", "detail": "a guessed route", "quote": "/api/items",
                  "required_change": "derive the route list from endpoint-discovery"},
@@ -213,6 +215,29 @@ def test_skill_growth_refuses_a_proposal_without_a_confirmed_vulnerability(tmp_p
         ["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout
     assert after == before
+
+
+@pytest.mark.parametrize("edited_since", [False, True])
+def test_a_body_never_lands_over_an_edit_committed_after_its_audit(tmp_path, edited_since):
+    """Its author and its auditor saw the earlier version, so landing it would undo the operator's edit."""
+    project, target, layout = _project(tmp_path)
+    relative = ".claude/commands/reference.md"
+    _proposal(layout, [{"path": relative, "check_id": "C-1", "content": "learned\n"}], audited=False)
+    _ruling(layout, relative, "accept", replaces=kernel.canonical_digest(target.read_text()))
+    if edited_since:
+        with Repo(project) as repository:
+            target.write_text("operator's own rule\n")
+            actor = Actor("Acceptance", "acceptance@example.test")
+            repository.index.add([relative])
+            repository.index.commit("Edit the skill", author=actor, committer=actor)
+
+    result = skill_updates.land(layout=layout, run_id="run-1")
+
+    assert target.read_text() == ("operator's own rule\n" if edited_since else "learned\n")
+    assert result.applied == (() if edited_since else (relative,))
+    assert [row.reason for row in result.held] == (
+        ["the file was changed after this body was audited against it"] if edited_since else [])
+    assert skill_updates.land(layout=layout, run_id="run-1").applied == result.applied, "a repeat says the same"
 
 
 def test_an_unaudited_proposal_is_held_back_rather_than_written_into_the_corpus(tmp_path):

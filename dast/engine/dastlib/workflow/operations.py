@@ -40,7 +40,8 @@ def stop_requested(runs_dir, run_id, job):
     )
 
 
-def next_action(store, run_id):
+def next_action(store, run_id, *, slot_free=True):
+    """Issue the next queued experiment to a driver with a place for it, and pass a stop on to those waiting."""
     for job in store.ledger(run_id).jobs:
         if job.status != JobStatus.WAITING or not job.operations:
             continue
@@ -52,7 +53,7 @@ def next_action(store, run_id):
                 and not isinstance(operation.request, PreparationRequest)):
             store.acknowledge_stopped(run_id, job.job_id, job.claim_token)
             continue
-        if operation.state is OperationState.QUEUED:
+        if slot_free and operation.state is OperationState.QUEUED:
             if store.start_operation(run_id, job.job_id, job.claim_token, attempt=job.attempt, dispatch=True) is None:
                 continue
             return Decision(kind=DecisionKind.RUN_OPERATION, run_id=run_id, phase=job.phase, job_id=job.job_id,
@@ -130,7 +131,13 @@ class WorkflowOperationMixin:
             return operation.model_copy(deep=True)
 
     def finish_operation(self, run_id, job_id, claim_token, *, operation_id, exit_code,
-                         evidence_seq, detail, uncertain=False, preparation=None):
+                         evidence_seq, detail, executed, uncertain=False, preparation=None):
+        """Settle a job's host command and return the job to its queue.
+
+        `executed` is whether the host ran it to an end of its own. A command it could not run is a handout
+        that brought the job nothing, so it counts against the job's retry bound like one; a command that ran
+        and failed is an answer the agent asked for.
+        """
         with self._ledger_lock(run_id):
             ledger = self._load_ledger(run_id)
             job = self._job(ledger, job_id)
@@ -154,26 +161,41 @@ class WorkflowOperationMixin:
             job.status, job.updated_at = JobStatus.PENDING, self.now()
             job.claim_token = job.claimed_by = job.claimed_at = ""
             self._record_transition(ledger, WorkflowOperation.OPERATION_COMPLETED, job)
+            bound = None
+            if not executed:
+                job.failed_attempts += 1
+                bound = self._settle_at_bound(ledger, job, job.exhausted_bound)
             self._write_ledger(run_id, ledger)
-            return True
+        if bound is not None:
+            self._tell_person_at_bound(run_id, job, bound, reason=detail)
+        return True
 
     def recover_operations(self, run_id):
-        """Only the newly acquired exclusive driver lease may declare its prior executor lost."""
+        """Reconcile every issued experiment whose executor is gone.
+
+        Only the driver holding the run's lease may ask, and only while it runs no experiment itself: then
+        whatever the ledger still records as issued has no process left to settle it, however that process ended.
+        """
         for job in self.ledger(run_id).jobs:
             if (job.status == JobStatus.WAITING and job.disposition and job.operations
                     and job.operations[-1].finished_at):
                 self.acknowledge_stopped(run_id, job.job_id, job.claim_token)
                 continue
             if job.status == JobStatus.WAITING and job.operations and job.operations[-1].state in LIVE_OPERATION_STATES:
-                if isinstance(job.operations[-1].request, PreparationRequest):
+                # A recipe's container outlives its executor and is taken up again, for as many losses as the
+                # job may have failed handouts.
+                losses = job.failed_attempts + 1
+                if (isinstance(job.operations[-1].request, PreparationRequest)
+                        and job.retry.exhausted_bound(failures=losses, futile=job.futile_attempts) is None):
                     with self._ledger_lock(run_id):
                         ledger = self._load_ledger(run_id)
                         held = self._job(ledger, job.job_id)
                         self._claimed(held, job.claim_token)
                         held.operations[-1].state = OperationState.QUEUED
+                        held.failed_attempts = losses
                         self._write_ledger(run_id, ledger)
                     continue
                 self.finish_operation(run_id, job.job_id, job.claim_token,
                                       operation_id=job.operations[-1].operation_id, exit_code=None,
                                       evidence_seq=0, detail="executor lost; reconcile before continuing",
-                                      uncertain=True)
+                                      uncertain=True, executed=False)

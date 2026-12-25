@@ -10,6 +10,7 @@ from dastlib import host_run_spool as spool, run_folder
 from dastlib.domain.workflow_models import (
     JOB_STATUSES,
     WORKFLOW_OPERATIONS,
+    ExecutionFailure,
     FailureCause,
     RetryBound,
     RetryPolicy,
@@ -743,7 +744,7 @@ def test_a_job_handed_out_again_for_a_stale_answer_keeps_its_retry_budget(tmp_pa
     for _ in range(answered):
         claim = store.claim(run_id, "engine", job_id="coverage")
         store.complete(run_id, "coverage", claim.claim_token, {"outcome": "settled"})
-        store.reopen(run_id, "coverage", continues_session=False)
+        store.reopen(run_id, "coverage")
     claim = store.claim(run_id, "engine", job_id="coverage")
 
     store.fail(run_id, "coverage", claim.claim_token, {"detail": "the artifact was briefly unreadable"})
@@ -1487,6 +1488,21 @@ def test_a_job_keeps_the_address_it_was_minted_under_when_a_credential_occurs_in
     assert "«redacted:operator@prod.secret»" in stored["jobs"][0]["objective"]
 
 
+def test_one_ledger_write_reads_the_credential_sources_once_however_many_jobs_it_holds(tmp_path):
+    """Every other writer waits for this one, so its cost must not grow with the ledger."""
+    runs_dir, run_id = _runs(tmp_path)
+    reads = []
+    store = WorkflowStore(
+        str(runs_dir), redactor=ProjectRedactor((), (), additional_loader=lambda: reads.append(1) or ()))
+    cost = []
+    for index in range(3):
+        reads.clear()
+        store.add_job(run_id, WorkflowJob(job_id=f"row-floor-ATHN-{index}", objective="Work"))
+        cost.append(len(reads))
+
+    assert cost[0] == cost[-1]
+
+
 def test_a_write_that_cannot_keep_a_job_addressable_refuses_instead(tmp_path, monkeypatch):
     """The post-condition of the write, and the reason the declaration above is load-bearing rather than
     decorative: whatever renames a job — a redaction rule, a serializer — the file is not written, because
@@ -1538,13 +1554,14 @@ def test_a_stage_failed_by_a_stale_claim_names_its_cause_and_how_to_release_it(t
     assert any(recorded["recovery"] in reason for reason in completion.reasons), completion.reasons
 
 
-def test_a_session_outlives_the_attempt_that_opened_it_and_dies_with_a_failed_one(tmp_path):
+def test_a_session_outlives_the_attempt_that_opened_it_until_a_continuation_of_it_fails(tmp_path):
     """A session is a unit of context, not of handout. Work handed back for the SAME question is answered
     by the session that already holds what it read, so the attempt that opened it keeps naming it —
     that name is what the launcher resumes and what the sweep stops, and a session no longer findable
     under its own name is a live agent the stop path cannot reach.
 
-    Failed and interrupted work are the other case: their session is gone, so the next handout opens one.
+    A continuation that fails is the other case: the next handout opens a session, and so does recovered work,
+    which left no account to continue from.
     """
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
@@ -1554,13 +1571,13 @@ def test_a_session_outlives_the_attempt_that_opened_it_and_dies_with_a_failed_on
     assert first.session_attempt == 1, "the handout that finds no session is the one that opens it"
 
     store.complete(run_id, "skill-audit-1", first.claim_token, {"outcome": "settled"})
-    store.reopen(run_id, "skill-audit-1", continues_session=True)
+    store.reopen(run_id, "skill-audit-1")
     second = store.claim(run_id, "worker", job_id="skill-audit-1")
 
     assert (second.attempt, second.session_attempt) == (2, 1)
 
     store.complete(run_id, "skill-audit-1", second.claim_token, {"outcome": "settled"})
-    store.reopen(run_id, "skill-audit-1", continues_session=True)
+    store.reopen(run_id, "skill-audit-1")
     third = store.claim(run_id, "worker", job_id="skill-audit-1")
 
     # Still the session attempt 1 opened: a second reopen must not name a session that never existed.
@@ -1570,12 +1587,68 @@ def test_a_session_outlives_the_attempt_that_opened_it_and_dies_with_a_failed_on
     store.requeue(run_id, "skill-audit-1")
     fourth = store.claim(run_id, "worker", job_id="skill-audit-1")
 
-    assert (fourth.attempt, fourth.session_attempt) == (4, 4), "failed work resumed a lost session"
+    assert (fourth.attempt, fourth.session_attempt) == (4, 4), "a failed continuation was continued again"
 
     store.recover(run_id, interrupted_before=store.now())
     fifth = store.claim(run_id, "worker", job_id="skill-audit-1")
 
     assert fifth.session_attempt == 5, "an interrupted attempt carried its lost session forward"
+
+
+@pytest.mark.parametrize(
+    ("futile", "sessions"),
+    [(True, [1, 1, 3]), (False, [1, 1, 3, 3, 5, 5, 7, 7])],
+)
+def test_a_job_that_always_fails_continues_each_session_once_and_stops_at_its_bound(tmp_path, futile, sessions):
+    """A continued session that fails again is not continued a second time, and the bound counts every handout."""
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="check-1", purpose="check", objective="Check", required=True))
+    handed_out = []
+    cause = FailureCause(futile=futile, execution=ExecutionFailure(started=True))
+    while store.ledger(run_id).jobs[0].handed_out_again:
+        if handed_out:
+            store.requeue(run_id, "check-1")
+        claimed = store.claim(run_id, "worker", job_id="check-1")
+        handed_out.append(claimed.session_attempt)
+        store.fail(run_id, "check-1", claimed.claim_token, {"detail": "the same defect"}, cause=cause)
+
+    assert handed_out == sessions
+
+
+def test_a_retry_opens_a_session_when_the_failed_handout_never_started_one(tmp_path):
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="check-1", purpose="check", objective="Check", required=True))
+    claimed = store.claim(run_id, "worker", job_id="check-1")
+    store.fail(run_id, "check-1", claimed.claim_token, {"detail": "no launch"},
+               cause=FailureCause(execution=ExecutionFailure(started=False)))
+    store.requeue(run_id, "check-1")
+
+    assert store.claim(run_id, "worker", job_id="check-1").session_attempt == 2
+
+
+def test_a_claim_given_back_unused_opens_a_session_next_time(tmp_path):
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="check-1", purpose="check", objective="Check", required=True))
+    claimed = store.claim(run_id, "worker", job_id="check-1")
+    store.requeue(run_id, "check-1", claim_token=claimed.claim_token)
+
+    assert store.claim(run_id, "worker", job_id="check-1").session_attempt == 2
+
+
+def test_work_returned_after_its_bound_gets_a_fresh_session(tmp_path):
+    """One handout is left, so it is not spent on a session that may no longer exist."""
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.add_job(run_id, WorkflowJob(job_id="check-1", purpose="check", objective="Check", required=True,
+                                      retry=RetryPolicy(max_futile_attempts=1)))
+    claimed = store.claim(run_id, "worker", job_id="check-1")
+    store.fail(run_id, "check-1", claimed.claim_token, {"detail": "refused"}, cause=FailureCause(futile=True))
+    store.requeue(run_id, "check-1")
+
+    assert store.claim(run_id, "worker", job_id="check-1").session_attempt == 2
 
 
 def test_a_store_built_without_the_redactor_refuses_to_write_at_all(tmp_path):

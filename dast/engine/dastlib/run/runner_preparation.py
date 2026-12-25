@@ -144,6 +144,7 @@ class RunPreparation:
         return OperationExecution(
             exit_code=receipt.exit_code, output="\n".join(artifacts), detail=detail,
             uncertain=receipt.state == OperationState.UNCERTAIN, preparation=receipt,
+            executed=bool(receipt.started_at),
         )
 
     def _publish(self, operation_id, receipt):

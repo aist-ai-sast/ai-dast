@@ -68,6 +68,8 @@ class OperationExecution(BaseModel):
     detail: str = ""
     uncertain: bool = False
     preparation: PreparationReceipt | None = None
+    #: The host started the command, whatever came of it.
+    executed: bool
 
 
 class OwnedOperation(ArtifactModel):

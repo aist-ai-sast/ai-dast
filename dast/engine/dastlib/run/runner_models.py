@@ -112,6 +112,10 @@ class PreparedJobDecision(RunnerProtocolModel):
     def watches_stop(self) -> bool:
         return agent_contracts_mod.contract_for(self.agent_contract).watches_stop
 
+    @property
+    def result_repair(self) -> str:
+        return agent_contracts_mod.contract_for(self.agent_contract).result_repair
+
     @model_validator(mode="after")
     def _valid_prepared_claim(self, info: ValidationInfo):
         expected_run_id = (info.context or {}).get("expected_run_id")

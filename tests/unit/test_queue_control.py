@@ -137,6 +137,7 @@ def test_registered_wait_retains_stand_and_resumes_once_with_real_process_error(
     )
     row = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
     assert row.status == "pending" and row.operations[-1].state == "failed"
+    assert row.failed_attempts == 0, "a command that ran and failed is an answer, not a lost handout"
     assert row.operations[-1].exit_code == 7 and row.operations[-1].evidence_seq == 1
     trail = Path(run_folder.activity_log_file(store.runs_dir, run_id)).read_text(encoding="utf-8")
     assert json.loads(trail)["failed"] is True
@@ -149,8 +150,125 @@ def test_registered_wait_retains_stand_and_resumes_once_with_real_process_error(
     assert resumed.attempt == 2 and resumed.session_attempt == held.session_attempt
     with pytest.raises(JobConflict):
         store.finish_operation(run_id, held.job_id, held.claim_token, operation_id=waiting.operation_id,
-                               exit_code=0, evidence_seq=2, detail="late notification")
+                               exit_code=0, evidence_seq=2, detail="late notification", executed=True)
     assert next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id).attempt == 2
+    # That attempt read the command's result, so its own end leaves the environment free for other work.
+    store.fail(run_id, held.job_id, resumed.claim_token, {"outcome": "failed", "detail": "session lost"})
+    assert store.requeue(run_id, held.job_id).status == "pending"
+    assert store.claim(run_id, "other", job_id="competing").status == "running"
+
+
+def test_a_closing_job_does_not_wait_for_research_that_was_due_to_resume(queue):
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    waiting = store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt, request={
+        "argv": ["true"], "deadline": _deadline(store), "description": "Measure one owned experiment"})
+    operations.next_action(store, run_id)
+    store.finish_operation(run_id, held.job_id, held.claim_token, operation_id=waiting.operation_id,
+                           exit_code=0, evidence_seq=1, detail="", executed=True)
+    store.add_job(run_id, WorkflowJob(job_id="closing", agent_contract="close", agent_execution_version=1,
+                                      objective="Release what the run created", phase="6"))
+
+    assert store.claim(run_id, "closer", job_id="closing").status == "running"
+
+
+def _recipe_waiting(store, run_id, monkeypatch):
+    from dastlib.run import runner_preparation
+
+    class Prepared:
+        def __init__(self, *_args, **_kwargs):
+            """The recipe's own preparation has its own cases; what the ledger does with it is judged here."""
+
+        def prepare(self, _request):
+            return None
+
+    held = store.claim(run_id, "worker", job_id="research")
+    with monkeypatch.context() as patched:
+        patched.setattr(runner_preparation, "RunPreparation", Prepared)
+        store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt, request={
+            "key": "fixture", "purpose": "provision", "description": "Prepare the fixture",
+            "profile": "application", "argv": ["true"]})
+    return held
+
+
+def test_a_recipe_whose_executor_keeps_dying_is_not_taken_up_without_end(queue, monkeypatch):
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    held = _recipe_waiting(store, run_id, monkeypatch)
+    taken_up = 0
+    while operations.next_action(store, run_id) is not None:
+        taken_up += 1
+        assert taken_up <= held.retry.max_attempts, "the recipe was taken up past the job's bound"
+        store.recover_operations(run_id)
+
+    row = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
+    assert (taken_up, row.status, row.operations[-1].state) == (held.retry.max_attempts, "failed", "uncertain")
+
+
+@pytest.mark.parametrize("started_at", [0, 1700000000.0])
+def test_a_recipe_the_host_never_started_is_told_from_one_that_ran(monkeypatch, started_at):
+    from types import SimpleNamespace
+
+    from dastlib.preparation.models import PreparationReceipt
+    from dastlib.run.runner_preparation import RunPreparation
+
+    receipt = PreparationReceipt(key="fixture", digest="d", purpose="provision", description="Prepare the fixture",
+                                 profile="application", image_id="", state="uncertain", container="c",
+                                 started_at=started_at)
+    preparation = RunPreparation.__new__(RunPreparation)
+    preparation.namespace = "run:job"
+    preparation.executor = SimpleNamespace(interrupt=lambda *_a, **_k: receipt, redactor=str)
+    monkeypatch.setattr(RunPreparation, "_authority", lambda *_a: (_ for _ in ()).throw(OSError("docker is down")))
+    monkeypatch.setattr(RunPreparation, "guard", lambda *_a, **_k: None)
+    monkeypatch.setattr(RunPreparation, "_publish", lambda *_a: [])
+
+    result = preparation.execute(SimpleNamespace(operation_id="op", request=SimpleNamespace(credential_refs=())))
+
+    assert (result.executed, result.detail) == (bool(started_at), "docker is down")
+
+
+def test_a_command_the_host_cannot_run_is_not_handed_back_without_end(queue, tmp_path):
+    from dastlib import run_folder
+    from dastlib.run import runner_operation
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    layout = instance_layout(tmp_path, runs_dir=store.runs_dir)
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("no sandbox on this host")
+
+    handouts = 0
+    while (row := next(job for job in store.ledger(run_id).jobs if job.job_id == "research")).status == "pending":
+        handouts += 1
+        assert handouts <= row.retry.max_attempts, "the job was handed out past its bound"
+        held = store.claim(run_id, "worker", job_id="research")
+        packet = Path(run_folder.agent_input_file(store.runs_dir, run_id, held.job_id, held.attempt))
+        packet.parent.mkdir(parents=True, exist_ok=True)
+        packet.write_text(json.dumps({"scenario": {"type": "blackbox"}}))
+        store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt, request={
+            "argv": ["true"], "deadline": _deadline(store), "description": "Measure one owned experiment"})
+        assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
+        runner_operation.execute(store, run_id, held.job_id, held.claim_token, attempt=held.attempt, layout=layout,
+                                 sandbox_builder=unavailable)
+
+    assert (handouts, row.status, row.handed_out_again) == (row.retry.max_attempts, "failed", False)
+
+
+def test_a_queued_experiment_waits_for_the_drivers_place_and_is_never_taken_for_a_lost_one(queue):
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+    store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt, request={
+        "argv": ["true"], "deadline": _deadline(store), "description": "Measure one owned experiment"})
+
+    assert operations.next_action(store, run_id, slot_free=False) is None
+    store.recover_operations(run_id)
+    assert operations.next_action(store, run_id).job_id == held.job_id
 
 
 def test_an_uncertain_experiment_is_recorded_and_its_job_is_handed_out_again(queue):
@@ -1666,7 +1784,7 @@ def test_a_finished_run_that_still_holds_a_job_reports_its_attempt_failed_and_th
 def test_a_reopened_job_keeps_its_accepted_attempt_accepted(queue):
     store, run_id = queue
     _completed(store, run_id, _handout(store, run_id, session="s1"))
-    store.reopen(run_id, "research", continues_session=False)
+    store.reopen(run_id, "research")
     _handout(store, run_id, session="s2")
 
     assert _session_outcomes(store, run_id) == [("s1", 1, "accepted"), ("s2", 2, "running")]

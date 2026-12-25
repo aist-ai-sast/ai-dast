@@ -7,13 +7,17 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from dastlib import secret_scrub as secret_scrub_mod
+from dastlib.cli.job_query import load_job
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.policy import CONNECTION_MODES
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import EventLevel, WorkflowOperation
 from dastlib.registry import targets as targets_mod
-from dastlib.run import operator_actions as operator_actions_mod, teardown as teardown_mod
+from dastlib.run import (
+    operator_actions as operator_actions_mod,
+    skill_updates as skill_updates_mod,
+    teardown as teardown_mod,
+)
 from dastlib.workflow import (
     application as workflow_application_mod,
     gates as workflow_gates_mod,
@@ -33,29 +37,28 @@ class WorkflowLifecycleServices:
     query_refusal_types: tuple[type[BaseException], ...]
 
 
-def configure_phase9_record(parser):
-    parser.add_argument("run_id")
+def configure_skill_draft(parser):
+    parser.add_argument("path", help="the existing skill to propose a body for, as .claude/commands/….md")
+    parser.add_argument("--run", required=True)
     parser.add_argument("--job", required=True)
-    parser.add_argument("--attempt", required=True, type=int)
-    parser.add_argument("--file", required=True)
-    parser.add_argument("--json", action="store_true")
 
 
-def run_phase9_record(args, runtime):
+def run_skill_draft(args, runtime, *, services):
+    """Print the file in which a job drafts its replacement for one skill.
+
+    Exits 3 when the draft cannot be opened, and as `load_job` answers when the run has no such job: a draft
+    opened under a mistyped id is one the host never reads.
+    """
+    job = load_job(runtime, args.run, args.job, services.workflow_store)
+    if isinstance(job, int):
+        return job
     try:
-        result = teardown_mod.record_agent_artifacts(
-            runs_dir=runtime.layout.runs_dir,
-            project_root=runtime.layout.project_root,
-            run_id=args.run_id,
-            job_id=args.job,
-            attempt=args.attempt,
-            input_path=args.file,
-            redactor=secret_scrub_mod.project_redactor(runtime.layout.project_root, runtime.layout.database_path),
-        )
+        print(skill_updates_mod.open_draft(
+            runs_dir=runtime.layout.runs_dir, project_root=runtime.layout.project_root,
+            run_id=args.run, job_id=job.job_id, path=args.path))
     except (OSError, ValueError) as error:
-        print(f"phase9-record: {error}", file=sys.stderr)
+        print(f"skill-draft: {error}", file=sys.stderr)
         return 3
-    print(json.dumps(result, sort_keys=True) if args.json else "Phase 9 artifacts recorded")
     return 0
 
 

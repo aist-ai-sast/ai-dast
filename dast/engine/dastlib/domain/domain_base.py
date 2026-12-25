@@ -102,16 +102,16 @@ def _model_types(annotation: Any) -> list:
     return found
 
 
-def _redacted_value(value: Any, redact, model: Any) -> Any:
-    """One dumped value with `redact` applied to its strings; `model` types the mappings inside it."""
+def redacted_value(value: Any, redact, model: Any = None) -> Any:
+    """One JSON value with `redact` applied to its strings; `model`, when given, types the mappings inside it."""
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
         if model is not None:
             return model._redacted_mapping(value, redact)
-        return {key: _redacted_value(entry, redact, None) for key, entry in value.items()}
+        return {key: redacted_value(entry, redact) for key, entry in value.items()}
     if isinstance(value, list):
-        return [_redacted_value(entry, redact, model) for entry in value]
+        return [redacted_value(entry, redact, model) for entry in value]
     return value
 
 
@@ -295,11 +295,11 @@ class ArtifactModel(BaseModel):
             field = cls.model_fields.get(key) or by_written_key.get(key)
             if field is None:
                 # A key this model does not declare — `extra` — is evidence until something says otherwise.
-                redacted[key] = _redacted_value(value, redact, None)
+                redacted[key] = redacted_value(value, redact)
                 continue
             if any(isinstance(mark, _AddressRatherThanEvidence) for mark in field.metadata):
                 redacted[key] = value
                 continue
             nested = _model_types(field.annotation)
-            redacted[key] = _redacted_value(value, redact, nested[0] if nested else None)
+            redacted[key] = redacted_value(value, redact, nested[0] if nested else None)
         return redacted

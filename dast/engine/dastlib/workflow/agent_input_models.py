@@ -265,21 +265,28 @@ class CloseContext(AgentContextModel):
 
 
 class SkillAuditContext(AgentContextModel):
-    """A replacement proposal, its current body, and the ruling carried into this audit."""
+    """A replacement proposal, what it changes in the file it would replace, and the ruling carried into this audit."""
 
     proposed_path: str
     proposed_body: str
-    current_body: str
+    #: The same body as a file, for the checks that need one.
+    draft_file: str
+    #: The unified diff from the current file to the proposed body.
+    changes: str
+    #: The digest of that current file, which the host keeps with the ruling: a body lands over no other version.
+    replaces: str
     source_verdict: list[dict[str, JsonValue]]
     previous_ruling: dict[str, JsonValue]
 
 
 class SkillRevisionContext(AgentContextModel):
-    """The rejected body, the ruling that rejected it, and the file it still proposes to replace."""
+    """The rejected body as the file to revise, and the ruling that rejected it.
+
+    The file the proposal would replace is at `proposed_path`.
+    """
 
     proposed_path: str
-    proposed_body: str
-    current_body: str
+    draft_file: str
     ruling: dict[str, JsonValue]
     source_verdict: list[dict[str, JsonValue]]
 

@@ -1318,17 +1318,13 @@ def test_a_continued_handout_resumes_the_session_it_names_rather_than_opening_on
     assert packet in message, "a session that is not there to continue gets nothing to work from"
 
 
-def test_a_job_whose_packet_opens_with_a_skill_invocation_is_not_continued():
-    """`build_job_input` puts those lines first because the runtime expands a slash command only at the
-    start of a message. Prose before them substitutes nothing, the session reads the line as text, and the
-    check runs against unbound arguments — success-shaped and silent, so this refuses instead."""
-    packet = json.dumps(
-        {
-            "schema_version": 1,
-            "methodology_invocation": ["/checks:xss https://qa.example.test"],
-            "prepared_context": {},
-        }
-    )
+def test_a_continued_check_is_not_sent_its_skill_invocation_as_text():
+    """The runtime expands a slash command only at the start of a message; the session it continues already
+    holds the expansion, so the lines stay in the packet and no message opens or breaks on them."""
+    packet = json.dumps({"schema_version": 1, "methodology_invocation": ["/checks:xss https://qa.example.test"],
+                         "prepared_context": {}})
 
-    with pytest.raises(ValueError, match="cannot be continued"):
-        scan_launch.build_continuation_input(packet)
+    message = scan_launch.build_continuation_input(packet)
+
+    assert packet in message
+    assert not any(line.startswith("/checks:xss") for line in message.splitlines())

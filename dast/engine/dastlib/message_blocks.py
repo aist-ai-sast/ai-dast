@@ -53,12 +53,28 @@ class SystemSubtype(StrEnum):
     #: Carries the whole set of background tasks the session still runs; the client stays alive while
     #: any is listed and wakes the session when one ends.
     BACKGROUND_TASKS_CHANGED = "background_tasks_changed"
+    #: The backend refused a model call and the client will repeat it; sent again while a long wait lasts.
+    API_RETRY = "api_retry"
 
 
 class ResultSubtype(StrEnum):
     """The one `result` subtype that settles a turn as done; every other value names how it failed."""
 
     SUCCESS = "success"
+
+
+class CapacityRefusal(StrEnum):
+    """The `api_retry` errors that mean the backend has no capacity for this account now."""
+
+    RATE_LIMIT = "rate_limit"
+    OVERLOADED = "overloaded"
+
+
+def capacity_refusal(event) -> str:
+    """The capacity error one frame reports the client is waiting out, or `""` for any other frame."""
+    error = str(event.get("error") or "")
+    reported = event.get("type") == EventType.SYSTEM and event.get("subtype") == SystemSubtype.API_RETRY
+    return error if reported and error in tuple(CapacityRefusal) else ""
 
 
 class TaskType(StrEnum):
@@ -141,6 +157,12 @@ class TerminalEvent:
         return self.payload.get("result")
 
     @property
+    def explanation(self) -> str:
+        """Why the turn ended as it did: its closing text, or the client's own errors when no turn wrote one."""
+        errors = self.payload.get("errors")
+        return str(self.result or "; ".join(map(str, errors if isinstance(errors, list) else [])))
+
+    @property
     def structured_output(self) -> Any:
         """What the job's result schema asked for, left unread here for that schema to validate."""
         return self.payload.get("structured_output")
@@ -154,6 +176,16 @@ class TerminalEvent:
     @property
     def num_turns(self) -> int:
         return _as_number("num_turns", self.payload.get("num_turns"), int)
+
+    @property
+    def took_no_turn(self) -> bool:
+        """The client settled this turn itself, as it does for a task that ended: the model answered nothing."""
+        return not self.num_turns and not self.structured_output
+
+    @property
+    def explains_itself(self) -> bool:
+        """The frame says why the session has no answer, so it can stand as the reason."""
+        return self.is_error or bool(self.explanation)
 
     @property
     def total_cost_usd(self) -> float:

@@ -1,7 +1,7 @@
 ---
 name: dast-closer
 description: Cleans only resources proved run-owned and proposes evidence-backed skill growth.
-tools: Bash, Read, Grep, Glob, StructuredOutput
+tools: Bash, Read, Edit, Grep, Glob, StructuredOutput
 effort: medium
 ---
 Perform the research-owned closing assignment in `AGENT_INPUT`. Python later verifies cleanup, releases the
@@ -24,7 +24,10 @@ connection and writes teardown state.
      is `failed`, never `unverified`.
 - Propose replacement skill content only for techniques backed by current confirmed findings and an existing
   path under `.claude/commands/`. Do not edit skills here.
-- Write each proposal as the complete body you would stand behind: it is audited before anything lands, and
+- Draft each proposal with `dast skill-draft <path> --run <run_id> --job <job_id>`: it prints a file already holding
+  the current body, or your own earlier edits on a repeated attempt. Edit only what the finding teaches, and return the same `<path>` with its `check_id`; the
+  host finds the draft by it.
+- Leave in each draft the complete body you would stand behind: it is audited before anything lands, and
   a rejection is answered by a later job of this phase working from the body and the ruling alone, never
   from what you reasoned here. `CLAUDE.md` rule 10 states that path.
 - Do not reinterpret or copy tool-estate rows. Python compares every prepared per-job tool-growth row with

@@ -8,6 +8,7 @@ import sqlite3
 from pydantic import ValidationError
 
 from dastlib import (
+    authored_files,
     kernel as kernel_mod,
     oob as oob_mod,
     run_folder,
@@ -481,10 +482,7 @@ def validate_research_evidence(runs_dir, run_id, payload):
         raise AgentResultInvalid(f"the research result {fault}")
     run_dir = os.path.realpath(run_folder.run_dir(runs_dir, run_id))
     for reference in payload.evidence_files:
-        candidate = os.path.realpath(os.path.join(run_dir, reference))
         try:
-            inside = os.path.commonpath((run_dir, candidate)) == run_dir
-        except ValueError:
-            inside = False
-        if not inside or candidate == run_dir or not os.path.isfile(candidate):
-            raise AgentResultInvalid(f"research evidence file is absent or outside the run: {reference!r}")
+            authored_files.regular_file_inside(run_dir, os.path.realpath(os.path.join(run_dir, reference)))
+        except ValueError as error:
+            raise AgentResultInvalid(f"research evidence file is absent or outside the run: {reference!r}") from error

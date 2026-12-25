@@ -27,6 +27,7 @@ from dastlib.domain.onboarding_models import (
 from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.gateway import integrators
+from dastlib.onboarding import research_session as research_session_mod
 from dastlib.onboarding.research_models import NOTES_FILE, parse_research_result
 from dastlib.onboarding.research_session import (
     REFUSAL_FILE,
@@ -703,6 +704,28 @@ def test_a_session_that_ends_on_a_refused_hand_in_reports_the_refusal(tmp_path, 
     task = OnboardingTask(id="refused", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"))
     with pytest.raises(ResearchSessionError, match="belongs to another integration"):
         session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None))
+
+
+def test_a_wait_for_the_model_is_told_once_until_the_model_answers(tmp_path, monkeypatch):
+    session, workspace = _scripted_session(tmp_path, monkeypatch, "")
+    refused = {"type": "system", "subtype": "api_retry", "error": "rate_limit", "error_status": 429}
+    answered = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Reading the documents"}]}}
+    server_error = {**refused, "error": "server_error", "error_status": 500}
+
+    def stream(*_args, record, **_services):
+        for frame in (server_error, refused, refused, answered, refused):
+            record(json.dumps(frame))
+
+    monkeypatch.setattr(research_session_mod, "invoke_process", stream)
+    task = OnboardingTask(id="waiting", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"))
+    told = []
+    turn = ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None,
+                        progress=lambda **step: told.append(step))
+
+    session._invoke(turn, ["model"], None, "packet")
+
+    waits = {"said": research_session_mod.WAITS_FOR_MODEL}
+    assert told == [waits, {"said": "Reading the documents"}, waits]
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")

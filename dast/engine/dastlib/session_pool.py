@@ -1,8 +1,9 @@
 """Host-side execution pool for workflow-authorized model sessions.
 
-The workflow engine remains the scheduler: this pool accepts only already-claimed jobs, limits concurrent
-local processes to the run's execution policy, prevents overlap for an opaque concurrency key, and reports
-process completion. Futures are supervision handles, never durable authority.
+This pool limits concurrent local processes and reports process completion. For a run's work the workflow engine
+remains the scheduler: a job is claimed before it is submitted, and futures are supervision handles, never
+durable authority. A job settles in the ledger before its worker returns, so which jobs may
+overlap is the ledger's answer alone (`workflow.store_transitions.claim_obstacle`).
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ class ExecutionKind(StrEnum):
 class SessionCompletion:
     job_id: str
     attempt: int
-    concurrency_key: str
     value: Any = None
     error: BaseException | None = None
 
@@ -45,7 +45,6 @@ class SessionCompletion:
 class _Running:
     job_id: str
     attempt: int
-    concurrency_key: str
     execution_kind: ExecutionKind = ExecutionKind.MODEL
 
 
@@ -61,7 +60,6 @@ class SessionPool:
             thread_name_prefix="dast-session",
         )
         self._running: dict[concurrent.futures.Future, _Running] = {}
-        self._keys: set[str] = set()
         self._lock = threading.Lock()
 
     @property
@@ -69,20 +67,22 @@ class SessionPool:
         with self._lock:
             return len(self._running)
 
-    def can_start(self, concurrency_key: str = "") -> bool:
-        with self._lock:
-            return self._occupied(ExecutionKind.MODEL) < self.capacity and self._key_free(concurrency_key)
+    def can_start(self) -> bool:
+        return self.model_active < self.capacity
 
     @property
     def model_active(self) -> int:
         with self._lock:
             return self._occupied(ExecutionKind.MODEL)
 
+    @property
+    def operation_active(self) -> bool:
+        """Whether a host experiment still holds its place: from its submission until its completion is read."""
+        with self._lock:
+            return self._occupied(ExecutionKind.OPERATION) > 0
+
     def _occupied(self, kind: ExecutionKind) -> int:
         return sum(row.execution_kind is kind for row in self._running.values())
-
-    def _key_free(self, concurrency_key: str) -> bool:
-        return not concurrency_key or concurrency_key not in self._keys
 
     def _ceiling(self, kind: ExecutionKind) -> int:
         return self.capacity if kind is ExecutionKind.MODEL else 1
@@ -92,19 +92,16 @@ class SessionPool:
         *,
         job_id: str,
         attempt: int,
-        concurrency_key: str = "",
         function: Callable[[], Any],
         execution_kind: ExecutionKind = ExecutionKind.MODEL,
     ) -> bool:
-        """Start one already-claimed job when capacity and its opaque key are available."""
+        """Start one already-claimed job when capacity is available."""
         kind = ExecutionKind(execution_kind)
         with self._lock:
-            if self._occupied(kind) >= self._ceiling(kind) or not self._key_free(concurrency_key):
+            if self._occupied(kind) >= self._ceiling(kind):
                 return False
             future = self._executor.submit(function)
-            self._running[future] = _Running(job_id, int(attempt), concurrency_key, kind)
-            if concurrency_key:
-                self._keys.add(concurrency_key)
+            self._running[future] = _Running(job_id, int(attempt), kind)
             return True
 
     def wait(self, timeout: float = 1.0) -> tuple[SessionCompletion, ...]:
@@ -120,20 +117,16 @@ class SessionPool:
         with self._lock:
             for future in done:
                 identity = self._running.pop(future)
-                if identity.concurrency_key:
-                    self._keys.discard(identity.concurrency_key)
                 try:
                     completed.append(SessionCompletion(
                         identity.job_id,
                         identity.attempt,
-                        identity.concurrency_key,
                         value=future.result(),
                     ))
                 except BaseException as error:
                     completed.append(SessionCompletion(
                         identity.job_id,
                         identity.attempt,
-                        identity.concurrency_key,
                         error=error,
                     ))
         return tuple(completed)

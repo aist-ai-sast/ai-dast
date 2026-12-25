@@ -187,12 +187,15 @@ def execution_compatible(ledger, candidate):
 
     Only a session that works a target takes the reservation, and only such a session is blocked
     by one. Report, repair and the skill contracts write up material the run already holds, so
-    any number of them run beside each other and beside one investigating job.
+    any number of them run beside each other and beside one investigating job. Closing starts when
+    research is over, so a job that was due to resume then no longer keeps the environment from it.
     """
     if not workflow_models_mod.holds_research_reservation(candidate):
         return True
+    closing = candidate.agent_contract == AgentContractName.CLOSE
     return not any(
         row.job_id != candidate.job_id
+        and not (closing and row.status == JobStatus.PENDING)
         and workflow_models_mod.occupies_research_environment(row)
         for row in ledger.jobs
     )
@@ -201,9 +204,8 @@ def execution_compatible(ledger, candidate):
 def claim_obstacle(ledger, job, *, blocked, running, capacity):
     """Why this job cannot be handed out right now, or None when nothing stops it.
 
-    One answer for the two surfaces that ask: the claim path, which refuses, and the queue view,
-    which explains. They disagreed while each wrote the conditions out, and a condition the view did
-    not know about showed an operator no reason at all.
+    One answer for the two surfaces that ask — the claim path, which refuses, and the queue view, which
+    explains — so the view cannot miss a condition the claim path refuses on.
     """
     if blocked:
         return WaitReason.OPERATOR_HOLD
@@ -213,7 +215,7 @@ def claim_obstacle(ledger, job, *, blocked, running, capacity):
         return None
     if len(running) >= capacity:
         return WaitReason.SESSION_CAPACITY
-    if job.concurrency_key and any(row.concurrency_key == job.concurrency_key for row in running):
+    if workflow_models_mod.concurrency_key_held(job, running):
         return WaitReason.CONCURRENCY_KEY
     return None
 
@@ -771,9 +773,7 @@ class WorkflowTransitionsMixin:
                     # terminal work, not a transient session failure to hand out forever.
                     job.retry = job.retry.model_copy(update={"on_restart": RestartPolicy.FAIL})
                 if cause.execution is not None:
-                    # Whether it started is carried, not acted on: what the lost process may have done to
-                    # the stand is recorded with the job and reported, and the next attempt is handed out
-                    # as it always was.
+                    # Recorded with the job, because a lost process may have changed the stand.
                     failure = failure.model_copy(update={
                         "execution_failure": True, "execution_started": cause.execution.started,
                     })
@@ -781,6 +781,9 @@ class WorkflowTransitionsMixin:
                 job.end_attempt(AttemptOutcome.REJECTED if cause.answered else AttemptOutcome.FAILED)
                 if not cause.awaits_answer:
                     job.failed_attempts += 1
+                if cause.execution is not None and not cause.execution.started:
+                    # Nothing was opened under this name, so there is nothing for a retry to continue.
+                    job.session_attempt = 0
                 if cause.futile:
                     job.futile_attempts += 1
                     self._append_refusal(run_id, job, failure)
@@ -832,6 +835,8 @@ class WorkflowTransitionsMixin:
                 if expected_revision is not None and ledger.revision != expected_revision:
                     raise JobConflict(f"ledger revision is {ledger.revision}, expected {expected_revision}")
                 job = self._job(ledger, job_id)
+                if not job.retry_continues_session:
+                    job.session_attempt = 0
                 if job.status == JobStatus.RUNNING:
                     self._claimed(job, claim_token)
                     # The holder gives the handout back without a result; a failed one was counted by `fail`.
@@ -847,10 +852,6 @@ class WorkflowTransitionsMixin:
                 job.claimed_by = ""
                 job.claim_token = ""
                 job.claimed_at = ""
-                # The session went with the attempt that failed, so the next handout opens one. A result
-                # defect inside a LIVE attempt is repaired in that attempt's own session and never gets
-                # here; what reaches here is work whose session is gone.
-                job.session_attempt = 0
                 job.updated_at = self.now()
                 if bound is None:
                     self._record_transition(ledger, WorkflowOperation.REQUEUED, job)
@@ -951,10 +952,10 @@ class WorkflowTransitionsMixin:
             self._log_error(run_id, "abandon_exhausted_retry", error, job_id=job_id)
             raise
 
-    def reopen(self, run_id, job_id, *, continues_session, expected_revision=None):
+    def reopen(self, run_id, job_id, *, expected_revision=None):
         """Return completed, now-stale work to pending without taking a live claim.
 
-        The caller supplies the contract-owned session-continuation decision.
+        The session that answered is asked again: it holds what the answer was made from.
         """
         try:
             with self._ledger_lock(run_id):
@@ -966,9 +967,6 @@ class WorkflowTransitionsMixin:
                     raise JobConflict(f"job {job_id!r} is not completed, so there is nothing to reopen")
                 job.end_attempt(AttemptOutcome.ACCEPTED)
                 job.status = JobStatus.PENDING
-                # Keep only a session the contract permits the next handout to continue.
-                if not continues_session:
-                    job.session_attempt = 0
                 job.updated_at = self.now()
                 self._record_transition(ledger, WorkflowOperation.REQUEUED, job)
                 self._write_ledger(run_id, ledger)
@@ -1007,8 +1005,7 @@ class WorkflowTransitionsMixin:
                     job.end_attempt(AttemptOutcome.FAILED)
                     job.restart_blocked = policy == RestartPolicy.FAIL
                     job.status = JobStatus.PENDING if policy == RestartPolicy.REQUEUE else JobStatus.FAILED
-                    # This is the lost-session path by definition — the claim was found stale — so the
-                    # next handout opens one rather than resuming a session nothing is holding.
+                    # The claim was found stale: nothing recorded how its session ended, so none is continued.
                     job.session_attempt = 0
                     if job.restart_blocked:
                         # The one job kind that leaves no result of its own: nothing raised, the claim

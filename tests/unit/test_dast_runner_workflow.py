@@ -6,6 +6,7 @@ run is still handed back to the gateway by what it produced, never by how any se
 """
 
 import contextlib
+import datetime
 import importlib.util
 import json
 import logging
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import types
 from itertools import pairwise
 from pathlib import Path
@@ -23,6 +25,7 @@ from dastlib import claude_backend, host_run_spool as spool, run_folder, scan_la
 from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.plan_models import TerminalOutcome
 from dastlib.run import gateway_spool, plan_state, runner_one_shot, session_registry
+from dastlib.secret_scrub import ProjectRedactor
 
 from tests.conftest import check_handout, register_plan_rows
 
@@ -302,7 +305,7 @@ def _complete_the_run(project_root):
     )
 
 
-def _drive(runner, spool_root, project_root, engine, *, popen=None, launched=None, engine_run=None):
+def _drive(runner, spool_root, project_root, engine, *, popen=None, launched=None, engine_run=None, **options):
     def record(command, **kwargs):
         del kwargs
         if launched is not None:
@@ -319,6 +322,7 @@ def _drive(runner, spool_root, project_root, engine, *, popen=None, launched=Non
         driver_lease=runner.driver_authority_mod.acquire(str(project_root), RUN_ID),
         popen=popen or record,
         engine_run=engine_run or engine,
+        **options,
     ), None
 
 
@@ -359,6 +363,104 @@ def test_a_delegated_experiment_runs_on_the_host_and_costs_no_model_session(spoo
     assert operation[operation.index("--claim") + 1] == "t9"
     assert operation[operation.index("--attempt") + 1] == "2"
     assert launched == [], "a host experiment must not start an agent session"
+
+
+@pytest.mark.parametrize("moment", ["while the driver waits", "during a step", "between two steps"])
+def test_a_killed_host_command_is_taken_up_again_whenever_it_dies(spool_root, tmp_path, monkeypatch, moment):
+    """Its executor settled nothing, so the driver's next step has to reconcile it, and only once its place is free."""
+    from dastlib.run import runner_dispatch
+
+    runner = _runner()
+    _complete_the_run(tmp_path)
+    engine, die, dead = _Engine([]), threading.Event(), threading.Event()
+    ledger = {"state": "queued", "executions": 0, "steps": 0}
+
+    def kill():
+        if ledger["executions"] == 1 and not dead.is_set():
+            die.set()
+            assert dead.wait(5)
+            time.sleep(0.05)  # The worker thread returns, and its completion stays unread.
+
+    def answer(command, **kwargs):
+        if "workflow-operation" in command:
+            ledger["executions"] += 1
+            if ledger["executions"] == 1:
+                assert die.wait(5)
+                dead.set()
+                return subprocess.CompletedProcess(command, -9, "", "")
+            ledger["state"] = "completed"
+        if "workflow-next" not in command:
+            return engine(command, **kwargs)
+        ledger["steps"] += 1
+        assert ledger["steps"] < 50, "the run waits for a command nobody runs"
+        slot_free = "--operation-slot-free" in command
+        if slot_free and ledger["state"] == "issued":
+            ledger["state"] = "queued"
+        if ledger["state"] == "queued" and slot_free:
+            ledger["state"] = "issued"
+            decision = {"kind": "RUN_OPERATION", "run_id": RUN_ID, "job_id": "floor-7", "claim_token": "t9",
+                        "attempt": 2}
+        elif ledger["state"] == "completed":
+            decision = {"kind": "DONE", "complete": True}
+        else:
+            decision = {"kind": "WAIT_WORK", "run_id": RUN_ID, "wait_reason": "operation-wait", "reasons": ["waits"]}
+            if moment == "during a step":
+                kill()
+            elif moment == "while the driver waits":
+                threading.Timer(0.05, die.set).start()
+        return subprocess.CompletedProcess(command, 0, json.dumps(decision), "")
+
+    if moment == "between two steps":
+        observe = runner_dispatch._observe_stop
+        monkeypatch.setattr(runner_dispatch, "_observe_stop", lambda *args: (kill(), observe(*args)))
+
+    status, _ = _drive(runner, spool_root, tmp_path, answer, poll_seconds=0.05)
+
+    assert (status, ledger["executions"], ledger["state"]) == (0, 2, "completed")
+
+
+@pytest.mark.parametrize("handouts_since", [0, 1])
+def test_a_failed_completion_fails_only_the_handout_it_belongs_to(tmp_path, handouts_since):
+    """A host command may settle before its process is killed, and the job may already be out again."""
+    from types import SimpleNamespace
+
+    from dastlib.run import runner_dispatch
+    from dastlib.session_pool import SessionPool
+
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    _store, claim, _decision = _real_claimed_check(runner, tmp_path)
+    row = {**claim.model_dump(mode="json"), "run_id": RUN_ID, "open": True, "attempt": claim.attempt + handouts_since}
+    failed = []
+    services = SimpleNamespace(
+        engine_json=lambda *_a, **_k: (0, row), record_terminal_issue=lambda *_a, **_k: None,
+        fail_recovered_job=lambda *args: failed.append(args[2].attempt),
+    )
+    request = SimpleNamespace(run_id=RUN_ID, project_root="", scan_run_dir="", engine_run=None, poll_seconds=5)
+
+    def killed():
+        raise RuntimeError("killed")
+
+    with SessionPool(1) as pool:
+        assert pool.submit(job_id=claim.job_id, attempt=claim.attempt, function=killed)
+        runner_dispatch._reap_completions(request, services, pool)
+
+    assert failed == ([] if handouts_since else [claim.attempt])
+
+
+def test_a_run_whose_job_waits_for_a_host_command_is_driven_on_after_a_restart(tmp_path):
+    from dastlib.workflow import operations
+
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, _decision = _real_claimed_check(runner, tmp_path, env_rules="read-only")
+    assert not runner._queue_needs_driver(str(tmp_path), RUN_ID)
+    deadline = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=600)
+    store.wait_for_operation(RUN_ID, claim.job_id, claim.claim_token, attempt=claim.attempt, request={
+        "argv": ["true"], "deadline": deadline.isoformat(), "description": "Measure one owned experiment"})
+    operations.next_action(store, RUN_ID)
+
+    assert runner._queue_needs_driver(str(tmp_path), RUN_ID)
 
 
 def test_an_accepted_answer_is_republished_without_buying_a_second_session(spool_root, tmp_path, monkeypatch):
@@ -606,6 +708,36 @@ def test_each_handed_out_job_gets_its_own_session_keyed_by_job_and_attempt(spool
         ("floor-1", 1, "6"),
         ("floor-2", 3, "6"),
     ]
+
+
+def test_a_job_starts_while_the_worker_that_settled_its_key_is_still_returning(spool_root, tmp_path, monkeypatch):
+    """The ledger frees a concurrency key when the job settles, which is before that job's worker returns."""
+    runner = _runner()
+    _complete_the_run(tmp_path)
+    engine = _Engine([
+        {"kind": "RUN_AGENT", "job_id": job_id, "attempt": 1, "claim_token": job_id, "phase": "9",
+         "concurrency_key": "skill-growth-artifact"}
+        for job_id in ("skill-audit-1", "skill-revise-1")
+    ])
+    successor_started = threading.Event()
+    ran = []
+
+    def session(*, decision, **_kwargs):
+        ran.append(decision.job_id)
+        if decision.job_id == "skill-audit-1":
+            assert successor_started.wait(5), "the settled job's successor was not started"
+        else:
+            successor_started.set()
+        return runner_one_shot.SessionOutcome(0, None)
+
+    monkeypatch.setattr(runner, "_run_job_session", session)
+    monkeypatch.setattr(runner, "_configured_session_capacity", lambda _value=None: 2)
+
+    status, _ = _drive(runner, spool_root, tmp_path, engine)
+
+    assert status == 0
+    assert ran == ["skill-audit-1", "skill-revise-1"]
+    assert "workflow-terminal-issue" not in engine.calls
 
 
 def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_root, tmp_path, monkeypatch):
@@ -934,7 +1066,6 @@ def test_an_adopted_repair_session_cannot_publish_a_result_whose_stdout_pipe_was
     spool_root, tmp_path, monkeypatch
 ):
     from dastlib.domain.workflow_models import WorkflowJob
-    from dastlib.secret_scrub import ProjectRedactor
     from dastlib.workflow.store import WorkflowStore
 
     runner = _runner()
@@ -1515,6 +1646,25 @@ def test_the_one_shot_session_keeps_only_the_stop_watch(spool_root, tmp_path, mo
     assert watched["sentinel_path"] == os.path.join(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME)
 
 
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_job_started_after_the_operator_stopped_the_run_does_not_wait_for_the_backend(
+    spool_root, tmp_path, monkeypatch, stopped,
+):
+    runner = _runner()
+    monkeypatch.delenv(claude_backend.WAIT_OUT_CAPACITY, raising=False)
+    if stopped:
+        Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+    environments = []
+
+    def popen(_command, **options):
+        environments.append(options["env"])
+        return _FakeProcess()
+
+    _drive_job_session(runner, spool_root, tmp_path, _agent_decision(), popen)
+
+    assert [claude_backend.WAIT_OUT_CAPACITY in environment for environment in environments] == [not stopped]
+
+
 @pytest.mark.parametrize("mask_sources", [False, True])
 def test_a_job_session_sends_one_packet_on_a_pipe_and_records_registry_and_exit(
     spool_root, tmp_path, tmp_path_factory, monkeypatch, mask_sources,
@@ -1572,7 +1722,6 @@ def test_a_job_session_sends_one_packet_on_a_pipe_and_records_registry_and_exit(
 
 def _real_claimed_check(runner, project_root, *, env_rules="read-only"):
     from dastlib.domain.workflow_models import WorkflowJob
-    from dastlib.secret_scrub import ProjectRedactor
     from dastlib.workflow import agent_result as real_agent_result
     from dastlib.workflow.store import WorkflowStore
 
@@ -1641,7 +1790,6 @@ def _real_claimed_repair(runner, project_root):
     """The same run, holding a claimed `repair` job — the contract with its own terminal-issue rule."""
     from dastlib.domain import workflow_models
     from dastlib.domain.workflow_models import WorkflowJob
-    from dastlib.secret_scrub import ProjectRedactor
     from dastlib.workflow import agent_result as real_agent_result
     from dastlib.workflow.store import WorkflowStore
 
@@ -2220,7 +2368,7 @@ def test_supervised_terminal_result_survives_only_its_own_post_result_stop(tmp_p
     )
     with (tmp_path / "stream.jsonl").open("w") as log:
         outcome = runner_one_shot.invoke_process(
-            request, claude_backend.ClaudeConnection(dict(os.environ), None, lambda value: value), log,
+            request, claude_backend.ClaudeConnection(dict(os.environ), None, ProjectRedactor((), ())), log,
             register=partial(session_registry.register, str(tmp_path), RUN_ID, session_id="session"),
             requested=lambda: False,
         )
@@ -2263,7 +2411,7 @@ def test_only_lost_authority_forfeits_the_cooperative_grace(tmp_path, cause):
         grace_seconds=30, poll_seconds=0.01, sentinel_path=str(sentinel),
     )
     session = threading.Thread(target=lambda: runner_one_shot.invoke_process(
-        request, claude_backend.ClaudeConnection(dict(os.environ), None, lambda value: value),
+        request, claude_backend.ClaudeConnection(dict(os.environ), None, ProjectRedactor((), ())),
         (tmp_path / "stream.jsonl").open("w"),
         register=partial(session_registry.register, str(tmp_path), RUN_ID, session_id="session"),
         requested=requested, popen=popen,
@@ -2592,7 +2740,7 @@ def test_a_session_whose_log_cannot_be_written_settles_naming_that_cause(
 
 def test_the_first_failure_is_the_cause_the_session_settles_on():
     """The first cause a broken stream reports is the one `settle` publishes, whatever breaks next."""
-    stream = runner_one_shot.OneShotStream(lambda text: text)
+    stream = runner_one_shot.OneShotStream(ProjectRedactor((), ()))
     process = _FakeProcess()
 
     def refuse(_text):
@@ -2607,7 +2755,6 @@ def test_the_first_failure_is_the_cause_the_session_settles_on():
 
 
 def test_live_session_output_redacts_credentials_after_decoding_json():
-    from dastlib.secret_scrub import ProjectRedactor
 
     secret = 'synthetic-"password"-with-\nnewline'
     stream = runner_one_shot.OneShotStream(ProjectRedactor([(secret, "account.password")], []))
@@ -2649,6 +2796,13 @@ def test_a_credential_that_json_escapes_is_redacted_from_the_stored_transport_re
             [terminal_event({"outcome": "completed"}, subtype="error_max_turns", is_error=True)],
             0,
             "terminated as error_max_turns",
+        ),
+        # A turn that never began has no closing text; the client states the cause in `errors`.
+        (
+            [terminal_event(None, subtype="error_during_execution", is_error=True, result=None, num_turns=0,
+                            errors=["No conversation found with session ID: 0000"])],
+            1,
+            "terminated as error_during_execution: No conversation found with session ID: 0000",
         ),
         ([terminal_event(None)], 0, "no structured_output"),
         ([terminal_event({"outcome": "completed"})], 3, "exited 3 after its terminal result"),
@@ -2936,7 +3090,7 @@ def test_a_run_without_read_masks_still_owns_a_process_namespace(spool_root, tmp
 
 def test_a_failed_job_s_missing_tool_is_installed_before_its_next_attempt(spool_root, tmp_path):
     """A confined session cannot acquire privilege, so the install it needs happens in the driver loop —
-    after the session released the job's concurrency key and before the dispatcher can hand the job back.
+    after the session's worker returned and before the dispatcher can hand the job back.
     Performed in the session worker instead, it either holds the pool slot for a whole package fetch or lets
     the retry start without the tool, and the surface then records untested with the tool arriving seconds
     late.
@@ -2986,12 +3140,11 @@ def test_a_failed_job_s_missing_tool_is_installed_before_its_next_attempt(spool_
     ] in engine.commands
 
 
-def test_the_install_never_runs_from_a_worker_holding_the_job_s_key(spool_root, tmp_path):
+def test_the_install_never_runs_from_the_job_s_own_worker(spool_root, tmp_path):
     """Where the install runs decides whether a package fetch can stall the run.
 
-    Performed by the session worker, it holds that job's concurrency key for the whole fetch, and a perimeter
-    job's key is its work unit — the pool then rejects the next handout of it, which this runner treats as an
-    engine defect and stops the run over. So it runs in the driver loop, between sessions, once per package
+    Performed by the session worker, it holds a pool slot for the whole fetch, and the retry can start before
+    the tool is there. So it runs in the driver loop, between sessions, once per package
     set however many times the job comes back.
     """
     runner = _runner()

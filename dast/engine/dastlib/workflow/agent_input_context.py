@@ -118,7 +118,7 @@ def _readable_source_checkouts(projection, *, job_id: str) -> dict[str, str]:
 class _Projection:
     def __init__(
         self, *, runs_dir, run_id, project_root, reports_dir, boundary, target_spec, callback=None, work_dir="",
-        instance_root="",
+        draft_file="", instance_root="",
     ):
         self.runs_dir = runs_dir
         self.run_id = run_id
@@ -132,6 +132,7 @@ class _Projection:
         self.callback = dict(callback or {})
         # Already created by the same caller, for the same reason.
         self.work_dir = str(work_dir or "")
+        self.draft_file = str(draft_file or "")
         self.hashes: dict[str, str] = {}
 
     def json(self, path, *, required=False, default=None):
@@ -249,9 +250,14 @@ def _evidence_for(projection, verdict):
 
 
 def _recovery_context(projection, job):
-    """Every refusal this requeued job has been given, plus the prior attempt's attributable evidence."""
+    """Every refusal this requeued job has been given, plus what its earlier attempts did.
+
+    None after an attempt that ended by handing the host a command: `error_ref` is then an older refusal's.
+    """
     previous_attempt = int(job.attempt or 0) - 1
     if previous_attempt < 1 or not str(job.error_ref or ""):
+        return None
+    if previous_attempt in job.delegated_attempts:
         return None
     error_path = os.path.join(run_folder.run_dir(projection.runs_dir, projection.run_id), str(job.error_ref))
     refusal = projection.json(error_path, required=True)
@@ -264,7 +270,7 @@ def _recovery_context(projection, job):
             if row is None:
                 continue
             producer = ActivityEvidence.of(row)
-            if (producer.job_id, producer.attempt) != (job.job_id, previous_attempt):
+            if producer.job_id != job.job_id or producer.attempt not in range(1, job.attempt):
                 continue
             activity.append(
                 RecoveryActivity(

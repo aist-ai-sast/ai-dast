@@ -1,8 +1,8 @@
-"""Resolve one Claude connection for scan jobs and confined onboarding research."""
+"""Resolve one Claude connection for scan jobs and onboarding research."""
 
 import hashlib
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,15 +18,26 @@ from dastlib.domain.claude_models import (
     ModelAlias,
 )
 from dastlib.model_capabilities import context_environment
-from dastlib.secret_scrub import ProjectRedactor, external_credential_secrets
+from dastlib.secret_scrub import ProjectRedactor
+
+#: The client's own switch for unattended sessions: a call refused for capacity (HTTP 429 or 529) is repeated
+#: inside the session until the backend serves it, instead of ending the session. The client decides by the
+#: status the backend answered with, so it holds for every compatible backend; a refusal the backend marks as
+#: not to be repeated, such as an exhausted balance, still ends the session.
+WAIT_OUT_CAPACITY = "CLAUDE_CODE_RETRY_WATCHDOG"
 
 
 @dataclass(frozen=True)
 class ClaudeConnection:
     environment: dict[str, str]
     config_directory: Path | None
-    redact: Callable[[str], str]
+    redact: ProjectRedactor
     arguments: tuple[str, ...] = ()
+
+    @property
+    def waits_out_capacity(self) -> bool:
+        """Whether this session's client repeats a call the backend refuses for capacity without a bound."""
+        return self.environment.get(WAIT_OUT_CAPACITY, "") not in ("", "0", "false")
 
 
 def selected_backend(org: Mapping, inherited: Mapping[str, str]) -> tuple[str, ClaudeBackend]:
@@ -41,18 +52,23 @@ def selected_backend(org: Mapping, inherited: Mapping[str, str]) -> tuple[str, C
 @contextmanager
 def prepare_connection(
     org: Mapping, *, state_directory: Path, inherited: Mapping[str, str],
-    confined: bool, redactor: Callable[[str], str], acceptance_directory: Path | None,
+    redactor: ProjectRedactor, acceptance_directory: Path | None, waits_out_capacity: bool = True,
 ) -> Iterator[ClaudeConnection]:
     """Resolve the selected backend's connection for one session.
 
     `acceptance_directory` holds the acceptance records; a compatible backend without a passing one is
     refused. None skips the check, and only a measurement of the backend itself may pass it.
+
+    `waits_out_capacity` is whether the session outlasts a backend at its limit. A measurement never does: it
+    reports the limit.
     """
     if acceptance_directory is not None:
         model_acceptance.require_accepted(acceptance_directory, *selected_backend(org, inherited), inherited)
     connection = _resolve_connection(
-        org, state_directory=state_directory, inherited=inherited, confined=confined, redactor=redactor,
+        org, state_directory=state_directory, inherited=inherited, redactor=redactor,
     )
+    if waits_out_capacity and acceptance_directory is not None:
+        connection.environment.setdefault(WAIT_OUT_CAPACITY, "1")
     settings_file = None
     if connection.config_directory and "ANTHROPIC_BASE_URL" in connection.environment:
         settings_file = connection.config_directory / f"connection-{uuid.uuid4().hex}.json"
@@ -72,12 +88,9 @@ def prepare_connection(
             settings_file.unlink(missing_ok=True)
 
 
-def _resolve_connection(org, *, state_directory, inherited, confined, redactor):
+def _resolve_connection(org, *, state_directory, inherited, redactor):
     selected, backend = selected_backend(org, inherited)
-    environment = (
-        {name: inherited[name] for name in backend.environment_names if name in inherited}
-        if confined else dict(inherited)
-    )
+    environment = dict(inherited)
     directory = _config_directory(selected, backend, state_directory)
     if backend.base_url:
         # A different service must never receive ambient subscription or API credentials.
@@ -107,11 +120,8 @@ def _resolve_connection(org, *, state_directory, inherited, confined, redactor):
         if environment.get(name) and not (backend.base_url and not token and name == "ANTHROPIC_AUTH_TOKEN")
     ]
     credential_file = directory / ".credentials.json" if directory else None
-    model_redactor = ProjectRedactor(
-        secrets, [], credential_path=str(credential_file) if credential_file else "",
-        credential_loader=external_credential_secrets,
-    )
-    return ClaudeConnection(environment, directory, lambda value: redactor(model_redactor(value)))
+    return ClaudeConnection(environment, directory, redactor.including(
+        secrets, credential_path=str(credential_file) if credential_file else ""))
 
 
 def _token(backend, org, inherited):

@@ -15,12 +15,12 @@ _OPERATOR_VALUE_CHARS = 180
 _VOLATILE_JOB_FIELDS = (*LIFECYCLE_FIELDS, "env_rules")
 
 
-def _lifecycle_state(job, redact):
+def _lifecycle_state(job, redactor):
     """Return redacted declared state, excluding fields owned by the lifecycle.
 
     Both stored and incoming jobs use this projection so secrets cannot create false identity drift.
     """
-    payload = job.redacted_dump(redact, by_alias=True, exclude_unset=False)
+    payload = job.redacted_dump(redactor.operation(), by_alias=True, exclude_unset=False)
     return {key: value for key, value in payload.items() if key not in _VOLATILE_JOB_FIELDS}
 
 

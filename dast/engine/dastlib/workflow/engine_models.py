@@ -125,7 +125,6 @@ class Decision(BaseModel):
     job_id: str = ""
     claim_token: str = ""
     attempt: int = 0
-    concurrency_key: str = ""
     session_read_boundary: tuple[str, ...] = ()
     work_order: WorkflowJob | None = None
     agent_contract: str = ""

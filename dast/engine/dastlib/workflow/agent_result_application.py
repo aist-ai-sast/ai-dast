@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -22,6 +24,7 @@ from dastlib.domain.workflow_models import (
 from dastlib.registry.targets import load_target_spec
 from dastlib.run import (
     repair as repair_mod,
+    skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
 from dastlib.workflow import (
@@ -34,6 +37,8 @@ from dastlib.workflow.agent_result_models import (
     ResultApplicationContext,
 )
 from dastlib.workflow.agent_result_publication import prepared_close
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -60,7 +65,28 @@ class AgentResultApplication:
 
     def apply(self, decision, raw_result):
         decision = HeldAgentDecision.model_validate(decision)
-        result, ignored_runbook_fields, withheld_fields = self._validated_result(decision, raw_result)
+        try:
+            return self._apply(decision, raw_result)
+        except AgentResultInvalid as refusal:
+            self._announce_refusal(decision, refusal)
+            raise
+
+    def _announce_refusal(self, decision, refusal):
+        """Tell the run's log why an answer went back; a log that cannot be written changes nothing for the job."""
+        try:
+            redactor = self.services.project_redactor(self.layout.project_root, self.layout.database_path)
+            self._application_store(redactor).record_event(
+                decision.run_id,
+                WorkflowOperation.AGENT_RESULT_REFUSED,
+                f"answer of {decision.job_id} (attempt {decision.attempt}) was refused: {refusal}",
+                level=EventLevel.WARN,
+                phase=decision.work_order.phase,
+            )
+        except (OSError, ValueError, LookupError):
+            logger.exception("run %s: the refusal of %s was not recorded", decision.run_id, decision.job_id)
+
+    def _apply(self, decision, raw_result):
+        result, ignored_runbook_fields, withheld_fields, draft_fault = self._validated_result(decision, raw_result)
         redactor = self.services.project_redactor(self.layout.project_root, self.layout.database_path)
         store = self._application_store(redactor)
         job = self.services.read_job(store, result.run_id, result.job_id)
@@ -83,6 +109,7 @@ class AgentResultApplication:
                 held,
                 redactor,
                 ignored_runbook_fields,
+                draft_fault,
             )
             if result.outcome == AgentOutcome.FAILED:
                 return self._apply_failed(context, result, prepared_tool_growth, tool_estate)
@@ -98,8 +125,37 @@ class AgentResultApplication:
     def _validated_result(self, decision, raw_result):
         normalized, ignored_runbook_fields = self.services.normalize_runbook(raw_result, decision.agent_contract)
         normalized, withheld_fields = self.services.normalize_withheld(normalized, decision.agent_contract)
+        draft_fault = ""
+        if not self.replayed:  # an accepted result already holds them as they were when it was accepted
+            normalized, draft_fault = self._with_host_fields(decision, normalized)
         result = self.services.validate_result(decision, normalized)
-        return result, ignored_runbook_fields, withheld_fields
+        return result, ignored_runbook_fields, withheld_fields, draft_fault
+
+    def _with_host_fields(self, decision, raw):
+        """`raw` with what the host knows better than the session, and why a drafted body is not among it, or "".
+
+        The host knows the skill the session was given, and reads each body from the session's draft.
+        """
+        from dastlib.workflow.agent_contracts import contract_for
+
+        contract = contract_for(decision.agent_contract)
+        if not isinstance(raw, dict) or not isinstance(raw.get("payload"), dict):
+            return raw, ""
+        faults = []
+        filled = copy.deepcopy(raw)
+        payload = filled["payload"]
+        if contract.needs_draft and filled.get("outcome") == AgentOutcome.COMPLETED:
+            payload["path"] = decision.work_order.draft_path
+        for row in contract.drafted_rows(payload) if contract.drafted_rows else ():
+            if isinstance(row, dict) and isinstance(row.get("path"), str):
+                try:
+                    row["content"] = skill_updates_mod.drafted_body(
+                        runs_dir=self.layout.runs_dir, project_root=self.layout.project_root,
+                        run_id=decision.run_id, job_id=decision.job_id, path=row["path"])
+                except ValueError as error:
+                    row["content"] = ""
+                    faults.append(str(error))
+        return filled, "; ".join(faults)
 
     def _application_store(self, redactor):
         return application_mod.workflow_store(
@@ -185,7 +241,7 @@ class AgentResultApplication:
         failed = JobFailure(
             outcome=AgentOutcome.FAILED,
             detail=context.redactor(result.detail),
-            host_packages=list(result.host_packages),
+            host_packages=list(result.host_packages) or None,
             partial_domain_published=partial_domain_published,
         )
         repair_tool_gap = False
@@ -204,7 +260,7 @@ class AgentResultApplication:
                     context.layout.runs_dir,
                     context.run_id,
                     context.job_id,
-                    context.job.attempt,
+                    context.job.session_attempts.start,
                 )
                 self.services.store_json(error_path, repair_result.model_dump(mode="json"), context.redactor)
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)

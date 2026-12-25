@@ -56,7 +56,7 @@ def run_job(args, runtime, *, workflow_store):
     job_id = asking_job(args.job, run_id, workflow_store(runtime))
     if not job_id:
         return 4
-    job = _load_job(runtime, run_id, job_id, workflow_store)
+    job = load_job(runtime, run_id, job_id, workflow_store)
     if isinstance(job, int):
         return job
     # Only a value about the job's asset needs the job to name one; accounts and auth methods follow the
@@ -69,7 +69,7 @@ def run_job(args, runtime, *, workflow_store):
     return _print_value(args.what, layout, run_id, job, target)
 
 
-def _load_job(runtime, run_id, job_id, workflow_store):
+def load_job(runtime, run_id, job_id, workflow_store):
     try:
         job = next(
             (

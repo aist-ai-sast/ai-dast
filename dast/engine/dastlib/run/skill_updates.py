@@ -14,14 +14,14 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from dastlib import kernel as kernel_mod, run_folder, secret_scrub as secret_scrub_mod
+from dastlib import authored_files, kernel as kernel_mod, run_folder, secret_scrub as secret_scrub_mod
 from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.agent_execution_models import SkillAuditPayload, SkillAuditVerdict
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.workflow_models import EventLevel, JobStatus, WorkflowOperation
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.run import run_state_store as run_state_store_mod
-from dastlib.workflow import handlers as handlers_mod
+from dastlib.workflow import handlers as handlers_mod, skill_arguments as skill_arguments_mod
 
 #: Every git call here asks the local repository for one value or commits a handful of files, so its
 #: duration does not follow the size of any input and it states its own cap rather than taking the
@@ -53,6 +53,8 @@ class SkillProposal:
     destination: str
     content: str
     check_id: str
+    #: The digest of the version the accepting audit compared `content` with; "" before an audit accepted it.
+    replaces: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -133,6 +135,23 @@ class SkillGrowthResult:
         return stored
 
 
+def skill_destination(project_root, relative):
+    """The real path of the existing command skill `relative` names; ValueError for anything else."""
+    root = os.path.realpath(skill_arguments_mod.commands_dir(project_root))
+    lexical = Path(relative)
+    destination = os.path.realpath(os.path.join(project_root, relative))
+    if (
+        lexical.is_absolute()
+        or lexical.as_posix() != relative
+        or lexical.parts[:len(skill_arguments_mod.COMMAND_ROOT)] != skill_arguments_mod.COMMAND_ROOT
+        or os.path.commonpath((root, destination)) != root
+        or not destination.endswith(".md")
+        or not os.path.isfile(destination)
+    ):
+        raise ValueError(f"skill proposal path is not an existing command skill: {relative!r}")
+    return destination
+
+
 def validate_proposals(*, runs_dir, project_root, run_id, payload):
     """Return canonical proposals accepted by both the producer gate and the lander."""
     if (
@@ -142,7 +161,6 @@ def validate_proposals(*, runs_dir, project_root, run_id, payload):
         or not isinstance(payload.get("proposals"), list)
     ):
         raise ValueError("Phase 9 skill-growth artifact is missing or invalid")
-    root = os.path.realpath(os.path.join(project_root, ".claude", "commands"))
     vulnerable = {
         str(row.check_id or "")
         for row in check_publication_mod.recorded_results(runs_dir, run_id).rows
@@ -154,17 +172,7 @@ def validate_proposals(*, runs_dir, project_root, run_id, payload):
         if not isinstance(proposal, dict):
             raise ValueError("each skill-growth proposal must be an object")
         relative = str(proposal.get("path") or "")
-        lexical = Path(relative)
-        destination = os.path.realpath(os.path.join(project_root, relative))
-        if (
-            lexical.is_absolute()
-            or lexical.as_posix() != relative
-            or not relative.startswith(".claude/commands/")
-            or os.path.commonpath((root, destination)) != root
-            or not destination.endswith(".md")
-            or not os.path.isfile(destination)
-        ):
-            raise ValueError(f"skill proposal path is not an existing command skill: {relative!r}")
+        destination = skill_destination(project_root, relative)
         if destination in destinations:
             raise ValueError(f"skill proposal destination is duplicated: {relative!r}")
         content = proposal.get("content")
@@ -297,20 +305,15 @@ def audited_proposals(*, runs_dir, project_root, run_id, payload):
     """
     validated = validate_proposals(
         runs_dir=runs_dir, project_root=project_root, run_id=run_id, payload=payload)
-    ledger = kernel_mod.json_file_or_default(
-        run_folder.workflow_jobs_file(runs_dir, run_id), {})
     applied, held = [], []
     for proposal in validated:
         # A ruling naming an attempt the ledger never assigned is not one this run produced. The rule and
         # the lookup are the ledger's own, so the loop and this gate cannot come to disagree about which
         # ruling is the last one.
-        answered = rulings_for(
-            runs_dir, run_id, proposal.path,
-            workflow_models_mod.answerable_attempts(
-                workflow_models_mod.handouts_of(ledger, audit_job_id(proposal.path))))
+        answered = answered_rulings(runs_dir, run_id, proposal.path)
         ruling = answered[-1] if answered else None
         if ruling_accepts(ruling):
-            applied.append(proposal)
+            applied.append(dataclasses.replace(proposal, replaces=ruling.replaces))
         elif ruling is None:
             held.append(HeldProposal(path=proposal.path, verdict=UNAUDITED,
                                      reason="no skill audit ruled on this proposal"))
@@ -324,40 +327,108 @@ def audited_proposals(*, runs_dir, project_root, run_id, payload):
     return applied, tuple(held)
 
 
-def replace_proposal_body(*, runs_dir, project_root, run_id, path, content):
-    """Put a revised body in place of the one proposal `path` names, and write the artifact back.
+def answered_rulings(runs_dir, run_id, proposed_path):
+    """Every ruling answered on one proposal so far, oldest first, bounded by the audits the ledger handed out."""
+    ledger = kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {})
+    return rulings_for(
+        runs_dir, run_id, proposed_path,
+        workflow_models_mod.answerable_attempts(
+            workflow_models_mod.handouts_of(ledger, audit_job_id(proposed_path))))
+
+
+def _draft_file(runs_dir, run_id, job_id, proposed_path):
+    """Where one job's working copy of a body is: one per ruling answered, so a new ruling starts a new copy.
+
+    Placed by its path under the command root: the client refuses an edit of any file below a `.claude` directory.
+    """
+    return os.path.join(
+        run_folder.check_work_dir(runs_dir, run_id, job_id),
+        f"ruling-{len(answered_rulings(runs_dir, run_id, proposed_path))}",
+        os.path.relpath(proposed_path, os.path.join(*skill_arguments_mod.COMMAND_ROOT)))
+
+
+def proposal_for(growth, path):
+    """The one row of a skill-growth artifact that proposes a body for `path`; ValueError when it holds none or two."""
+    rows = growth.get("proposals") if isinstance(growth, dict) else None
+    named = [row for row in (rows if isinstance(rows, list) else ())
+             if isinstance(row, dict) and str(row.get("path") or "") == path]
+    if len(named) != 1:
+        raise ValueError(f"the skill-growth artifact does not hold one proposal for {path!r}")
+    return named[0]
+
+
+def open_draft(*, runs_dir, project_root, run_id, job_id, path):
+    """The file a session edits to propose a body for `path`, holding the body now proposed or else the current one.
+
+    A draft already open is returned as it stands: a repeated attempt keeps the edits the last one made.
+    """
+    destination = skill_destination(project_root, path)
+    draft = _draft_file(runs_dir, run_id, job_id, path)
+    if not os.path.lexists(draft):
+        try:
+            body = _proposed_body(runs_dir, run_id, path)
+        except ValueError:
+            body = kernel_mod.read_text(destination)
+        os.makedirs(os.path.dirname(draft), exist_ok=True)
+        kernel_mod.atomic_write(draft, body)
+    return draft
+
+
+def _proposed_body(runs_dir, run_id, path):
+    growth = kernel_mod.json_file_or_default(run_folder.skill_growth_file(runs_dir, run_id), None)
+    return proposal_for(growth, path)["content"]
+
+
+def drafted_body(*, runs_dir, project_root, run_id, job_id, path):
+    """The body in a job's draft for `path`, as written; ValueError when there is none or it changes nothing.
+
+    What it must change is the body an audit rejected, and before any ruling the skill itself: a close that
+    failed has stored its own proposal, which its next attempt may return unchanged.
+    """
+    destination = skill_destination(project_root, path)
+    try:
+        draft = _draft_file(runs_dir, run_id, job_id, path)
+        authored_files.regular_file_inside(run_folder.check_work_dir(runs_dir, run_id, job_id), draft)
+        body = Path(draft).read_text(encoding="utf-8")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"no readable draft of {path!r}: {error}") from error
+    ruled = answered_rulings(runs_dir, run_id, path)
+    if body == (_proposed_body(runs_dir, run_id, path) if ruled else kernel_mod.read_text(destination)):
+        raise ValueError(f"the draft of {path!r} is unchanged: {draft}")
+    return body
+
+
+def revised_proposals(*, runs_dir, project_root, run_id, path, content):
+    """The proposal set with `content` as the body of the one proposal `path` names; ValueError when refused.
 
     The proposal set keeps one writer per fact: the closer decides WHICH files this run proposes, and a
     revision replaces the body of exactly the one its job names. Nothing else in the artifact moves, so
     the tie to a confirmed verdict stays the closer's statement rather than becoming the reviser's.
 
-    Written through `validate_proposals` like every other write of this file, so a revision cannot change
-    a destination the audit was asked about.
-
-    `content` is stored as given, so the caller redacts it: this writes a durable, backed-up artifact, and
-    what reaches it is a body an agent authored.
+    Checked by `validate_proposals`, so a revision cannot change a destination the audit was asked about.
     """
-    source = run_folder.skill_growth_file(runs_dir, run_id)
-    payload = kernel_mod.json_file_or_default(source, None)
-    if not isinstance(payload, dict) or not isinstance(payload.get("proposals"), list):
-        raise ValueError("the Phase 9 skill-growth artifact is missing or invalid")
-    named = [
-        row for row in payload["proposals"]
-        if isinstance(row, dict) and str(row.get("path") or "") == path
-    ]
-    if len(named) != 1:
-        raise ValueError(f"the skill-growth artifact does not hold one proposal for {path!r}")
+    payload = kernel_mod.json_file_or_default(run_folder.skill_growth_file(runs_dir, run_id), None)
+    named = proposal_for(payload, path)
     revised = {
         **payload,
         "proposals": [
-            {**row, "content": content} if row is named[0] else row
+            {**row, "content": content} if row is named else row
             for row in payload["proposals"]
         ],
     }
     validate_proposals(
         runs_dir=runs_dir, project_root=project_root, run_id=run_id, payload=revised)
-    kernel_mod.jdump(source, revised)
     return revised
+
+
+def replace_proposal_body(*, runs_dir, project_root, run_id, path, content):
+    """Store the revised body of one proposal.
+
+    `content` is stored as given, so the caller redacts it: this writes a durable, backed-up artifact, and
+    what reaches it is a body an agent authored.
+    """
+    kernel_mod.jdump(run_folder.skill_growth_file(runs_dir, run_id), revised_proposals(
+        runs_dir=runs_dir, project_root=project_root, run_id=run_id, path=path, content=content))
 
 
 def _run_blocking_reason(layout, run_id):
@@ -400,6 +471,13 @@ def _tree_blocking_reason(repository, relatives, originals, expected):
         if current not in (originals[relative], expected[relative]):
             return f"a proposed skill has uncommitted changes: {relative}"
     return ""
+
+
+def _changed_since_its_audit(row, originals, expected):
+    """Whether the committed file is neither the version this body was judged against nor the body itself."""
+    committed = originals[row.relative]
+    return bool(row.proposal.replaces) and committed != expected[row.relative] and (
+        kernel_mod.canonical_digest(committed.decode("utf-8")) != row.proposal.replaces)
 
 
 def _head_bytes(repository, relative):
@@ -581,6 +659,16 @@ def _land(layout, run_id, event):
             return _record(layout, run_id, SkillGrowthResult(
                 run_id=run_id, held=held,
                 skipped_reason=f"a proposed skill is not tracked at HEAD: {untracked[0]}"), event)
+        outdated = {row.relative for row in owned if _changed_since_its_audit(row, originals, expected)}
+        if outdated:
+            held += tuple(HeldProposal(path=row.proposal.path, verdict=SkillAuditVerdict.ACCEPT,
+                                       reason="the file was changed after this body was audited against it")
+                          for row in owned if row.relative in outdated)
+            relatives = [relative for relative in relatives if relative not in outdated]
+            if not relatives:
+                return _record(layout, run_id, SkillGrowthResult(run_id=run_id, held=held), event)
+            originals, expected = ({relative: bodies[relative] for relative in relatives}
+                                   for bodies in (originals, expected))
         blocked = _tree_blocking_reason(repository, relatives, originals, expected)
         if blocked:
             return _record(layout, run_id,

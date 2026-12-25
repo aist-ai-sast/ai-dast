@@ -147,8 +147,8 @@ Work that names no verdict — reconnaissance, setup, a pause, a retained lead �
 
 A job row also carries `sessions`: its last 20 registered session rows — one per session, and one
 per child agent a session ran — with `session_count` and `cost_usd` over all of them. A session
-resumed, to correct its answer or to continue after a delegated experiment, keeps its one row; a new
-attempt after a failure opens a new session.
+resumed keeps its one row, whether it corrects its answer, continues after a delegated experiment,
+answers another review round or retries a failed attempt.
 
 Each entry's `outcome` is how the attempt that session served ended — the latest attempt any of its
 rows records — read from the job ledger and rendered from the descriptor's

@@ -19,6 +19,7 @@ from dastlib.cli import model_commands
 from dastlib.domain.claude_models import ClaudeSettings
 from dastlib.model_acceptance import AcceptanceRecord, BackendIdentity, ProbeName, ProbeOutcome
 from dastlib.run import session_sandbox
+from dastlib.secret_scrub import ProjectRedactor
 
 from tests.helpers.loopback_server import json_server
 from tests.helpers.model_server import model_server
@@ -41,10 +42,11 @@ def _identity(org):
     return BackendIdentity.of(ClaudeSettings.model_validate(org["claude"]).backends["local"])
 
 
-def _connect(tmp_path, org, **env):
+def _connect(tmp_path, org, *, waits_out_capacity=True, **env):
     with claude_backend.prepare_connection(
-        org, state_directory=tmp_path / "state", inherited={**os.environ, **env}, confined=False,
-        redactor=lambda value: value, acceptance_directory=tmp_path / "history",
+        org, state_directory=tmp_path / "state", inherited={**os.environ, **env},
+        redactor=ProjectRedactor((), ()), acceptance_directory=tmp_path / "history",
+        waits_out_capacity=waits_out_capacity,
     ) as connection:
         return connection
 
@@ -66,6 +68,24 @@ def test_a_compatible_backend_serves_no_session_until_it_has_passed_acceptance(t
     assert _connect(tmp_path, LOCAL).environment["ANTHROPIC_MODEL"] == "candidate-model"
 
 
+@pytest.mark.parametrize("backend", ["local", "native"])
+def test_a_session_on_any_backend_waits_out_its_limit_and_a_measurement_reports_it(tmp_path, monkeypatch, backend):
+    for name in ("ANTHROPIC_BASE_URL", claude_backend.WAIT_OUT_CAPACITY):
+        monkeypatch.delenv(name, raising=False)
+    model_acceptance.write_record(tmp_path / "history", _record(LOCAL))
+
+    session = _connect(tmp_path, LOCAL, DAST_CLAUDE_BACKEND=backend)
+    # Spelled out: the client reads this name, so a changed constant would switch the wait off unseen.
+    assert session.environment["CLAUDE_CODE_RETRY_WATCHDOG"] == "1"
+    with claude_backend.prepare_connection(
+        LOCAL, state_directory=tmp_path / "state", inherited={**os.environ, "DAST_CLAUDE_BACKEND": backend},
+        redactor=ProjectRedactor((), ()), acceptance_directory=None,
+    ) as measurement:
+        assert claude_backend.WAIT_OUT_CAPACITY not in measurement.environment
+    assert claude_backend.WAIT_OUT_CAPACITY not in _connect(
+        tmp_path, LOCAL, waits_out_capacity=False, DAST_CLAUDE_BACKEND=backend).environment
+
+
 def test_acceptance_belongs_to_one_model_on_one_server_and_the_native_service_needs_none(tmp_path):
     model_acceptance.write_record(tmp_path / "history", _record(LOCAL))
     other = json.loads(json.dumps(LOCAL))
@@ -75,8 +95,8 @@ def test_acceptance_belongs_to_one_model_on_one_server_and_the_native_service_ne
         _connect(tmp_path, other)
     native = {key: value for key, value in os.environ.items() if key != "ANTHROPIC_BASE_URL"}
     with claude_backend.prepare_connection(LOCAL, state_directory=tmp_path / "state",
-                                           inherited={**native, "DAST_CLAUDE_BACKEND": "native"}, confined=False,
-                                           redactor=lambda value: value, acceptance_directory=tmp_path / "history"):
+                                           inherited={**native, "DAST_CLAUDE_BACKEND": "native"},
+                                           redactor=ProjectRedactor((), ()), acceptance_directory=tmp_path / "history"):
         pass
 
 
@@ -168,7 +188,7 @@ def _accept(tmp_path, client, **env):
     root.mkdir()
     return model_acceptance_probes.run_acceptance(
         LOCAL, scan_cli=client, project_root=tmp_path, prompt_file=Path(__file__), root=root,
-        inherited={**os.environ, **env}, redactor=lambda value: value,
+        inherited={**os.environ, **env}, redactor=ProjectRedactor((), ()),
     )
 
 

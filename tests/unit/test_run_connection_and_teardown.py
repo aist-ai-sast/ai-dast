@@ -10,7 +10,7 @@ from dastlib.domain.agent_execution_models import ClosePayload
 from dastlib.domain.operation_models import OwnedOperation
 from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.preparation.models import PreparationRequest
-from dastlib.run import connection as connection_mod, teardown as teardown_mod
+from dastlib.run import connection as connection_mod, skill_updates as skill_updates_mod, teardown as teardown_mod
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.agent_input_context import _Projection
 from dastlib.workflow.agent_input_projection import project_close
@@ -36,59 +36,6 @@ def test_a_mode_this_engine_cannot_raise_is_refused_rather_than_treated_as_direc
 def test_direct_has_nothing_to_raise_or_drop_and_says_so():
     assert connection_mod.raise_connection("direct").ok is True
     assert connection_mod.drop_connection("").ok is True
-
-
-def test_phase_nine_ingestion_redacts_both_operator_artifacts_before_the_run_can_store_them(tmp_path):
-    """The closer may observe credentials while proving cleanup, but neither canonical operator artifact
-    may ever contain the raw value and its untrusted scratch input must not become a third log/store."""
-    runs_dir = tmp_path / "runs"
-    run_id = "2026-08-24_qa_deep_phase9-redaction"
-    (runs_dir / run_id).mkdir(parents=True)
-    scratch = tmp_path / "phase9.json"
-    configured_secret = "operator-configured-secret"
-    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz1234567890"
-    scratch.write_text(json.dumps({
-        "cleanup": {"resources": [{"resource": "server", "outcome": "failed", "detail": configured_secret}]},
-        "skill_growth": {
-            "version": 1, "run_id": run_id,
-            "proposals": [{"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": f"Send {jwt}"}],
-        },
-    }), encoding="utf-8")
-    skill = tmp_path / ".claude" / "commands" / "idor.md"
-    skill.parent.mkdir(parents=True)
-    skill.write_text("Compare two accounts\n", encoding="utf-8")
-    (runs_dir / run_id / "check_results.json").write_text(json.dumps(
-        [{"target": "https://qa.example.test", "item": "AUTHZ", "check_id": "AUTHZ", "status": "vuln"}],
-    ), encoding="utf-8")
-
-    teardown_mod.record_agent_artifacts(
-        runs_dir=str(runs_dir), project_root=str(tmp_path), run_id=run_id,
-        job_id=CLOSER["job_id"], attempt=2, input_path=str(scratch),
-        redactor=ProjectRedactor(((configured_secret, "credentials.cleanup"),), ()),
-    )
-
-    stored = "\n".join(
-        (runs_dir / run_id / "artifacts" / name).read_text(encoding="utf-8")
-        for name in ("cleanup.json", "skill-growth.json")
-    )
-    assert configured_secret not in stored
-    assert jwt not in stored
-    assert not scratch.exists()
-
-
-def test_a_refused_close_leaves_the_caller_its_only_copy(tmp_path):
-    runs_dir = tmp_path / "runs"
-    (runs_dir / RUN_ID).mkdir(parents=True)
-    scratch = tmp_path / "phase9.json"
-    scratch.write_text(json.dumps({"cleanup": {"resources": []}}), encoding="utf-8")
-
-    with pytest.raises(ValueError, match="skill_growth"):
-        teardown_mod.record_agent_artifacts(
-            runs_dir=str(runs_dir), project_root=str(tmp_path), run_id=RUN_ID, job_id=CLOSER["job_id"], attempt=1,
-            input_path=str(scratch), redactor=ProjectRedactor((), ()),
-        )
-
-    assert scratch.exists()
 
 
 def test_a_missing_tool_is_a_failure_a_caller_can_act_on(monkeypatch):
@@ -409,8 +356,9 @@ def test_a_cleanup_record_naming_its_attempt_as_text_is_not_taken_for_this_attem
     assert any("is not a cleanup record" in row.detail for row in result.cleanup), result.cleanup
 
 
-def _closing_context(runs_dir, run_id, env_rules, root, attempt=CLOSER["attempt"]):
-    job = WorkflowJob(job_id=CLOSER["job_id"], attempt=attempt, phase="9", env_rules=env_rules)
+def _closing_context(runs_dir, run_id, env_rules, root, attempt=CLOSER["attempt"], session_attempt=0):
+    job = WorkflowJob(job_id=CLOSER["job_id"], attempt=attempt, session_attempt=session_attempt, phase="9",
+                      env_rules=env_rules)
     return SimpleNamespace(
         layout=SimpleNamespace(runs_dir=runs_dir, project_root=str(root)), run_id=run_id, job_id=job.job_id, job=job,
         redactor=ProjectRedactor((), ()),
@@ -464,6 +412,71 @@ def test_a_created_resource_the_closer_did_not_answer_for_is_refused(tmp_path):
             _closing_context(runs_dir, run_id, "full", tmp_path), _close_payload(run_id))
 
 
+def test_an_accepted_close_stores_neither_artifact_with_a_credential_the_closer_saw(tmp_path):
+    """The closer may observe credentials while proving cleanup; neither stored artifact may hold one raw."""
+    configured_secret = "operator-configured-secret"
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz1234567890"
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": []})
+    skill = tmp_path / ".claude" / "commands" / "idor.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Compare two accounts\n", encoding="utf-8")
+    Path(run_folder.run_dir(runs_dir, run_id), "check_results.json").write_text(json.dumps(
+        [{"target": "https://qa.example.test", "item": "AUTHZ", "check_id": "AUTHZ", "status": "vuln"}],
+    ), encoding="utf-8")
+    context = _closing_context(runs_dir, run_id, "full", tmp_path)
+    context.redactor = ProjectRedactor(((configured_secret, "credentials.cleanup"),), ())
+    payload = ClosePayload.model_validate({
+        "cleanup": {"resources": [{"resource": "server", "outcome": "failed", "detail": configured_secret}]},
+        "skill_growth": {"version": 1, "run_id": run_id, "proposals": [
+            {"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": f"Send {jwt}"}]},
+    })
+
+    teardown_mod.store_close_result(context, teardown_mod.validate_close_result(context, payload))
+
+    stored = "\n".join(
+        Path(run_folder.run_dir(runs_dir, run_id), "artifacts", name).read_text(encoding="utf-8")
+        for name in ("cleanup.json", "skill-growth.json"))
+    assert "Send " in stored
+    assert configured_secret not in stored
+    assert jwt not in stored
+
+
+def test_a_proposed_body_is_read_from_the_closers_draft_and_nowhere_else(tmp_path):
+    """A check can be longer than one model answer, so its body travels as a file the session wrote."""
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": []})
+    path = ".claude/commands/checks/idor.md"
+    skill = tmp_path / path
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Compare two accounts\n", encoding="utf-8")
+    Path(runs_dir, run_id, "check_results.json").write_text(json.dumps(
+        [{"target": "https://qa.example.test", "item": "AUTHZ", "check_id": "AUTHZ", "status": "vuln"}],
+    ), encoding="utf-8")
+    job = {"runs_dir": runs_dir, "project_root": str(tmp_path), "run_id": run_id, "job_id": "phase-9-skill-growth",
+           "path": path}
+
+    with pytest.raises(ValueError, match="no readable draft"):
+        skill_updates_mod.drafted_body(**job)
+    draft = Path(skill_updates_mod.open_draft(**job))
+    assert draft.read_text(encoding="utf-8") == "Compare two accounts\n"
+    assert ".claude" not in draft.relative_to(tmp_path).parts, "the client refuses edits below a .claude directory"
+    with pytest.raises(ValueError, match="is unchanged"):
+        skill_updates_mod.drafted_body(**job)
+    draft.unlink()
+    draft.symlink_to(skill)
+    with pytest.raises(ValueError, match="symlink"):
+        skill_updates_mod.drafted_body(**job)
+
+    draft.unlink()
+    body = "Compare three accounts\n" * 8000
+    draft.write_text(body, encoding="utf-8")
+    assert skill_updates_mod.drafted_body(**job) == body
+    # A close that failed stored its proposal; its next attempt may return the same draft.
+    Path(run_folder.skill_growth_file(runs_dir, run_id)).write_text(json.dumps(
+        {"version": 1, "run_id": run_id, "proposals": [{"path": path, "content": body, "check_id": "AUTHZ"}]},
+    ), encoding="utf-8")
+    assert skill_updates_mod.drafted_body(**job) == body
+
+
 def _created(resource, kind, resource_id, **fields):
     return {"resource": resource, "kind": kind, "status": "ready", "resource_id": resource_id,
             "created_this_run": True, "ownership_marker": "run-marker", **fields}
@@ -499,6 +512,53 @@ def test_a_repeated_close_is_not_asked_about_what_the_first_one_removed(tmp_path
     record = teardown_mod.close_down(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=3)
     assert (record.ok, record.left_standing) == (True, [])
     assert not any(row.owes_operator for row in record.cleanup)
+
+
+@pytest.mark.parametrize("fault", ["no-draft", "unproved-check"])
+def test_a_cleanup_that_holds_outlives_the_refusal_of_the_proposal_beside_it(tmp_path, fault):
+    """The removal happened; only the proposal goes back, and no later attempt is asked to prove it again."""
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": [
+        _created("customer@test", "account", "c-1")]})
+    write_closer_evidence(runs_dir, run_id, attempt=1, seq=10)
+    skill = tmp_path / ".claude" / "commands" / "idor.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Compare two accounts\n", encoding="utf-8")
+    context = _closing_context(runs_dir, run_id, "full", tmp_path)
+    payload = ClosePayload.model_validate({
+        "cleanup": {"resources": [
+            {"resource": "customer@test", "outcome": "cleaned", "ownership_verified": True, "evidence_seqs": [10]}]},
+        "skill_growth": {"version": 1, "run_id": run_id, "proposals": [
+            {"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": "Compare three accounts"}]},
+    })
+
+    with pytest.raises(ValueError, match="no readable draft" if fault == "no-draft" else "not tied to a vulnerable"):
+        teardown_mod.validate_close_result(
+            context, payload, draft_fault="no readable draft of idor.md" if fault == "no-draft" else "")
+
+    assert set(teardown_mod.removed_before(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=2)) == {"customer@test"}
+    assert teardown_mod.removed_accounts(runs_dir, run_id, job_id=CLOSER["job_id"]) == ("customer@test",)
+    assert not Path(run_folder.skill_growth_file(runs_dir, run_id)).exists()
+
+
+@pytest.mark.parametrize(("session_attempt", "accepted"), [(1, True), (2, False)])
+def test_a_continued_close_proves_a_removal_by_what_its_session_did_in_an_earlier_attempt(
+        tmp_path, session_attempt, accepted):
+    """The session is told not to repeat its work, so its first attempt's evidence is all it has. A session
+    opened by the second attempt did none of it, and may not claim it."""
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": [
+        _created("upload", "object", "u-1"), _created("server", "dependency", "s-1")]})
+    write_closer_evidence(runs_dir, run_id, attempt=1, seq=10)
+    context = _closing_context(runs_dir, run_id, "full", tmp_path, 2, session_attempt)
+    row = {"outcome": "cleaned", "ownership_verified": True, "evidence_seqs": [10]}
+    payload = _close_payload(run_id, {"resource": "upload", **row}, {"resource": "server", **row})
+    if not accepted:
+        with pytest.raises(ValueError, match="not from this Phase 9 job attempt"):
+            teardown_mod.validate_close_result(context, payload)
+        return
+    teardown_mod.store_close_result(context, teardown_mod.validate_close_result(context, payload))
+
+    removed = teardown_mod.removed_before(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=3)
+    assert set(removed) == {"upload", "server"}, "a later session is still not asked about them"
 
 
 def test_a_removal_does_not_count_for_another_resource_under_its_key(tmp_path):

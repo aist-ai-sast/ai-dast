@@ -49,35 +49,15 @@ def test_independent_sessions_overlap_up_to_capacity():
     assert {row.value for row in completed} == {0, 1}
 
 
-def test_concurrency_key_is_exclusive_and_released_after_success_or_error():
-    started = threading.Event()
-    release = threading.Event()
+def test_a_slot_is_released_after_success_or_error():
+    with SessionPool(1) as pool:
+        assert pool.submit(job_id="one", attempt=1, function=lambda: "done")
+        assert not pool.can_start()
+        assert pool.wait()[0].value == "done"
 
-    def held():
-        started.set()
-        assert release.wait(2)
-        return "done"
+        assert pool.submit(job_id="error", attempt=1, function=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert isinstance(pool.wait()[0].error, RuntimeError)
 
-    with SessionPool(2) as pool:
-        assert pool.submit(job_id="one", attempt=1, concurrency_key="asset:a", function=held)
-        assert started.wait(2)
-        assert not pool.submit(
-            job_id="two", attempt=1, concurrency_key="asset:a", function=lambda: "wrong",
-        )
-        assert pool.submit(
-            job_id="other", attempt=1, concurrency_key="asset:b", function=lambda: "other",
-        )
-        release.set()
-        while pool.active:
-            pool.wait()
-
-        assert pool.submit(
-            job_id="error", attempt=2, concurrency_key="asset:a",
-            function=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
-        )
-        failed = pool.wait()
-        assert len(failed) == 1 and isinstance(failed[0].error, RuntimeError)
-        assert pool.submit(
-            job_id="retry", attempt=3, concurrency_key="asset:a", function=lambda: "reused",
-        )
+        assert pool.can_start()
+        assert pool.submit(job_id="retry", attempt=2, function=lambda: "reused")
         assert pool.wait()[0].value == "reused"

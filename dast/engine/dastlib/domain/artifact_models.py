@@ -355,7 +355,7 @@ class CleanupReport(ArtifactModel):
 
 
 class RecordedCleanupRow(CleanupRow):
-    """One outcome as the host keeps it: which closing attempt settled it, and the id it was settled for.
+    """One outcome as the host keeps it: the closing attempt whose evidence proves it, and the id it was settled for.
 
     Attempt zero is a row an earlier engine wrote: the attempt that wrote its record settled it.
     """

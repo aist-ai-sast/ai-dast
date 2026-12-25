@@ -77,7 +77,6 @@ class WorkflowRunServices:
 class _DispatchState:
     closing: bool
     next_usage_capture: float = 0.0
-    recover_operations: bool = True
     pending_installs: list[str] = field(default_factory=list)
     attempted_package_sets: set[frozenset[str]] = field(default_factory=set)
 
@@ -318,12 +317,11 @@ def _next_step(
             request.mode,
             *(["--closing"] if state.closing else []),
             *(["--operations-only"] if operations_only else []),
-            *(["--recover-operations"] if state.recover_operations else []),
+            *([] if pool.operation_active else ["--operation-slot-free"]),
             "--json",
         ],
         run=request.engine_run,
     )
-    state.recover_operations = False
     if status != 0 or not isinstance(decision, dict):
         logger.error(
             "run %s: the dispatcher refused to advance it (exit %s)",
@@ -357,7 +355,6 @@ def _next_step(
 
 def _handle_run_operation(request, services, state, pool, decision):
     """Run the experiment this claim delegated to the host; it occupies no model session."""
-    del state
 
     def execute():
         status, _result = services.engine_json(
@@ -510,7 +507,6 @@ def _handle_run_agent(
     submitted = pool.submit(
         job_id=prepared.job_id,
         attempt=prepared.attempt,
-        concurrency_key=str(decision.get("concurrency_key") or ""),
         function=lambda handed_out=prepared: services.run_job_session(
             runs_root=request.runs_root,
             project_root=request.project_root,
@@ -538,7 +534,7 @@ def _handle_run_agent(
         request.run_id,
         classification=OperatorClassification.ENGINE_DEFECT,
         impact=OperatorImpact.COVERAGE,
-        action="Inspect duplicate concurrency keys and the durable job ledger",
+        action="Compare the run's session capacity with the jobs its ledger holds as running",
         error=f"active session pool rejected job {decision.get('job_id')}",
         phase=str(decision.get("phase") or ""),
         stage=str(decision.get("stage") or ""),
@@ -610,13 +606,14 @@ def _reap_completions(
             job=completion.job_id,
             run=request.engine_run,
         )
-        _fail_open_completion(request, services, completion.job_id)
+        _fail_open_completion(request, services, completion.job_id, completion.attempt)
 
 
 def _fail_open_completion(
     request: WorkflowRunRequest,
     services: WorkflowRunServices,
     job_id: str,
+    attempt: int,
 ) -> None:
     status, job = services.engine_json(
         request.project_root,
@@ -629,7 +626,7 @@ def _fail_open_completion(
         recovered = RecoveredJobClaim.model_validate(
             job,
             context={
-                "expected": (request.run_id, job_id, int(job.get("attempt") or 0)),
+                "expected": (request.run_id, job_id, attempt),
             },
         )
     except (TypeError, ValueError):

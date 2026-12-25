@@ -6,7 +6,7 @@ import pathlib
 import pytest
 from dastlib import finding_sidecar, report_tree, run_folder, secret_scrub
 from dastlib.domain import check_result_models
-from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, WorkflowJob
 from dastlib.run import lifecycle, repair
 from dastlib.workflow.store import JobInvalid, WorkflowStore
 
@@ -19,6 +19,9 @@ class _Redactor:
 
     def payload(self, value):
         return value
+
+    def operation(self):
+        return self
 
 
 def _executable(path):
@@ -39,7 +42,7 @@ def test_repair_command_keeps_project_run_work_and_claude_state_read_only_except
         runs_dir=str(project / "runs"),
         run_id="run-1",
         job_id="repair-phase-8-audit-1",
-        attempt=2,
+        session_attempt=2,
         bwrap=bwrap,
     )
 
@@ -70,7 +73,7 @@ def test_repair_sandbox_fails_closed_and_rejects_traversal(tmp_path):
             runs_dir=str(project / "runs"),
             run_id="run-1",
             job_id="repair-1",
-            attempt=1,
+            session_attempt=1,
             bwrap=str(tmp_path / "missing"),
         )
     with pytest.raises(ValueError):
@@ -94,7 +97,7 @@ def test_repair_sandbox_rejects_a_preplanted_staging_symlink(tmp_path):
             runs_dir=str(project / "runs"),
             run_id="run-1",
             job_id="repair-1",
-            attempt=1,
+            session_attempt=1,
             bwrap=_executable(tmp_path / "bwrap"),
         )
 
@@ -150,6 +153,7 @@ def _completed_repair(
     previous=None,
     destination="",
     initial_publication=True,
+    continued=False,
 ):
     runs = tmp_path / "runs"
     reports = tmp_path / "reports"
@@ -194,6 +198,11 @@ def _completed_repair(
     )
     claimed = store.claim(run_id, "engine", job_id="repair-phase-8-audit-1")
     stage = repair.staging_dir(str(runs), run_id, claimed.job_id, claimed.attempt)
+    if continued:
+        store.fail(run_id, claimed.job_id, claimed.claim_token, {"error": "the session was cut off"},
+                   cause=FailureCause(execution=ExecutionFailure()))
+        store.requeue(run_id, claimed.job_id)
+        claimed = store.claim(run_id, "engine", job_id=claimed.job_id)
     os.makedirs(stage, exist_ok=True)
     os.chmod(os.path.dirname(stage), 0o700)
     os.chmod(stage, 0o700)
@@ -250,6 +259,22 @@ def test_completed_repair_is_validated_and_atomically_published_with_audit(tmp_p
     assert result["repair_commit"] == committed
     # Re-entry is an idempotent read of the same publication record.
     assert repair.commit_completed(store, run_id, claimed.job_id, claimed.attempt) == committed
+
+
+def test_a_continued_repair_publishes_what_its_session_staged_before_it_was_cut_off(tmp_path):
+    """The session is told to build on what it already wrote, so the host looks where it wrote it."""
+    store, run_id, claimed, publisher, _published = _completed_repair(
+        tmp_path, candidate=_primary_finding(), previous={**_primary_finding(), "cwe": 0}, continued=True)
+    assert (claimed.attempt, claimed.session_attempt) == (2, 1)
+    manifest = [{"staged_path": "candidate.json", "destination": claimed.repair_destinations[0],
+                 "before_sha256": "0" * 64, "reason": "regenerate"}]
+    assert repair.validate_staged_candidates(
+        store, run_id, claimed, {"outcome": "settled", "outputs": [], "repair_publications": manifest})
+
+    committed = repair.commit_completed(
+        store, run_id, claimed.job_id, claimed.attempt, redactor=_Redactor(), publish_primary=publisher)
+
+    assert len(committed["publications"]) == 1
 
 
 def _adequate_trace(conclusion):

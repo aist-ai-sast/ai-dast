@@ -329,7 +329,7 @@ def run_acceptance(org, *, scan_cli: str, project_root: Path, prompt_file: Path,
     runs_dir = root / "runs"
     (runs_dir / run_id).mkdir(parents=True)
     # This is what produces the acceptance record, so it is the one connection made without one.
-    with claude_backend.prepare_connection(org, state_directory=root / "state", inherited=inherited, confined=False,
+    with claude_backend.prepare_connection(org, state_directory=root / "state", inherited=inherited,
                                            redactor=redactor, acceptance_directory=None) as connection:
         config_directory = Path(connection.environment.get("CLAUDE_CONFIG_DIR")
                                 or connection.config_directory or os.path.expanduser("~/.claude"))

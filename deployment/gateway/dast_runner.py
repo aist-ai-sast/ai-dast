@@ -240,9 +240,9 @@ def _queue_needs_driver(project_root, run_id):
     if not os.path.isdir(directory):
         return False
     ledger = workflow_store_mod.WorkflowStore(os.path.dirname(directory)).ledger(run_id)
-    return any(not hold.released_at for hold in ledger.holds) or any(
-        job.status == workflow_models_mod.JobStatus.PUBLICATION_PENDING for job in ledger.jobs
-    )
+    # A running claim is the caller's to look for; the other held jobs wait on the driver alone.
+    held = set(workflow_models_mod.HELD_JOB_STATUSES) - {workflow_models_mod.JobStatus.RUNNING}
+    return any(not hold.released_at for hold in ledger.holds) or any(job.status in held for job in ledger.jobs)
 
 
 class OrphanRecovery(_OrphanRecovery):
@@ -624,6 +624,7 @@ def _run_job_session(
         build_session_sandbox=session_sandbox_mod.build,
         record_terminal_issue=_record_terminal_issue,
         fail_prepared_job=_fail_prepared_job,
+        stop_requested=_stop_requested,
         launch_one_shot_job=_launch_one_shot_job,
         apply_agent_result=agent_result_mod.apply_agent_result,
         job_layout=_job_layout,
@@ -699,7 +700,7 @@ def _corrected_in_session(
 
     corrected = result_correction_mod.correct_in_session(
         command=command, refusal=refusal, launch=launch, accept=accept,
-        invalid_result=(OSError, ValueError, workflow_store_mod.JobConflict),
+        invalid_result=(OSError, ValueError, workflow_store_mod.JobConflict), repair=prepared.result_repair,
     )
     if not corrected.accepted:
         logger.error("run %s: corrected result for %s was refused too: %s", run_id, job_id, corrected.refusal)
@@ -894,7 +895,8 @@ def _launch_one_shot_job(
         session_identity=session_identity,
         attribution=session_registry_mod.SessionAttribution(job_id=job_id, attempt=attempt, phase=phase),
         scan_run_dir=scan_run_dir,
-        sentinel_path=os.path.join(spool_dir, STOP_SENTINEL_FILENAME) if watch_stop else "",
+        sentinel_path=os.path.join(spool_dir, STOP_SENTINEL_FILENAME),
+        watches_stop=watch_stop,
         mirror_path=os.path.join(scan_run_dir, STOP_SENTINEL_FILENAME) if mirror_stop and watch_stop else "",
         grace_seconds=grace_seconds,
         poll_seconds=poll_seconds,

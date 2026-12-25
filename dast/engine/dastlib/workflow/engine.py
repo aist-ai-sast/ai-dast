@@ -79,7 +79,7 @@ SKILL_AUDIT_PHASE = engine_jobs_mod.SKILL_AUDIT_PHASE
 
 def advance(
     store, run_id, *, callables, facts, mode=LaunchMode.UNATTENDED, load_spec=None, stages=handlers_mod.STAGES,
-    closing=False, operations_only=False,
+    closing=False, operations_only=False, operation_slot_free=True,
 ):
     """Drive the current phase and return the caller's single next action."""
     invoked_at = store.now()
@@ -93,7 +93,8 @@ def advance(
     while True:
         phase = _known_phase(run_id, store.strict_state(run_id).phase)
         gate = _gate_decision(
-            store, run_id, phase, performed, closing=closing, operations_only=operations_only
+            store, run_id, phase, performed, closing=closing, operations_only=operations_only,
+            operation_slot_free=operation_slot_free,
         )
         if gate is not None:
             return gate
@@ -189,9 +190,9 @@ def _close_phase(store, run_id, phase, remaining, invoked_at, callables, facts, 
     return None
 
 
-def _gate_decision(store, run_id, phase, performed, *, closing, operations_only):
+def _gate_decision(store, run_id, phase, performed, *, closing, operations_only, operation_slot_free):
     """A host experiment, or an operator hold, answers before any stage of this phase runs."""
-    operation = operations.next_action(store, run_id)
+    operation = operations.next_action(store, run_id, slot_free=operation_slot_free)
     if operation is not None:
         return operation
     if operations_only:
@@ -568,7 +569,6 @@ def _decision_for_claim(store, run_id, claim):
         claim_token=claim.claim_token,
         attempt=claim.attempt,
         session_attempt=claim.session_attempt,
-        concurrency_key=claim.concurrency_key,
         work_order=engine_jobs_mod.work_order_for(store, run_id, claim),
         agent_contract=claim.agent_contract,
         agent_profile=contract.profile,
@@ -602,8 +602,7 @@ def _claim_eligible_decision(store, run_id, candidates, *, capacity, wave=0):
 
 def _eligible_by_concurrency_key(pending, running):
     """Pending jobs whose opaque scenario key is not held by a running job."""
-    held = {job.concurrency_key for job in running if job.concurrency_key}
-    return [job for job in pending if not job.concurrency_key or job.concurrency_key not in held]
+    return [job for job in pending if not workflow_models_mod.concurrency_key_held(job, running)]
 
 
 def _wave_repair(store, run_id, wave, missing):
@@ -900,7 +899,6 @@ def _publication_decision(store, run_id, phase, jobs):
         phase=pending.phase,
         job_id=pending.job_id,
         attempt=pending.attempt,
-        concurrency_key=pending.concurrency_key,
         work_order=engine_jobs_mod.work_order_for(store, run_id, pending),
     )
 

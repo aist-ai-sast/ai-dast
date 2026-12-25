@@ -17,6 +17,7 @@ from dastlib import claude_backend, scan_launch
 from dastlib.domain.workflow_models import AgentOutcome
 from dastlib.model_acceptance_probes import ProbeResult
 from dastlib.run import runner_one_shot, session_registry
+from dastlib.secret_scrub import ProjectRedactor
 
 from tests.helpers.live_model import LIVE_AUTH_TOKEN_ENV, LIVE_MODEL, LIVE_PROVIDER
 
@@ -41,7 +42,7 @@ def _connection(state_directory):
         "auth_token_env": LIVE_AUTH_TOKEN_ENV,
     }}}}
     return claude_backend.prepare_connection(
-        org, state_directory=state_directory, inherited=os.environ, confined=False, redactor=lambda value: value,
+        org, state_directory=state_directory, inherited=os.environ, redactor=ProjectRedactor((), ()),
         acceptance_directory=None,  # this case measures the backend, as the acceptance probes do
     )
 

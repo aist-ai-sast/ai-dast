@@ -1073,6 +1073,27 @@ def test_a_session_driving_several_runs_adds_no_account_it_cannot_place_in_this_
     assert (total.input, total.output) == (1, 100)
 
 
+def test_a_refusal_answered_in_the_same_session_is_still_a_discarded_attempt(tmp_path):
+    """The integrator reads how often a job was refused; one session for both attempts must not hide it."""
+    from dastlib.domain.workflow_models import EndedAttempt, JobLedger, JobStatus, WorkflowJob
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "run-hot" / "work").mkdir(parents=True)
+    job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
+                      phase="6", status=JobStatus.COMPLETED, attempt=2, session_attempt=1,
+                      ended_attempts=[EndedAttempt(attempt=1, outcome="rejected")])
+    pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-hot")).write_text(
+        JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
+    transcript = tmp_path / "session.jsonl"
+    _transcript(transcript, [_assistant("both", "2026-08-16T10:00:00Z", output=250)])
+    for attempt in (1, 2):
+        _job_session(runs_dir, "run-hot", "s1", transcript, job_id=job.job_id, attempt=attempt)
+
+    spend = token_usage_mod.collect(str(runs_dir), "run-hot").by_job[job.job_id]
+
+    assert (spend.attempts, spend.discarded_attempts, spend.accepted.output, spend.discarded.output) == (2, 1, 250, 0)
+
+
 def test_a_session_continued_after_its_experiment_is_one_attempt_and_its_whole_spend_is_accepted(tmp_path):
     from dastlib.domain.workflow_models import JobLedger, JobStatus, WorkflowJob
 
@@ -1080,7 +1101,11 @@ def test_a_session_continued_after_its_experiment_is_one_attempt_and_its_whole_s
     (runs_dir / "run-cont" / "work").mkdir(parents=True)
     job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
                       phase="6", inputs=["AUTH-1"], scope=["https://qa.example.test"],
-                      status=JobStatus.COMPLETED, attempt=3)
+                      status=JobStatus.COMPLETED, attempt=3,
+                      operations=[{"operation_id": f"op-{n}", "attempt": n, "state": "completed",
+                                   "requested_at": "2026-08-16T10:30:00Z", "request": {
+                                       "argv": ["true"], "deadline": "2026-08-16T11:00:00Z", "description": "wait"}}
+                                  for n in (1, 2)])
     pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-cont")).write_text(
         JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
     transcript = tmp_path / "session.jsonl"
@@ -1103,7 +1128,11 @@ def test_a_child_agent_of_a_continued_session_is_part_of_its_one_attempt(tmp_pat
     (runs_dir / "run-kid" / "work").mkdir(parents=True)
     job = WorkflowJob(job_id="row-floor-AUTH-1", purpose="check", agent_contract="check", objective="Check login",
                       phase="6", inputs=["AUTH-1"], scope=["https://qa.example.test"],
-                      status=JobStatus.COMPLETED, attempt=2)
+                      status=JobStatus.COMPLETED, attempt=2,
+                      operations=[{"operation_id": f"op-{n}", "attempt": n, "state": "completed",
+                                   "requested_at": "2026-08-16T10:30:00Z", "request": {
+                                       "argv": ["true"], "deadline": "2026-08-16T11:00:00Z", "description": "wait"}}
+                                  for n in (1,)])
     pathlib.Path(run_folder.workflow_jobs_file(str(runs_dir), "run-kid")).write_text(
         JobLedger(jobs=[job]).model_dump_json(), encoding="utf-8")
     parent = tmp_path / "parent.jsonl"

@@ -88,6 +88,9 @@ class ResultApplicationContext:
     job: WorkflowJob
     redactor: Callable[[str], str]
     ignored_runbook_fields: tuple[str, ...] = ()
+    #: Why a body this session drafted cannot be taken, or "". The contract refuses it once it has kept what
+    #: the answer proves without that body.
+    draft_fault: str = ""
 
     @property
     def run_id(self):

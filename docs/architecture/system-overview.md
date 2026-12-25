@@ -77,7 +77,9 @@ deadline.
 - Completion or failure makes exactly one continuation eligible, carrying the outcome. A script that
   failed is information for the investigator — never a security verdict invented by the host.
 - A lost executor is recorded as an outcome the host could not establish — a reader is told the result
-  is unknown rather than given a verdict the host cannot support — and the job is handed out again.
+  is unknown rather than given a verdict the host cannot support — and the job is handed out again. An
+  environment preparation is instead taken up again by the host. Either way the loss counts toward the
+  job's limit on failing at all, as a command the host could not start does.
 
 ### A session waits for its own background work
 
@@ -108,12 +110,12 @@ stream or conflicting answer cannot. Receiving a result alone never acknowledges
 
 ### A rejected answer earns a correction turn, not a new attempt
 
-This is the one failure handled by asking again rather than starting over. The runner **resumes that
+The correction happens inside the attempt that answered. The runner **resumes that
 same session** — with the context it already built — and gives it a second packet, written by the
 host, naming what was refused and telling it to return the same conclusions with only those parts
 corrected. The reply is checked exactly as the first was.
 
-The point is that the work is not done twice. A fresh attempt would start empty, re-read the
+The point is that the work is not done twice. A new session would start empty, re-read the
 assignment and probe the target again over a defect in how the answer was *written*. Resuming re-runs
 the launch that attempt already started under, unchanged — so a correction is not a way to obtain
 tools, reach or context the attempt did not already have.
@@ -121,10 +123,17 @@ tools, reach or context the attempt did not already have.
 Two bounds keep it from becoming a loop: **one correction per attempt**, and a limit on how many of a
 job's attempts may end without a result.
 
+A retry continues the failed attempt's session, which still holds the evidence it gathered, and is told why the
+attempt was not accepted — but only when that attempt **opened** the session. An attempt that was itself a
+continuation, of a failed attempt, a host command or another review round, is followed by a new session, and so
+is one whose session process never started. Continued or new, an attempt that ends without a result counts toward
+the limits below in the same way.
+
 ### What a job's limits count
 
 An agent job has two limits, and both count only attempts that ended **without** a result: a failure,
-a claim found stale, or a claim its holder gave back. An attempt that produced an answer spends
+a claim found stale, a claim its holder gave back, or a host command that could not be started or lost
+its executor. An attempt that produced an answer spends
 neither, so a job handed out again because its earlier answer no longer holds — a review given
 another round, for instance — keeps its whole budget. A mechanical stage is held to the same limits:
 its own stage logic runs it again after a failure until it reaches one, and then it stops and is handed

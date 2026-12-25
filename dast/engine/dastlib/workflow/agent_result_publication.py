@@ -433,10 +433,17 @@ def _apply_report_result(context, payload, _prepared):
     return AppliedContractResult()
 
 
+def proposed_rows(payload):
+    """The rows of a close payload whose bodies the session drafted, before the payload is validated."""
+    growth = payload.get("skill_growth")
+    rows = growth.get("proposals") if isinstance(growth, dict) else None
+    return rows if isinstance(rows, list) else ()
+
+
 def prepared_close(context, payload, _additional_scope=()):
     """A close result validated for either outcome; a defect is one the session is asked to correct."""
     try:
-        return teardown_mod.validate_close_result(context, payload)
+        return teardown_mod.validate_close_result(context, payload, draft_fault=context.draft_fault)
     except ValueError as error:
         raise AgentResultInvalid(str(error)) from error
 
@@ -447,11 +454,8 @@ def _apply_close(context, _payload, prepared):
 
 
 def _prepared_skill_audit(context, payload, _additional_scope):
-    """The ruling, checked against the proposal this job was given rather than the one it names."""
-    assigned = str(context.job.inputs[0]) if context.job.inputs else ""
-    if payload.path != assigned:
-        raise AgentResultInvalid(f"skill-audit ruling names {payload.path!r}, and this job audits {assigned!r}")
-    return payload.model_dump(mode="json")
+    packet = agent_execution_models.AgentExecutionInput.model_validate_json(context.decision.agent_input)
+    return {**payload.model_dump(mode="json"), "replaces": packet.prepared_context.get("replaces", "")}
 
 
 def _apply_skill_audit(context, payload, prepared):
@@ -472,11 +476,17 @@ def _apply_skill_audit(context, payload, prepared):
 
 
 def _prepared_skill_revision(context, payload, _additional_scope):
-    """The revised body, checked against the proposal this job was given rather than the one it names."""
-    assigned = str(context.job.inputs[0]) if context.job.inputs else ""
-    if payload.path != assigned:
-        raise AgentResultInvalid(f"skill revision names {payload.path!r}, and this job revises {assigned!r}")
-    return payload.model_dump(mode="json")
+    if context.draft_fault:
+        raise AgentResultInvalid(context.draft_fault)
+    try:
+        body = context.redactor(payload.content)
+        # Judged before anything is written, so a body the host refuses goes back to its author as a reason.
+        skill_updates_mod.revised_proposals(
+            runs_dir=context.layout.runs_dir, project_root=context.layout.project_root,
+            run_id=context.run_id, path=payload.path, content=body)
+    except ValueError as error:
+        raise AgentResultInvalid(str(error)) from error
+    return {**payload.model_dump(mode="json"), "content": body}
 
 
 def _apply_skill_revision(context, payload, prepared):
@@ -485,7 +495,7 @@ def _apply_skill_revision(context, payload, prepared):
         project_root=context.layout.project_root,
         run_id=context.run_id,
         path=payload.path,
-        content=context.redactor(payload.content),
+        content=prepared["content"],
     )
     # Named by the attempt that answered, like the ruling it answers: it is what the loop reads to see
     # that this side has caught up, and what tells an operator which defects the revision claims to close.
@@ -508,7 +518,6 @@ def _prepared_repair(context, payload, _additional_scope):
         context.store,
         context.run_id,
         context.job,
-        context.job.attempt,
         repair_result,
     )
     authorized = {str(value) for value in getattr(context.job, "repair_destinations", ()) if value}
@@ -522,7 +531,7 @@ def _apply_repair(context, _payload, prepared):
         context.layout.runs_dir,
         context.run_id,
         context.job_id,
-        context.job.attempt,
+        context.job.session_attempts.start,
     )
     store_redacted_json(result_path, prepared, context.redactor)
     context.store.complete(

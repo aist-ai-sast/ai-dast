@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from dastlib.domain import agent_execution_models as execution_models
 from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import AgentContractName, LaunchMode
+from dastlib.scan_launch import DRAFT_REPAIR, RESULT_REPAIR
 from dastlib.workflow import (
     agent_input_models as input_models,
     agent_input_projection as input_projection_mod,
@@ -54,11 +55,25 @@ class AgentContract:
     #: would hold. The path is handed to the projector, never derived by it.
     needs_work_dir: bool = False
 
+    #: Whether a job under this contract works on the skill body its first input names. The same caller then
+    #: opens the job's draft of it, for the same reason, and hands the projector the file. The host states that
+    #: skill as the answer's `path`, so a session has none to mistake for its draft's location.
+    needs_draft: bool = False
+
+    #: The rows of this contract's payload whose `content` the host reads from the session's drafts, for a
+    #: contract whose answer includes skill bodies. The session is not offered the field.
+    drafted_rows: Callable[[dict], Iterable] | None = None
+
     #: Payload fields this contract does not accept. Declared here so the schema the agent is given and
     #: the applicator that drops them read one answer — the same reason `withheld_result_fields` exists,
     #: applied a level down, where a payload model is shared with the stored artifact and cannot simply
     #: drop the field. A result carrying one is settled by dropping the field and announcing the drop.
     withheld_payload_fields: tuple[str, ...] = ()
+
+    @property
+    def result_repair(self) -> str:
+        """Where a session corrects a refused answer: a body it drafted is corrected in the draft."""
+        return DRAFT_REPAIR if self.drafted_rows else RESULT_REPAIR
 
     def delegates_operations(self, launch_mode) -> bool:
         """Both adapters attach the same host driver after accepting an interim result."""
@@ -288,6 +303,8 @@ AGENT_CONTRACTS = {
         context_model=input_models.CloseContext,
         result_model=execution_models.CloseResult,
         applicator=result_publication_mod.CLOSE_APPLICATOR,
+        drafted_rows=result_publication_mod.proposed_rows,
+        withheld_payload_fields=("content",),
         mandatory=(
             "resources",
             "discovery_tool_growth",
@@ -301,8 +318,10 @@ AGENT_CONTRACTS = {
         context_model=input_models.SkillAuditContext,
         result_model=execution_models.SkillAuditResult,
         applicator=result_publication_mod.SKILL_AUDIT_APPLICATOR,
-        mandatory=("proposed_path", "proposed_body", "current_body"),
+        withheld_payload_fields=("path", "replaces"),
+        mandatory=("proposed_path", "proposed_body", "draft_file", "changes", "replaces"),
         optional=("source_verdict",),
+        needs_draft=True,
     ),
     AgentContractName.SKILL_REVISION.value: AgentContract(
         profile="dast-skill-reviser",
@@ -310,8 +329,11 @@ AGENT_CONTRACTS = {
         context_model=input_models.SkillRevisionContext,
         result_model=execution_models.SkillRevisionResult,
         applicator=result_publication_mod.SKILL_REVISION_APPLICATOR,
-        mandatory=("proposed_path", "proposed_body", "current_body", "ruling"),
+        drafted_rows=lambda payload: (payload,),
+        withheld_payload_fields=("path", "content"),
+        mandatory=("proposed_path", "draft_file", "ruling"),
         optional=("source_verdict",),
+        needs_draft=True,
     ),
     AgentContractName.REPAIR.value: AgentContract(
         allow_operation=False,

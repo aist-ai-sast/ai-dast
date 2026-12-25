@@ -107,7 +107,7 @@ from dastlib.cli.workflow_job_commands import (
 )
 from dastlib.cli.workflow_lifecycle_commands import (
     WorkflowLifecycleServices,
-    configure_phase9_record as _configure_phase9_record,
+    configure_skill_draft,
     configure_workflow_bootstrap as _configure_workflow_bootstrap,
     configure_workflow_finalize,
     configure_workflow_release_connection as _configure_workflow_release_connection,
@@ -115,7 +115,7 @@ from dastlib.cli.workflow_lifecycle_commands import (
     configure_workflow_terminal_issue,
     finalize_run_identity,
     record_bootstrap_outcome,
-    run_phase9_record,
+    run_skill_draft,
     run_workflow_bootstrap,
     run_workflow_finalize,
     run_workflow_release_connection,
@@ -204,8 +204,8 @@ def _run_workflow_apply(args, runtime):
     return run_workflow_apply(args, runtime, services=_workflow_job_services())
 
 
-def _run_phase9_record(args, runtime):
-    return run_phase9_record(args, runtime)
+def _run_skill_draft(args, runtime):
+    return run_skill_draft(args, runtime, services=_workflow_lifecycle_services())
 
 
 def _run_workflow_release_connection(args, runtime):
@@ -289,8 +289,9 @@ def _configure_workflow_next(parser):
     parser.add_argument("--json", action="store_true", help="print the decision as one JSON object")
     parser.add_argument("--operations-only", action="store_true",
                         help="issue only host-run experiments, which occupy no model session")
-    parser.add_argument("--recover-operations", action="store_true",
-                        help="reconcile experiments left by a lost executor, after taking the driver lease")
+    parser.add_argument("--operation-slot-free", action="store_true",
+                        help="the calling driver runs no host experiment: one still recorded as issued has lost its "
+                        "executor and is reconciled, and a queued one may be issued")
 
 
 def _configure_workflow_operation(parser):
@@ -307,12 +308,8 @@ def _run_workflow_operation(args, runtime):
 
     _require_driver_authority(args, runtime)
     store = _workflow_store(runtime, writes=True)
-    try:
-        runner_operation.execute(store, args.run_id, args.job, args.claim,
-                                 attempt=args.attempt, layout=runtime.layout)
-    except Exception:
-        store.recover_operations(args.run_id)
-        raise
+    runner_operation.execute(store, args.run_id, args.job, args.claim,
+                             attempt=args.attempt, layout=runtime.layout)
     return 0
 
 
@@ -878,7 +875,12 @@ def _run_workflow_finalize(args, runtime):
 CORE_SUBCOMMANDS = (
     Subcommand("queue", run_queue, configure_queue),
     Subcommand("init", cli_commands.cmd_init),
-    Subcommand("phase9-record", _run_phase9_record, _configure_phase9_record),
+    Subcommand(
+        "skill-draft",
+        _run_skill_draft,
+        configure_skill_draft,
+        help="open a closing job's draft of one skill, holding its current body, and print the file to edit",
+    ),
     Subcommand(
         "workflow-release-connection",
         _run_workflow_release_connection,

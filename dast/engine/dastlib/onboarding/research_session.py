@@ -27,7 +27,7 @@ from dastlib.run.runner_one_shot import ProcessRequest, invoke_process
 from dastlib.scaffold import scaffold_target_spec
 from dastlib.scan_launch import build_job_launch_command, job_session_id, resolve_scan_cli
 from dastlib.scenarios.registry import resolve_spec_model
-from dastlib.secret_scrub import ProjectRedactor, redact_payload
+from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.agent_result_models import AgentResultInvalid
 
 
@@ -47,6 +47,13 @@ def draft_repair(drafts: Path) -> str:
     return (f"Where a file was refused, edit those lines under {drafts}; do not rewrite the file and do not revisit "
             f"your conclusions. Then hand in through {message_blocks.HAND_IN_TOOL} again. When only the operator can "
             "settle a refusal, return a question instead.")
+
+
+#: Told once per wait: the client reports every repeated call, and a wait can last hours.
+WAITS_FOR_MODEL = (
+    "The model service is at its limit. The research waits and continues by itself. "
+    "If this outlasts the plan's limit, check the account's balance."
+)
 
 
 def _described(call) -> str:
@@ -122,7 +129,7 @@ class ResearchSession:
             command.extend(("--add-dir", str(directory)))
         connection = cleanup.enter_context(prepare_connection(
             self.org, state_directory=workspace, acceptance_directory=self.history_dir,
-            inherited=os.environ, confined=False, redactor=self.redactor,
+            inherited=os.environ, redactor=self.redactor,
         ))
         writable = [str(workspace), str(turn.drafts)]
         if connection.config_directory:
@@ -176,7 +183,7 @@ class ResearchSession:
         )
         def accept_result(raw):
             result = parse_research_result(
-                redact_payload(raw, connection.redact), create_binding=task.request.create_binding,
+                connection.redact.payload(raw), create_binding=task.request.create_binding,
             )
             turn.guard()
             return turn.accept(result, connection.redact)
@@ -209,14 +216,23 @@ class ResearchSession:
         run_id = f"onboarding-{task.id}"
         identity = job_session_id(run_id, workspace.name, task.research_turns + 1)
 
+        waiting = False
+
         def record(line):
+            nonlocal waiting
             if progress is None:
                 return
             try:
                 event = json.loads(line)
             except ValueError:
                 return
-            if isinstance(event, dict) and event.get("type") == message_blocks.EventType.ASSISTANT:
+            if not isinstance(event, dict):
+                return
+            if message_blocks.capacity_refusal(event) and not waiting:
+                waiting = True
+                progress(said=WAITS_FOR_MODEL)
+            if event.get("type") == message_blocks.EventType.ASSISTANT:
+                waiting = False
                 for block in message_blocks.content_blocks(event):
                     kind = block.get("type")
                     if kind == message_blocks.BlockType.TOOL_USE and block.get("name") != message_blocks.HAND_IN_TOOL:

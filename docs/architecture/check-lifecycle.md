@@ -42,13 +42,19 @@ measurement does not hold an agent open. What the host may run this way, and wha
 
 ## When no answer arrives
 
-Three different failures, deliberately handled differently:
+A model backend at its usage or capacity limit (HTTP 429 or 529) is not one of these failures. The session waits
+for the backend and continues, on any configured backend, and the wait costs the job no attempt; the run's log says
+when it starts and ends. A run stop ends such a wait at once, and a session started after the stop waits only as
+long as the client's own retries; either is then an ordinary failed attempt. A refusal the client does not wait out, such as a spending cap, ends the session like any
+other error.
+
+Four different failures, deliberately handled differently:
 
 | What happened | What the engine does |
 |---|---|
 | The answer was refused for its own fault — it named a place that was not booked | The session is first [asked to correct it](system-overview.md#a-rejected-answer-earns-a-correction-turn-not-a-new-attempt) rather than replaced. If that does not repair it, asking again gives the same answer, so it stops after 3 tries |
 | The answer was refused because the place moved underneath it | Nothing the session could have done differently, so it does not count toward those 3 |
-| The session died with no answer at all | Retries until 8 attempts have ended without an answer, refused ones included. A recorded failure waits longer each time — 30s, 60s, 120s — before the next try; a claim found abandoned is handed out again at once |
+| The session died with no answer at all | Retries until 8 attempts have ended without an answer, refused ones included. Each failure waits longer — 30s, 60s, 120s — before the next try |
 | The answer was fine, but writing it down failed | The answer was already stored, so only the write repeats; no second session is paid for. The write is tried up to 8 times, waiting longer each time; after that the job fails with its answer kept |
 
 A check that reaches any of these limits stops being handed out and is left to a person: the engine

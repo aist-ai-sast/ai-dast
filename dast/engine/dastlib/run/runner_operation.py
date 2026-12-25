@@ -114,7 +114,7 @@ def execute(store, run_id, job_id, claim_token, *, attempt, layout, popen=subpro
         store.request_operation_stop(run_id, job_id, reason="run stop requested")
     store.finish_operation(run_id, job_id, claim_token, operation_id=operation.operation_id,
                            exit_code=result.exit_code, evidence_seq=receipt.seq, detail=detail,
-                           uncertain=result.uncertain, preparation=result.preparation)
+                           uncertain=result.uncertain, preparation=result.preparation, executed=result.executed)
 
 
 def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, operation, job, redactor,
@@ -173,4 +173,5 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             current_run.clear_session(layout.history_dir, session=operation.operation_id)
         output.seek(0)
         captured = redactor(output.read(OUTPUT_LIMIT).decode("utf-8", "replace"))
-    return OperationExecution(exit_code=exit_code, output=captured, detail=watch.detail, uncertain=watch.uncertain)
+    return OperationExecution(exit_code=exit_code, output=captured, detail=watch.detail, uncertain=watch.uncertain,
+                              executed=process is not None)

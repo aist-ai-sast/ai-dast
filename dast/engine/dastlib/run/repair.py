@@ -7,7 +7,6 @@ module never treats a write in staging as an accepted run artifact.
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import json
 import os
@@ -18,7 +17,13 @@ from dataclasses import dataclass
 
 from pydantic import ValidationError
 
-from dastlib import finding_sidecar as finding_sidecar_mod, kernel as kernel_mod, report_tree, run_folder
+from dastlib import (
+    authored_files,
+    finding_sidecar as finding_sidecar_mod,
+    kernel as kernel_mod,
+    report_tree,
+    run_folder,
+)
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     finding_models as finding_models_mod,
@@ -96,10 +101,10 @@ def validate_result_manifest(result) -> tuple[RepairPublication, ...]:
     return workflow_models_mod.validate_repair_publications(result)
 
 
-def validate_staged_candidates(store, run_id, job, attempt, result) -> tuple[RepairPublication, ...]:
+def validate_staged_candidates(store, run_id, job, result) -> tuple[RepairPublication, ...]:
     """Resolve every declared candidate inside the owned staging boundary without publishing it."""
     manifest = validate_result_manifest(result)
-    stage = _secure_staging_dir(store.runs_dir, run_id, job.job_id, attempt, create=False)
+    stage = _secure_staging_dir(store.runs_dir, run_id, job.job_id, job.session_attempts.start, create=False)
     for publication in manifest:
         candidate = _inside_regular_file(stage, publication.staged_path)
         _json_object(candidate)
@@ -112,21 +117,24 @@ def is_repair_decision(decision) -> bool:
     return isinstance(work_order, dict) and work_order.get("repair_scope") == REPAIR_SCOPE
 
 
-def staging_dir(runs_dir: str, run_id: str, job_id: str, attempt: int) -> str:
-    """Return one contained staging directory; identifiers never become traversal components."""
-    if not run_id or not _SAFE_COMPONENT.fullmatch(str(job_id or "")) or int(attempt) < 1:
+def staging_dir(runs_dir: str, run_id: str, job_id: str, session_attempt: int) -> str:
+    """One contained staging directory per repair session, so a continued one finds what it already wrote.
+
+    `session_attempt` is the attempt that opened the session; identifiers never become traversal components.
+    """
+    if not run_id or not _SAFE_COMPONENT.fullmatch(str(job_id or "")) or int(session_attempt) < 1:
         raise ValueError("repair staging requires a safe job id and positive attempt")
     run_directory = os.path.abspath(run_folder.run_dir(runs_dir, run_id))
     root = os.path.abspath(os.path.join(run_directory, "work", "repair-staging"))
-    candidate = os.path.abspath(os.path.join(root, f"{job_id}-{int(attempt)}"))
+    candidate = os.path.abspath(os.path.join(root, f"{job_id}-{int(session_attempt)}"))
     if os.path.commonpath((root, candidate)) != root or candidate == root:
         raise ValueError("repair staging escaped its owning run")
     return candidate
 
 
-def _secure_staging_dir(runs_dir: str, run_id: str, job_id: str, attempt: int, *, create: bool) -> str:
+def _secure_staging_dir(runs_dir: str, run_id: str, job_id: str, session_attempt: int, *, create: bool) -> str:
     """Resolve the existing staging path only through runner-owned private directories."""
-    stage = staging_dir(runs_dir, run_id, job_id, attempt)
+    stage = staging_dir(runs_dir, run_id, job_id, session_attempt)
     root = os.path.dirname(stage)
     run_work = os.path.abspath(os.path.join(run_folder.run_dir(runs_dir, run_id), "work"))
     if not os.path.isdir(run_work):
@@ -160,9 +168,9 @@ def _secure_staging_dir(runs_dir: str, run_id: str, job_id: str, attempt: int, *
     return stage
 
 
-def submission_paths(runs_dir: str, run_id: str, job_id: str, attempt: int) -> tuple[str, str]:
+def submission_paths(runs_dir: str, run_id: str, job_id: str, session_attempt: int) -> tuple[str, str]:
     """The two mutually exclusive structured outcomes a confined repair session may author."""
-    stage = _secure_staging_dir(runs_dir, run_id, job_id, attempt, create=False)
+    stage = _secure_staging_dir(runs_dir, run_id, job_id, session_attempt, create=False)
     return os.path.join(stage, "result.json"), os.path.join(stage, "error.json")
 
 
@@ -267,21 +275,13 @@ def _commit_decision_repair(store, run_id, job, row, stage, redactor):
 
 
 def _inside_regular_file(root: str, relative: str) -> str:
-    candidate = os.path.join(root, *relative.split("/"))
-    real_root = os.path.realpath(root)
-    real_candidate = os.path.realpath(candidate)
     try:
-        inside = os.path.commonpath((real_root, real_candidate)) == real_root
-    except ValueError:
-        inside = False
-    if not inside or real_candidate == real_root or os.path.islink(candidate):
-        raise RepairPublicationError("staged candidate escaped through a path or symlink")
-    try:
+        candidate = authored_files.regular_file_inside(root, os.path.join(root, *relative.split("/")))
         size = os.path.getsize(candidate)
-    except OSError as error:
-        raise RepairPublicationError(f"staged candidate is unavailable: {error}") from error
-    if not os.path.isfile(candidate) or size > _MAX_CANDIDATE_BYTES:
-        raise RepairPublicationError("staged candidate must be a regular file no larger than 10 MiB")
+    except (OSError, ValueError) as error:
+        raise RepairPublicationError(f"staged candidate refused: {error}") from error
+    if size > _MAX_CANDIDATE_BYTES:
+        raise RepairPublicationError("staged candidate must be no larger than 10 MiB")
     return candidate
 
 
@@ -463,14 +463,7 @@ def _primary_identity(
 
 
 def _bounded_diff(before: str, after: str, redactor) -> str:
-    diff = "".join(
-        difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile="before",
-            tofile="after",
-        )
-    )
+    diff = kernel_mod.text_diff(before, after, before_name="before", after_name="after")
     safe = redactor(diff) if callable(redactor) else diff
     return safe[:_DIFF_CHARS]
 
@@ -673,7 +666,7 @@ def commit_completed(
     if committed := _completed_repair_commit(store, run_id, job_id, state):
         return committed
 
-    stage = _secure_staging_dir(store.runs_dir, run_id, job_id, attempt, create=False)
+    stage = _secure_staging_dir(store.runs_dir, run_id, job_id, state.job.session_attempts.start, create=False)
     if {row.destination for row in state.manifest} == {"decisions.json"}:
         if len(state.manifest) != 1:
             raise RepairPublicationError("decision repair accepts one decisions.json publication")
@@ -753,7 +746,7 @@ def record_terminal_diagnosis(store, run_id: str, job_id: str, attempt: int) -> 
         ),
         phase=job.phase,
     )
-    shutil.rmtree(staging_dir(store.runs_dir, run_id, job_id, attempt), ignore_errors=True)
+    shutil.rmtree(staging_dir(store.runs_dir, run_id, job_id, job.session_attempts.start), ignore_errors=True)
     return {"recorded": True, "issue_id": row["issue_id"]}
 
 
@@ -764,7 +757,7 @@ def prepare(
     runs_dir: str,
     run_id: str,
     job_id: str,
-    attempt: int,
+    session_attempt: int,
     masked_paths=(),
     writable_paths=(),
     bwrap: str = "",
@@ -775,7 +768,7 @@ def prepare(
     it is the runner's own.
     """
     run_directory = os.path.abspath(run_folder.run_dir(runs_dir, run_id))
-    stage = _secure_staging_dir(runs_dir, run_id, job_id, attempt, create=True)
+    stage = _secure_staging_dir(runs_dir, run_id, job_id, session_attempt, create=True)
     if not os.path.isdir(run_directory):
         raise RepairSandboxUnavailable("repair run directory does not exist")
     sandbox = session_sandbox_mod.build(

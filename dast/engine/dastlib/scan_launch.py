@@ -176,6 +176,14 @@ RESULT_REPAIR = (
 )
 
 
+#: The same for an answer whose skill bodies the session drafted as files.
+DRAFT_REPAIR = (
+    "Do not revisit your conclusions. Where a refusal is about a skill's body, edit those lines in its draft and "
+    "leave the rest of the file as it stands; correct anything else in the result. Then return the result through "
+    "StructuredOutput again."
+)
+
+
 def build_correction_input(refusals, *, repair: str = RESULT_REPAIR) -> str:
     """The sole message a resumed session is given: repair the result, do not repeat the work.
 
@@ -194,35 +202,34 @@ def build_correction_input(refusals, *, repair: str = RESULT_REPAIR) -> str:
 
 
 def build_continuation_input(agent_input: str) -> str:
-    """The sole message a session is given when its own answer is asked for again.
+    """The sole message a session is given when its job is handed out again to it.
 
-    Distinct from `build_correction_input`, which repairs a refused RESULT and forbids new work: here the
-    result stood and the material under it changed, so the session answers the same question again — and
-    that is work, bounded to what moved.
+    Distinct from `build_correction_input`, which repairs a refused RESULT and forbids new work. One message
+    serves every reason a session is continued — a failed attempt, a finished host operation, material revised
+    since its answer — because the sections the packet carries say what happened before this handout, and more
+    than one can apply. The packet is carried whole: it names the
+    attempt being answered, and a session that compacted its history no longer holds the first one.
 
-    The packet is carried rather than assumed present, so the message stands on its own whether or not the
-    session is there to continue: a bare "look again" is an instruction about nothing to a session that
-    does not hold the assignment, and what a resume does with an id it cannot find is the CLI's answer
-    rather than one this engine has measured.
-
-    Refused for a packet that opens with skill invocations. `build_job_input` puts those first because the
-    runtime expands a slash command only at the start of a message, so prose before them would substitute
-    nothing and the session would read the line as text — success-shaped and silent.
+    A packet's skill invocations are not repeated as the message's opening. The session expanded them when
+    it was opened, and a second expansion would hand it the whole methodology again.
     """
     if not str(agent_input or "").strip():
         raise ValueError("a continuation needs the assignment it is continuing")
-    if json.loads(agent_input).get("methodology_invocation"):
-        raise ValueError(
-            "a job whose packet opens with skill invocations cannot be continued: prose before them "
-            "stops the runtime expanding them")
     return (
-        "Your assignment is unchanged and so is the question put to you. What you examined has since "
-        "been revised, and your own last answer is what prompted the revision.\n\n"
-        "Re-read the material your assignment names, starting with what you faulted, and answer again "
-        "through StructuredOutput. Do not repeat the reading you have already done for the parts that "
-        "did not move.\n\n"
-        "The assignment follows, in case this session does not already hold it:\n\n"
-        + build_job_input(agent_input)
+        "This session already holds your earlier work on this assignment and the methodology it was opened "
+        "with. Continue from there: do not start over, and do not repeat work whose result you already hold. "
+        "Processes you left running and files under `/tmp` are gone.\n\n"
+        "AGENT_INPUT below is the assignment as it stands now and replaces the earlier copy. It states why "
+        "you are asked again:\n"
+        "- `prepared_context.recovery`: the previous attempt did not settle the job. Resolve every refusal it "
+        "lists. A command that was cut off may still have taken effect, so check the state it left before "
+        "repeating any write.\n"
+        "- otherwise, an `operations` row of the attempt before this one: the command you handed to the host "
+        "has finished, and its outcome is recorded there.\n"
+        "- neither: this packet holds material or a ruling that is new since your answer. Work from it and "
+        "from the paths it names.\n\n"
+        "Then answer again through StructuredOutput, for the attempt this AGENT_INPUT names.\n\n"
+        f"AGENT_INPUT:\n{agent_input}\n"
     )
 
 
