@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from dastlib import model_acceptance, model_acceptance_probes
-from dastlib.claude_backend import prepare_connection
+from dastlib.claude_backend import prepare_connection, selected_backend
 from dastlib.onboarding.research_session import ResearchSessionSettings
 from dastlib.scan_launch import AGENT_EXECUTION_PROMPT, resolve_scan_cli
 from dastlib.secret_scrub import project_redactor
@@ -43,11 +43,23 @@ def run_model_check(args, runtime):
                         "configure a dedicated auth_directory, explicit model authentication, "
                         "or a compatible backend"
                     )
+        if args.onboarding:
+            _warn_unless_onboarding_is_accepted(runtime, redact)
     except (OSError, ValueError, RuntimeError) as error:
         print(redact(f"model-check: {error}"), file=sys.stderr)
         return 1
     print(json.dumps({"configuration_valid": True}))
     return 0
+
+
+def _warn_unless_onboarding_is_accepted(runtime, redact):
+    """Scans may start on this backend, so onboarding alone does not make the check fail."""
+    try:
+        model_acceptance.require_accepted(
+            Path(runtime.layout.history_dir), *selected_backend(runtime.settings.org, os.environ), os.environ,
+            live_input=True)
+    except ValueError as error:
+        print(redact(f"model-check: onboarding is not ready: {error}"), file=sys.stderr)
 
 
 def _run_acceptance(args, runtime, redact):
@@ -66,5 +78,8 @@ def _run_acceptance(args, runtime, redact):
     except (OSError, ValueError, RuntimeError) as error:
         print(redact(f"model-check: {error}"), file=sys.stderr)
         return 1
-    print(json.dumps({**record.model_dump(mode="json"), "accepted": record.passed, "record": str(path)}, indent=2))
-    return 0 if record.passed else 1
+    print(json.dumps({
+        **record.model_dump(mode="json"), "accepted": not record.unmet(live_input=False),
+        "accepted_for_onboarding": not record.unmet(live_input=True), "record": str(path),
+    }, indent=2))
+    return 1 if record.unmet(live_input=True) else 0

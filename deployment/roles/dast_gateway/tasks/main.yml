@@ -1201,7 +1201,8 @@
 # on PATH. Pointed at the runner's own project root — the working tree the CLI operates on, holding
 # the history a run compares against — not at the deployed read-only copy.
 # Import the executable entry module, not a hand-maintained dependency list. This exercises the same
-# composition and registry graph that every `dast` invocation loads.
+# composition and registry graph that every `dast` invocation loads. `dast lookup` imports its two clients only on
+# use, so they are named here.
 - name: Require the engine CLI to import in the deployed host environment
   become: true
   become_user: "{{ dast_runner_user }}"
@@ -1210,7 +1211,7 @@
       - python3
       - -c
       - >-
-        import dast_engine, pydantic, structlog, prometheus_client;
+        import dast_engine, pydantic, structlog, prometheus_client, slack_sdk, markdownify;
         assert pydantic.VERSION.startswith("2."), pydantic.VERSION
   environment:
     PYTHONPATH: "{{ dast_runner_project_root }}/dast/engine"

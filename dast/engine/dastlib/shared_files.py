@@ -1,7 +1,10 @@
-"""Filesystem permissions for runtime data shared by the gateway and host worker group."""
+"""Permissions of runtime data the gateway and the host worker group share, and deleting trees builds wrote to."""
 
+import contextlib
 import os
+import shutil
 import stat
+from pathlib import Path
 
 DIRECTORY_MODE = 0o2770
 FILE_MODE = 0o660
@@ -38,3 +41,18 @@ def create_directory(directory):
             "group the runtime root is owned by, so the other uid cannot write this directory"
         )
     return directory
+
+
+def remove_tree(root: Path) -> None:
+    """Delete a tree a build wrote to: builds leave directories without write permission, as Go's cache does.
+
+    A directory of another account, as Docker creates for a mount, keeps its mode; the deletion decides about it.
+    """
+    with contextlib.suppress(OSError):
+        root.chmod(0o700)
+    for parent, names, _files in os.walk(root):
+        for name in names:
+            if not (directory := Path(parent) / name).is_symlink():
+                with contextlib.suppress(OSError):
+                    directory.chmod(0o700)
+    shutil.rmtree(root)

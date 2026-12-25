@@ -19,6 +19,9 @@ LAUNCH_FLAGS = [
     "--allowedTools", ",".join(ALLOWED_TOOLS),
 ]
 
+#: Lets a one-shot session take messages while it works and tell when it reads each.
+LIVE_INPUT_FLAGS = ("--input-format", "stream-json", "--replay-user-messages")
+
 AGENT_EXECUTION_PROMPT = ".claude/commands/dast-agent-execution.md"
 
 

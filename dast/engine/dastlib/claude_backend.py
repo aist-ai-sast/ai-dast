@@ -53,17 +53,21 @@ def selected_backend(org: Mapping, inherited: Mapping[str, str]) -> tuple[str, C
 def prepare_connection(
     org: Mapping, *, state_directory: Path, inherited: Mapping[str, str],
     redactor: ProjectRedactor, acceptance_directory: Path | None, waits_out_capacity: bool = True,
+    live_input: bool = False,
 ) -> Iterator[ClaudeConnection]:
     """Resolve the selected backend's connection for one session.
 
     `acceptance_directory` holds the acceptance records; a compatible backend without a passing one is
     refused. None skips the check, and only a measurement of the backend itself may pass it.
 
+    `live_input` is whether the session takes messages while it works, which acceptance proves separately.
+
     `waits_out_capacity` is whether the session outlasts a backend at its limit. A measurement never does: it
     reports the limit.
     """
     if acceptance_directory is not None:
-        model_acceptance.require_accepted(acceptance_directory, *selected_backend(org, inherited), inherited)
+        model_acceptance.require_accepted(
+            acceptance_directory, *selected_backend(org, inherited), inherited, live_input=live_input)
     connection = _resolve_connection(
         org, state_directory=state_directory, inherited=inherited, redactor=redactor,
     )

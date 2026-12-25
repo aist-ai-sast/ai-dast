@@ -30,7 +30,12 @@ class ProbeName(StrEnum):
     BACKGROUND_WAIT = "background-wait"
     CONTRACT_SCHEMA = "contract-schema"
     SUBAGENT = "subagent"
+    OPERATOR_MESSAGE = "operator-message"
     TOKEN_ACCOUNTING = "token-accounting"
+
+
+#: Probes only a session that takes messages while it works depends on.
+LIVE_INPUT_PROBES = frozenset({ProbeName.OPERATOR_MESSAGE})
 
 
 class BackendIdentity(BaseModel):
@@ -69,11 +74,11 @@ class AcceptanceRecord(BaseModel):
     checked_at: str = ""
     probes: list[ProbeOutcome] = Field(default_factory=list)
 
-    @property
-    def passed(self) -> bool:
-        """Every probe ran and passed; a record missing one proves nothing about it."""
-        outcomes = {outcome.probe: outcome.passed for outcome in self.probes}
-        return all(outcomes.get(probe, False) for probe in ProbeName)
+    def unmet(self, *, live_input: bool) -> list[ProbeName]:
+        """The probes a session depends on that did not pass; one missing from the record proves nothing."""
+        passed = {outcome.probe for outcome in self.probes if outcome.passed}
+        return [probe for probe in ProbeName
+                if probe not in passed and (live_input or probe not in LIVE_INPUT_PROBES)]
 
 
 def record_path(directory: Path, identity: BackendIdentity) -> Path:
@@ -96,8 +101,11 @@ def write_record(directory: Path, record: AcceptanceRecord) -> Path:
     return path
 
 
-def require_accepted(directory: Path, name: str, backend: ClaudeBackend, inherited: Mapping[str, str]) -> None:
+def require_accepted(directory: Path, name: str, backend: ClaudeBackend, inherited: Mapping[str, str],
+                     *, live_input: bool = False) -> None:
     """Refuse a compatible backend that has not passed acceptance; the native service is the reference.
+
+    `live_input` is whether the session takes messages while it works.
 
     A server named only in the process environment would reach the client unchecked under the native profile,
     so it is refused until it is declared as a backend of its own and accepted.
@@ -111,9 +119,9 @@ def require_accepted(directory: Path, name: str, backend: ClaudeBackend, inherit
         return
     identity = BackendIdentity.of(backend)
     record = read_record(directory, identity)
-    if record is None or not record.passed:
-        failed = [outcome.probe.value for outcome in record.probes if not outcome.passed] if record else []
-        state = f"failed {', '.join(failed)}" if failed else ("is incomplete" if record else "has not been checked")
+    unmet = record.unmet(live_input=live_input) if record else None
+    if unmet is None or unmet:
+        state = f"has not passed {', '.join(unmet)}" if unmet else "has not been checked"
         raise ValueError(
             f"Claude backend {name!r} (model {identity.model!r} at {identity.base_url}) {state}; "
             "run `dast model-check --acceptance` as the runner account before it serves sessions"

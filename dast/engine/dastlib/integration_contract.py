@@ -74,6 +74,7 @@ ONBOARDING_ADDRESSES: dict[str, Address] = {
     "cancel": Address("POST", "/onboarding/tasks/<task_id>/cancel"),
     "delete": Address("DELETE", "/onboarding/tasks/<task_id>"),
     "attach": Address("POST", "/onboarding/tasks/<task_id>/resources"),
+    "remove-attachment": Address("POST", "/onboarding/tasks/<task_id>/resources/removals"),
 }
 for _name, _address in ONBOARDING_ADDRESSES.items():
     _ADDRESS_MAP.add(Rule(_address.rule, endpoint="onboarding:" + _name, methods=[_address.method]))

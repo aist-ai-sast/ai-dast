@@ -157,10 +157,10 @@
     - name: Verify the host imports the pinned model metadata client
       ansible.builtin.command:
         cmd: >-
-          /usr/bin/python3 -c "import httpx, ollama, importlib.metadata as m;
+          /usr/bin/python3 -c "import httpx, ollama, slack_sdk, importlib.metadata as m;
           assert httpx.__file__.startswith('/usr/local/'), httpx.__file__;
           assert m.version('httpx') == httpx.__version__, (m.version('httpx'), httpx.__version__);
-          print(httpx.__version__, m.version('ollama'))"
+          print(httpx.__version__, m.version('ollama'), m.version('slack_sdk'))"
         chdir: /
       environment:
         HOME: "{{ tools_home }}"
@@ -175,10 +175,10 @@
           - >-
             (base_model_client_import.stdout | trim).split() ==
             (lookup('ansible.builtin.file', playbook_dir ~ '/model-requirements.txt').splitlines()
-             | select('match', '^(httpx|ollama)==') | sort
+             | select('match', '^(httpx|ollama|slack_sdk)==') | sort
              | map('regex_replace', '^[^=]+==', '') | list)
         fail_msg: >-
-          The host imports httpx/ollama {{ base_model_client_import.stdout | trim }}, not the versions
+          The host imports httpx/ollama/slack_sdk {{ base_model_client_import.stdout | trim }}, not the versions
           model-requirements.txt pins.
         quiet: true
 

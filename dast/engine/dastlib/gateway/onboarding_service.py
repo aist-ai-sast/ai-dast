@@ -133,6 +133,14 @@ def delete(runtime, integrator, task_id, command):
         ), store, runtime)
 
 
+def remove_attachment(runtime, integrator, task_id, command):
+    with _store(runtime, integrator) as store:
+        return _view(store.remove_resource(
+            str(integrator["id"]), task_id, command.request_id,
+            expected_revision=command.expected_revision, resource_id=command.values.resource_id,
+        ), store, runtime)
+
+
 def attach(runtime, integrator, task_id, command_text, stream):
     with _store(runtime, integrator) as store:
         try:

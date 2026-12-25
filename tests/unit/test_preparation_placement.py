@@ -84,8 +84,16 @@ def test_a_restarted_runner_still_knows_a_recipe_was_killed_for_memory(tmp_path)
     """The receipt itself stays readable for an engine rolled back to before the fact, which refuses new fields."""
     ended = {"state": OperationState.COMPLETED, "exit_code": 0, "memory_killed": True}
     settings = PreparationSettings(profiles={"build": PROFILE})
+
+    def create(*_args, directory, **_options):
+        """A build that leaves its cache without write permission."""
+        cache = directory / "work" / "module-cache"
+        cache.mkdir()
+        (cache / "module.go").write_text("package module")
+        cache.chmod(0o500)
+
     containers = SimpleNamespace(
-        image_id=lambda _profile: "image", inspect=lambda _name: None, create=lambda *_args, **_options: None,
+        image_id=lambda _profile: "image", inspect=lambda _name: None, create=create,
         wait=lambda receipt, *_args, **_options: receipt.model_copy(update=ended),
         logs=lambda _name, destination, _redact: destination.write_text(""),
         retire=lambda _receipt: None, stop=lambda _receipt: None,
@@ -98,6 +106,7 @@ def test_a_restarted_runner_still_knows_a_recipe_was_killed_for_memory(tmp_path)
         return executor.execute("job", request, inputs=[], credentials={}, guard=lambda: None)
 
     assert run().memory_killed
+    assert not list(tmp_path.rglob("module-cache"))
     containers.wait = None  # the second runner finds the operation settled and does not run it again
     assert run().memory_killed
     stored = json.loads(next(tmp_path.rglob("receipt.json")).read_text(encoding="utf-8"))

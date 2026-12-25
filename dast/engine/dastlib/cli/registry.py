@@ -60,6 +60,7 @@ from dastlib.cli.finding_commands import (
     run_set_recon,
 )
 from dastlib.cli.job_query import configure_job as _configure_job, run_job
+from dastlib.cli.lookup_commands import configure_lookup, run_lookup
 from dastlib.cli.model_commands import configure_model_check, run_model_check
 from dastlib.cli.onboarding_commands import configure_onboarding, run_onboarding
 from dastlib.cli.oob_commands import configure_oob as _configure_oob, print_interactions, run_oob, run_oob_capture
@@ -945,6 +946,8 @@ CORE_SUBCOMMANDS = (
     ),
     Subcommand("targets", cli_commands.cmd_targets, _configure_targets),
     Subcommand("onboarding", run_onboarding, configure_onboarding),
+    Subcommand("lookup", run_lookup, configure_lookup,
+               help="read the organisation's issues, pages and discussions through its configured credentials"),
     Subcommand("model-check", run_model_check, configure_model_check,
                help="validate the selected model configuration and required local authentication"),
     Subcommand("credentials", run_credentials, configure_credentials,

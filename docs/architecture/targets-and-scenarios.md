@@ -265,8 +265,22 @@ results. The engine does not infer business roles or select adequate test covera
 from an HTTP status or a successful build exit. Formal validity and research quality
 are different requirements. `dast onboarding work` drives durable research turns,
 questions, typed preparation requests and validated proposals. Its lease covers the
-whole turn, including host research and optional preparation execution. New operator input
-invalidates the old turn's authority. The researcher receives the current scenario's
+whole turn, including host research and optional preparation execution. Cancellation, deletion
+and withdrawn access end that authority at once.
+
+A message the operator sends during a turn reaches the running session after its current
+command. `run/session_messages.py` carries it for any job and any model backend: the job's
+owner supplies an inbox, the transport writes its messages to the session's stdin and
+reports back when the client takes each one up. Onboarding's inbox is the conversation
+itself, and `claimed_input_revision` records how much of it research has read. Attachments
+and settings are fixed when a turn starts, so the session is asked to save its work and
+return `continue`, and the next turn starts with them. An answer given before everything was
+read is kept in the conversation; it neither becomes the proposal nor starts a preparation,
+and the next turn takes up the rest. Such a message does not stop a preparation that has
+started. Ending the task stops it, and so does stopping the worker; the next worker recovers its
+recorded outcome, or stops it for good when an attachment it needs is gone. Scan jobs supply no inbox.
+
+The researcher receives the current scenario's
 schema from the same Pydantic model the engine validates, rather than a separately
 maintained schema file.
 
@@ -280,6 +294,12 @@ directory, which survives between turns; its answer names the directory and carr
 contents. Two more files live beside them: `proposal.yaml`, what the operator
 reads (the target, its components and checks in plain words, and the coverage gaps), without which
 no proposal is accepted, and `notes.md`, what research hands to its next turn.
+While research writes these files the worker keeps their outline with the task, so the
+operator reads the description, components, checks and limitations as they appear, marked
+as a draft. It comes from the code that builds the proposal, only without requiring
+completeness; a file caught in the middle of an edit leaves the previous outline in place.
+Files, launch settings and the approval exist for a finished proposal only, and an earlier
+finished proposal stays in view until the next one replaces it.
 `onboarding/admission.py` is the one judgement of those drafts. It reports
 together the problems of the specification, accounts, tracker transport, file contents,
 name ownership and access; source repositories, dependencies and the project binding are
@@ -308,8 +328,8 @@ The operator can update the request settings in the existing conversation, inclu
 account registration and the target type. This uses the same request model as creation.
 Settings compare the operator-input revision, so research progress cannot reject an
 otherwise current edit. Append-only messages and new attachments accept an earlier
-observed revision without overwriting concurrent input. Every new input invalidates
-older research and approvals; replacements and proposal approval retain their revision
+observed revision without overwriting concurrent input. Every new input withdraws an
+earlier approval; replacements and proposal approval retain their revision
 fences. DAST publishes the form and action address through
 its descriptor, so AIST does not duplicate these fields or their defaults.
 
@@ -319,14 +339,26 @@ The existing resource store persists their bytes and records them in the task's
 creation transaction before the task becomes available to the research worker.
 Retry identity covers both the input and the resource content, so a repeated
 delivery returns the existing task; changed content with the same identity is
-refused. Later uploads append to that same conversation and resource store.
+refused. Later uploads append to that same conversation and resource store; the text sent
+with a file and the file are one message.
+
+An attachment that is not what its type promises does not stop the research. A source that
+cannot be extracted is given to research as received, credentials that are not a mapping of
+records are not stored, and the reason is kept with the attachment for research and for the
+operator. Content whose checksum changed still ends the turn, and an unreadable archive
+cannot become a target's source. The operator can remove an attachment: research no longer
+receives it, what it had replaced does not return, no turn starts, and the host worker deletes
+the file. Every turn reads its own copies of the attachments. They are
+deleted when it ends, or once a preparation that still uses them has settled; the worker's
+next pass deletes what an interrupted turn left.
 
 Credential persistence already has one host operation, `dast credentials apply`:
 private stdin carries `updates` and optional `expected` mappings to the existing
 installation store. The engine locks and merges records, refuses stale replacement,
 and prints only a changed count. Onboarding uses this same store and host interface.
 Research has the host runner's tools, inherited environment, home, project settings,
-MCP configuration, network access and existing credentials. No task-specific grant
+network access and existing credentials. It reads the organisation's issues, pages and
+discussions through `dast lookup`, which works on every model backend, and starts without MCP servers. No task-specific grant
 store or separate tool allowlist is involved. Git checkouts remain under the normal
 instance source root; research can inspect their metadata and working trees.
 Publication checks referenced repositories for readable commits and retains ordinary
@@ -346,7 +378,8 @@ source root; Git persistence of a target description does not persist its source
 
 Uploaded credential JSON is consumed into task-owned records in the same
 secret store; its temporary resource file is removed after the import is durable,
-and it is not included among the research attachments. The worker also removes
+and it is not included among the research attachments: research is told only the references
+its records are stored under. The worker also removes
 cancelled or superseded credential uploads and retries interrupted post-import cleanup.
 Active unconsumed inputs remain available for their intended handoff. Long-lived
 host redactors notice credential-file changes and retain replaced values for late
@@ -354,7 +387,7 @@ session output. Saved credentials do not establish login or role verification;
 research must verify those through the application.
 
 Credential-import references remain with the existing resource and preparation
-receipts. Replacing an attachment does not delete credentials from the installation
+receipts. Replacing or removing an attachment does not delete credentials from the installation
 store or alter existing runs. Secret values remain in the external `creds_path` store.
 Container input and credential-output files are temporary transfers: after credential
 import and durable completion, the executor removes them. An interrupted operation retains uncommitted

@@ -27,6 +27,8 @@ markupsafe==3.0.3
 werkzeug==3.1.9
 # Parse legacy rendered reports through the HTML grammar, never regular expressions.
 beautifulsoup4==4.15.0
+# Turns Jira's and Confluence's rendered HTML into text for research.
+markdownify==1.2.3
 
 # --- the triage board ---
 flask==3.1.2

@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from dastlib import atlassian, message_blocks
 from dastlib.claude_backend import prepare_connection
 from dastlib.domain.onboarding_models import OnboardingClaim, OnboardingTask
+from dastlib.domain.onboarding_resources import OnboardingResource
+from dastlib.lookup.registry import configured_sources
 from dastlib.onboarding.research_models import (
     NOTES_FILE,
     ProposalText,
@@ -24,6 +26,7 @@ from dastlib.onboarding.research_models import (
 from dastlib.onboarding.resources import ResourceMount
 from dastlib.run import result_correction, runner_host, session_registry, session_sandbox
 from dastlib.run.runner_one_shot import ProcessRequest, invoke_process
+from dastlib.run.session_messages import SessionInbox
 from dastlib.scaffold import scaffold_target_spec
 from dastlib.scan_launch import build_correction_input, build_job_launch_command, job_session_id, resolve_scan_cli
 from dastlib.scenarios.registry import resolve_spec_model
@@ -98,6 +101,10 @@ class ResearchTurn:
     accept: Callable[[ResearchResult, Callable[[str], str]], object] = lambda result, _redact: result
     #: Told what the session `said`, or what it `did`: one tool call in the words it was described with.
     progress: Callable[..., None] | None = None
+    #: Attached credentials: where their records are stored, or why they could not be, never their content.
+    credentials: tuple[OnboardingResource, ...] = ()
+    #: What the operator writes while the session works.
+    inbox: SessionInbox | None = None
 
 
 class ResearchSession:
@@ -126,12 +133,14 @@ class ResearchSession:
             result_schema=research_result_contract(create_binding=task.request.create_binding).model_json_schema(),
             prompt_file=str(self.corpus / "onboarding-research.md"),
         )
+        # Research reads through `dast lookup` on every backend; the account's own connectors answer only on one.
+        command.append("--strict-mcp-config")
         inputs = (mount.source.parent for mount in turn.resources)
         for directory in dict.fromkeys((self.corpus, workspace, turn.drafts, *inputs)):
             command.extend(("--add-dir", str(directory)))
         connection = cleanup.enter_context(prepare_connection(
             self.org, state_directory=workspace, acceptance_directory=self.history_dir,
-            inherited=os.environ, redactor=self.redactor,
+            inherited=os.environ, redactor=self.redactor, live_input=turn.inbox is not None,
         ))
         writable = [str(workspace), str(turn.drafts)]
         if connection.config_directory:
@@ -166,7 +175,13 @@ class ResearchSession:
                 "drafts_directory": str(turn.drafts),
                 "proposal_schema": ProposalText.model_json_schema(),
                 "skill_catalog": self.skill_catalog,
-                "installation": {"tracker_site_configured": bool(atlassian.site_url(self.org))},
+                "installation": {
+                    "tracker_site_configured": bool(atlassian.site_url(self.org)),
+                    "lookup_sources": [
+                        {"name": source.name, "site": source.site, "query_language": source.query_language}
+                        for source in configured_sources(self.org)
+                    ],
+                },
                 "notes_file": str(turn.drafts / NOTES_FILE),
                 "published_targets": [target.model_dump(mode="json") for target in task.published_targets],
                 "execution_profiles": self.execution_profiles,
@@ -175,9 +190,14 @@ class ResearchSession:
                     {**mount.resource.model_dump(mode="json"), "path": str(mount.source),
                      "recipe_path": mount.destination} for mount in turn.resources
                 ],
-                # A settled turn is told by its message; one cut short left only its progress.
+                "credentials": [
+                    resource.model_dump(mode="json", include={"name", "provenance", "credential_refs", "problem"})
+                    for resource in turn.credentials
+                ],
+                # A settled turn is told by its message; one cut short left only its progress. What arrived after
+                # the turn was claimed reaches the session through its inbox.
                 "conversation": [message.model_dump(mode="json", exclude={"progress"} if message.body else None)
-                                 for message in task.messages],
+                                 for message in task.read_messages],
             },
             ensure_ascii=False,
         )
@@ -245,7 +265,7 @@ class ResearchSession:
             command=list(command), project_root=str(self.project_root), instruction=packet,
             attribution=session_registry.SessionAttribution(job_id=workspace.name, attempt=task.research_turns + 1),
             grace_seconds=self.settings.stop_grace_seconds,
-            poll_seconds=min(self.settings.poll_seconds, self.settings.lease_seconds / 3),
+            poll_seconds=min(self.settings.poll_seconds, self.settings.lease_seconds / 3), inbox=turn.inbox,
         )
         with runner_host.open_session_log(run_id, workspace.name) as log:
             outcome = invoke_process(

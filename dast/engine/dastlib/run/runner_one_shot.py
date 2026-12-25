@@ -1,4 +1,4 @@
-"""Launch and supervise the one-packet protocol used by runner job sessions."""
+"""Launch and supervise the one-shot protocol used by runner job sessions: one packet, one answer."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import JobStatus
 from dastlib.run import runner_host, session_registry
 from dastlib.run.runner_models import SessionOutcome
+from dastlib.run.session_messages import MessageCourier, SessionInbox, user_frame
+from dastlib.scan_launch import LIVE_INPUT_FLAGS
 from dastlib.workflow.store import WorkflowStore
 
 logger = logging.getLogger("dast-runner")
@@ -59,6 +61,8 @@ class ProcessRequest:
     mirror_path: str = ""
     #: How long, in all, the session may wait on its own background work before answering; 0 offers none.
     wait_ceiling_seconds: float = 0
+    #: Messages for the session while it works; without one it reads its packet and nothing after it.
+    inbox: SessionInbox | None = None
 
 
 @dataclass(frozen=True)
@@ -119,8 +123,12 @@ class OneShotStream:
     nothing. A session that must wait for such work declares an interim wait instead of answering.
     """
 
-    def __init__(self, redactor: secret_scrub.ProjectRedactor, *, on_terminal=None) -> None:
+    def __init__(self, redactor: secret_scrub.ProjectRedactor, *, on_terminal=None,
+                 courier: MessageCourier | None = None) -> None:
         self._redactor = redactor
+        self.courier = courier
+        #: The session takes no more input: it answered, or its process ended.
+        self.input_over = threading.Event()
         self._on_terminal = on_terminal
         self.terminal: message_blocks.TerminalEvent | None = None
         self.terminal_count = 0
@@ -220,6 +228,10 @@ class OneShotStream:
                 self.background_tasks = len(event.get("tasks") or ())
             elif event.get("type") == message_blocks.EventType.RESULT:
                 self._result(message_blocks.TerminalEvent.from_frame(event))
+            elif (self.courier is not None and self.terminal is None
+                    and (received := message_blocks.receipt_of(event))):
+                # A message taken up after the answer did not shape it, so its owner still holds it as unread.
+                self.courier.received(received)
         sink(safe)
 
     def _result(self, terminal: message_blocks.TerminalEvent) -> None:
@@ -239,6 +251,12 @@ class OneShotStream:
             return
         else:
             self.terminal = terminal
+            self.input_over.set()
+
+    @property
+    def answered_before_reading(self) -> bool:
+        """The session answered and a message given to it is still unread, so its client starts a turn on it."""
+        return self.terminal is not None and self.courier is not None and self.courier.awaits_receipt
 
     def _wait_subject(self) -> str:
         return self._published(self.wait.wait.description)
@@ -483,7 +501,7 @@ class _StopPolicy:
         if run_stop:
             # The watcher stops asking `requested` once it sees the run stop, so the stop is judged here.
             self._judge_idle()
-        if self.authority_lost or stream.wait_ended or self.stopped_idle:
+        if self.authority_lost or stream.wait_ended or self.stopped_idle or stream.answered_before_reading:
             return 0
         if stream.terminal is not None:
             return min(self._request.grace_seconds, RESULT_DRAIN_SECONDS)
@@ -508,7 +526,8 @@ def invoke_process(
         register(facts=attribution, terminal_response=message_blocks.TerminalEvent.from_frame(safe_frame),
                  response_invocation=invocation)
 
-    stream = OneShotStream(connection.redact, on_terminal=retain_terminal)
+    courier = MessageCourier(request.inbox) if request.inbox is not None else None
+    stream = OneShotStream(connection.redact, on_terminal=retain_terminal, courier=courier)
     policy = _StopPolicy(request, stream, requested, waits_out_capacity=connection.waits_out_capacity)
 
     def publish(line):
@@ -519,7 +538,7 @@ def invoke_process(
 
     try:
         process = popen(
-            [*request.command, *connection.arguments], cwd=request.project_root,
+            [*request.command, *(LIVE_INPUT_FLAGS if courier else ()), *connection.arguments], cwd=request.project_root,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, errors="replace", start_new_session=True, env=connection.environment,
         )
@@ -539,12 +558,13 @@ def invoke_process(
             "on_stopped": policy.stopped, "owed_grace": policy.owed_grace,
         }, daemon=True)
         monitor.start()
-        writer = thread(target=feed_one_shot_packet, args=(process, request.instruction, stream),
-                        daemon=True, name=f"dast-stdin-{request.attribution.job_id}")
+        writer = thread(target=feed_session, args=(process, request, stream), daemon=True,
+                        name=f"dast-stdin-{request.attribution.job_id}")
         writer.start()
         consume_process_output(process, stream, publish, thread=thread, identity=request.attribution.job_id)
         status = int(process.wait())
     finally:
+        stream.input_over.set()
         if process.poll() is None:
             runner_host.stop_owned_process(process, grace_seconds=request.grace_seconds,
                                            poll_seconds=request.poll_seconds)
@@ -629,16 +649,29 @@ def _drain_diagnostics(
             )
 
 
-def feed_one_shot_packet(process: Any, instruction: str, stream: OneShotStream) -> None:
-    """Write the complete packet and close stdin so the session takes one turn."""
-    try:
-        process.stdin.write(instruction)
+def feed_session(process: Any, request: ProcessRequest, stream: OneShotStream) -> None:
+    """Write the complete packet, then the job's messages until the session answers, and close stdin.
+
+    A closed stdin is what lets the client exit after its answer.
+    """
+    def send(text: str) -> None:
+        process.stdin.write(text)
         process.stdin.flush()
+
+    try:
+        send(user_frame(request.instruction) if stream.courier else request.instruction)
     except (OSError, ValueError) as error:
         stream.note_stream_failure(
             f"the job's packet could not be delivered to its session: {error}"
         )
         logger.error("one-shot session did not receive its whole packet: %s", error)
+    else:
+        # A session that ended while a message was being written has its own exit to report.
+        with contextlib.suppress(OSError, ValueError):
+            while stream.courier and not stream.input_over.wait(request.poll_seconds):
+                stream.courier.deliver(send)
+        if stream.courier:
+            stream.courier.record_receipts()
     finally:
         with contextlib.suppress(OSError, ValueError):
             process.stdin.close()

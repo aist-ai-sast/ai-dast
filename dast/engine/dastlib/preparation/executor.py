@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import json
 import os
-import shutil
 import stat
 import time
 from contextlib import contextmanager
@@ -22,6 +21,7 @@ from dastlib.preparation.models import (
     PreparationRequest,
     PreparationSettings,
 )
+from dastlib.shared_files import remove_tree
 
 
 def operation_directory(root: Path, namespace: str, key: str) -> Path:
@@ -163,7 +163,7 @@ class PreparationExecutor:
                 self.containers.retire(receipt)
         directory = operation_directory(self.root, namespace, "").parent
         if directory.exists():
-            shutil.rmtree(directory)
+            remove_tree(directory)
 
     def _save_receipt(self, directory, receipt):
         if receipt.memory_killed:
@@ -186,7 +186,7 @@ class PreparationExecutor:
             path.unlink(missing_ok=True)
         scratch = directory / "work"
         if scratch.exists():
-            shutil.rmtree(scratch)
+            remove_tree(scratch)
 
     def _receipt(self, directory, intent):
         request = intent.request

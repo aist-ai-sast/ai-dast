@@ -96,6 +96,9 @@ They are ordinary engine operations, not agent connector calls.
 
 Page bodies and Jira issue descriptions are never retained in run artifacts.
 
+`dast lookup` reads the same sites for onboarding research; see
+[What research can read](#what-research-can-read).
+
 Both resolve Basic-auth credentials by the refs under `atlassian` in `org.yaml`. Each
 credentials-store entry has this shape:
 
@@ -105,6 +108,43 @@ credentials-store entry has this shape:
 
 Use **separate read-only refs** for Jira and Confluence, even where the service account is shared
 today.
+
+### What research can read
+
+`dast lookup` prints an issue, a page, a thread or a channel by its link, and searches each
+source in its own language. It only reads, and it works with every model backend, because it uses
+the credentials of this installation rather than connectors of a model account. Onboarding research
+is told which sources are configured and starts without the account's connectors.
+
+| Source | Configured by | Search |
+|---|---|---|
+| Jira | `atlassian.site_url` and `jira_credential_ref` | JQL |
+| Confluence | `atlassian.site_url` and `confluence_credential_ref` | CQL |
+| Slack | `slack.site_url` and `slack.credential_ref` | words or a question |
+
+```yaml
+slack:
+  site_url: "https://example.slack.com"
+  credential_ref: slack-readonly
+```
+
+The Slack record is `{"secret": "xoxp-..."}`: the user token of an installed Slack app with the
+user scopes `channels:history`, `channels:read`, `users:read` and `search:read.public`. It reads
+every public channel its user can open; private channels and direct messages stay closed to it.
+The token stops working when that user is deactivated, so prefer a service account. A bot token
+reads only the channels the bot is a member of and cannot search.
+
+Files attached to an issue or a message are named in the output and not downloaded; attach the
+ones research needs to the onboarding conversation.
+
+Store records as the runner account. Outside the engine's services `DAST_ORG_CONFIG` selects the
+installation's `org.yaml`, which names the credential store:
+
+```sh
+DAST_ORG_CONFIG=/path/to/org.yaml dast credentials apply < private-update.json
+```
+
+The input wraps each record in its name: `{"updates": {"slack-readonly": {"secret": "xoxp-..."}}}`.
 
 ### What a tracker query declares: the two JQL placeholders and the regression obligations
 
@@ -164,7 +204,8 @@ capacity discovery described below.
 ### Accepting a new model backend
 
 A compatible backend serves no session — scan job, correction or onboarding research —
-until it has passed acceptance; the plain `model-check` above refuses it too. Onboard a
+until it has passed acceptance; the plain `model-check` above refuses it too,
+and with `--onboarding` warns when only the probe onboarding needs is missing. Onboard a
 model by running, as the runner account:
 
 ```sh
@@ -182,6 +223,8 @@ contract and the job session supervisor, and judges each probe by its effect:
   record says whether the model declared a wait or waited without one;
 - a result satisfies the check contract's full schema;
 - a subagent started with the `Task` tool runs its command and leaves its transcript;
+- a message the operator sends while a command runs is read and shapes the answer; only onboarding
+  research depends on this one, and a backend that fails it still serves scans;
 - every probe session's input and output tokens are read back through the engine's own
   accounting.
 
@@ -190,8 +233,8 @@ job and the call a server's parser can lose intermittently; every other probe ge
 tries and passes on either, and the record says how many tries each needed. The record is
 kept per provider, server URL and model under the history directory's
 `model-acceptance/`; changing any of them needs a new acceptance. The native Anthropic
-service is the reference and needs none. The command prints the record and exits non-zero
-when a probe failed.
+service is the reference and needs none. The command prints the record with what it accepts the
+backend for, `accepted` and `accepted_for_onboarding`, and exits non-zero when a probe failed.
 
 The adapter uses Claude Code's native `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` and
 model-alias environment variables; DAST implements no model protocol or proxy.
@@ -250,7 +293,7 @@ fallback to a paid provider if a local backend fails.
 An explicit compatible connection is supplied through Claude's `--settings` file
 so project settings cannot silently redirect its endpoint or replace its authentication.
 The file is owner-readable and removed after the CLI exits. Existing project hooks,
-settings, MCP servers and permissions load for both scans and onboarding.
+settings and permissions load for both scans and onboarding; MCP servers load for scans only.
 
 A native profile can select a dedicated `auth_directory` for the CLI's login and
 refresh mechanism. Otherwise onboarding uses the host account's existing home and

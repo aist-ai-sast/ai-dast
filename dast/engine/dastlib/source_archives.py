@@ -1,18 +1,31 @@
 """Source archive extraction shared by uploaded resources and pinned repository exports."""
 
+import errno
 import hashlib
+import lzma
 import os
 import shutil
 import stat
 import tarfile
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from dastlib import layout
+
+#: What the format parsers raise for content they cannot read. `RuntimeError` is an encrypted or unsupported ZIP.
+_UNREADABLE = (tarfile.TarError, zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, RuntimeError,
+               UnicodeDecodeError)
+#: System errors that only the archive's own entry names cause: a file where a directory is needed, a name too long.
+_IMPOSSIBLE_NAMES = {errno.EEXIST, errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG}
+
+
+class SourceArchiveInvalid(ValueError):
+    """The content is not a ZIP or TAR that can be extracted safely."""
 
 
 class SourceArchive(BaseModel):
@@ -62,7 +75,23 @@ def _verify(source: BinaryIO, archive: SourceArchive) -> None:
 
 
 def extract_source(archive, destination: Path) -> None:
-    """Extract with the format's parser, preserving safe build-script permissions."""
+    """Extract with the format's parser, preserving safe build-script permissions.
+
+    Content that cannot be extracted raises `SourceArchiveInvalid`; a failure of the host stays an `OSError`.
+    """
+    try:
+        _extract(archive, destination)
+    except _UNREADABLE as error:
+        raise SourceArchiveInvalid(f"the file cannot be extracted as a ZIP or TAR archive: {error}") from error
+    except OSError as error:
+        # The gzip and bzip2 readers report damaged content as an `OSError` without a system error number.
+        if error.errno is not None and error.errno not in _IMPOSSIBLE_NAMES:
+            raise
+        reason = error.strerror or error
+        raise SourceArchiveInvalid(f"the archive is damaged: {reason}") from error
+
+
+def _extract(archive, destination: Path) -> None:
     destination.mkdir(mode=0o700, exist_ok=True)
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as source:
@@ -74,7 +103,7 @@ def extract_source(archive, destination: Path) -> None:
                     or "\\" in entry.filename
                     or ((entry.external_attr >> 16) & 0o170000) == 0o120000
                 ):
-                    raise ValueError("source archive contains an unsafe path or symbolic link")
+                    raise SourceArchiveInvalid("source archive contains an unsafe path or symbolic link")
                 extracted = Path(source.extract(entry, destination))
                 if not entry.is_dir():
                     extracted.chmod(0o600 | ((entry.external_attr >> 16) & 0o111))
@@ -86,4 +115,4 @@ def extract_source(archive, destination: Path) -> None:
     for path in destination.rglob("*"):
         mode = path.lstat().st_mode
         if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
-            raise ValueError("source archive contains an unreadable entry")
+            raise SourceArchiveInvalid("source archive contains an unreadable entry")

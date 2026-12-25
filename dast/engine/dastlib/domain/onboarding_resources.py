@@ -25,10 +25,27 @@ class ResourceInput(BaseModel):
         "DAST imports these into the existing credential file on its host; the conversation retains references only.",
     )
     provenance: str = Field(default="", title="Origin / revision", description="Repository, commit or artifact origin")
+
+
+class ResourceUploadInput(ResourceInput):
+    """An attachment for a task that already has a conversation and earlier attachments."""
+
     replaces: str = Field(default="", title="Replace an existing attachment")
+    message: str = Field(default="", title="Message to DAST", description="Sent together with the file; may stay empty")
+
 
 class ResourceUploadCommand(OnboardingMutation):
-    values: ResourceInput
+    values: ResourceUploadInput
+
+
+class ResourceRemoval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_id: str = Field(min_length=1, title="Attachment")
+
+
+class RemoveResourceCommand(OnboardingMutation):
+    values: ResourceRemoval
 
 
 class OnboardingCreationInput(OnboardingInput):
@@ -65,3 +82,7 @@ class OnboardingResource(BaseModel):
     replaces: str = ""
     credential_refs: tuple[str, ...] = ()
     consumed: bool = False
+    #: Why the content is not what its kind promises; research and the operator are told, and work goes on.
+    problem: str = Field(default="", exclude_if=lambda problem: not problem)
+    #: Withdrawn by the operator: research no longer receives it, and what it replaced stays replaced.
+    removed: bool = Field(default=False, exclude_if=lambda removed: not removed)

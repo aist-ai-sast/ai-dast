@@ -24,7 +24,7 @@ from dastlib.domain.onboarding_models import (
     OnboardingTask,
     TargetKind,
 )
-from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
+from dastlib.domain.onboarding_resources import OnboardingResource, ResourceUploadCommand, ResourceUploadInput
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.gateway import integrators
 from dastlib.onboarding import research_session as research_session_mod
@@ -37,7 +37,7 @@ from dastlib.onboarding.research_session import (
     ResearchTurn,
 )
 from dastlib.onboarding.resources import ResourceStore
-from dastlib.onboarding.store import task_storage_key
+from dastlib.onboarding.store import task_storage_key, turn_workspace
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.container import ContainerExecutor
 from dastlib.preparation.executor import operation_directory
@@ -71,6 +71,7 @@ class Researcher:
         self.result = result
         self.during = during
         self.packets = []
+        self.turns = []
 
     def hand_in(self, task, drafts, accept):
         answer = dict(self.result)
@@ -95,6 +96,7 @@ class Researcher:
     def investigate(self, turn):
         turn.guard()
         self.packets.append(turn.task)
+        self.turns.append(turn)
         self.notes = (turn.drafts / NOTES_FILE).read_text()
         if self.during:
             self.during(turn.task)
@@ -129,7 +131,7 @@ def test_deletion_retries_unsettled_build_cleanup_before_erasing_evidence(isolat
     resources = ResourceStore(worker.store)
     resource, task = resources.attach(task.owner, task.id, ResourceUploadCommand(
         request_id="notes", expected_revision=task.revision,
-        values=ResourceInput(name="notes.txt", kind="document"),
+        values=ResourceUploadInput(name="notes.txt", kind="document"),
     ), io.BytesIO(b"Application notes"))
     directory = operation_directory(executor.root, namespace, request.key)
     (directory / "evidence.log").write_text("Build output")
@@ -233,7 +235,7 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
             "exec('while True:\\n f.write(\"alive\\\\n\"); f.flush(); time.sleep(.05)')"
     executable.write_text("#!/usr/bin/python3\n" + textwrap.dedent(f"""
         import json, subprocess, sys, time
-        json.load(sys.stdin)
+        sys.stdin.readline()
         subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         blocks = [{{'type':'text','text':'Inspecting existing targets'}},
@@ -303,7 +305,7 @@ def test_a_research_session_cannot_read_what_the_host_keeps_for_preparing_runs(i
     transport = tmp_path / "transport"
     transport.write_text("#!/usr/bin/python3\n" + textwrap.dedent(f"""
         import json, os, sys
-        sys.stdin.read()
+        sys.stdin.readline()
         seen = [os.path.exists(path) for path in ({str(neighbour)!r}, {str(held)!r})]
         print(json.dumps({{'type': 'result', 'subtype': 'success', 'structured_output': {{'result': {{
             'decision': 'question', 'message': json.dumps(seen)}}}}}}), flush=True)
@@ -333,7 +335,7 @@ def _task(isolated_dast, session):
 
 
 def _claim(task):
-    return OnboardingClaim(task_id=task.id, owner=task.owner, token="turn", input_revision=task.input_revision)
+    return OnboardingClaim(task_id=task.id, owner=task.owner, token="turn")
 
 
 def _draft():
@@ -469,7 +471,8 @@ def test_archive_publication_survives_intake_removal_and_feeds_a_fresh_source_ru
     resources = ResourceStore(worker.store)
     attachment, task = resources.attach(task.owner, task.id, ResourceUploadCommand(
         request_id="archive", expected_revision=task.revision,
-        values=ResourceInput(name="application.zip", kind="source", provenance="Operator supplied release snapshot"),
+        values=ResourceUploadInput(name="application.zip", kind="source",
+                                   provenance="Operator supplied release snapshot"),
     ), content)
     draft["source_archives"] = {"application": attachment.id}
     ready = worker.run_once()
@@ -834,6 +837,8 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
                 "assert json.loads(os.environ['DAST_ONBOARDING_CLAIM'])['task_id'] == 'synthetic'",
                 "assert 'assets' in json.load(open(packet['target_schema']))['properties']",
                 "open(packet['drafts_directory'] + '/written', 'w').close()",
+                "assert packet['credentials'][0]['credential_refs'] == ['saved-member']",
+                "assert '--strict-mcp-config' in sys.argv",
                 "assert os.environ['UNRELATED_PRIVATE_VALUE'] == 'another-task'",
                 "assert '--restricted' not in sys.argv and '--tools' not in sys.argv",
                 "assert 'Bash' in sys.argv[sys.argv.index('--allowedTools') + 1]",
@@ -877,7 +882,10 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
         request=OnboardingInput(prompt="Inspect archive"),
     )
     checks = threading.Event()
-    result = session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, checks.set))
+    accounts = OnboardingResource(id="accounts", task_id=task.id, name="accounts.json", kind="credentials",
+                                  digest="digest", size=1, credential_refs=("saved-member",), consumed=True)
+    result = session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, checks.set,
+                                              credentials=(accounts,)))
     assert checks.is_set()
     assert result.decision == "question"
     assert secret not in result.model_dump_json()
@@ -1006,6 +1014,329 @@ def test_cleanup_failure_does_not_stop_unrelated_onboarding(isolated_dast, monke
     assert worker.store.get(task.owner, task.id).pending_preparation is not None
 
 
+def _during(worker, task, *writes):
+    """Run one turn whose session meets each of the operator's writes and reports what it was given."""
+    delivered = []
+
+    def work(_task):
+        for write in writes:
+            write()
+            waiting = turn_inbox().unread()
+            delivered.append(waiting[-1].text)
+            turn_inbox().mark_read(waiting[-1].id)
+
+    def turn_inbox():
+        return worker.session.turns[-1].inbox
+
+    worker.session.during = work
+    return worker.run_once(), delivered
+
+
+def test_a_message_read_during_the_turn_is_part_of_the_answer_it_settles(isolated_dast):
+    worker, task, _owner = _task(isolated_dast, Researcher({
+        "decision": "propose", "message": "Ready", "notes": "Observed", "drafts": [_draft()]}))
+
+    def say(body):
+        return lambda: worker.store.add_message(
+            task.owner, task.id, body, expected_revision=task.revision, body=body)
+
+    result, delivered = _during(worker, task, say("Skip the billing pages"), say("And the admin console"))
+    assert ["Skip the billing pages" in delivered[0], "And the admin console" in delivered[1]] == [True, True]
+    assert result.state == OnboardingState.PROPOSED, result.research_error
+    assert len(worker.session.turns) == 1
+
+
+def test_a_message_names_the_attachments_it_refers_to_and_never_reads_as_a_client_command(isolated_dast):
+    worker, task, _owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Which build is deployed?", "notes": "n"}))
+    guide, task = ResourceStore(worker.store).attach(task.owner, task.id, ResourceUploadCommand(
+        request_id="guide", expected_revision=task.revision,
+        values=ResourceUploadInput(name="api-v2.yaml", kind="document")), io.BytesIO(b"paths: {}"))
+    _result, (text,) = _during(worker, task, lambda: worker.store.add_message(
+        task.owner, task.id, "say", expected_revision=task.revision, body="/admin must not be touched, use this",
+        resource_refs=[guide.id]))
+    assert not text.startswith("/") and "/admin must not be touched" in text
+    assert "api-v2.yaml" in text and guide.id in text
+
+
+def test_a_question_asked_while_working_reaches_the_operator_whole(isolated_dast):
+    question = "Which roles exist?\n" + "\n".join(f"{number}. " + "detail " * 20 for number in range(9))
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "continue", "message": "m", "notes": "n"}))
+    worker.session.during = lambda _task: worker.session.turns[-1].progress(said=question)
+    worker.run_once()
+    steps = [step for message in worker.store.get(owner, task.id).messages if message.progress
+             for step in message.progress.steps]
+    assert question in [step.text for step in steps]
+
+
+def test_a_draft_that_cannot_be_read_costs_neither_the_turn_nor_the_next_look(isolated_dast, monkeypatch):
+    worker, task, owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Which stand?", "notes": "n"}))
+    read = worker.admission.outline_files
+    failures = iter([FileNotFoundError("moved while it was listed")])
+
+    def outline_files(current):
+        for failure in failures:
+            raise failure
+        return read(current)
+
+    def work(_task):
+        (worker.admission.drafts_directory(task) / "proposal.yaml").write_text(
+            yaml.safe_dump({"targets": {"researched": {"summary": "A public API"}}}))
+        worker.session.turns[-1].progress(said="Working")
+        assert worker.store.get(owner, task.id).outline is None
+        worker.session.turns[-1].progress(said="Working on")
+        assert worker.store.get(owner, task.id).outline is not None
+
+    monkeypatch.setattr(worker.admission, "outline_files", outline_files)
+    worker.session.during = work
+    result = worker.run_once()
+    assert result.state == OnboardingState.WAITING, result.research_error
+    stopped = worker.store.cancel(owner, task.id, "cancel", expected_revision=result.revision)
+    assert "stopped" in onboarding_document(worker.runtime, stopped)["data"]["draft"]["reason"]
+
+
+def test_an_attachment_leaves_no_copy_and_no_selection_once_it_is_removed(isolated_dast):
+    worker, task, owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Which build is deployed?", "notes": "n"}))
+    resources, attached = ResourceStore(worker.store), {}
+    for name in ("export.csv", "guide.txt"):
+        attached[name], task = resources.attach(owner, task.id, ResourceUploadCommand(
+            request_id=name, expected_revision=task.revision,
+            values=ResourceUploadInput(name=name, kind="document")), io.BytesIO(b"synthetic-customer-row"))
+    task = worker.store.configure(owner, task.id, "settings", expected_input_revision=task.input_revision,
+                                  request=task.request.model_copy(update={
+                                      "resource_refs": [item.id for item in attached.values()]}))
+    waiting = worker.run_once()
+    removed = worker.store.remove_resource(owner, task.id, "remove", expected_revision=waiting.revision,
+                                           resource_id=attached["export.csv"].id)
+    worker.run_once()
+    kept = [path for path in Path(worker.runtime.layout.onboarding_host_dir).rglob("*")
+            if path.is_file() and b"synthetic-customer-row" in path.read_bytes()]
+    assert kept == []
+    assert not (resources.root / attached["export.csv"].id).exists()
+    settings = next(action for action in onboarding_document(worker.runtime, removed)["actions"]
+                    if action["id"] == "configure")
+    assert settings["form_schema"]["default"]["resource_refs"] == [attached["guide.txt"].id]
+
+
+def test_the_copies_a_killed_turn_left_wait_for_its_preparation_and_then_go(isolated_dast, monkeypatch):
+    worker, task, owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Which build is deployed?", "notes": "n"}))
+    worker.store.request_preparation(worker.store.claim(lease_seconds=60), PreparationRequest(
+        key="build", purpose="provision", description="Build it", profile="installed", argv=("make",)))
+    left = turn_workspace(worker.runtime.layout, task, _claim(task)).with_name("killed-inputs")
+    cache = left / "resource" / "source" / "module-cache"
+    cache.mkdir(parents=True)
+    (cache / "module.go").write_text("package module")
+    cache.chmod(0o500)
+
+    def recover(claim, request, **_inputs):
+        assert (cache / "module.go").exists(), "the container still reads these files"
+        receipt = PreparationReceipt(key=request.key, digest="build-digest", purpose=request.purpose,
+                                     description=request.description, profile=request.profile, image_id="",
+                                     container="owned-container", state="completed")
+        worker.store.record_preparation(claim, receipt)
+        return receipt
+
+    monkeypatch.setattr(worker.preparation, "execute", recover)
+    later = worker.store.now() + 120
+    worker.store.now = lambda: later
+    assert worker.run_once().pending_preparation is None
+    assert worker.run_once().state == OnboardingState.WAITING
+    assert not left.exists()
+
+
+def test_cancelling_after_a_killed_turn_leaves_no_attachment_copy(isolated_dast):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "m", "notes": "n"}))
+    claimed = worker.store.get(owner, worker.store.claim(lease_seconds=60).task_id)
+    left = turn_workspace(worker.runtime.layout, task, _claim(task)).with_name("killed-inputs")
+    left.mkdir(parents=True)
+    (left / "export.csv").write_text("synthetic-customer-row")
+    worker.store.cancel(owner, task.id, "cancel", expected_revision=claimed.revision)
+    assert worker.run_once() is None
+    assert not left.exists()
+
+
+@pytest.mark.parametrize("needs", ["nothing", "a removed attachment"])
+def test_a_restarted_worker_takes_up_its_recipe_whatever_the_operator_wrote(isolated_dast, monkeypatch, needs):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "m", "notes": "n"}))
+    attached, task = ResourceStore(worker.store).attach(owner, task.id, ResourceUploadCommand(
+        request_id="guide", expected_revision=task.revision,
+        values=ResourceUploadInput(name="guide.txt", kind="document")), io.BytesIO(b"guide"))
+    request = PreparationRequest(key="build", purpose="provision", description="Build it", profile="installed",
+                                 argv=("make",), resource_refs=(attached.id,) if needs != "nothing" else ())
+    pending = worker.store.request_preparation(worker.store.claim(lease_seconds=60), request)
+    if needs == "nothing":
+        worker.store.add_message(owner, task.id, "hint", expected_revision=pending.revision, body="Use the beta stand")
+    else:
+        worker.store.remove_resource(owner, task.id, "remove", expected_revision=pending.revision,
+                                     resource_id=attached.id)
+
+    def settled(state):
+        return lambda _namespace, request, **_kwargs: PreparationReceipt(
+            key=request.key, digest="d", purpose=request.purpose, description=request.description,
+            profile=request.profile, image_id="", container="owned-container", state=state)
+
+    monkeypatch.setattr(worker.preparation.executor, "prepare", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker.preparation.executor, "execute", settled("completed"))
+    monkeypatch.setattr(worker.preparation.executor, "interrupt", settled("uncertain"))
+    later = worker.store.now() + 120
+    worker.store.now = lambda: later
+    receipt, = worker.run_once().preparation
+    assert receipt.state == ("completed" if needs == "nothing" else "uncertain")
+    assert worker.store.get(owner, task.id).pending_preparation is None
+
+
+@pytest.mark.parametrize("ending", ["cancel", "request_delete"])
+def test_ending_a_task_during_its_preparation_leaves_no_attachment_copy(isolated_dast, monkeypatch, ending):
+    worker, task, owner = _task(isolated_dast, Researcher({"decision": "question", "message": "m", "notes": "n"}))
+    request = PreparationRequest(key="build", purpose="provision", description="Build it", profile="installed",
+                                 argv=("make",))
+    pending = worker.store.request_preparation(worker.store.claim(lease_seconds=60), request)
+    workspace = turn_workspace(worker.runtime.layout, task, _claim(task))
+    copies = workspace.with_name("ended-inputs")
+    for cache in (copies / "module-cache", workspace / "module-cache"):
+        cache.mkdir(parents=True)
+        (cache / "module.go").write_text("package module")
+        cache.chmod(0o500)
+    monkeypatch.setattr(worker.preparation.executor, "interrupt", lambda _namespace, pending, *, guard: (
+        PreparationReceipt(key=pending.key, digest="d", purpose=pending.purpose, description=pending.description,
+                           profile=pending.profile, image_id="", container="owned-container", state="failed")))
+    monkeypatch.setattr(worker.preparation.executor, "discard", lambda *_args: None)
+    getattr(worker.store, ending)(owner, task.id, "end", expected_revision=pending.revision)
+    later = worker.store.now() + 120
+    worker.store.now = lambda: later
+    worker.run_once()
+    assert not copies.exists()
+    assert workspace.exists() == (ending == "cancel")
+
+
+def test_new_settings_are_taken_up_by_a_new_turn_whatever_the_running_one_answers(isolated_dast):
+    worker, task, _owner = _task(isolated_dast, Researcher({
+        "decision": "propose", "message": "Ready", "notes": "Observed", "drafts": [_draft()]}))
+
+    def configure():
+        worker.store.configure(task.owner, task.id, "settings", expected_input_revision=task.input_revision,
+                               request=task.request.model_copy(update={"auto_register": False}))
+
+    def say():
+        worker.store.add_message(task.owner, task.id, "more", expected_revision=task.revision, body="Hurry")
+
+    result, delivered = _during(worker, task, configure, say)
+    assert "Investigation settings updated" in delivered[0] and "`continue`" in delivered[0]
+    assert result.state == OnboardingState.QUEUED
+    assert result.proposal is None
+    assert "Ready" in [message.body for message in result.messages]
+    worker.session.during = None
+    assert worker.run_once().state == OnboardingState.PROPOSED
+    assert worker.session.packets[-1].request.auto_register is False
+
+
+def test_a_recipe_does_not_start_past_an_unread_message(isolated_dast, monkeypatch):
+    session = Researcher({"decision": "execute", "message": "Create the account", "notes": "n", "operation": {
+        "key": "account", "profile": "probe", "purpose": "provision", "description": "Create the account",
+        "argv": ["true"]}})
+    worker, task, _owner = _task(isolated_dast, session)
+    session.during = lambda _task: worker.store.add_message(
+        task.owner, task.id, "stop", expected_revision=task.revision, body="Do not create accounts")
+    monkeypatch.setattr(worker.preparation.executor, "prepare", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker.preparation.executor, "execute",
+                        lambda *_a, **_k: pytest.fail("the recipe ran past the operator's message"))
+    result = worker.run_once()
+    assert result.state == OnboardingState.QUEUED
+    assert result.pending_preparation is None
+    assert any("Create the account" in message.body for message in result.messages)
+
+
+def test_the_operator_reads_the_draft_while_research_writes_it(isolated_dast):
+    worker, task, owner = _task(isolated_dast, Researcher({
+        "decision": "propose", "message": "Ready", "notes": "Observed", "drafts": [_draft()]}))
+    drafts = worker.admission.drafts_directory(task)
+    spec = _draft()["target"]
+    seen = []
+
+    def look():
+        """What the operator's page holds after the session's next event."""
+        worker.session.turns[-1].progress(said="Working")
+        current = worker.store.get(owner, task.id)
+        document = onboarding_document(worker.runtime, current)
+        assert "approve" not in [action["id"] for action in document["actions"]]
+        assert "files" not in document["data"]
+        seen.append(document["data"])
+        return document["data"]
+
+    def write(name, content):
+        path = drafts / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(content if isinstance(content, str) else yaml.safe_dump(content, sort_keys=False))
+
+    def work(_task):
+        assert "draft" not in look()
+        explained = {"summary": "A public API", "components": {"api": "Serves customers"}}
+        write("proposal.yaml", {"targets": {"researched": explained}})
+        data = look()
+        assert data["target-researched"]["description"] == "A public API"
+        assert [row["asset"] for row in data["components-researched"]] == ["api"]
+        assert "checks" not in data and "draft" in data
+        write("researched/target.yaml", spec)
+        write("proposal.yaml", {"targets": {"researched": explained}, "limitations": [
+            {"title": "No admin account", "detail": "Admin pages are not tested", "importance": "decision"}]})
+        data = look()
+        assert data["checks"] and data["limitations"][0]["title"] == "No admin account"
+        write("researched/target.yaml", "assets: [")
+        assert look()["checks"] == data["checks"]
+
+    worker.session.during = work
+    result = worker.run_once()
+    assert result.state == OnboardingState.PROPOSED, result.research_error
+    data = onboarding_document(worker.runtime, result)["data"]
+    assert "draft" not in data and data["files"]
+    assert result.outline is None
+
+
+def test_a_draft_does_not_show_a_credential_value(isolated_dast):
+    secret = "synthetic-draft-password"
+    worker, task, owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Which stand?", "notes": "n"}))
+    worker.store.redactor = ProjectRedactor([(secret, "account.password")], [])
+
+    def work(_task):
+        (worker.admission.drafts_directory(task) / "proposal.yaml").write_text(
+            yaml.safe_dump({"targets": {"researched": {"summary": f"Sign in with {secret}"}}}))
+
+    worker.session.during = work
+    result = worker.run_once()
+    assert result.outline.descriptions[0].summary.startswith("Sign in with")
+    assert secret not in worker.store.get(owner, task.id).model_dump_json()
+
+
+def test_unusable_attachments_are_explained_and_do_not_stop_the_investigation(isolated_dast, tmp_path):
+    session = Researcher({"decision": "question", "message": "Which build is deployed?", "notes": "Read the inputs"})
+    worker, task, _owner = _task(isolated_dast, session)
+    worker.runtime.settings.org["creds_path"] = str(tmp_path / "credentials.json")
+    worker = OnboardingWorker(worker.runtime, session=session)
+    resources = ResourceStore(worker.store)
+    secret = "synthetic-license-value"
+    for name, kind in (("keys.txt", "source"), ("accounts.txt", "credentials")):
+        _resource, task = resources.attach(task.owner, task.id, ResourceUploadCommand(
+            request_id=name, expected_revision=task.revision, values=ResourceUploadInput(name=name, kind=kind),
+        ), io.BytesIO(secret.encode()))
+    received = []
+    session.during = lambda _task: received.append(session.turns[-1].resources[0].source.read_text())
+    result = worker.run_once()
+    assert result.state == OnboardingState.WAITING, result.research_error
+    turn = session.turns[-1]
+    source, = turn.resources
+    assert received == [secret] and source.resource.problem
+    credentials, = turn.credentials
+    assert credentials.problem and secret not in credentials.problem
+    problems = {resource.name: resource.problem for resource in resources.for_task(result)}
+    assert problems == {"keys.txt": source.resource.problem, "accounts.txt": credentials.problem}
+    notice = onboarding_document(worker.runtime, result)["data"]["unusable_attachments"]["reason"]
+    assert all(f"{name}: {problem}" in notice for name, problem in problems.items())
+
+
 def test_private_access_attachment_is_consumed_into_task_owned_secret_references(isolated_dast, tmp_path):
     session = Researcher(
         {"decision": "question", "message": "Which sample records should be created?", "notes": "Inspect fixtures"}
@@ -1022,7 +1353,7 @@ def test_private_access_attachment_is_consumed_into_task_owned_secret_references
         ResourceUploadCommand(
             request_id="private-access",
             expected_revision=task.revision,
-            values=ResourceInput(name="access.json", kind="credentials"),
+            values=ResourceUploadInput(name="access.json", kind="credentials"),
         ),
         io.BytesIO(json.dumps({"member": {"password": secret, "_role": "member"}}).encode()),
     )
@@ -1045,7 +1376,7 @@ def test_private_access_attachment_is_consumed_into_task_owned_secret_references
         task.owner, task.id,
         ResourceUploadCommand(
             request_id="replace-access", expected_revision=resumed.revision,
-            values=ResourceInput(name="new-access.json", kind="credentials", replaces=resource.id),
+            values=ResourceUploadInput(name="new-access.json", kind="credentials", replaces=resource.id),
         ),
         io.BytesIO(json.dumps({"member": {"password": "replacement-test-password"}}).encode()),
     )

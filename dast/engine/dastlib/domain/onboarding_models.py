@@ -120,6 +120,11 @@ class OnboardingMessage(BaseModel):
     created_at: float
     resource_refs: tuple[str, ...] = ()
     progress: ResearchProgress | None = None
+    #: The task's `input_revision` this operator input produced. 0 for the initial request, for input that
+    #: asks nothing of research, and in older records.
+    input_revision: int = Field(default=0, exclude_if=lambda revision: not revision)
+    #: It changes files or settings a turn is started with, so only a new turn can take it up.
+    changes_inputs: bool = Field(default=False, exclude_if=lambda changes: not changes)
 
 
 class ProposedBinding(BaseModel):
@@ -241,17 +246,24 @@ class ProposalLimitation(BaseModel):
         description="`decision` when the operator should weigh it before approving, otherwise `note`")
 
 
-class OnboardingProposal(BaseModel):
+class ProposalOutline(BaseModel):
+    """What a proposal tells the operator about its targets, complete or still being written."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: Older records hold text alone.
+    limitations: tuple[ProposalLimitation | str, ...] = ()
+    descriptions: tuple[ProposalDescription, ...] = ()
+    checks: tuple[ProposalCheck, ...] = ()
+
+
+class OnboardingProposal(ProposalOutline):
+    """The exact revisions the operator approves, with what is told about them."""
 
     summary: str
     targets: tuple[ProposedTarget, ...] = Field(min_length=1)
     #: Accepted so older records still load. Working notes, not written for the operator, so nothing shows it.
     review: dict[str, Any] = Field(default_factory=dict)
-    #: Older records hold text alone.
-    limitations: tuple[ProposalLimitation | str, ...] = ()
-    descriptions: tuple[ProposalDescription, ...] = ()
-    checks: tuple[ProposalCheck, ...] = ()
 
 
 class OnboardingTask(BaseModel):
@@ -265,6 +277,8 @@ class OnboardingTask(BaseModel):
     request: OnboardingInput
     messages: list[OnboardingMessage] = Field(default_factory=list)
     proposal: OnboardingProposal | None = None
+    #: The proposal research is writing now; the finished one takes its place.
+    outline: ProposalOutline | None = Field(default=None, exclude_if=lambda outline: outline is None)
     proposal_digest: str = ""
     approved_digest: str = ""
     approval_request_id: str = ""
@@ -278,6 +292,7 @@ class OnboardingTask(BaseModel):
     storage_receipt: str = ""
     lease_token: str = ""
     lease_until: float = 0
+    #: The newest operator input the current or last research turn has read.
     claimed_input_revision: int = 0
     #: Read from older records only; research keeps its notes in a file beside the drafts.
     research_notes: str = ""
@@ -285,15 +300,39 @@ class OnboardingTask(BaseModel):
     research_turns: int = 0
     preparation: list[PreparationReceipt] = Field(default_factory=list)
     pending_preparation: PreparationRequest | None = None
-    preparation_input_revision: int = 0
     updated_at: float
 
     @model_validator(mode="before")
     @classmethod
-    def _retire_access_projection(cls, value):
+    def _drop_retired_fields(cls, value):
+        """Older records hold fields nothing reads any more."""
         if isinstance(value, dict):
-            value = {key: item for key, item in value.items() if key != "access"}
+            value = {key: item for key, item in value.items() if key not in {"access", "preparation_input_revision"}}
         return value
+
+    @property
+    def input_unread(self) -> bool:
+        """Whether the operator sent something research has not read; its answer then cannot settle the task."""
+        return self.input_revision != self.claimed_input_revision
+
+    @property
+    def accepts_input(self) -> bool:
+        """Whether the operator can still write to this task or change what it works from."""
+        return self.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,
+                                  OnboardingState.DELETING, OnboardingState.DELETED}
+
+    @property
+    def unread_messages(self) -> list[OnboardingMessage]:
+        return [message for message in self.messages if message.input_revision > self.claimed_input_revision]
+
+    @property
+    def read_messages(self) -> list[OnboardingMessage]:
+        return [message for message in self.messages if message.input_revision <= self.claimed_input_revision]
+
+    @property
+    def shown_outline(self) -> ProposalOutline | None:
+        """The draft, while the operator has no finished proposal to read."""
+        return self.outline if self.proposal is None else None
 
     @property
     def publication_failed(self) -> bool:
@@ -329,7 +368,6 @@ class OnboardingClaim(BaseModel):
     task_id: str
     owner: str
     token: str
-    input_revision: int
 
 
 class BlockKind(StrEnum):

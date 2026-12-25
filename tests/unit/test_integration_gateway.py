@@ -184,7 +184,7 @@ def test_initial_files_are_admitted_together_once_before_worker_claim(isolated_d
     assert submit([b"changed", contents[1]]).status_code == 409
     claim = store.claim(lease_seconds=60)
     assert claim.task_id == task_id
-    task = store.current_claim(claim)
+    task = store.held_task(claim)
     resources = ResourceStore(store)
     assert [resources.resolve(task.owner, task.id, row.id)[1].read_bytes()
             for row in resources.for_task(task)] == contents
@@ -218,6 +218,14 @@ def test_onboarding_file_stream_exceeds_command_limit_without_entering_the_dialo
                          query_string={"command": json.dumps(command)}, data=content,
                          content_type="application/octet-stream")
     assert denied.status_code == 404
+    removal = next(row for row in response.json["document"]["actions"] if row["id"] == "remove-attachment")
+    attachment, = response.json["document"]["data"]["resources"]
+    removed = client.post("/integrations/v2/" + removal["href"], headers=headers, json={
+        "request_id": "remove", **removal["context"], "values": {"resource_id": attachment["id"]},
+    })
+    assert removed.status_code == 200, removed.text
+    assert "resources" not in removed.json["document"]["data"]
+    assert all(row["id"] != "remove-attachment" for row in removed.json["document"]["actions"])
 
 
 def test_a_redeploy_grants_the_queue_capability_it_declares_and_withdraws_the_one_it_drops(

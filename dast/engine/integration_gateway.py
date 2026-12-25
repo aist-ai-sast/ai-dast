@@ -70,7 +70,12 @@ from dastlib.domain.onboarding_models import (
     OnboardingMutation,
     OnboardingTaskView,
 )
-from dastlib.domain.onboarding_resources import CreateOnboardingCommand, ResourceIntakeSettings, ResourceUploadQuery
+from dastlib.domain.onboarding_resources import (
+    CreateOnboardingCommand,
+    RemoveResourceCommand,
+    ResourceIntakeSettings,
+    ResourceUploadQuery,
+)
 from dastlib.domain.plan_models import CHECK_STATUSES, PHASES, RUN_STEPS
 from dastlib.domain.queue_control_models import (
     QueueAction,
@@ -622,6 +627,15 @@ def attach_onboarding_resource_v2(task_id, query_data):
     return responses.v2_call(lambda: onboarding_service.attach(
         RUNTIME, g.integrator, task_id, query_data.command, request.stream,
     ))
+
+
+@app.route(ONBOARDING_ADDRESSES["remove-attachment"].full_rule,
+           methods=[ONBOARDING_ADDRESSES["remove-attachment"].method])
+@app.doc(operation_id="removeTargetOnboardingAttachmentV2", security="BearerAuth")
+@app.input(RemoveResourceCommand)
+@app.output(OnboardingTaskView)
+def remove_onboarding_attachment_v2(task_id, json_data):
+    return responses.v2_call(lambda: onboarding_service.remove_attachment(RUNTIME, g.integrator, task_id, json_data))
 
 
 if __name__ == "__main__":

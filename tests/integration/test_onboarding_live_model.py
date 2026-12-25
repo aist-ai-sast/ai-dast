@@ -14,7 +14,7 @@ import yaml
 from dastlib.cli import registry as cli_registry
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingMutation, OnboardingState, TargetKind
-from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
+from dastlib.domain.onboarding_resources import ResourceUploadCommand, ResourceUploadInput
 from dastlib.domain.workflow_models import GrantedAuthority, WorkflowJob
 from dastlib.gateway import integrators, onboarding_service
 from dastlib.onboarding.resources import ResourceStore
@@ -101,7 +101,7 @@ def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_afte
         task.owner, task.id,
         ResourceUploadCommand(
             request_id="api-document", expected_revision=task.revision,
-            values=ResourceInput(name="openapi.json", kind="document"),
+            values=ResourceUploadInput(name="openapi.json", kind="document"),
         ),
         io.BytesIO(json.dumps(document).encode()),
     )
@@ -112,7 +112,8 @@ def test_live_research_reads_attachment_resumes_dialogue_and_publishes_only_afte
         content.seek(0)
         source, task = resources.attach(owner, task.id, ResourceUploadCommand(
             request_id="sources", expected_revision=task.revision,
-            values=ResourceInput(name="application.zip", kind="source", provenance="Operator release source snapshot"),
+            values=ResourceUploadInput(name="application.zip", kind="source",
+                                       provenance="Operator release source snapshot"),
         ), content)
     for _ in range(6):
         current = worker.run_once()
@@ -233,6 +234,42 @@ def test_live_research_changes_an_existing_target_from_the_engines_copy(isolated
     assert yaml.safe_load((Path(published) / "shop" / "target.yaml").read_text())["auth"]["accounts"] == accounts
 
 
+def test_live_research_takes_up_a_message_and_shows_its_draft_within_one_turn(isolated_dast, monkeypatch):
+    worker, _owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
+    owner = onboarding_integrator(worker.runtime, name="local-model-acceptance", targets=("shop",))
+    isolated_dast.add_target("shop", public_api_target("shop"))
+    task = worker.store.create(owner, "create", OnboardingInput(
+        prompt="Change the description of the existing target shop. I send you the exact new text in this chat while "
+        "you work: first run `sleep 40` once with the Bash tool, in the foreground, to give me time. Change nothing "
+        "else, research nothing else, and propose it with an empty-parameters binding. Nothing was verified at "
+        "runtime; say so in the limitations.",
+    ))
+    results, outlines, sent = [], [], False
+    thread = threading.Thread(target=lambda: results.append(worker.run_once()), daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 900
+        while thread.is_alive() and time.monotonic() < deadline:
+            current = worker.store.get(owner, task.id)
+            steps = [step for message in current.messages if message.progress for step in message.progress.steps]
+            if not sent and any(step.actions for step in steps):
+                worker.store.add_message(owner, task.id, "text", expected_revision=current.revision,
+                                         body="The new description is: Catalogue number 7431")
+                sent = True
+            if current.outline is not None:
+                outlines.append(current.outline)
+            time.sleep(.2)
+    finally:
+        worker.stopping.set()
+        thread.join(timeout=30)
+    current, = results
+    assert sent and current.state == OnboardingState.PROPOSED, current.model_dump_json()
+    assert current.research_turns == 1, "the message ended the turn it was sent to"
+    assert current.proposal.descriptions[0].description == "Catalogue number 7431"
+    assert outlines and outlines[-1].descriptions[0].summary
+
+
 def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat_entry(isolated_dast, monkeypatch):
     worker, owner = live_worker(isolated_dast)
     isolated_dast.export_env(monkeypatch)
@@ -244,7 +281,7 @@ def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat
     ))
     _, task = ResourceStore(worker.store).attach(owner, task.id, ResourceUploadCommand(
         request_id="api-document", expected_revision=task.revision,
-        values=ResourceInput(name="api.md", kind="document"),
+        values=ResourceUploadInput(name="api.md", kind="document"),
     ), io.BytesIO(b"# Public catalog API\nGET /products returns a public product list without authentication.\n"))
     namespace = Path(worker.runtime.layout.onboarding_host_dir) / task_storage_key(task)
     prompt = str(Path(worker.runtime.skills_dir) / "onboarding-research.md")

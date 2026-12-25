@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from dastlib.domain.onboarding_models import OnboardingClaim, OnboardingState
-from dastlib.domain.onboarding_resources import ResourceInput, ResourceKind, ResourceUploadCommand
+from dastlib.domain.onboarding_resources import ResourceKind, ResourceUploadCommand, ResourceUploadInput
 from dastlib.gateway.integrators import check_onboarding_access
 from dastlib.hook_payload import HookPayload, denial
 from dastlib.onboarding.admission import ProposalAdmission
@@ -76,7 +76,7 @@ def _claimed_research(runtime):
     """The research turn whose session runs this command."""
     claim = OnboardingClaim.model_validate_json(os.environ[CLAIM_ENVIRONMENT])
     admission = ProposalAdmission(runtime, publisher_for_runtime(runtime))
-    return admission, claim, admission.store.current_claim(claim)
+    return admission, claim, admission.store.held_task(claim)
 
 
 def _check_hand_in(_args, runtime):
@@ -135,7 +135,7 @@ def _attach(args, runtime):
             ResourceUploadCommand(
                 request_id=args.request_id,
                 expected_revision=args.expected_revision,
-                values=ResourceInput(
+                values=ResourceUploadInput(
                     name=args.name, kind=args.kind, provenance=args.provenance, replaces=args.replaces
                 ),
             ),

@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import argparse
-
 from dastlib import secret_scrub as secret_scrub_mod, tracker as tracker_mod
+from dastlib.cli.arguments import positive_int
 from dastlib.registry import spec_models
 
 
@@ -29,7 +28,7 @@ def configure_tracker_issues(parser):
         "--purpose", choices=tuple(spec_models.TrackerQueryPurpose), default="",
     )
     parser.add_argument("--candidate", default="", help="rank summaries against this candidate text")
-    parser.add_argument("--limit", type=_positive_int, default=20)
+    parser.add_argument("--limit", type=positive_int, default=20)
 
 
 def configure_tracker_record(parser):
@@ -64,10 +63,3 @@ def run_tracker_record(args, runtime):
             runtime.layout.database_path,
         ),
     )
-
-
-def _positive_int(value):
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return parsed

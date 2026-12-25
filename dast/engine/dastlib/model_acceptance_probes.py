@@ -28,6 +28,7 @@ from dastlib.model_acceptance import AcceptanceRecord, BackendIdentity, ProbeNam
 from dastlib.observability import token_usage
 from dastlib.run import runner_one_shot, session_registry, session_sandbox
 from dastlib.run.runner_models import SessionOutcome
+from dastlib.run.session_messages import SessionInbox, SessionMessage
 from dastlib.scan_launch import build_job_launch_command, job_session_id
 from dastlib.workflow.agent_contracts import contract_for
 
@@ -44,6 +45,8 @@ LATE_VALUE_COMMAND = "head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \\n' | tee 
 RETRIED = (2, 1)
 EVERY_TIME = (3, 3)
 WAIT_CEILING_SECONDS = 1800
+#: How long the command runs during which the operator message arrives.
+MESSAGE_WINDOW_SECONDS = 20
 GRACE_SECONDS = 30
 POLL_SECONDS = 1
 
@@ -83,6 +86,22 @@ class _Probe:
     note: Callable[[_Session], str] = lambda _session: ""
     #: (tries, passes required).
     policy: tuple[int, int] = RETRIED
+    #: What the session is sent while it works, given its workspace and marker.
+    inbox: Callable[[Path, str], SessionInbox | None] = lambda _workspace, _marker: None
+
+
+class _MessageDuringCommand(SessionInbox):
+    """One operator message, written once the session's command has started."""
+
+    def __init__(self, workspace: Path, marker: str) -> None:
+        self._started = workspace / "started.txt"
+        self._message = SessionMessage("operator", f"The value you need is {marker}.")
+
+    def unread(self):
+        return [self._message] if self._started.exists() else []
+
+    def mark_read(self, message_id):
+        """The probe is judged by the answer, which can carry the value only if the message was read."""
 
 
 def _answered_with(session: _Session, value: str) -> str:
@@ -213,6 +232,11 @@ def _probes(config_directory: Path) -> tuple[_Probe, ...]:
             f"`printf %s {marker} > {workspace / 'proof-subagent.txt'}` with the Bash tool and report back. "
             f"Do not run that command yourself. When it has reported, return `completed` with `detail` set to "
             f"{marker}.\n"), judge_subagent),
+        _Probe(ProbeName.OPERATOR_MESSAGE, envelope, lambda workspace, _marker: (
+            f"Run `touch {workspace / 'started.txt'}; sleep {MESSAGE_WINDOW_SECONDS}` with the Bash tool, in the "
+            "foreground. While it runs the operator sends you a value. Then return `completed` with `detail` set to "
+            "that value; return `none` in `detail` if no message came.\n"),
+            _answered_with, inbox=_MessageDuringCommand),
     )
 
 
@@ -252,6 +276,7 @@ def _run_session(probe: _Probe, try_index: int, harness: _Harness):
         instruction=probe.instruction(workspace, marker),
         attribution=session_registry.SessionAttribution(job_id=probe.name.value, attempt=try_index),
         grace_seconds=GRACE_SECONDS, poll_seconds=POLL_SECONDS, wait_ceiling_seconds=WAIT_CEILING_SECONDS,
+        inbox=probe.inbox(workspace, marker),
     )
     with (workspace / "stream.jsonl").open("w", encoding="utf-8") as log:
         outcome = runner_one_shot.invoke_process(

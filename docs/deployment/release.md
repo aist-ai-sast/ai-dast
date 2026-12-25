@@ -18,6 +18,11 @@ deployment/deploy release --config <config> \
 This ships the code as it stands in your working tree, rebuilds and restarts the stacks, and leaves
 the machine's own toolchain alone — that is a property of the machine, not of the revision.
 
+Onboarding on a compatible model backend needs an acceptance that covers messages sent while research works. When
+the backend was accepted by an engine without that probe, run `dast model-check --acceptance` as the runner account
+after the release. Until then research turns stop with the name of the missing probe; scans keep the acceptance
+they have.
+
 Add `--only gateway`, `--only triage`, `--only backup` or `--only logs` to touch one component. Narrowing does not
 weaken anything: every refusal below still applies.
 
@@ -77,6 +82,11 @@ if the previous build cannot read the current schema, leave the stack down and r
 from the backup taken before the migration — see
 [Backup and recovery](../operations/backup-and-recovery.md).
 
+An engine without the operator-message probe cannot read an acceptance recorded with it, and the release checks
+the acceptance first. On a compatible backend accepted since that probe exists, move the runner checkout back, run
+`dast model-check --acceptance` from it as the runner account, and then release. This is the one `dast` command to
+run before the release: it does not migrate the database.
+
 The deployed code revision and an approved target bundle are separate identities. Releasing or
 rolling back the engine retains the runtime catalog, onboarding dialogue, grants and run data.
 Compatibility with those persisted contracts still needs checking when choosing an older engine.
@@ -101,7 +111,9 @@ Release an integrator that renders the onboarding document before the engine tha
 it: a consumer without one of the block kinds in `required_renderers` disables the form.
 
 An engine without support for this proposal representation (structured limitations,
-explanations of components and checks, `withheld_files`, `proposal_refused`), persisted progress steps,
+explanations of components and checks, `withheld_files`, `proposal_refused`), a draft shown during research
+(`outline`), what research has read of the conversation (`input_revision`, `changes_inputs`), an attachment's
+`problem` or `removed` state, persisted progress steps,
 `deleting`/`deleted` task states or an unfinished publication's `activated_targets`
 cannot read those records. The last one is gone once that publication completes or its
 task is deleted, so settle unfinished publications before rolling back. Stop the worker and gateway before restoring a

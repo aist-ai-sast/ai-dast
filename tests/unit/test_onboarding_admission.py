@@ -12,7 +12,7 @@ import pytest
 import yaml
 from dastlib import kernel
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState, TargetKind
-from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
+from dastlib.domain.onboarding_resources import ResourceUploadCommand, ResourceUploadInput
 from dastlib.onboarding.admission import ProposalAdmission
 from dastlib.onboarding.research_models import parse_research_result
 from dastlib.onboarding.research_session import CLAIM_ENVIRONMENT, REFUSAL_FILE
@@ -59,12 +59,12 @@ class Research:
             content.seek(0)
             self.archive, _task = ResourceStore(self.store).attach(owner, self.task.id, ResourceUploadCommand(
                 request_id="source", expected_revision=self.task.revision,
-                values=ResourceInput(name="app.zip", kind="source", provenance=provenance)), content)
+                values=ResourceUploadInput(name="app.zip", kind="source", provenance=provenance)), content)
         self.resume()
 
     def resume(self):
         self.claim = self.store.claim(lease_seconds=600)
-        self.task = self.store.current_claim(self.claim)
+        self.task = self.store.held_task(self.claim)
         turn_workspace(self.admission.runtime.layout, self.task, self.claim).mkdir(parents=True)
 
     def write(self, target, **files):

@@ -25,7 +25,7 @@ from dastlib.domain.onboarding_resources import (
 from dastlib.onboarding.store import OnboardingConflict, OnboardingStore
 from dastlib.registry.spec_models import SourceEntry
 from dastlib.shared_files import FILE_MODE, create_directory
-from dastlib.source_archives import SourceArchive, extract_source, retain_source_archive
+from dastlib.source_archives import SourceArchive, SourceArchiveInvalid, extract_source, retain_source_archive
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,10 @@ class ResourceMount:
     resource: OnboardingResource
     source: Path
     destination: str
+
+
+class CredentialInputInvalid(ValueError):
+    """The attached credentials cannot be stored; the message never quotes them."""
 
 
 @dataclass(frozen=True)
@@ -57,14 +61,16 @@ class ResourceStore:
     ):
         """Append an attachment and its conversation message exactly once after a durable copy."""
         self.store.get(owner, task_id)
-        with self._stage(owner, task_id, command.request_id, command.values, stream) as staged:
+        with self._stage(owner, task_id, command.request_id, command.values, stream,
+                         replaces=command.values.replaces) as staged:
             task = self.store.attach_resource(
                 owner, command, staged.resource, persist=lambda: self._retain(staged.resource, staged.content),
             )
             return staged.resource, task
 
     @contextmanager
-    def _stage(self, owner: str, task_id: str, request_id: str, values: ResourceInput, stream: BinaryIO):
+    def _stage(self, owner: str, task_id: str, request_id: str, values: ResourceInput, stream: BinaryIO, *,
+               replaces: str = ""):
         create_directory(self.root)
         identity = uuid.uuid5(uuid.NAMESPACE_URL, f"dast-resource:{owner}:{task_id}:{request_id}").hex
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".intake-") as temporary:
@@ -84,7 +90,7 @@ class ResourceStore:
                 digest=digest,
                 size=content.stat().st_size,
                 provenance=values.provenance,
-                replaces=values.replaces,
+                replaces=replaces,
             )
             yield StagedResource(resource, content)
 
@@ -92,8 +98,6 @@ class ResourceStore:
         """Admit the task only after all initial resources are durably stored in its creation transaction."""
         if len(streams) != len(command.values.attachments):
             raise ValueError("each attachment requires exactly one file")
-        if any(item.replaces for item in command.values.attachments):
-            raise ValueError("initial attachments cannot replace existing resources")
         task_id = uuid.uuid5(uuid.NAMESPACE_URL, f"dast-onboarding:{owner}:{command.request_id}").hex
         request = OnboardingInput.model_validate(command.values.model_dump(exclude={"attachments"}))
         with ExitStack() as stack:
@@ -168,9 +172,16 @@ class ResourceStore:
             content = source.read()
         if hashlib.sha256(content).hexdigest() != resource.digest:
             raise ValueError("resource checksum changed")
-        return json.loads(content)
+        try:
+            records = json.loads(content)
+        except ValueError as error:
+            raise CredentialInputInvalid("the file is not JSON") from error
+        if not isinstance(records, dict):
+            raise CredentialInputInvalid("the file is not a JSON mapping of account names to records")
+        return records
 
     def materialize(self, task, directory: Path) -> tuple[ResourceMount, ...]:
+        """The task's readable attachments; a source that is no archive is given as received, with its problem."""
         mounts = []
         directory.mkdir(mode=0o700)
         for resource in self.for_task(task):
@@ -184,17 +195,24 @@ class ResourceStore:
                 shutil.copyfileobj(shared, snapshot)
                 snapshot.flush()
                 self._verify(resource, snapshot)
-            destination = f"/resources/{resource.id}"
-            if resource.kind == ResourceKind.SOURCE:
-                extracted = entry / "source"
-                extract_source(source, extracted)
-                source = extracted
-            else:
-                destination += "/" + resource.name
-            mounts.append(ResourceMount(resource, source, destination))
+            mounts.append(self._mount(resource, source))
         return tuple(mounts)
 
+    @staticmethod
+    def _mount(resource: OnboardingResource, received: Path) -> ResourceMount:
+        directory = f"/resources/{resource.id}"
+        if resource.kind == ResourceKind.SOURCE:
+            extracted = received.with_name("source")
+            try:
+                extract_source(received, extracted)
+                return ResourceMount(resource, extracted, directory)
+            except SourceArchiveInvalid as error:
+                shutil.rmtree(extracted)
+                resource = resource.model_copy(update={"problem": str(error)})
+        return ResourceMount(resource, received, f"{directory}/{resource.name}")
+
     def for_task(self, task) -> tuple[OnboardingResource, ...]:
+        """The attachments in force: neither replaced nor removed."""
         references = list(task.request.resource_refs)
         for message in task.messages:
             references.extend(message.resource_refs)
@@ -202,7 +220,7 @@ class ResourceStore:
             self.store.resource(task.owner, task.id, reference) for reference in dict.fromkeys(references)
         )
         replaced = {resource.replaces for resource in resources if resource.replaces}
-        return tuple(resource for resource in resources if resource.id not in replaced)
+        return tuple(resource for resource in resources if resource.id not in replaced and not resource.removed)
 
     def retain_sources(
         self, task: OnboardingTask, sources: Sequence[SourceEntry], bindings: Mapping[str, str], *, project_root: str,
@@ -243,14 +261,22 @@ class ResourceStore:
         for resource_id in resource_ids:
             self._discard(self.store.resource(task.owner, task.id, resource_id))
 
-    def discard_retired_credentials(self):
-        """Recover interrupted cleanup without retaining cancelled or superseded secret uploads."""
-        for resource in self.store.retired_credential_inputs():
-            try:
-                self._discard(resource)
-            except OSError:
-                # A damaged intake entry must not stop cleanup or research for other tasks.
-                logger.warning("Credential input %s could not be removed; cleanup will retry", resource.id)
+    def discard_retired(self, *, exclusive):
+        """Delete removed attachments and spent private uploads, recovering an interrupted cleanup.
+
+        A task whose turn is reading its attachments keeps them until a later cleanup.
+        """
+        for resource in self.store.retired_inputs():
+            if not os.path.lexists(self.root / resource.id):
+                continue
+            with exclusive(resource.task_id) as held:
+                if not held:
+                    continue
+                try:
+                    self._discard(resource)
+                except OSError:
+                    # A damaged intake entry must not stop cleanup or research for other tasks.
+                    logger.warning("Attachment %s could not be removed; cleanup will retry", resource.id)
 
     def _discard(self, resource):
         with self._directory() as root:

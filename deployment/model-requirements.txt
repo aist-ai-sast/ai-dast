@@ -1,3 +1,4 @@
-# The same official provider client on Kali hosts and in containers.
+# The official clients Kali does not package at a usable version, the same on hosts and in containers.
+slack_sdk==3.53.0
 ollama==0.6.3
 httpx==0.28.1

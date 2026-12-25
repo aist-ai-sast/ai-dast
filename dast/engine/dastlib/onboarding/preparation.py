@@ -4,6 +4,8 @@ import hashlib
 import logging
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from dastlib import org_config
 from dastlib.credentials_store import (
     CredentialChanges,
@@ -12,7 +14,7 @@ from dastlib.credentials_store import (
     stored_records,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind
-from dastlib.onboarding.resources import ResourceMount, ResourceStore
+from dastlib.onboarding.resources import CredentialInputInvalid, ResourceMount, ResourceStore
 from dastlib.onboarding.store import OnboardingConflict, task_storage_key
 from dastlib.preparation.executor import PreparationExecutor
 from dastlib.preparation.models import PreparationInput
@@ -33,6 +35,7 @@ class OnboardingPreparation:
         )
 
     def settle_abandoned(self, *, exclusive):
+        """Stop preparations whose task ended."""
         for task in self.store.abandoned_preparations():
             with exclusive(task.id) as held:
                 if not held:
@@ -52,9 +55,14 @@ class OnboardingPreparation:
                     logger.warning(
                         "Preparation cleanup for task %s will be retried: %s", task.id, self.store.redactor(str(error))
                     )
+
     def execute(self, claim, request, *, resources, guard):
-        task = self.store.current_claim(claim)
-        if task.pending_preparation is not None and task.preparation_input_revision != task.input_revision:
+        """Run a recipe, or take up the pending one; an operator's message waits for it, as in the turn it began in."""
+        task = self.store.held_task(claim)
+        selected = [mount for mount in resources if mount.resource.id in request.resource_refs]
+        if set(request.resource_refs) != {mount.resource.id for mount in selected}:
+            if task.pending_preparation is None:
+                raise ValueError("recipe needs a resource not attached to this task")
             receipt = self.executor.interrupt(task_storage_key(task), request, guard=guard)
             self.store.record_preparation(claim, receipt)
             return receipt
@@ -63,9 +71,6 @@ class OnboardingPreparation:
         except CredentialsUnavailable as unavailable:
             # The worker answers a refused recipe to the research, which then goes on without it.
             raise ValueError(str(unavailable)) from unavailable
-        selected = [mount for mount in resources if mount.resource.id in request.resource_refs]
-        if set(request.resource_refs) != {mount.resource.id for mount in selected}:
-            raise ValueError("recipe needs a resource not attached to this task")
         namespace = task_storage_key(task)
         inputs = [PreparationInput(mount.source, mount.destination, mount.resource.digest) for mount in selected]
         self.executor.prepare(namespace, request, inputs=inputs, guard=guard)
@@ -81,23 +86,31 @@ class OnboardingPreparation:
         return receipt
 
     def import_credentials(self, claim, task):
+        """Move attached credentials into the host store; one that holds none keeps the reason instead."""
         resources = ResourceStore(self.store)
         for resource in resources.for_task(task):
             if resource.kind != ResourceKind.CREDENTIALS:
                 continue
             if not resource.consumed:
-                self.store.current_claim(claim)
-                records = resources.credential_records(task.owner, task.id, resource.id)
-                if not isinstance(records, dict):
-                    raise ValueError("credential input must map local account names to records")
-                updates = {
-                    f"onboarding-{task_storage_key(task)}-{resource.id}.{name}": record
-                    for name, record in records.items()
-                }
-                apply_credentials(self.creds_path, CredentialChanges(updates=updates))
-                task = self.store.record_imported_credentials(claim, resource, tuple(updates))
+                self.store.held_task(claim)
+                try:
+                    changes = self._credential_changes(task, resource, resources)
+                except CredentialInputInvalid as error:
+                    task = self.store.record_resource_problem(claim, resource.id, str(error))
+                    continue
+                apply_credentials(self.creds_path, changes)
+                task = self.store.record_imported_credentials(claim, resource, tuple(changes.updates))
             resources.discard_consumed(task.owner, task.id, resource.id)
         return task
+
+    @staticmethod
+    def _credential_changes(task, resource, resources) -> CredentialChanges:
+        records = resources.credential_records(task.owner, task.id, resource.id)
+        prefix = f"onboarding-{task_storage_key(task)}-{resource.id}"
+        try:
+            return CredentialChanges(updates={f"{prefix}.{name}": record for name, record in records.items()})
+        except ValidationError as error:
+            raise CredentialInputInvalid("each account name must map to a nonempty record of its fields") from error
 
     def evidence_mounts(self, task):
         mounts = []

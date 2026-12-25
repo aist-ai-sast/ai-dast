@@ -225,11 +225,6 @@
             "description": "Repository, commit or artifact origin",
             "title": "Origin / revision",
             "type": "string"
-          },
-          "replaces": {
-            "default": "",
-            "title": "Replace an existing attachment",
-            "type": "string"
           }
         },
         "required": [
@@ -2881,6 +2876,46 @@
         "title": "QueueReceiptView",
         "type": "object"
       },
+      "RemoveResourceCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "request_id": {
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          },
+          "values": {
+            "$ref": "#/components/schemas/RemoveResourceCommand.ResourceRemoval"
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_revision",
+          "values"
+        ],
+        "title": "RemoveResourceCommand",
+        "type": "object"
+      },
+      "RemoveResourceCommand.ResourceRemoval": {
+        "additionalProperties": false,
+        "properties": {
+          "resource_id": {
+            "minLength": 1,
+            "title": "Attachment",
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource_id"
+        ],
+        "title": "ResourceRemoval",
+        "type": "object"
+      },
       "V2ErrorSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3863,6 +3898,78 @@
           }
         ],
         "summary": "Attach Onboarding Resource V2"
+      }
+    },
+    "/integrations/v2/onboarding/tasks/{task_id}/resources/removals": {
+      "post": {
+        "operationId": "removeTargetOnboardingAttachmentV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveResourceCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingTaskView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Remove Onboarding Attachment V2"
       }
     },
     "/integrations/v2/onboarding/tasks/{task_id}/settings": {

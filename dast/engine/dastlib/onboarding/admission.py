@@ -17,6 +17,7 @@ from dastlib.domain.onboarding_models import (
     ProposalCheck,
     ProposalComponent,
     ProposalDescription,
+    ProposalOutline,
     ProposedBinding,
     ProposedTarget,
 )
@@ -118,7 +119,7 @@ class ProposalAdmission:
         """The proposal a result makes, or None when it proposes nothing; refuses with everything found wrong."""
         if result.decision != ResearchDecision.PROPOSE:
             return None
-        task = self.store.current_claim(claim)
+        task = self.store.held_task(claim)
         refused, admitted = [], []
         text = None
         try:
@@ -143,9 +144,43 @@ class ProposalAdmission:
             checks=tuple(check for group in checks for check in group),
         )
 
-    def _proposal_text(self, task) -> ProposalText:
+    def outline_files(self, task: OnboardingTask) -> dict[str, int]:
+        """The files an outline is read from, with when each was last written."""
+        drafts = self.drafts_directory(task)
+        return {
+            str(path): path.stat().st_mtime_ns
+            for path in (drafts / PROPOSAL_FILE, *sorted(drafts.glob(f"*/{TARGET_FILE}"))) if path.is_file()
+        }
+
+    def outline(self, task: OnboardingTask) -> ProposalOutline | None:
+        """What the drafts already say, however incomplete, or None before research explains a target.
+
+        Raises ValueError for a file that cannot be read as it stands.
+        """
+        drafts = self.drafts_directory(task)
+        if not (drafts / PROPOSAL_FILE).exists():
+            return None
+        text = self._proposal_text(task, complete=False)
+        if not text.targets:
+            return None
+        descriptions, checks = [], []
+        for target, explained in text.targets.items():
+            file = drafts / target / TARGET_FILE
+            try:
+                payload = (read_target_payload(file) if file.exists()
+                           else {"assets": [{"id": name} for name in explained.components]})
+                descriptions.append(_description(target, payload, explained))
+                checks += _told_checks(target, payload, explained)
+            except (*TARGET_FILE_ERRORS, AttributeError, KeyError, TypeError) as error:
+                raise ValueError(f"{target}/{TARGET_FILE} cannot be read: {error}") from error
+        return ProposalOutline(limitations=text.limitations, descriptions=descriptions, checks=checks)
+
+    def _proposal_text(self, task, *, complete=True) -> ProposalText:
         try:
-            return ProposalText.model_validate(read_target_payload(self.drafts_directory(task) / PROPOSAL_FILE))
+            payload = read_target_payload(self.drafts_directory(task) / PROPOSAL_FILE)
+            if not complete and isinstance(payload, dict):
+                payload = {"targets": {}, "limitations": [], **payload}
+            return ProposalText.model_validate(payload)
         except TARGET_FILE_ERRORS as error:
             raise ValueError(f"{PROPOSAL_FILE} cannot be read: {error}") from error
         except ValidationError as error:
@@ -201,16 +236,8 @@ class ProposalAdmission:
                                 replaces_revision=judged.replaces, binding=binding,
                                 withheld_files=self._files_with_secrets(manifest.target, judged.replaces, redact))
         validate_binding_publication(self.bundles, target)
-        description = ProposalDescription(
-            target=manifest.target, description=published["description"],
-            scenario=scenario_type_for(published), component_type=published["component_type"],
-            summary=text.summary,
-            components=[ProposalComponent(asset=asset, purpose=text.components[asset])
-                        for asset in _asset_ids(published)],
-        )
-        checks = tuple(check.model_copy(update={"purpose": text.checks[check.id]})
-                       for check in _proposal_checks(manifest.target, published))
-        return target, description, checks
+        return (target, _description(manifest.target, published, text),
+                tuple(_told_checks(manifest.target, published, text)))
 
     def _identity_problems(self, task, draft, payload):
         if payload.get("name") != draft.target:
@@ -364,6 +391,20 @@ class ProposalAdmission:
 
 def _asset_ids(payload):
     return [asset["id"] for asset in payload.get("assets") or ()]
+
+
+def _description(target, payload, text: TargetText) -> ProposalDescription:
+    return ProposalDescription(
+        target=target, description=payload.get("description") or "",
+        scenario=scenario_type_for(payload), component_type=payload.get("component_type") or "", summary=text.summary,
+        components=[ProposalComponent(asset=asset, purpose=text.components.get(asset, ""))
+                    for asset in _asset_ids(payload)],
+    )
+
+
+def _told_checks(target, payload, text: TargetText) -> list[ProposalCheck]:
+    return [check.model_copy(update={"purpose": text.checks.get(check.id, "")})
+            for check in _proposal_checks(target, payload)]
 
 
 def _explained(text: ProposalText, target, judged: _Judged) -> TargetText:

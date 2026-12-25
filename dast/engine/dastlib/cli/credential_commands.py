@@ -22,8 +22,8 @@ def run_credentials(args, runtime):
     except CredentialConflict:
         print(json.dumps({"error": "credential_conflict"}), file=sys.stderr)
         return 3
-    except CredentialsUnavailable:
-        print(json.dumps({"error": "credential_store_unavailable"}), file=sys.stderr)
+    except CredentialsUnavailable as unavailable:
+        print(json.dumps({"error": "credential_store_unavailable", "detail": str(unavailable)}), file=sys.stderr)
         return 4
     print(json.dumps({"changed": changed}))
     return 0

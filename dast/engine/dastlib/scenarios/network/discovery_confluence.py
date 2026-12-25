@@ -110,9 +110,7 @@ def collect_domains(org, cfg, recon_dir, sources):
             if not isinstance(page, dict):
                 raise ValueError("Confluence page configuration must be a mapping")
             response = client.confluence_page(page_id)
-            body = response.get("body") if isinstance(response.get("body"), dict) else {}
-            storage = body.get("storage") if isinstance(body.get("storage"), dict) else {}
-            storage_html = str(storage.get("value") or "")
+            storage_html = atlassian_mod.page_body(response)
             if not storage_html:
                 raise ValueError("page response has no storage body")
             extracted = extract_domains(storage_html, page.get("extraction") or {})

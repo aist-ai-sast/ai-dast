@@ -4,13 +4,19 @@ import io
 import os
 import tarfile
 import zipfile
+from contextlib import nullcontext
 
 import pytest
-from dastlib.domain.onboarding_models import OnboardingInput
-from dastlib.domain.onboarding_resources import ResourceInput, ResourceKind, ResourceUploadCommand
+from dastlib.domain.onboarding_models import OnboardingInput, OnboardingState
+from dastlib.domain.onboarding_resources import ResourceKind, ResourceUploadCommand, ResourceUploadInput
 from dastlib.onboarding.resources import ResourceStore, extract_source
 from dastlib.onboarding.store import OnboardingConflict, OnboardingNotFound, OnboardingStore
 from dastlib.secret_scrub import ProjectRedactor
+from dastlib.source_archives import SourceArchiveInvalid
+
+
+def _discard(resources, *, held=True):
+    resources.discard_retired(exclusive=lambda _task_id: nullcontext(held))
 
 
 def test_secret_intake_cleanup_preserves_live_inputs_and_recovers_after_cancellation(tmp_path, caplog):
@@ -21,19 +27,19 @@ def test_secret_intake_cleanup_preserves_live_inputs_and_recovers_after_cancella
     def attach(task, request_id, kind, replaces=""):
         return resources.attach(task.owner, task.id, ResourceUploadCommand(
             request_id=request_id, expected_revision=task.revision,
-            values=ResourceInput(name="accounts.json", kind=kind, replaces=replaces)),
+            values=ResourceUploadInput(name="accounts.json", kind=kind, replaces=replaces)),
             io.BytesIO(b'{"member":{"password":"acceptance-password"}}'))
 
     first, task = attach(task, "first", ResourceKind.CREDENTIALS)
     second, task = attach(task, "replacement", ResourceKind.CREDENTIALS, first.id)
     document, task = attach(task, "document", ResourceKind.DOCUMENT)
-    resources.discard_retired_credentials()
+    _discard(resources)
     assert not (resources.root / first.id).exists()
     assert resources.credential_records(task.owner, task.id, second.id)["member"]["password"] == "acceptance-password"
     claim = store.claim(lease_seconds=60)
     task = store.record_imported_credentials(claim, second, ("saved-account",))
     # Reconstruct the file owner after an interruption between the durable handoff and unlink.
-    ResourceStore(store).discard_retired_credentials()
+    _discard(ResourceStore(store))
     assert not (resources.root / second.id).exists()
     third, task = attach(task, "cancelled-input", ResourceKind.CREDENTIALS)
     damaged = resources.root / first.id
@@ -41,14 +47,14 @@ def test_secret_intake_cleanup_preserves_live_inputs_and_recovers_after_cancella
     retained = damaged / "unrelated"
     retained.write_text("Do not recursively remove a replaced intake entry")
     store.cancel(task.owner, task.id, "cancel", expected_revision=task.revision)
-    ResourceStore(store).discard_retired_credentials()
+    _discard(ResourceStore(store))
     assert first.id in caplog.text and "cleanup will retry" in caplog.text
     assert retained.is_file()
     assert not (resources.root / third.id).exists()
     retained.unlink()
     damaged.rmdir()
     damaged.write_text("retired secret transfer")
-    ResourceStore(store).discard_retired_credentials()
+    _discard(ResourceStore(store))
     assert not damaged.exists()
     assert resources.resolve(task.owner, task.id, document.id)[1].is_file()
 
@@ -60,7 +66,7 @@ def test_research_receives_a_snapshot_and_shared_links_cannot_redirect_reads(tmp
     resource, task = resources.attach(
         task.owner, task.id,
         ResourceUploadCommand(request_id="guide", expected_revision=task.revision,
-                              values=ResourceInput(name="guide.txt", kind=ResourceKind.DOCUMENT)),
+                              values=ResourceUploadInput(name="guide.txt", kind=ResourceKind.DOCUMENT)),
         io.BytesIO(b"Original application guide"),
     )
     mount, = resources.materialize(task, tmp_path / "inputs")
@@ -98,7 +104,7 @@ def test_attachment_retry_and_cross_task_reference_do_not_change_scope(tmp_path)
             ResourceUploadCommand(
                 request_id="upload",
                 expected_revision=task.revision,
-                values=ResourceInput(name="source.zip", kind=ResourceKind.SOURCE),
+                values=ResourceUploadInput(name="source.zip", kind=ResourceKind.SOURCE),
             ),
             stream=io.BytesIO(content),
         )
@@ -120,6 +126,88 @@ def test_attachment_retry_and_cross_task_reference_do_not_change_scope(tmp_path)
     assert updated.messages[-1].resource_refs == (resource.id,)
 
 
+@pytest.mark.parametrize("damage", ["text", "truncated-gzip", "damaged-bzip2", "encrypted-zip",
+                                    "undecodable-name", "file-as-directory"])
+def test_a_source_that_is_no_archive_reaches_research_as_received(tmp_path, damage):
+    packed = io.BytesIO()
+    if damage == "encrypted-zip":
+        with zipfile.ZipFile(packed, "w") as output:
+            output.writestr("app.py", "print('source')")
+        content = bytearray(packed.getvalue())
+        # The encryption bit of the local and of the central entry.
+        content[content.index(b"PK\x03\x04") + 6] |= 1
+        content[content.index(b"PK\x01\x02") + 8] |= 1
+    elif damage in {"undecodable-name", "file-as-directory"}:
+        with zipfile.ZipFile(packed, "w") as output:
+            output.writestr("é", "a file")
+            output.writestr("é/inside.py", "print('source')")
+        content = packed.getvalue()
+        if damage == "undecodable-name":
+            content = content.replace("é".encode(), b"\xff\xfe")
+    elif damage == "text":
+        content = b"license key list"
+    else:
+        with tarfile.open(fileobj=packed, mode="w:gz" if damage == "truncated-gzip" else "w:bz2") as output:
+            entry = tarfile.TarInfo("app.py")
+            entry.size = 4_000_000
+            output.addfile(entry, io.BytesIO(os.urandom(entry.size)))
+        content = bytearray(packed.getvalue())
+        if damage == "truncated-gzip":
+            del content[len(content) // 2:]
+        else:
+            content[len(content) // 2:len(content) // 2 + 64] = bytes(64)
+    store = OnboardingStore(tmp_path / "control.sqlite", redactor=ProjectRedactor([], []))
+    resources = ResourceStore(store)
+    task = store.create("owner", "create", OnboardingInput(prompt="Inspect this application"))
+    _resource, task = resources.attach(task.owner, task.id, ResourceUploadCommand(
+        request_id="source", expected_revision=task.revision,
+        values=ResourceUploadInput(name="source.bin", kind=ResourceKind.SOURCE),
+    ), io.BytesIO(bytes(content)))
+    mount, = resources.materialize(task, tmp_path / "inputs")
+    assert mount.source.read_bytes() == bytes(content)
+    assert mount.destination.endswith("/source.bin")
+    assert "archive" in mount.resource.problem
+
+
+def test_removing_an_attachment_neither_starts_a_turn_nor_revives_what_it_replaced(tmp_path):
+    store = OnboardingStore(tmp_path / "control.sqlite", redactor=ProjectRedactor([], []))
+    resources = ResourceStore(store)
+    task = store.create("owner", "create", OnboardingInput(prompt="Inspect this application"))
+
+    def attach(task, request_id, replaces="", message=""):
+        return resources.attach(task.owner, task.id, ResourceUploadCommand(
+            request_id=request_id, expected_revision=task.revision,
+            values=ResourceUploadInput(name=f"{request_id}.txt", kind=ResourceKind.DOCUMENT, replaces=replaces,
+                                 message=message)), io.BytesIO(request_id.encode()))
+
+    guide, task = attach(task, "guide", message="Start with the login chapter")
+    assert "Start with the login chapter" in task.messages[-1].body and "guide.txt" in task.messages[-1].body
+    revised, task = attach(task, "revised", replaces=guide.id)
+    waiting = store.finish(store.claim(lease_seconds=60), message="Which role should be used?")
+
+    def remove():
+        return store.remove_resource(task.owner, task.id, "remove", expected_revision=waiting.revision,
+                                     resource_id=revised.id)
+
+    removed = remove()
+    assert remove() == removed
+    assert removed.state == OnboardingState.WAITING
+    assert resources.for_task(removed) == ()
+    assert store.claim(lease_seconds=60) is None
+    _discard(resources, held=False)
+    assert (resources.root / revised.id).exists(), "a turn was still reading it"
+    _discard(resources)
+    assert not (resources.root / revised.id).exists()
+    with pytest.raises(OnboardingConflict):
+        attach(removed, "late", replaces=revised.id)
+    for gone in (guide, revised):
+        with pytest.raises(OnboardingConflict, match="already replaced or removed"):
+            store.remove_resource(task.owner, task.id, f"again-{gone.id}", expected_revision=removed.revision,
+                                  resource_id=gone.id)
+    with pytest.raises(OnboardingNotFound):
+        store.remove_resource("foreign-owner", task.id, "foreign", expected_revision=1, resource_id=revised.id)
+
+
 def test_replacing_an_invalid_archive_resumes_the_same_conversation(tmp_path):
     store = OnboardingStore(tmp_path / "control.sqlite", redactor=ProjectRedactor([], []))
     task = store.create("owner", "create", OnboardingInput(prompt="Inspect this application"))
@@ -130,19 +218,18 @@ def test_replacing_an_invalid_archive_resumes_the_same_conversation(tmp_path):
         ResourceUploadCommand(
             request_id="broken",
             expected_revision=task.revision,
-            values=ResourceInput(name="source.zip", kind=ResourceKind.SOURCE),
+            values=ResourceUploadInput(name="source.zip", kind=ResourceKind.SOURCE),
         ),
         io.BytesIO(b"not an archive"),
     )
-    with pytest.raises(tarfile.ReadError):
-        resources.materialize(task, tmp_path / "first")
+    assert resources.materialize(task, tmp_path / "first")[0].resource.problem
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as output:
         output.writestr("app.py", "print('real source')")
     replacement = ResourceUploadCommand(
         request_id="fixed",
         expected_revision=task.revision,
-        values=ResourceInput(name="fixed.zip", kind=ResourceKind.SOURCE, replaces=broken.id),
+        values=ResourceUploadInput(name="fixed.zip", kind=ResourceKind.SOURCE, replaces=broken.id),
     )
     fixed, task = resources.attach(task.owner, task.id, replacement, io.BytesIO(archive.getvalue()))
     assert resources.attach(task.owner, task.id, replacement, io.BytesIO(archive.getvalue()))[1] == task
@@ -174,7 +261,7 @@ def test_source_traversal_cannot_overwrite_a_sibling(tmp_path, format_name):
             entry = tarfile.TarInfo("../protected")
             entry.size = len(b"corrupted")
             output.addfile(entry, io.BytesIO(b"corrupted"))
-    with pytest.raises((ValueError, tarfile.FilterError)):
+    with pytest.raises(SourceArchiveInvalid):
         extract_source(archive, tmp_path / "extracted")
     assert protected.read_text() == "keep"
 
@@ -186,7 +273,7 @@ def test_source_links_cannot_reach_host_files(tmp_path):
         link.type = tarfile.SYMTYPE
         link.linkname = "/etc/passwd"
         output.addfile(link)
-    with pytest.raises(tarfile.FilterError):
+    with pytest.raises(SourceArchiveInvalid):
         extract_source(archive, tmp_path / "extracted")
 
 

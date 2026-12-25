@@ -98,12 +98,22 @@ def stored_records(refs, creds_path) -> dict:
     """
     if not refs:
         return {}
-    store = load_credentials_store(creds_path)
+    store = load_credentials_store(_configured(creds_path))
     if store is None:
         raise CredentialsUnavailable("the credentials store cannot be read")
     if missing := sorted(set(refs) - store.keys()):
         raise CredentialsUnavailable(f"the credentials store holds no record for {', '.join(missing)}")
+    if malformed := sorted(ref for ref in refs if not isinstance(store[ref], dict)):
+        raise CredentialsUnavailable(f"the credentials store's record is not a mapping for {', '.join(malformed)}")
     return {ref: store[ref] for ref in refs}
+
+
+def _configured(creds_path):
+    if not str(creds_path or "").strip():
+        raise CredentialsUnavailable(
+            "credential store is not configured: the configuration in use names no creds_path; "
+            "DAST_ORG_CONFIG selects the installation's org.yaml")
+    return creds_path
 
 
 def _read_for_update(path: Path) -> dict:
@@ -126,8 +136,7 @@ def _update(creds_path, change: Callable[[dict], int]) -> int:
     Every writer goes through here; direct file edits do not take the lock. A configured symlink is resolved
     once so readers keep its identity.
     """
-    if not str(creds_path or "").strip():
-        raise CredentialsUnavailable("credential store is not configured")
+    creds_path = _configured(creds_path)
     try:
         path = Path(creds_path).expanduser().resolve()
         descriptor = os.open(str(path) + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)

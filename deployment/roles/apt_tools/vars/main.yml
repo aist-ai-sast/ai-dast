@@ -279,6 +279,7 @@ apt_tools_required:
   - python3-pydantic
   - python3-zxcvbn
   - python3-bs4
+  - python3-markdownify
   - python3-idna
   - python3-structlog
   - python3-prometheus-client

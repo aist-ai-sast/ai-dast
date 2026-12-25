@@ -15,6 +15,7 @@ from dastlib.domain.onboarding_models import (
     NoticeLevel,
     OnboardingProposal,
     ProposalLimitation,
+    ProposalOutline,
     ProposedTarget,
 )
 from dastlib.domain.plan_models import PlanSection
@@ -50,6 +51,43 @@ class RenderedProposal:
     complete: bool
 
 
+class _Page:
+    """The blocks of one document, in reading order."""
+
+    def __init__(self):
+        self.blocks: list[DocumentBlock] = []
+        self.data: dict = {}
+
+    def add(self, block_id, kind, tab, title, content, **options):
+        self.blocks.append(DocumentBlock(id=block_id, kind=kind, title=title, data_key=block_id, tab=tab,
+                                         required=True, **options))
+        self.data[block_id] = content
+
+    def target(self, name, outline: ProposalOutline, facts):
+        described = next((item for item in outline.descriptions if item.target == name), None)
+        self.add(f"target-{name}", BlockKind.FACTS, DocumentTab.OVERVIEW, name, {
+            "description": (described.summary or described.description) if described else "",
+            "items": facts,
+        })
+
+    def overview(self, outline: ProposalOutline):
+        decisions = [item for item in map(_limitation, outline.limitations)
+                     if item.importance == LimitationImportance.DECISION]
+        if decisions:
+            self.add("attention", BlockKind.POINTS, DocumentTab.OVERVIEW, "Check before approving", _dump(decisions))
+        for described in filter(lambda item: item.components, outline.descriptions):
+            self.add(f"components-{described.target}", BlockKind.TABLE, DocumentTab.OVERVIEW,
+                     "Components" if len(outline.descriptions) == 1 else f"Components of {described.target}",
+                     _components(outline, described), columns={
+                "asset": "Component", "purpose": "What it is for and what is at risk", "checks": "Checks",
+            })
+
+    def limitations(self, outline: ProposalOutline):
+        if outline.limitations:
+            self.add("limitations", BlockKind.POINTS, DocumentTab.LIMITATIONS, "",
+                     _dump(map(_limitation, outline.limitations)), count=len(outline.limitations))
+
+
 class ProposalView:
     """Reads the revisions a proposal names; they are content-addressed, so this is what will be published."""
 
@@ -60,13 +98,7 @@ class ProposalView:
         self.redact = redact
 
     def render(self, proposal: OnboardingProposal) -> RenderedProposal:
-        blocks, data, files, complete = [], {}, [], True
-
-        def add(block_id, kind, tab, title, content, **options):
-            blocks.append(DocumentBlock(id=block_id, kind=kind, title=title, data_key=block_id, tab=tab,
-                                        required=True, **options))
-            data[block_id] = content
-
+        page, files, complete = _Page(), [], True
         for proposed in proposal.targets:
             facts = [_publication(proposed), *_check_counts(proposal, proposed.target)]
             try:
@@ -75,44 +107,45 @@ class ProposalView:
                 files += self._files(proposed)
             except (*TARGET_FILE_ERRORS, BundleInvalid, SpecDeclarationInvalid) as error:
                 logger.warning("proposed target %s cannot be shown: %s", proposed.target, self.redact(str(error)))
-                add(f"unreadable-{proposed.target}", BlockKind.NOTICE, "", "The proposed files cannot be read", Notice(
-                    level=NoticeLevel.ERROR, reason=self.redact(_unreadable(error)),
-                    next=f"Send a message to have DAST prepare {proposed.target} again.",
-                ).model_dump(mode="json"))
+                page.add(f"unreadable-{proposed.target}", BlockKind.NOTICE, "", "The proposed files cannot be read",
+                         Notice(
+                             level=NoticeLevel.ERROR, reason=self.redact(_unreadable(error)),
+                             next=f"Send a message to have DAST prepare {proposed.target} again.",
+                         ).model_dump(mode="json"))
                 complete = False
-            described = next((item for item in proposal.descriptions if item.target == proposed.target), None)
-            add(f"target-{proposed.target}", BlockKind.FACTS, DocumentTab.OVERVIEW, proposed.target, {
-                "description": (described.summary or described.description) if described else "",
-                "items": facts,
-            })
-        limitations = [_limitation(item) for item in proposal.limitations]
-        decisions = [item for item in limitations if item.importance == LimitationImportance.DECISION]
-        if decisions:
-            add("attention", BlockKind.POINTS, DocumentTab.OVERVIEW, "Check before approving", _dump(decisions))
-        for described in filter(lambda item: item.components, proposal.descriptions):
-            add(f"components-{described.target}", BlockKind.TABLE, DocumentTab.OVERVIEW,
-                "Components" if len(proposal.targets) == 1 else f"Components of {described.target}",
-                _components(proposal, described), columns={
-                "asset": "Component", "purpose": "What it is for and what is at risk", "checks": "Checks",
-            })
-        if proposal.checks:
-            add("checks", BlockKind.CHECKS, DocumentTab.CHECKS, "", self._checks(proposal),
-                count=len(proposal.checks), columns=_check_columns(proposal))
+            page.target(proposed.target, proposal, facts)
+        page.overview(proposal)
+        self._add_checks(page, proposal)
         if files:
-            add("files", BlockKind.FILES, DocumentTab.FILES, "", files, count=len(files))
-        if limitations:
-            add("limitations", BlockKind.POINTS, DocumentTab.LIMITATIONS, "", _dump(limitations),
-                count=len(limitations))
+            page.add("files", BlockKind.FILES, DocumentTab.FILES, "", files, count=len(files))
+        page.limitations(proposal)
         bindings = [
             {"target": target.target, "repository": target.binding.source_repo_key,
              "parameters": target.binding.parameter_snapshot}
             for target in proposal.targets if target.binding is not None
         ]
         if bindings:
-            add("bindings", BlockKind.TABLE, DocumentTab.BINDING, "Launch settings of this project", bindings, columns={
-                "target": "Target", "repository": "Repository", "parameters": "Parameters",
-            })
-        return RenderedProposal(blocks, data, complete)
+            page.add("bindings", BlockKind.TABLE, DocumentTab.BINDING, "Launch settings of this project", bindings,
+                     columns={"target": "Target", "repository": "Repository", "parameters": "Parameters"})
+        return RenderedProposal(page.blocks, page.data, complete)
+
+    def render_outline(self, outline: ProposalOutline) -> RenderedProposal:
+        """The proposal as far as it is written: no files, launch settings or anything to approve."""
+        page = _Page()
+        for described in outline.descriptions:
+            page.target(described.target, outline, [
+                _fact("publication", "Publication", "Draft, not ready for approval"),
+                *_check_counts(outline, described.target),
+            ])
+        page.overview(outline)
+        self._add_checks(page, outline)
+        page.limitations(outline)
+        return RenderedProposal(page.blocks, page.data, complete=False)
+
+    def _add_checks(self, page, outline):
+        if outline.checks:
+            page.add("checks", BlockKind.CHECKS, DocumentTab.CHECKS, "", self._checks(outline),
+                     count=len(outline.checks), columns=_check_columns(outline))
 
     def _checks(self, proposal):
         titles = {skill: self.describe_check(skill) for skill in {check.skill for check in proposal.checks}}

@@ -94,6 +94,7 @@ def test_existing_task_loads_without_retired_access_projection(tmp_path):
     task = store.create("a", "create", _request())
     payload = task.model_dump(mode="json")
     payload["access"] = {"credential_refs": ["legacy-account"], "aws_profiles": []}
+    payload["preparation_input_revision"] = 1
     with sqlite3.connect(store.database) as connection:
         connection.execute("UPDATE onboarding_tasks SET document=? WHERE id=?", (json.dumps(payload), task.id))
     assert "access" not in store.get("a", task.id).model_dump()

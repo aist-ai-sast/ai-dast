@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from dastlib import kernel
 from dastlib.domain.onboarding_models import (
@@ -20,6 +21,7 @@ from dastlib.domain.onboarding_models import (
     OnboardingState,
     OnboardingTask,
     ProgressStep,
+    ProposalOutline,
     ResearchProgress,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind, ResourceUploadCommand
@@ -30,7 +32,8 @@ from dastlib.shared_files import create_directory, share_file
 
 # The chat keeps the latest steps; the session log retains the complete redacted stream.
 PROGRESS_STEPS = 100
-PROGRESS_STEP_TEXT = 600
+PROGRESS_COMMAND_TEXT = 600
+_INPUTS = "-inputs"
 
 
 class OnboardingNotFound(LookupError):
@@ -39,6 +42,13 @@ class OnboardingNotFound(LookupError):
 
 class OnboardingConflict(ValueError):
     """The requested transition no longer applies to the current conversation."""
+
+
+class TaskIdentity(NamedTuple):
+    """What names a task and its directory."""
+
+    owner: str
+    id: str
 
 
 def task_storage_key(task) -> str:
@@ -54,6 +64,19 @@ def task_directory(layout, task) -> Path:
 def turn_workspace(layout, task, claim) -> Path:
     """One research turn's private directory."""
     return task_directory(layout, task) / "research" / claim.token
+
+
+def turn_inputs(layout, task, claim) -> Path:
+    """One research turn's copies of the attachments, beside its workspace."""
+    return turn_workspace(layout, task, claim).with_name(f"{claim.token}{_INPUTS}")
+
+
+def kept_inputs(layout) -> dict[Path, list[Path]]:
+    """The attachment copies still on disk, by the `task_directory` that holds them."""
+    kept: dict[Path, list[Path]] = {}
+    for copies in Path(layout.onboarding_host_dir).glob(f"*/research/*{_INPUTS}"):
+        kept.setdefault(copies.parents[1], []).append(copies)
+    return kept
 
 
 class OnboardingStore:
@@ -147,6 +170,10 @@ class OnboardingStore:
 
     def attach_resource(self, owner: str, command: ResourceUploadCommand, resource: OnboardingResource, *, persist):
         body = {"operation": "resource", "revision": command.expected_revision, **resource.model_dump(mode="json")}
+        attached = f"Attached {resource.name}"
+        if message := command.values.message.strip():
+            body["message"] = message
+            attached = f"{message}\n\n{attached}"
         with self._transaction() as connection:
             repeated = self._command(connection, owner, command.request_id, body)
             if repeated is not None:
@@ -154,17 +181,30 @@ class OnboardingStore:
             task = self._load(connection, owner, resource.task_id)
             self._expected(task, command.expected_revision, allow_earlier=not resource.replaces)
             if resource.replaces:
-                self._resource(connection, owner, task.id, resource.replaces)
-                if connection.execute(
-                    "SELECT 1 FROM onboarding_resources WHERE owner=? AND task_id=? "
-                    "AND json_extract(document, '$.replaces')=?",
-                    (owner, task.id, resource.replaces),
-                ).fetchone():
-                    raise OnboardingConflict("attachment was already replaced; reload the current inputs")
-            self.append_input(task, body=f"Attached {resource.name}", resource_refs=(resource.id,))
+                self._require_in_force(connection, owner, task.id, resource.replaces)
+            self.append_input(task, body=attached, resource_refs=(resource.id,), changes_inputs=True)
             persist()
             self._insert_resource(connection, owner, resource)
             return self._commit_command(connection, task, command.request_id, body)
+
+    def remove_resource(self, owner, task_id, request_id, *, expected_revision, resource_id):
+        """Withdraw one attachment without starting a turn; the host worker deletes its file."""
+        command = {
+            "operation": "remove-resource", "task_id": task_id, "revision": expected_revision,
+            "resource_id": resource_id,
+        }
+        with self._transaction() as connection:
+            repeated = self._command(connection, owner, request_id, command)
+            if repeated is not None:
+                return repeated
+            task = self._load(connection, owner, task_id)
+            self._expected(task, expected_revision, allow_earlier=True)
+            self._require_accepting(task)
+            self._require_in_force(connection, owner, task_id, resource_id)
+            resource = self._change_resource(connection, task, resource_id, removed=True)
+            task.messages.append(self._message(MessageRole.OPERATOR, f"Removed {resource.name}"))
+            task.revision += 1
+            return self._commit_command(connection, task, request_id, command)
 
     @staticmethod
     def _insert_resource(connection, owner, resource):
@@ -191,35 +231,60 @@ class OnboardingStore:
             raise OnboardingConflict("resource identity does not match its conversation")
         return resource
 
+    def _require_in_force(self, connection, owner, task_id, resource_id):
+        if self._resource(connection, owner, task_id, resource_id).removed or connection.execute(
+            "SELECT 1 FROM onboarding_resources WHERE owner=? AND task_id=? AND json_extract(document, '$.replaces')=?",
+            (owner, task_id, resource_id),
+        ).fetchone():
+            raise OnboardingConflict("attachment was already replaced or removed; reload the current inputs")
+
+    def _change_resource(self, connection, task, resource_id, **changes) -> OnboardingResource:
+        """Update the stored attachment itself, so a change made since the caller read it is kept."""
+        changed = self._resource(connection, task.owner, task.id, resource_id).model_copy(update=changes)
+        connection.execute(
+            "UPDATE onboarding_resources SET document=? WHERE owner=? AND task_id=? AND id=?",
+            (changed.model_dump_json(), task.owner, task.id, resource_id),
+        )
+        return changed
+
+    def record_resource_problem(self, claim, resource_id, problem: str) -> OnboardingTask:
+        """Keep why an attachment cannot be used as its kind, for the operator and every later turn."""
+        with self._transaction() as connection:
+            task = self._held(connection, claim)
+            problem = self.redactor(problem)
+            if self._resource(connection, task.owner, task.id, resource_id).problem != problem:
+                self._change_resource(connection, task, resource_id, problem=problem)
+                task.revision += 1
+                self._write(connection, task)
+            return task
+
     def record_imported_credentials(self, claim, resource: OnboardingResource, references):
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            if task.input_revision != claim.input_revision:
-                raise OnboardingConflict("operator input changed before credential handoff")
-            imported = resource.model_copy(update={"credential_refs": tuple(references), "consumed": True})
-            changed = connection.execute(
-                "UPDATE onboarding_resources SET document=? WHERE owner=? AND task_id=? AND id=?",
-                (imported.model_dump_json(), task.owner, task.id, resource.id),
-            )
-            if not changed.rowcount:
-                raise OnboardingNotFound("resource is not attached to this task")
+            self._change_resource(connection, task, resource.id, credential_refs=tuple(references), consumed=True)
             task.revision += 1
             self._write(connection, task)
             return task
 
-    def retired_credential_inputs(self) -> list[OnboardingResource]:
-        """Consumed, replaced or cancelled inputs cannot become active again."""
+    def retired_inputs(self) -> list[OnboardingResource]:
+        """Removed attachments, and private inputs that were consumed, replaced or cancelled."""
         with self._transaction() as connection:
             rows = connection.execute(
                 "SELECT r.owner, r.task_id, r.id FROM onboarding_resources r "
                 "JOIN onboarding_tasks t ON t.id=r.task_id AND t.owner=r.owner "
-                "WHERE json_extract(r.document, '$.kind')=? AND ("
+                "WHERE json_extract(r.document, '$.removed')=1 OR (json_extract(r.document, '$.kind')=? AND ("
                 "json_extract(r.document, '$.consumed')=1 OR json_extract(t.document, '$.state')=? OR "
                 "EXISTS (SELECT 1 FROM onboarding_resources newer WHERE newer.owner=r.owner "
-                "AND newer.task_id=r.task_id AND json_extract(newer.document, '$.replaces')=r.id))",
+                "AND newer.task_id=r.task_id AND json_extract(newer.document, '$.replaces')=r.id)))",
                 (ResourceKind.CREDENTIALS, OnboardingState.CANCELLED),
             ).fetchall()
             return [self._resource(connection, *row) for row in rows]
+
+    def identities(self) -> list[TaskIdentity]:
+        """Every task, without reading its conversation."""
+        with self._transaction() as connection:
+            rows = connection.execute("SELECT owner, id FROM onboarding_tasks").fetchall()
+        return [TaskIdentity(*row) for row in rows]
 
     def pending_tasks(self, state: OnboardingState) -> list[OnboardingTask]:
         with self._transaction() as connection:
@@ -318,15 +383,20 @@ class OnboardingStore:
         if not (1 <= revision <= task.revision if allow_earlier else task.revision == revision):
             raise OnboardingConflict("task revision changed; reload the conversation")
 
-    def append_input(self, task: OnboardingTask, *, body: str, resource_refs=()):
-        """Apply operator input inside the caller's held task transaction."""
-        if task.state in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,
-                          OnboardingState.DELETING, OnboardingState.DELETED}:
+    @staticmethod
+    def _require_accepting(task):
+        if not task.accepts_input:
             raise OnboardingConflict("this task is not accepting messages")
+
+    def append_input(self, task: OnboardingTask, *, body: str, resource_refs=(), changes_inputs=False):
+        """Apply operator input inside the caller's held task transaction."""
+        self._require_accepting(task)
         if not body.strip() and not resource_refs:
             raise OnboardingConflict("message has no content")
-        task.messages.append(self._message(MessageRole.OPERATOR, body, resource_refs))
         task.input_revision += 1
+        task.messages.append(self._message(MessageRole.OPERATOR, body, resource_refs).model_copy(update={
+            "input_revision": task.input_revision, "changes_inputs": changes_inputs,
+        }))
         task.revision += 1
         # The last proposal stays readable while it is reworked; without its approval it cannot be published.
         task.approved_digest = task.approval_request_id = ""
@@ -380,7 +450,7 @@ class OnboardingStore:
             task.request = updated
             self.append_input(
                 task, body="Investigation settings updated.\n" + "\n".join(changes),
-                resource_refs=task.request.resource_refs,
+                resource_refs=task.request.resource_refs, changes_inputs=True,
             )
             return self._commit_command(connection, task, request_id, command)
 
@@ -409,9 +479,7 @@ class OnboardingStore:
             ))
             task.revision += 1
             self._write(connection, task)
-            return OnboardingClaim(
-                task_id=task.id, owner=task.owner, token=task.lease_token, input_revision=task.input_revision
-            )
+            return OnboardingClaim(task_id=task.id, owner=task.owner, token=task.lease_token)
 
     def _held(self, connection, claim: OnboardingClaim) -> OnboardingTask:
         task = self._load(connection, claim.owner, claim.task_id)
@@ -431,26 +499,38 @@ class OnboardingStore:
             task.lease_until = self.now() + lease_seconds
             self._write(connection, task)
 
-    def current_claim(self, claim: OnboardingClaim) -> OnboardingTask:
-        """Authorize a new operation against both the lease and its exact operator input."""
+    def held_task(self, claim: OnboardingClaim) -> OnboardingTask:
+        """The task while this claim still owns it. New operator input is for its session to read, not a loss."""
+        with self._transaction() as connection:
+            return self._held(connection, claim)
+
+    def mark_read(self, claim: OnboardingClaim, message_id: str) -> None:
+        """Advance what research has read to this message, unless something up to it needs a new turn."""
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            if task.input_revision != claim.input_revision:
-                raise OnboardingConflict("operator input changed during research")
-            return task
+            taken = next((message.input_revision for message in task.unread_messages if message.id == message_id), 0)
+            for message in task.unread_messages:
+                if message.changes_inputs or message.input_revision > taken:
+                    break
+                task.claimed_input_revision = message.input_revision
+            self._write(connection, task)
 
     def record_progress(self, claim: OnboardingClaim, *, said: str = "", did: str = ""):
-        """Add what the session said, or count a command it ran under what it said last."""
+        """Add what the session said, or count a command it ran under what it said last.
+
+        What it said is kept whole: it may be a question to the operator.
+        """
         with self._transaction() as connection:
             task = self._held(connection, claim)
             for index, message in enumerate(task.messages):
                 if message.id == claim.token and message.progress is not None:
                     steps = message.progress.steps
                     if said or not steps:
-                        steps = (*steps, ProgressStep(at=self.now(), text=self._progress_text(said or did)))
+                        steps = (*steps, ProgressStep(
+                            at=self.now(), text=self.redactor(said) or self._command_text(did)))
                     if did:
                         steps = (*steps[:-1], steps[-1].model_copy(update={
-                            "actions": steps[-1].actions + 1, "latest_action": self._progress_text(did),
+                            "actions": steps[-1].actions + 1, "latest_action": self._command_text(did),
                         }))
                     task.messages[index] = message.model_copy(update={
                         "progress": message.progress.model_copy(update={"steps": steps[-PROGRESS_STEPS:]}),
@@ -458,8 +538,17 @@ class OnboardingStore:
                     self._write(connection, task)
                     break
 
-    def _progress_text(self, text):
-        return kernel.one_line(self.redactor(text), PROGRESS_STEP_TEXT)
+    def record_outline(self, claim: OnboardingClaim, outline: ProposalOutline) -> None:
+        """Keep the draft the operator reads. Like progress, it changes nothing an action could refer to."""
+        outline = ProposalOutline.model_validate(self.redactor.payload(outline.model_dump(mode="json")))
+        with self._transaction() as connection:
+            task = self._held(connection, claim)
+            if task.outline != outline:
+                task.outline = outline
+                self._write(connection, task)
+
+    def _command_text(self, text):
+        return kernel.one_line(self.redactor(text), PROGRESS_COMMAND_TEXT)
 
     def _complete_progress(self, task, body=None):
         """Settle the existing turn message without flooding the conversation with stream fragments."""
@@ -477,12 +566,11 @@ class OnboardingStore:
     def request_preparation(self, claim: OnboardingClaim, request: PreparationRequest):
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            if task.input_revision != claim.input_revision:
-                raise OnboardingConflict("operator input changed before preparation")
+            if task.input_unread:
+                raise OnboardingConflict("the operator wrote something research has not read yet")
             if task.pending_preparation is not None and task.pending_preparation != request:
                 raise OnboardingConflict("the previous preparation must settle first")
             task.pending_preparation = request
-            task.preparation_input_revision = claim.input_revision
             task.revision += 1
             self._write(connection, task)
             return task
@@ -540,9 +628,7 @@ class OnboardingStore:
             task.research_error = self.redactor(error)
             task.publication_error = ""
             self._complete_progress(task)
-            task.state = (
-                OnboardingState.QUEUED if task.input_revision != claim.input_revision else OnboardingState.FAILED
-            )
+            task.state = OnboardingState.QUEUED if task.input_unread else OnboardingState.FAILED
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1
@@ -565,8 +651,8 @@ class OnboardingStore:
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1
-            if task.input_revision != claim.input_revision:
-                # Operator input arrived during investigation. Preserve the response, then process the new input.
+            if task.input_unread:
+                # The response is kept in the conversation, and the next turn answers what it did not take in.
                 task.state = OnboardingState.QUEUED
             elif proposal is None:
                 task.state = OnboardingState.WAITING
@@ -576,6 +662,7 @@ class OnboardingStore:
                     **self.redactor.payload(proposal.model_dump(mode="json", exclude={"targets"})),
                     "targets": proposal.targets,
                 })
+                task.outline = None
                 task.proposal_digest = kernel.canonical_digest(task.proposal.model_dump(mode="json"))
                 task.state = OnboardingState.PROPOSED
             task.updated_at = self.now()

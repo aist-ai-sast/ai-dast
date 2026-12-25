@@ -166,7 +166,7 @@ def _normalise_issue(
         "issue_type": str(issue_type.get("name") or ""),
         "project": str(project.get("key") or ""),
         "labels": [str(value) for value in fields.get("labels") or []],
-        "url": f"{site_url.rstrip('/')}/browse/{key}" if key else "",
+        "url": atlassian_mod.issue_url(site_url, key) if key else "",
         # This binding comes from the exact asset-scoped JQL request that returned the issue. Inferring it
         # from the subset of Jira text fields retained in this artifact loses matches from comments and
         # environment, while binding a target-wide alias invents a concrete regression host.
@@ -424,7 +424,7 @@ def validate_tracker_record(runs_dir, run_id, *, finding, key, url, org, redacto
     if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key):
         raise ValueError("issue key is invalid")
     site = atlassian_mod.site_url(org or {})
-    if not site or url != site + "/browse/" + key:
+    if not site or url != atlassian_mod.issue_url(site, key):
         raise ValueError("issue URL is outside the configured tracker")
     path = run_folder.tracker_created_file(runs_dir, run_id)
     payload = kernel_mod.json_file_or_default(path, {})
@@ -482,7 +482,7 @@ def publish_report_issue(layout, run_id, job, finding, *, client_factory=atlassi
         return
     key = _create_or_reconcile(client, prior=intent.prior, body=body, label=label, marker=marker)
     store_tracker_record(layout.runs_dir, run_id, finding=job.queue_item, source_verdict_id=job.source_verdict_id,
-                         key=key, url=f"{client.site_url}/browse/{key}", org=org, redactor=redactor)
+                         key=key, url=atlassian_mod.issue_url(client.site_url, key), org=org, redactor=redactor)
 
 
 @dataclass(frozen=True)

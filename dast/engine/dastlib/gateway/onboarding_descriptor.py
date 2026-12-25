@@ -19,7 +19,13 @@ from dastlib.domain.onboarding_models import (
     OnboardingState,
     OnboardingTask,
 )
-from dastlib.domain.onboarding_resources import OnboardingCreationInput, OnboardingResource, ResourceInput, ResourceKind
+from dastlib.domain.onboarding_resources import (
+    OnboardingCreationInput,
+    OnboardingResource,
+    ResourceKind,
+    ResourceRemoval,
+    ResourceUploadInput,
+)
 from dastlib.gateway.onboarding_proposal import ProposalView, counted, publication_effect
 from dastlib.integration_contract import onboarding_href
 
@@ -56,7 +62,7 @@ def _resource_labels(schema):
         "oneOf": [
             {"const": kind.value, "title": label}
             for kind, label in (
-                (ResourceKind.SOURCE, "Source archive"),
+                (ResourceKind.SOURCE, "Source archive (ZIP or TAR)"),
                 (ResourceKind.DOCUMENT, "Documentation"),
                 (ResourceKind.ARTIFACT, "Application / artifact"),
                 (ResourceKind.CREDENTIALS, "Credentials (private JSON)"),
@@ -68,7 +74,6 @@ def _resource_labels(schema):
 def creation_document() -> OnboardingDocument:
     schema = _input_schema(OnboardingCreationInput)
     _resource_labels(schema)
-    schema["$defs"]["ResourceInput"]["properties"].pop("replaces")
     document = OnboardingDocument(
         title="Add a DAST target",
         description=(
@@ -101,10 +106,13 @@ class StageState(StrEnum):
 _STAGES = ("Research", "Your review", "Publishing", "Available")
 
 
+_WORKING_UNREAD = "DAST is working, your message is next"
+
+
 def _status(task: OnboardingTask) -> str:
     return {
         OnboardingState.QUEUED: "Starting",
-        OnboardingState.RESEARCHING: "DAST is working",
+        OnboardingState.RESEARCHING: _WORKING_UNREAD if task.input_unread else "DAST is working",
         OnboardingState.WAITING: "Your answer is needed",
         OnboardingState.PROPOSED: "Your decision is needed",
         OnboardingState.PUBLISHING:
@@ -187,7 +195,7 @@ def _materials(task: OnboardingTask, resources) -> tuple[list[DocumentBlock], di
     return blocks, data
 
 
-def _notices(task: OnboardingTask) -> tuple[list[DocumentBlock], dict]:
+def _notices(task: OnboardingTask, resources) -> tuple[list[DocumentBlock], dict]:
     """What the operator should know on every tab."""
     blocks, data = [], {}
     if task.pending_preparation is not None:
@@ -211,6 +219,22 @@ def _notices(task: OnboardingTask) -> tuple[list[DocumentBlock], dict]:
             done="The conversation, the research notes and the target drafts are kept.",
             next="Send a message to continue from there.",
         ))
+    unusable = [resource for resource in resources if resource.problem]
+    if unusable and task.accepts_input:
+        notify("unusable_attachments", "An attachment cannot be used as its type", Notice(
+            level=NoticeLevel.INFO, reason=" ".join(f"{item.name}: {item.problem}." for item in unusable),
+            next="This does not stop the investigation. Attach the file again in the right form or type, or remove it.",
+        ))
+    if task.shown_outline is not None and (not task.accepts_input or task.state == OnboardingState.FAILED):
+        notify("draft", "This is an unfinished draft", Notice(
+            level=NoticeLevel.INFO, reason="The investigation stopped before it was complete. It cannot be approved.",
+        ))
+    elif task.shown_outline is not None:
+        notify("draft", "This is a draft", Notice(
+            level=NoticeLevel.INFO, reason="DAST fills it in as the research goes on. It cannot be approved yet.",
+            next="Comment on it in the chat at any time. Files, launch settings and the approval come with the "
+                 "finished proposal.",
+        ))
     if task.proposal_reworked:
         notify("reworked", "This is the previous proposal", Notice(
             level=NoticeLevel.INFO, reason="It does not include your latest messages, so it cannot be approved.",
@@ -220,8 +244,10 @@ def _notices(task: OnboardingTask) -> tuple[list[DocumentBlock], dict]:
 
 
 def _attachment_schema(resources) -> dict:
-    schema = ResourceInput.model_json_schema()
+    schema = ResourceUploadInput.model_json_schema()
     _resource_labels(schema)
+    # A consumer keeps required fields in view and may fold the rest away; an empty message is accepted.
+    schema["required"].append("message")
     schema["properties"]["replaces"]["oneOf"] = [
         {"const": "", "title": "Add a new attachment"},
         *({"const": resource.id, "title": resource.name} for resource in resources),
@@ -229,11 +255,19 @@ def _attachment_schema(resources) -> dict:
     return schema
 
 
+def _removal_schema(resources) -> dict:
+    schema = ResourceRemoval.model_json_schema()
+    schema.pop("title", None)
+    schema["properties"]["resource_id"]["oneOf"] = [
+        {"const": resource.id, "title": resource.name} for resource in resources
+    ]
+    return schema
+
+
 def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[DocumentAction]:
     actions = []
     context = {"expected_revision": task.revision}
-    if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,
-                          OnboardingState.DELETING, OnboardingState.DELETED}:
+    if task.accepts_input:
         actions.append(
             DocumentAction(
                 id="message",
@@ -256,14 +290,35 @@ def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[Docum
                 context=context,
                 transport="file",
                 form_schema=_attachment_schema(resources),
+                ui_schema={"message": {"ui:widget": "textarea"}},
             )
         )
+        if resources:
+            actions.append(
+                DocumentAction(
+                    id="remove-attachment",
+                    after_block="conversation",
+                    collapsed=True,
+                    label="Remove an attachment",
+                    href=onboarding_href("remove-attachment", task_id=task.id),
+                    context=context,
+                    form_schema=_removal_schema(resources),
+                    confirmation="Delete this file from the task. The investigation does not restart; a turn already "
+                                 "under way keeps its copy until it ends. "
+                                 "Credentials already saved from it stay in the credentials store.",
+                )
+            )
         settings_schema = _input_schema(OnboardingInput, resources=resources,
                                         credential_refs=task.request.credential_refs)
         settings_schema["default"] = {
             key: value for key, value in task.request.model_dump(mode="json").items()
             if key in settings_schema["properties"]
         }
+        if resources:
+            # A selected attachment may have been removed or replaced since.
+            current = {resource.id for resource in resources}
+            settings_schema["default"]["resource_refs"] = [
+                reference for reference in task.request.resource_refs if reference in current]
         actions.append(
             DocumentAction(
                 id="configure", after_block="conversation", collapsed=True,
@@ -334,7 +389,7 @@ def task_document(
             for message in task.messages
         ],
     }
-    notice_blocks, notice_data = _notices(task)
+    notice_blocks, notice_data = _notices(task, resources)
     blocks.extend(notice_blocks)
     data.update(notice_data)
     if task.published_targets:
@@ -349,7 +404,9 @@ def task_document(
             )
         )
         data["published_targets"] = [target.model_dump(mode="json") for target in task.published_targets]
-    proposal = view.render(task.proposal) if task.proposal is not None else None
+    outline = task.shown_outline
+    proposal = (view.render(task.proposal) if task.proposal is not None else
+                view.render_outline(outline) if outline is not None else None)
     if proposal is not None:
         blocks.extend(proposal.blocks)
         data.update(proposal.data)
@@ -359,7 +416,8 @@ def task_document(
     return _seal(
         OnboardingDocument(
             title=(", ".join(target.target for target in task.proposal.targets) if task.proposal else
-                   task.request.target_url or shorten(task.request.prompt, width=100, placeholder="…")
+                   ", ".join(described.target for described in outline.descriptions) if outline else
+                   "") or (task.request.target_url or shorten(task.request.prompt, width=100, placeholder="…")
                    or "Target investigation"),
             status=_status(task),
             description=task.request.target_url,

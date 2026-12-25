@@ -1,4 +1,5 @@
 import base64
+import http.client
 import io
 import json
 import urllib.error
@@ -33,6 +34,20 @@ def test_issue_create_timeout_is_not_retried_by_the_transport():
     with pytest.raises(atlassian.AtlassianError):
         client.request_json("/rest/api/3/issue", method="POST", payload={"fields": {}})
     assert len(calls) == 1
+
+
+def test_a_refusal_whose_explanation_breaks_off_is_still_a_refusal():
+    class Broken(io.BytesIO):
+        def read(self, *_limit):
+            raise http.client.IncompleteRead(b"")
+
+    def refuse(request, **_kwargs):
+        raise urllib.error.HTTPError(request.full_url, 400, "refused", {}, Broken())
+
+    client = atlassian.AtlassianClient("https://tracker.example", atlassian.AtlassianCredential("reader", "secret"),
+                                        opener=refuse)
+    with pytest.raises(atlassian.AtlassianError, match="HTTP 400"):
+        client.request_json("/rest/api/3/issue/APP-1")
 
 
 def test_jira_enhanced_search_paginates_with_next_page_token():

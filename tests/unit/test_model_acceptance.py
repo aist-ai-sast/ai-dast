@@ -42,11 +42,11 @@ def _identity(org):
     return BackendIdentity.of(ClaudeSettings.model_validate(org["claude"]).backends["local"])
 
 
-def _connect(tmp_path, org, *, waits_out_capacity=True, **env):
+def _connect(tmp_path, org, *, waits_out_capacity=True, live_input=False, **env):
     with claude_backend.prepare_connection(
         org, state_directory=tmp_path / "state", inherited={**os.environ, **env},
         redactor=ProjectRedactor((), ()), acceptance_directory=tmp_path / "history",
-        waits_out_capacity=waits_out_capacity,
+        waits_out_capacity=waits_out_capacity, live_input=live_input,
     ) as connection:
         return connection
 
@@ -61,11 +61,21 @@ def test_a_compatible_backend_serves_no_session_until_it_has_passed_acceptance(t
         _connect(tmp_path, LOCAL)
 
     model_acceptance.write_record(tmp_path / "history", _record(LOCAL, failed=(ProbeName.NARRATED_TOOL_CALL,)))
-    with pytest.raises(ValueError, match="failed narrated-tool-call"):
+    with pytest.raises(ValueError, match="has not passed narrated-tool-call"):
         _connect(tmp_path, LOCAL)
 
     model_acceptance.write_record(tmp_path / "history", _record(LOCAL))
     assert _connect(tmp_path, LOCAL).environment["ANTHROPIC_MODEL"] == "candidate-model"
+
+
+def test_an_acceptance_without_the_operator_message_serves_scans_and_no_session_that_takes_messages(tmp_path):
+    accepted = _record(LOCAL)
+    model_acceptance.write_record(tmp_path / "history", accepted.model_copy(update={
+        "probes": [outcome for outcome in accepted.probes if outcome.probe != ProbeName.OPERATOR_MESSAGE]}))
+
+    assert _connect(tmp_path, LOCAL).environment["ANTHROPIC_MODEL"] == "candidate-model"
+    with pytest.raises(ValueError, match="operator-message"):
+        _connect(tmp_path, LOCAL, live_input=True)
 
 
 @pytest.mark.parametrize("backend", ["local", "native"])
@@ -113,7 +123,8 @@ _CLIENT = textwrap.dedent('''
     argv = sys.argv[1:]
     session = argv[argv.index("--session-id") + 1]
     pretend = os.environ.get("CLIENT_PRETENDS") == "1"
-    instruction = sys.stdin.read()
+    live = "--replay-user-messages" in argv
+    instruction = json.loads(sys.stdin.readline())["message"]["content"] if live else sys.stdin.read()
     flaky = os.environ.get("CLIENT_FLAKY_DIR")
     if flaky and "proof.txt" in instruction:
         counter = os.path.join(flaky, "narrated")
@@ -137,7 +148,12 @@ _CLIENT = textwrap.dedent('''
         emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
               "usage": {"input_tokens": 9, "output_tokens": 7}, "structured_output": structured})
     emit({"type": "system", "subtype": "init"})
-    if "Return exactly this result" in instruction:
+    if live:
+        subprocess.run(re.sub(r"sleep \\d+", "sleep 0", commands[0]), shell=True, check=True)
+        ignored = os.environ.get("CLIENT_IGNORES_MESSAGES") == "1"
+        said = "none" if ignored else json.loads(sys.stdin.readline())["message"]["content"]
+        answer({"outcome": "completed", "detail": said})
+    elif "Return exactly this result" in instruction:
         answer(json.loads(instruction.split("StructuredOutput:\\n", 1)[1].splitlines()[0]))
     elif "in the background" in instruction:
         if os.environ.get("CLIENT_ANSWERS_EARLY") == "1":
@@ -192,10 +208,15 @@ def _accept(tmp_path, client, **env):
     )
 
 
+def test_a_model_that_ignores_what_the_operator_writes_is_not_accepted(tmp_path, client):
+    record = _accept(tmp_path, client, CLIENT_IGNORES_MESSAGES="1")
+    assert [outcome.probe for outcome in record.probes if not outcome.passed] == [ProbeName.OPERATOR_MESSAGE]
+
+
 def test_a_backend_whose_model_really_uses_its_tools_is_accepted_on_every_probe(tmp_path, client):
     record = _accept(tmp_path, client)
 
-    assert record.passed, [outcome.model_dump() for outcome in record.probes]
+    assert not record.unmet(live_input=True), [outcome.model_dump() for outcome in record.probes]
     assert record.identity == _identity(LOCAL)
     background = next(outcome for outcome in record.probes if outcome.probe == ProbeName.BACKGROUND_WAIT)
     assert "declared a wait and was woken" in background.detail
@@ -213,7 +234,7 @@ def test_a_model_that_only_describes_its_tool_calls_is_refused_although_it_claim
     record = _accept(tmp_path, client, CLIENT_PRETENDS="1")
     outcomes = {outcome.probe: outcome for outcome in record.probes}
 
-    assert not record.passed
+    assert record.unmet(live_input=False)
     assert not outcomes[ProbeName.NARRATED_TOOL_CALL].passed
     assert "the command did not run" in outcomes[ProbeName.NARRATED_TOOL_CALL].detail
     assert not outcomes[ProbeName.SUBAGENT].passed

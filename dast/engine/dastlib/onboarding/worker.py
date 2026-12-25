@@ -1,7 +1,6 @@
 """Drive durable host research turns and hand their proposals to admission."""
 
 import logging
-import shutil
 import threading
 from dataclasses import dataclass
 from functools import partial
@@ -10,17 +9,28 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from dastlib.domain.onboarding_models import OnboardingProposal, OnboardingState
+from dastlib.domain.onboarding_resources import ResourceKind
 from dastlib.gateway.integrators import check_onboarding_access
 from dastlib.onboarding.admission import ProposalAdmission
 from dastlib.onboarding.aws_research import investigate_aws
 from dastlib.onboarding.lease import maintained_authority
+from dastlib.onboarding.operator_inbox import OperatorInbox
+from dastlib.onboarding.outline_watch import OutlineWatch
 from dastlib.onboarding.preparation import OnboardingPreparation
 from dastlib.onboarding.research_models import ResearchDecision, ResearchResult
 from dastlib.onboarding.research_session import ResearchSession, ResearchSessionSettings, ResearchTurn
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.runtime import publisher_for_runtime
-from dastlib.onboarding.store import OnboardingConflict, task_directory, task_storage_key, turn_workspace
+from dastlib.onboarding.store import (
+    OnboardingConflict,
+    kept_inputs,
+    task_directory,
+    task_storage_key,
+    turn_inputs,
+    turn_workspace,
+)
 from dastlib.run import runner_host
+from dastlib.shared_files import remove_tree
 from dastlib.workflow.skill_arguments import check_catalog
 
 logger = logging.getLogger(__name__)
@@ -58,7 +68,7 @@ class OnboardingWorker:
     def _guard(self, claim):
         if self.stopping.is_set():
             raise RuntimeError("worker is stopping")
-        self.store.current_claim(claim)
+        self.store.held_task(claim)
         connection = self.runtime.open_connection()
         try:
             check_onboarding_access(connection, integrator_id=int(claim.owner), now=self.runtime.now())
@@ -67,8 +77,9 @@ class OnboardingWorker:
         self.store.heartbeat(claim, lease_seconds=self.settings.lease_seconds)
 
     def run_once(self):
-        ResourceStore(self.store).discard_retired_credentials()
+        ResourceStore(self.store).discard_retired(exclusive=self.publisher.exclusive)
         self.preparation.settle_abandoned(exclusive=self.publisher.exclusive)
+        self._discard_left_inputs()
         self._delete_pending()
         claim = self.store.claim(lease_seconds=self.settings.lease_seconds)
         if claim is None:
@@ -124,17 +135,47 @@ class OnboardingWorker:
             Path(runner_host.session_scratch_root(f"onboarding-{task.id}")),
         ):
             if directory.exists():
-                shutil.rmtree(directory)
+                remove_tree(directory)
 
     def _research(self, claim, guard):
-        task = self.store.current_claim(claim)
+        task = self.store.held_task(claim)
         task = self.preparation.import_credentials(claim, task)
         workspace = turn_workspace(self.runtime.layout, task, claim)
         workspace.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         workspace.mkdir(mode=0o700)
-        resources = ResourceStore(self.store).materialize(task, workspace.with_name(f"{claim.token}-inputs"))
-        resources += self.preparation.evidence_mounts(task)
-        return self._investigate(claim, task, workspace, resources, guard)
+        inputs = turn_inputs(self.runtime.layout, task, claim)
+        try:
+            resources = ResourceStore(self.store).materialize(task, inputs)
+            for mount in resources:
+                if mount.resource.problem:
+                    task = self.store.record_resource_problem(claim, mount.resource.id, mount.resource.problem)
+            resources += self.preparation.evidence_mounts(task)
+            return self._investigate(claim, task, workspace, resources, guard)
+        finally:
+            self._discard_inputs(claim.owner, claim.task_id)
+
+    def _discard_left_inputs(self):
+        """Delete the attachment copies of turns that ended without doing it, whatever became of their task."""
+        kept = kept_inputs(self.runtime.layout)
+        for task in self.store.identities() if kept else ():
+            if task_directory(self.runtime.layout, task) in kept:
+                with self.publisher.exclusive(task.id) as held:
+                    if held:
+                        self._discard_inputs(task.owner, task.id)
+
+    def _discard_inputs(self, owner, task_id):
+        """Delete the copies finished turns read; the caller holds the task's exclusive lock.
+
+        A pending preparation outlives its turn and its container still reads them, so they wait until it settles.
+        """
+        task = self.store.get(owner, task_id)
+        if task.pending_preparation is not None:
+            return
+        for copies in kept_inputs(self.runtime.layout).get(task_directory(self.runtime.layout, task), ()):
+            try:
+                remove_tree(copies)
+            except OSError as error:
+                logger.warning("Attachment copies in %s could not be deleted; cleanup will retry: %s", copies, error)
 
     def _investigate(self, claim, task, workspace, resources, guard):
         guard()
@@ -145,13 +186,18 @@ class OnboardingWorker:
                 message=f"Recovered preparation {receipt.key}: {receipt.state}. {receipt.detail}",
             )
         self.admission.prepare_notes(task)
+        outline = OutlineWatch(self.store, self.admission, claim, task)
         accepted = self.session.investigate(ResearchTurn(
             claim, task, workspace, self.admission.drafts_directory(task), guard, resources,
             accept=lambda result, redact: AcceptedResearch(result, self.admission.admit(claim, result, redact=redact)),
-            progress=partial(self._progress, claim),
+            progress=partial(self._progress, claim, outline),
+            inbox=OperatorInbox(self.store, claim),
+            credentials=tuple(resource for resource in ResourceStore(self.store).for_task(task)
+                              if resource.kind == ResourceKind.CREDENTIALS),
         ))
         result = accepted.result
         guard()
+        outline.refresh()
         if result.decision == ResearchDecision.AWS:
             observation = investigate_aws(task, result.aws, guard=guard)
             self.admission.add_note(task, "AWS observation: " + observation.model_dump_json(exclude_none=True))
@@ -160,16 +206,17 @@ class OnboardingWorker:
             try:
                 receipt = self.preparation.execute(claim, result.operation, resources=resources, guard=guard)
             except ValueError as error:
-                return self.store.checkpoint(claim, message=f"Preparation is unavailable: {error}")
+                return self.store.checkpoint(claim, message=f"{result.message}\nPreparation did not start: {error}")
             return self.store.checkpoint(
                 claim,
                 message=f"{result.message}\nPreparation {receipt.key}: {receipt.state}. {receipt.detail}",
             )
         return self._apply(claim, result, proposal=accepted.proposal)
 
-    def _progress(self, claim, **step):
+    def _progress(self, claim, outline, **step):
         try:
             self.store.record_progress(claim, **step)
+            outline.refresh()
         except OnboardingConflict:
             # Drain the process output after cancellation; the authority watcher owns its stop.
             return

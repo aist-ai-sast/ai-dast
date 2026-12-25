@@ -70,6 +70,12 @@ class CapacityRefusal(StrEnum):
     OVERLOADED = "overloaded"
 
 
+def receipt_of(event) -> str:
+    """The id of the input frame the client took into the session's work just now, or `""` for any other frame."""
+    replayed = event.get("type") == EventType.USER and event.get("isReplay")
+    return str(event.get("uuid") or "") if replayed else ""
+
+
 def capacity_refusal(event) -> str:
     """The capacity error one frame reports the client is waiting out, or `""` for any other frame."""
     error = str(event.get("error") or "")

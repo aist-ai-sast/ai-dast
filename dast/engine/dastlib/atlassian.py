@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import time
 import urllib.error
@@ -12,8 +13,12 @@ from dataclasses import dataclass
 
 from dastlib import (
     credentialed_http as credentialed_http_mod,
-    secret_scrub as secret_scrub_mod,
+    kernel as kernel_mod,
 )
+from dastlib.credentials_store import CredentialsUnavailable, stored_records
+
+#: How much of the service's own explanation a refusal carries.
+REFUSAL_CHARS = 300
 
 
 class AtlassianError(RuntimeError):
@@ -43,15 +48,10 @@ def _credential(org: dict, service: str) -> AtlassianCredential:
     ref = str(atlassian.get(credential_ref_key(service)) or "")
     if not ref:
         raise AtlassianError(f"atlassian.{service}_credential_ref is not configured")
-    creds_path = str(org.get("creds_path") or "")
-    if not creds_path:
-        raise AtlassianError("org.yaml has no creds_path")
-    store = secret_scrub_mod.load_credentials_store(creds_path)
-    if store is None:
-        raise AtlassianError("credentials store cannot be read")
-    entry = store.get(ref)
-    if not isinstance(entry, dict):
-        raise AtlassianError(f"credentials store has no mapping for {ref!r}")
+    try:
+        entry = stored_records([ref], org.get("creds_path"))[ref]
+    except CredentialsUnavailable as error:
+        raise AtlassianError(str(error)) from error
     email = str(entry.get("email") or "")
     secret = str(entry.get("secret") or "")
     if not email or not secret:
@@ -135,8 +135,8 @@ class AtlassianClient:
                         delay = float(attempt)
                     self._sleeper(delay)
                     continue
-                raise AtlassianError(f"Atlassian API returned HTTP {error.code}") from error
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                raise AtlassianError(f"Atlassian API returned HTTP {error.code}{_explanation(error)}") from error
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
                 if attempt < attempts:
                     self._sleeper(float(attempt))
                     continue
@@ -162,10 +162,47 @@ class AtlassianClient:
                 break
         return issues[:limit]
 
-    def confluence_page(self, page_id: str) -> dict:
+    def jira_query_errors(self, jql: str) -> list[str]:
+        """What is wrong with a query. Search itself answers an unknown field or value with no issues."""
+        parsed = self.request_json("/rest/api/3/jql/parse?validation=strict", method="POST",
+                                   payload={"queries": [jql]}, idempotent=True)
+        return [str(error) for query in parsed.get("queries") or () for error in query.get("errors") or ()]
+
+    def jira_issue(self, key: str) -> dict:
+        """One issue with its comments; `renderedFields` holds their text as HTML."""
+        fields = ("summary", "status", "issuetype", "priority", "assignee", "reporter", "labels", "parent", "subtasks",
+                  "issuelinks", "attachment", "description", "comment")
+        query = urllib.parse.urlencode({"fields": ",".join(fields), "expand": "renderedFields"})
+        return self.request_json(f"/rest/api/3/issue/{urllib.parse.quote(key, safe='')}?{query}")
+
+    def confluence_page(self, page_id: str, *, body_format: str = "storage") -> dict:
         if not page_id.isdigit():
             raise AtlassianError("Confluence page id must contain digits only")
-        return self.request_json(f"/wiki/api/v2/pages/{page_id}?body-format=storage")
+        return self.request_json(f"/wiki/api/v2/pages/{page_id}?body-format={body_format}")
+
+    def confluence_search(self, cql: str, *, limit: int) -> list[dict]:
+        query = urllib.parse.urlencode({"cql": cql, "limit": limit, "excerpt": "highlight_unescaped"})
+        found: list[dict] = []
+        following = f"/rest/api/search?{query}"
+        while following and len(found) < limit:
+            page = self.request_json(f"/wiki{following}")
+            rows = page.get("results")
+            if not isinstance(rows, list):
+                raise AtlassianError("Confluence search response has no results list")
+            found += rows
+            # Relative to the wiki, and absent on the last page.
+            following = str((page.get("_links") or {}).get("next") or "") if rows else ""
+        return found[:limit]
+
+
+def _explanation(error: urllib.error.HTTPError) -> str:
+    """What the service says is wrong with the request, such as the refused part of a query."""
+    try:
+        body = json.loads(error.read(64 * 1024))
+        reasons = body.get("errorMessages") or [body["message"]]
+    except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError, TypeError):
+        return ""
+    return ": " + kernel_mod.one_line(" ".join(map(str, reasons)), REFUSAL_CHARS)
 
 
 def site_url(org: dict) -> str:
@@ -179,6 +216,18 @@ def site_url(org: dict) -> str:
     if not isinstance(atlassian, dict):
         return ""
     return str(atlassian.get("site_url") or "").rstrip("/")
+
+
+def page_body(page: dict, body_format: str = "storage") -> str:
+    """The text of a `confluence_page` answer in the format it was asked for; empty when it holds none."""
+    body = page.get("body")
+    shown = body.get(body_format) if isinstance(body, dict) else None
+    return str(shown.get("value") or "") if isinstance(shown, dict) else ""
+
+
+def issue_url(site: str, key: str) -> str:
+    """The one address of an issue the engine writes and accepts."""
+    return f"{site.rstrip('/')}/browse/{key}"
 
 
 def client_from_org(

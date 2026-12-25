@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from dastlib.cli.composition import open_database
 from dastlib.credentials_store import CredentialChanges, apply_credentials
 from dastlib.domain.onboarding_models import OnboardingInput
-from dastlib.domain.onboarding_resources import ResourceInput, ResourceUploadCommand
+from dastlib.domain.onboarding_resources import ResourceUploadInput, ResourceUploadCommand
 from dastlib.gateway import integrators
 from dastlib.onboarding.resources import ResourceStore
 from dastlib.onboarding.store import OnboardingStore
@@ -39,12 +39,12 @@ if action == 'upload':
     task = store.create('integrator', 'create', OnboardingInput(prompt='Inspect application access'))
     resource, task = resources.attach('integrator', task.id, ResourceUploadCommand(
         request_id='credentials', expected_revision=task.revision,
-        values=ResourceInput(name='credentials.json', kind='credentials')),
+        values=ResourceUploadInput(name='credentials.json', kind='credentials')),
         io.BytesIO(b'{"member": {"password": "synthetic-private-password"}}'))
     print(json.dumps({'task': task.id, 'resource': resource.id}))
 elif action == 'consume':
     claim = store.claim(lease_seconds=60)
-    task = store.current_claim(claim)
+    task = store.held_task(claim)
     resource = resources.for_task(task)[0]
     _, content = resources.resolve(task.owner, task.id, resource.id)
     apply_credentials(root / 'worker-private/credentials.json', CredentialChanges(

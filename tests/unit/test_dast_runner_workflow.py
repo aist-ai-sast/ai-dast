@@ -2753,7 +2753,9 @@ def test_the_first_failure_is_the_cause_the_session_settles_on():
 
     assert stream.note_stream_failure("the session's stream could not be recorded: disk") is True
     process.stdin.write = refuse
-    runner_one_shot.feed_one_shot_packet(process, "packet", stream)
+    runner_one_shot.feed_session(process, runner_one_shot.ProcessRequest(
+        command=[], project_root="", instruction="packet", grace_seconds=0, poll_seconds=0,
+        attribution=session_registry.SessionAttribution(job_id="job", attempt=1)), stream)
 
     _structured, detail = stream.settle(1)
     assert detail == "the session's stream could not be recorded: disk"

@@ -59,7 +59,8 @@ def test_task_forms_offer_attachments_and_selected_credential_references(view):
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.Draft7Validator(schema).validate(values)
     upload = actions["attach"]
-    jsonschema.Draft7Validator(upload.form_schema).validate({"name": "access.json", "kind": "credentials"})
+    jsonschema.Draft7Validator(upload.form_schema).validate(
+        {"name": "access.json", "kind": "credentials", "message": ""})
     assert upload.transport == "file" and upload.file_name_field == "name"
 
 
