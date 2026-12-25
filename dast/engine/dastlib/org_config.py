@@ -44,6 +44,13 @@ def operation_policy(org):
     return OperationPolicy.model_validate((org or {}).get("operation_policy") or {})
 
 
+def preparation_settings(org):
+    """The execution profiles and limits the org declares for prepared operations, or the engine defaults."""
+    from dastlib.preparation.models import PreparationSettings
+
+    return PreparationSettings.model_validate((org or {}).get("preparation") or {})
+
+
 def check_budget_default(org):
     """The org-wide ceiling on checks one run populates, or None when the org declares none.
 

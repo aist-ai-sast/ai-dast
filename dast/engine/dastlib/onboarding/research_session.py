@@ -25,7 +25,7 @@ from dastlib.onboarding.resources import ResourceMount
 from dastlib.run import result_correction, runner_host, session_registry, session_sandbox
 from dastlib.run.runner_one_shot import ProcessRequest, invoke_process
 from dastlib.scaffold import scaffold_target_spec
-from dastlib.scan_launch import build_job_launch_command, job_session_id, resolve_scan_cli
+from dastlib.scan_launch import build_correction_input, build_job_launch_command, job_session_id, resolve_scan_cli
 from dastlib.scenarios.registry import resolve_spec_model
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.agent_result_models import AgentResultInvalid
@@ -104,6 +104,7 @@ class ResearchSession:
     def __init__(
         self, settings: ResearchSessionSettings, *, corpus: Path, redactor: ProjectRedactor,
         execution_profiles=None, org=None, skill_catalog=(), project_root=None, history_dir,
+        masked_paths=(),
     ):
         self.settings = settings
         self.corpus = corpus
@@ -114,6 +115,7 @@ class ResearchSession:
         self.skill_catalog = skill_catalog
         #: Where the host keeps model acceptance records; research runs only on an accepted backend.
         self.history_dir = Path(history_dir)
+        self.masked_paths = tuple(masked_paths)
 
     def _launch(self, turn: ResearchTurn, cleanup):
         settings, task, workspace = self.settings, turn.task, turn.workspace
@@ -136,11 +138,9 @@ class ResearchSession:
             writable.append(str(connection.config_directory))
         sandbox = session_sandbox.build(
             command,
-            project_root=str(self.project_root),
-            note_dir=str(workspace),
+            session_sandbox.SessionBoundary(str(self.project_root), str(workspace), self.masked_paths),
             writable_paths=tuple(writable),
             die_with_parent=True,
-            clear_environment=False,
             bwrap=settings.bwrap,
         )
         environment = {**connection.environment, CLAIM_ENVIRONMENT: turn.claim.model_dump_json()}
@@ -202,7 +202,8 @@ class ResearchSession:
             refusal = connection.redact(str(error))
         corrected = result_correction.correct_in_session(
             command=command, refusal=refusal, launch=launch, accept=accept_result,
-            invalid_result=(AgentResultInvalid,), repair=draft_repair(turn.drafts),
+            invalid_result=(AgentResultInvalid,),
+            compose=partial(build_correction_input, repair=draft_repair(turn.drafts)),
         )
         if not corrected.accepted:
             raise AgentResultInvalid(connection.redact(

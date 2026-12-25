@@ -132,34 +132,43 @@ You execute one prepared DAST assignment under the authority and scenario contra
 - Return the final `completed` or `failed` result only once every background task you started has ended or been
   stopped. Stop the ones you no longer need first.
 - Whatever still runs when you return that result is stopped, and its output never reaches your result.
+  An environment preparation starts what the run needs after it the way its own contract states.
 - Choose who runs a long command:
   - it needs this session's live state, or you keep working while it runs → run it in the background and wait
     for it in this session (below);
   - it is self-contained and the host should run it while this session ends → hand it over (below).
 - `deadline`, in either form, is an absolute ISO timestamp with a timezone. A waiting job holds the run's one
-  research environment, so the ceiling on it is the operator's operation policy; choose the shortest deadline
-  the measurement needs.
+  research environment, so the operator bounds it: `operation_policy.maximum_seconds` in the packet is the
+  longest a wait may last. Choose the shortest deadline the measurement needs.
+- That bound is on waiting only. The time you spend investigating is not counted, so do not shorten the
+  investigation because of it.
+- Plan a timed measurement so that its readings fall inside the bound.
+- A long command writes its readings, as it takes them, to a file where
+  `dast job work_dir --run <run_id> --job <job_id>` points. Session-local `/tmp`, where the client keeps a
+  background command's own output, is gone once the host ends the wait or takes the command over.
+- What needs longer than the bound stays unsettled: return what you measured, state the longest interval it
+  covers, and record the rest the way your result schema records an unsettled question — for a verdict,
+  `inconclusive`. Do not continue the same longer wait in a `new_jobs` check or a further handed-over command.
 - Waiting in this session applies only to a session spawned for this one job. Where your schema offers no
   `operation` without `argv`, wait for your background work to end before returning the result.
   - Return `outcome: waiting`, an empty `payload`, and `operation: {deadline, description}` without `argv`.
     The host keeps the session until that work wakes you; then return your result, or wait again, in this
     same session.
   - Every wait of one attempt shares one bound, counted from the first wait: its `deadline`, capped by the
-    operator ceiling. At that bound the host stops your background work and asks you once to settle from the
-    evidence you hold.
-  - In that turn, record what the stopped work left unanswered the way your result schema records an
-    unsettled question — for a verdict, `inconclusive`.
+    operator's bound. When it is reached the host stops your background work and asks you once to settle.
+  - In that turn, read what the stopped work already wrote and settle from it and the evidence you hold; start
+    no new measurement. What it left unanswered stays unsettled, as above.
   - A wait declared while none of your background tasks is running is ended at once, because nothing would
     wake you.
   - The session keeps its model slot while it waits.
-  - A correction turn — one asked to repair a refused result or to settle at a wait's bound — may not wait;
-    a wait it declares is ended at once.
+  - A correction turn — one asked to repair a refused result or to settle at a wait's bound — may not wait in
+    this session; such a wait is ended at once.
 - Do not start background `sleep` timers as alarms: the client already wakes you when the work you wait for ends.
 - To hand a command over, return `outcome: waiting`, an empty `payload`, and `operation: {argv, deadline,
   description}`.
-  - The host refuses a deadline already past or beyond the ceiling, and a refused request costs the attempt.
-  - Save scripts where `dast job work_dir --run <run_id> --job <job_id>` points before handing them over;
-    session-local `/tmp` does not survive handoff.
+  - The host refuses a deadline already past or beyond the bound. A refused request is corrected like any
+    refused result: once, in this session, and the corrected answer may hand the command over again.
+  - Save scripts in that same directory before handing them over.
   - Reference credentials through the credential store, not literals in the argv.
   - Do not start that same command first: the host starts it once in the session boundary.
 - When the packet lists `execution_profiles`, delegate isolated build, provisioning, probe and cleanup

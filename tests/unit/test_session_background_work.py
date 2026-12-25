@@ -226,7 +226,7 @@ def test_a_run_stop_ends_any_session_that_waits_out_the_backend_s_limit(tmp_path
     """A limit can last days, and the runner drives no other run until this one has ended."""
     sentinel = tmp_path / "stop"
     outcome, elapsed, _row = _session(
-        tmp_path, [_SPOKE, _REFUSED, "stop-run"], sentinel=sentinel, watches_stop=watches_stop)
+        tmp_path, [_SPOKE, _REFUSED, 1, "stop-run"], sentinel=sentinel, watches_stop=watches_stop)
 
     assert outcome.structured_output is None
     assert outcome.detail == "the run was stopped while the session waited out the model backend's limit"

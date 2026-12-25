@@ -149,6 +149,26 @@ JUnit and operation evidence remain in `DAST_PREPARATION_WORKDIR`; the directory
 also contains synthetic test credentials, so keep it private. BuildKit cache and
 the pinned test images remain available for subsequent runs.
 
+## Session boundary and prepared services on real processes
+
+The cases that start real namespaces skip where `bwrap` or `tmux` is missing, and the default unit lane has
+neither. Run them before a release that changes the session boundary, the services a run keeps, or teardown:
+
+```sh
+docker build --target tests -t dast-tests:base -f tests/containers/Dockerfile .
+docker run --rm --init --user 65534:65534 --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
+  --cap-drop ALL \
+  --security-opt seccomp=unconfined \
+  --security-opt systempaths=unconfined \
+  --mount "type=bind,src=$PWD,dst=/workspace,readonly" \
+  dast-tests:base \
+  pytest -q -rs -p no:cacheprovider \
+  tests/unit/test_prepared_services.py tests/unit/test_session_sandbox.py \
+  tests/unit/test_onboarding_worker.py
+```
+
+A skipped case in this lane is a failed check: its tools are missing from the image.
+
 ## Temporary inbox and verified account acceptance
 
 The optional email lane runs pinned Keycloak and Mailpit images on an isolated

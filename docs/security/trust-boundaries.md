@@ -111,10 +111,16 @@ one that draws a boundary, and it hides the directory holding target source: a v
 outsider can reach has to be reproducible by somebody with no access to the code. The scenarios that
 reason *from* source declare no source mask.
 
-All job sessions run inside an owned process namespace, so detached helpers cannot outlive a
-confirmed shutdown and overlap the next attempt. That is process ownership — not network isolation,
-and not filesystem isolation: a session whose scenario declares no mask sees the whole account,
-read-write, including its cloud and SSH material and the credentials store for every target.
+Every session the runner spawns runs inside an owned process namespace, so detached helpers cannot outlive a
+confirmed shutdown and overlap the next attempt. A server or emulator that has to serve the whole run is
+started by a `tmux` server the host keeps for that run, behind the same read boundary. Only environment
+preparation is given its socket; other jobs reach the service over the network and cannot see or signal it.
+Teardown ends the server and every process in its namespace under every environment rule, on a stopped run
+too. What a service creates outside it, such as a container, is a resource the run created. An attended job
+runs in the operator's own session, so the host keeps no server for it, and what that session itself starts is
+a resource the run created. The namespace is process ownership — not network isolation, and not filesystem
+isolation: a session whose scenario declares no mask sees the whole account except the host's own preparation
+state and `/tmp`, read-write, including its cloud and SSH material and the credentials store for every target.
 
 ### The repair process is confined whatever the scenario says
 

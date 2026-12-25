@@ -44,16 +44,13 @@ class AgentContract:
     #: Closing continues after research stops so it can release the run's owned resources.
     watches_stop: bool = True
 
+    #: Whether a job under this contract prepares what the run needs until its teardown; see `starts_services`.
+    prepares_services: bool = False
+
     #: Whether a job under this contract gets its own out-of-band callback channel registered before its
     #: packet is projected. Declared here rather than performed by the projector, which reads prepared
     #: artifacts and must stay free of side effects; `build_agent_invocation` does the registering.
     needs_callback_channel: bool = False
-
-    #: Whether a job under this contract gets its own directory to write the files its techniques
-    #: produce. Same reason as the channel above, and created by the same caller: a directory is a side
-    #: effect, and a projector that creates one can no longer be replayed to inspect what a packet
-    #: would hold. The path is handed to the projector, never derived by it.
-    needs_work_dir: bool = False
 
     #: Whether a job under this contract works on the skill body its first input names. The same caller then
     #: opens the job's draft of it, for the same reason, and hands the projector the file. The host states that
@@ -84,6 +81,11 @@ class AgentContract:
         """Whether a job may wait on its own background work: only a session the runner spawned is kept
         alive and supervised for it; an attended session's result is applied, never waited on."""
         return self.delegates_operations(launch_mode) and launch_mode == LaunchMode.UNATTENDED
+
+    def starts_services(self, launch_mode) -> bool:
+        """Whether the host keeps a server for what this job starts. What an attended session
+        itself starts outlives it anyway, because it is not confined, and is a resource the run created."""
+        return self.prepares_services and launch_mode == LaunchMode.UNATTENDED
 
     def result_schema(self, launch_mode=LaunchMode.UNATTENDED, assignment=None):
         """The exact schema an agent under this contract is handed for `assignment` in a run launched this way.
@@ -167,6 +169,7 @@ AGENT_CONTRACTS = {
             "capabilities",
         ),
         allow_new_jobs=True,
+        prepares_services=True,
     ),
     AgentContractName.CHANGE_ANALYSIS.value: AgentContract(
         profile="dast-change-analyst",
@@ -210,7 +213,6 @@ AGENT_CONTRACTS = {
         allow_new_jobs=True,
         allow_scope_relations=True,
         needs_callback_channel=True,
-        needs_work_dir=True,
     ),
     AgentContractName.DISCOVERY.value: AgentContract(
         profile="dast-discovery",

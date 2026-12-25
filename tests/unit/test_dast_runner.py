@@ -19,10 +19,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from dastlib import host_run_spool as spool, scan_launch
+from dastlib import host_run_spool as spool, run_folder, scan_launch
 from dastlib.domain.plan_models import TerminalOutcome
 from dastlib.domain.workflow_models import WorkflowJob
-from dastlib.run import plan_state
+from dastlib.run import plan_state, runner_models
 from dastlib.scan_launch import build_integration_launch_command
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -468,7 +468,7 @@ def test_a_durable_job_claim_is_recovered_even_before_its_session_was_registered
     _publish(spool_root)
     runner._claim(spool.run_dir(spool_root, RUN_ID))
     monkeypatch.setattr(runner, "_live_sessions_for_run", lambda *_args, **_kwargs: ())
-    monkeypatch.setattr(runner, "_running_agent_claims", lambda *_args: (object(),))
+    monkeypatch.setattr(runner.runner_jobs_mod, "running_agent_claims", lambda *_args: (object(),))
     adopted = []
     recovery = _recovery(runner, spool_root, tmp_path)
 
@@ -515,15 +515,15 @@ def test_an_adopted_one_shot_fails_its_lost_result_claim_then_drives_the_run_on(
     monkeypatch.setattr(runner.runner_host_mod, "process_is_alive", lambda pid: False)
     failures = []
     monkeypatch.setattr(
-        runner,
-        "_fail_recovered_job",
+        runner.runner_jobs_mod,
+        "fail_recovered_job",
         lambda project, scan, claim, detail: failures.append((project, scan, claim, detail)),
     )
     monkeypatch.setattr(
-        runner,
-        "_running_agent_claims",
+        runner.runner_jobs_mod,
+        "running_agent_claims",
         lambda *_args: (
-            runner.RecoveredJobClaim(
+            runner_models.RecoveredJobClaim(
                 run_id=RUN_ID,
                 job_id="phase-3-check",
                 attempt=1,
@@ -767,7 +767,7 @@ def test_a_thread_that_finishes_before_adopt_returns_does_not_leave_the_run_mark
 def _sleeper(*extra_argv):
     """A real child whose argv this test controls, so identity is observed rather than stubbed.
 
-    `start_new_session=True` is not optional: `_watch_for_stop` signals the process group, and a
+    `start_new_session=True` is not optional: `watch_for_stop` signals the process group, and a
     child left in pytest's own group would take the test runner with it.
     """
     return subprocess.Popen(
@@ -838,7 +838,7 @@ def test_a_correction_turn_is_this_session_while_an_operators_own_resume_is_not(
 def test_the_adopted_handle_reports_liveness_only_for_this_run_s_own_session():
     """All three branches of the handle the watchdog polls, against real pids rather than a stub.
 
-    `_watch_for_stop` loops `while process.poll() is None` and then signals the group derived from
+    `watch_for_stop` loops `while process.poll() is None` and then signals the group derived from
     `.pid`. A `poll` that answers None too readily arms that signal against a stranger; one that
     answers non-None too readily makes the supervisor bridge and settle a run that is still going,
     which frees the provider's single slot under a live session. Both mutants are two characters, so
@@ -1047,7 +1047,7 @@ def test_stop_escalation_signals_the_session_process_group(spool_root, monkeypat
     Escalation lives here, not in the gateway: the container cannot see or signal a host pid.
     """
     runner = _runner()
-    sentinel = os.path.join(spool.run_dir(spool_root, RUN_ID), runner.STOP_SENTINEL_FILENAME)
+    sentinel = os.path.join(spool.run_dir(spool_root, RUN_ID), run_folder.STOP_SENTINEL_FILENAME)
     Path(sentinel).write_text("", encoding="utf-8")
     signalled = {}
 
@@ -1060,14 +1060,14 @@ def test_stop_escalation_signals_the_session_process_group(spool_root, monkeypat
     monkeypatch.setattr(runner.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(runner.os, "killpg", lambda pgid, sig: signalled.update(pgid=pgid, sig=sig))
 
-    runner._watch_for_stop(process=_Alive(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
+    runner.runner_host_mod.watch_for_stop(process=_Alive(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
 
     assert signalled["pgid"] == 5150
 
 
 def test_no_signal_is_sent_while_no_stop_was_requested(spool_root, monkeypatch):
     runner = _runner()
-    sentinel = os.path.join(spool.run_dir(spool_root, RUN_ID), runner.STOP_SENTINEL_FILENAME)
+    sentinel = os.path.join(spool.run_dir(spool_root, RUN_ID), run_folder.STOP_SENTINEL_FILENAME)
     signalled = []
 
     class _Finishes:
@@ -1079,7 +1079,7 @@ def test_no_signal_is_sent_while_no_stop_was_requested(spool_root, monkeypatch):
 
     monkeypatch.setattr(runner.os, "killpg", lambda *_args: signalled.append(_args))
 
-    runner._watch_for_stop(process=_Finishes(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
+    runner.runner_host_mod.watch_for_stop(process=_Finishes(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
 
     assert signalled == []
 
@@ -1161,7 +1161,7 @@ def test_a_cooperative_stop_is_mirrored_where_the_session_polls_for_it(spool_roo
     runner = _runner()
     scan_run_dir = tmp_path / "dast" / "runtime" / "runs" / RUN_ID
     scan_run_dir.mkdir(parents=True)
-    spool_sentinel = os.path.join(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME)
+    spool_sentinel = os.path.join(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME)
     with open(spool_sentinel, "w", encoding="utf-8") as handle:
         handle.write("stop requested\n")
 
@@ -1174,15 +1174,15 @@ def test_a_cooperative_stop_is_mirrored_where_the_session_polls_for_it(spool_roo
             self._polls += 1
             return None if self._polls < 2 else 0
 
-    runner._watch_for_stop(
+    runner.runner_host_mod.watch_for_stop(
         process=_AliveThenGone(),
         sentinel_path=spool_sentinel,
         grace_seconds=3600,
         poll_seconds=0,
-        mirror_path=str(scan_run_dir / runner.STOP_SENTINEL_FILENAME),
+        mirror_path=str(scan_run_dir / run_folder.STOP_SENTINEL_FILENAME),
     )
 
-    assert (scan_run_dir / runner.STOP_SENTINEL_FILENAME).is_file()
+    assert (scan_run_dir / run_folder.STOP_SENTINEL_FILENAME).is_file()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode 0000 directory anyway")

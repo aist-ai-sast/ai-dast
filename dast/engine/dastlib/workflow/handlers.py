@@ -266,7 +266,7 @@ def _envelope_assembled(state, context):
 
 
 def _teardown_complete(state, context):
-    """The run's connection and every cleanup required by its environment policy were released.
+    """The run's connection, its prepared services and every cleanup its environment policy requires were released.
 
     A connection still up after the run is the operator's host left on a VPN nobody asked for, so the
     stage that drops it owes a recorded outcome rather than a best effort.
@@ -284,7 +284,10 @@ def _teardown_complete(state, context):
         )
     return HandlerOutcome(
         ok=False,
-        detail="teardown left the connection up or agent cleanup failed independent verification",
+        detail=(
+            "teardown left the connection up or a prepared service running, or agent cleanup failed "
+            "independent verification"
+        ),
     )
 
 

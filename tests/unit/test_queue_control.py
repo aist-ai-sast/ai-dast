@@ -133,7 +133,7 @@ def test_registered_wait_retains_stand_and_resumes_once_with_real_process_error(
     runner_operation.execute(
         store, run_id, held.job_id, held.claim_token, attempt=held.attempt,
         layout=instance_layout(tmp_path, runs_dir=store.runs_dir),
-        sandbox_builder=lambda argv, **_kwargs: SimpleNamespace(command=tuple(argv)),
+        sandbox_builder=lambda argv, _boundary, **_kwargs: SimpleNamespace(command=tuple(argv)),
     )
     row = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
     assert row.status == "pending" and row.operations[-1].state == "failed"
@@ -516,8 +516,8 @@ def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_pa
     packet.write_text(json.dumps({"scenario": {"type": "source-driven"}}))
 
     masked = []
-    def capture(argv, **kwargs):
-        masked.append(tuple(kwargs.get("masked_paths") or ()))
+    def capture(argv, boundary, **_kwargs):
+        masked.append(boundary.masked_paths)
         return SimpleNamespace(command=tuple(argv))
 
     runner_operation.execute(
@@ -527,6 +527,55 @@ def test_a_delegated_experiment_cannot_see_what_its_scenario_hides(queue, tmp_pa
 
     assert masked == [(str(tmp_path / "source-target"), str(tmp_path / "workspace" / "preparation"))], \
         "the experiment runs with the mask its run's scenario declares, not one the packet names"
+
+
+@pytest.mark.parametrize(("contract", "launch_mode", "starts"), [
+    ("environment-preparation", "unattended", True),
+    ("environment-preparation", "attended", False),
+    ("research", "unattended", False),
+])
+def test_a_command_preparation_hands_over_reaches_the_runs_services_as_its_session_does(
+    queue, tmp_path, monkeypatch, contract, launch_mode, starts,
+):
+    """A recipe may start the server later jobs need. An attended preparation keeps its own processes, so a
+    server beside them would only be reported ended while they still run."""
+    from types import SimpleNamespace
+
+    from dastlib.run import runner_operation
+    from dastlib.run.prepared_services import ServicesReach
+    from dastlib.workflow import operations
+
+    store, run_id = queue
+    Path(store.runs_dir, run_id, "work", "launch.json").write_text(json.dumps({"run_id": run_id, "mode": launch_mode}))
+    store.add_job(run_id, WorkflowJob(
+        job_id="prepare", agent_contract=contract, agent_execution_version=1, objective="Prepare", phase="6"))
+    held = store.claim(run_id, "worker", job_id="prepare")
+    store.wait_for_operation(
+        run_id, held.job_id, held.claim_token, attempt=held.attempt,
+        request={"argv": ["true"], "deadline": _deadline(store), "description": "start the server"},
+    )
+    assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
+    offered = ServicesReach(binds=(("/host/services", "/tmp/services"),), env=(("SERVICES", "/tmp/services/s"),))
+    asked, given = [], []
+
+    def reach(services_dir, run, boundary, *, starts, environment):
+        del environment
+        asked.append((services_dir, run, boundary, starts))
+        return offered
+
+    def capture(argv, boundary, **kwargs):
+        given.append((boundary, kwargs["binds"], kwargs["env"]))
+        return SimpleNamespace(command=tuple(argv))
+
+    monkeypatch.setattr(runner_operation.prepared_services, "reach", reach)
+    layout = instance_layout(tmp_path, runs_dir=store.runs_dir)
+
+    runner_operation.execute(store, run_id, held.job_id, held.claim_token, attempt=held.attempt, layout=layout,
+                             sandbox_builder=capture)
+
+    ((services_dir, run, boundary, started),) = asked
+    assert (services_dir, run, started) == (layout.run_services_dir, run_id, starts)
+    assert given == [(boundary, offered.binds, offered.env)]
 
 
 def test_a_delegated_experiment_answers_for_its_own_run_and_not_the_one_armed_last(queue, tmp_path):
@@ -552,7 +601,7 @@ def test_a_delegated_experiment_answers_for_its_own_run_and_not_the_one_armed_la
 
     runner_operation.execute(
         store, run_id, held.job_id, held.claim_token, attempt=held.attempt, layout=layout,
-        sandbox_builder=lambda argv, **_kwargs: SimpleNamespace(command=tuple(argv)),
+        sandbox_builder=lambda argv, _boundary, **_kwargs: SimpleNamespace(command=tuple(argv)),
     )
 
     assert Path(store.runs_dir, run_id, "evidence/auto/0001.txt").read_text().rstrip().endswith(run_id)
@@ -579,7 +628,7 @@ def test_a_kill_for_memory_during_an_operation_reaches_the_job_that_asked_for_it
     runner_operation.execute(
         store, run_id, held.job_id, held.claim_token, attempt=held.attempt,
         layout=instance_layout(tmp_path, runs_dir=store.runs_dir),
-        sandbox_builder=lambda argv, **_kwargs: SimpleNamespace(command=tuple(argv)),
+        sandbox_builder=lambda argv, _boundary, **_kwargs: SimpleNamespace(command=tuple(argv)),
     )
 
     operation = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id).operations[-1]

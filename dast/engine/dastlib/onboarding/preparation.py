@@ -4,6 +4,7 @@ import hashlib
 import logging
 from pathlib import Path
 
+from dastlib import org_config
 from dastlib.credentials_store import (
     CredentialChanges,
     CredentialsUnavailable,
@@ -14,7 +15,7 @@ from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind
 from dastlib.onboarding.resources import ResourceMount, ResourceStore
 from dastlib.onboarding.store import OnboardingConflict, task_storage_key
 from dastlib.preparation.executor import PreparationExecutor
-from dastlib.preparation.models import PreparationInput, PreparationSettings
+from dastlib.preparation.models import PreparationInput
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ logger = logging.getLogger(__name__)
 class OnboardingPreparation:
     def __init__(self, runtime, store):
         self.store = store
-        self.settings = PreparationSettings.model_validate(runtime.settings.org.get("preparation") or {})
+        self.settings = org_config.preparation_settings(runtime.settings.org)
         self.creds_path = runtime.settings.org.get("creds_path")
         self.executor = PreparationExecutor(
             Path(runtime.layout.onboarding_host_dir) / "preparation",

@@ -113,6 +113,10 @@ class PreparedJobDecision(RunnerProtocolModel):
         return agent_contracts_mod.contract_for(self.agent_contract).watches_stop
 
     @property
+    def starts_services(self) -> bool:
+        return agent_contracts_mod.contract_for(self.agent_contract).starts_services(self.work_order.launch_mode)
+
+    @property
     def result_repair(self) -> str:
         return agent_contracts_mod.contract_for(self.agent_contract).result_repair
 

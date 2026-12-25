@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import shutil
 from dataclasses import dataclass
-from pathlib import Path
 
 #: Filename of the note left in place of hidden content, so a session reads why rather than concluding the
 #: directory is empty and setting out to populate it.
@@ -30,7 +29,16 @@ _PRIVATE_HOME_DIRS = (".aws", ".ssh", ".config", ".docker", ".kube", ".gnupg")
 
 
 class SandboxUnavailable(RuntimeError):
-    """The host cannot provide the mandatory session filesystem boundary."""
+    """The host cannot provide the mandatory boundary of a session."""
+
+
+@dataclass(frozen=True)
+class SessionBoundary:
+    """What a session may not read, and where the note saying so is kept: one value for all that must share it."""
+
+    project_root: str
+    note_dir: str
+    masked_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -83,64 +91,47 @@ def _masks(masked_paths, note_path):
     return argv
 
 
-def _read_only_mounts(bindings):
-    argv = []
-    for source, destination in bindings:
-        source, destination = Path(source), Path(destination)
-        if (not source.is_absolute() or not destination.is_absolute()
-                or source.resolve() == Path("/") or os.path.normpath(destination) == "/"):
-            raise SandboxUnavailable("an isolated session needs explicit absolute mounts, never the host root")
-        if not source.exists():
-            raise SandboxUnavailable(f"session input does not exist: {source}")
-        argv.extend(("--ro-bind", str(source), str(destination)))
-    return argv
-
-
 def build(
     command,
+    boundary: SessionBoundary,
     *,
-    project_root: str,
-    note_dir: str,
-    masked_paths=(),
     read_only_root: bool = False,
     hide_private_home: bool = False,
     die_with_parent: bool = False,
     writable_paths=(),
-    read_only_bindings=None,
-    clear_environment: bool = True,
+    binds=(),
+    report_fd: int | None = None,
+    as_first_process: bool = False,
     env=(),
     bwrap: str = "",
 ) -> SessionSandbox:
     """Wrap argv in bubblewrap or fail closed when confinement is unavailable.
 
-    Explicit read-only bindings select an empty root and an environment containing only
-    ``env``. A caller disabling ``clear_environment`` must supply an explicit subprocess
-    environment; this lets credentials travel through env rather than visible argv.
-    Legacy scan callers retain their host mounts and inherited environment.
-    Both modes share the caller's network; execution profiles own network isolation.
+    The session keeps the host's mounts and the caller's network; execution profiles own network isolation.
+    `binds` are `(host path, path in the session)` pairs, writable, for what the session finds at another address.
+    `report_fd` receives bubblewrap's own account of the namespace's first process. That is bubblewrap's init unless
+    the command itself runs `as_first_process`: then everything in the namespace ends when the command does.
     """
     executable = _executable(bwrap)
-    project = os.path.abspath(project_root)
-    if not os.path.isdir(note_dir):
-        raise SandboxUnavailable(f"session boundary note directory does not exist: {note_dir}")
+    project = os.path.abspath(boundary.project_root)
+    if not os.path.isdir(boundary.note_dir):
+        raise SandboxUnavailable(f"session boundary note directory does not exist: {boundary.note_dir}")
     root_flag = "--ro-bind" if read_only_root else "--bind"
-    isolated = read_only_bindings is not None
     argv = [
         executable,
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
         "--share-net",
-        *(["--unshare-user", "--cap-drop", "ALL", *(["--clearenv"] if clear_environment else [])]
-          if isolated else [root_flag, "/", "/"]),
-        *(["--dev", "/dev"] if isolated else ["--dev-bind", "/dev", "/dev"]),
+        root_flag, "/", "/",
+        "--dev-bind", "/dev", "/dev",
         "--proc", "/proc",
         "--tmpfs", "/tmp",
     ]
     if die_with_parent:
         # A child that must die with its supervisor can safely leave the stop-signalled process group.
         argv[1:1] = ["--die-with-parent", "--new-session"]
-    if hide_private_home and not isolated:
+    if hide_private_home:
         home = os.path.expanduser("~")
         for relative in _PRIVATE_HOME_DIRS:
             private_path = os.path.join(home, relative)
@@ -148,20 +139,18 @@ def build(
                 argv.extend(("--tmpfs", private_path))
         if os.path.isdir("/run/secrets"):
             argv.extend(("--tmpfs", "/run/secrets"))
-    if read_only_root and not isolated:
+    if read_only_root:
         argv.extend(("--ro-bind", project, project))
-    for path in writable_paths:
-        if isolated and (not os.path.isabs(path) or Path(path).resolve() == Path("/")):
-            raise SandboxUnavailable("an isolated session needs explicit absolute writable directories")
-        argv.extend(("--bind", path, path))
-    if isolated:
-        # Narrow read-only mounts follow writable parents, so a corpus/profile mounted inside
-        # the task workspace cannot be made writable by that workspace's broader mount.
-        argv.extend(_read_only_mounts(read_only_bindings))
+    for source, destination in (*((path, path) for path in writable_paths), *binds):
+        argv.extend(("--bind", source, destination))
+    if as_first_process:
+        argv.append("--as-pid-1")
+    if report_fd is not None:
+        argv.extend(("--info-fd", str(report_fd)))
     # After every bind, so a mask is never re-exposed by a wider bind applied later.
-    resolved_masks = tuple(str(path) for path in masked_paths if str(path).strip())
+    resolved_masks = tuple(str(path) for path in boundary.masked_paths if str(path).strip())
     if resolved_masks:
-        argv.extend(_masks(resolved_masks, _note_file(note_dir)))
+        argv.extend(_masks(resolved_masks, _note_file(boundary.note_dir)))
     for name, value in env:
         argv.extend(("--setenv", name, value))
     argv.extend(("--chdir", project, "--", *[str(value) for value in command]))

@@ -64,6 +64,10 @@ def open_session_log(run_id: str, session_id: str):
     return open(path, "a", encoding="utf-8", opener=no_follow)
 
 
+def stop_requested(spool_dir: str) -> bool:
+    return os.path.exists(os.path.join(spool_dir, run_folder.STOP_SENTINEL_FILENAME))
+
+
 def watch_for_stop(
     *,
     process: SessionProcess,

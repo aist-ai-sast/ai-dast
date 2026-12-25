@@ -1,14 +1,13 @@
-"""Verify the closing agent's cleanup and drop the connection raised by one run.
+"""Verify that the closing agent removed what its run created.
 
 Product-specific cleanup remains research work because its safe API, ownership proof and post-check live in
 the product runbook. Python never executes agent-authored commands. It checks the general contract against
-the run-owned resource ledger and real evidence sequence numbers, then independently disconnects the host.
+the run-owned resource ledger and real evidence sequence numbers; `host_release` then releases the host.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -19,12 +18,10 @@ from dastlib.domain.artifact_models import CleanupDisposition
 from dastlib.domain.execution_state import OperationState
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.resource_vocabulary import ResourceKind
-from dastlib.domain.target_context_models import EnvRules
-from dastlib.domain.workflow_models import JobLedger, WorkflowOperation
+from dastlib.domain.workflow_models import JobLedger
 from dastlib.run import (
     activity_evidence as activity_evidence_mod,
     artifact_facts as artifact_facts_mod,
-    connection as connection_mod,
 )
 from dastlib.secret_scrub import ProjectRedactor
 
@@ -183,7 +180,7 @@ def _cleanup_record(report, runbook, job):
             resource_id=owner.resource_id,
             outcome=CleanupDisposition.LEFT_STANDING if owner.created_this_run else CleanupDisposition.NOT_CREATED,
             detail=f"the run's {job.env_rules} rules forbid removal" if owner.created_this_run
-            else "not created by this run; left unchanged",
+            else "not recorded as created by this run; the closer left it unchanged",
         )
     return artifact_models_mod.CleanupArtifact(
         run_id=job.run_id, job_id=job.job_id, attempt=job.attempt, resources=list(reported.values()),
@@ -405,104 +402,3 @@ def closer_output_validators(runs_dir, project_root):
         return True
 
     return dict(zip(CLOSER_OUTPUTS, (cleanup_holds, skill_growth_holds), strict=True))
-
-
-class TeardownRecord(BaseModel):
-    """The one teardown artifact a run keeps: what its cleanup verification found, and its connection."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    run_id: str = ""
-    #: Empty on a record only the terminal connection release wrote, which verified no cleanup.
-    env_rules: EnvRules | Literal[""] = ""
-    #: The connection dropped AND the cleanup verified: what "this run is torn down" means.
-    ok: bool = False
-    connection: connection_mod.ConnectionChange | None = None
-    cleanup_verified: bool = False
-    cleanup: list[CleanupOutcome] = []
-    left_standing: list[str] = []
-    recorded_at: str = ""
-
-
-def _record(runs_dir, run_id):
-    """The stored teardown record, or an empty one when none is readable."""
-    payload = kernel_mod.json_file_or_default(run_folder.teardown_file(runs_dir, run_id), {})
-    return TeardownRecord.model_validate(payload if isinstance(payload, dict) else {})
-
-
-def settled(runs_dir, run_id):
-    """Whether this run's teardown artifact records a completed teardown.
-
-    One owner for the question, because the finalizer asks it to word the terminal report and the
-    stage asks it to decide whether it has anything left to do; read apart, the two can answer
-    differently about the same file.
-    """
-    return _record(runs_dir, run_id).ok
-
-
-def _drop_connection(mode):
-    """Release the run's connection, an unknown mode answering as a release that did not happen."""
-    try:
-        return connection_mod.drop_connection(mode)
-    except connection_mod.UnknownConnectionMode as unknown:
-        return connection_mod.unchanged(mode, str(unknown))
-
-
-def _announce(event, ok, message):
-    event(WorkflowOperation.STAGE_COMPLETED if ok else WorkflowOperation.STAGE_FAILED, message)
-
-
-def close_down(runs_dir, run_id, *, job_id, attempt, event=None, owe=None):
-    """Validate agent cleanup, disconnect, and persist the one final teardown artifact.
-
-    The caller names the closing job and attempt whose evidence is verified, because only the caller
-    holds the ledger that says which one closed this run. `owe` is handed each run-owned resource the
-    cleanup holds without having removed, which is what a person is then asked to settle — before the
-    teardown is recorded, because a recorded teardown is never revisited: an `owe` that raises leaves
-    the stage to run again rather than a settled run that told nobody.
-    """
-    mode = artifact_facts_mod.connection_mode(runs_dir, run_id)
-    env_rules = artifact_facts_mod.env_rules(runs_dir, run_id)
-    verification = verify_cleanup(runs_dir, run_id, env_rules, job_id=job_id, attempt=attempt)
-    cleanup_ok = verification.ok
-    if owe is not None and cleanup_ok:
-        for outcome in verification.owed_to_operator:
-            owe(outcome)
-    dropped = _drop_connection(mode) if cleanup_ok else connection_mod.unchanged(
-        mode, "connection retained until Phase 9 cleanup is independently verified",
-    )
-    record = TeardownRecord(
-        run_id=run_id,
-        env_rules=env_rules,
-        ok=dropped.ok and cleanup_ok,
-        connection=dropped,
-        cleanup_verified=cleanup_ok,
-        cleanup=list(verification.outcomes),
-        left_standing=list(verification.left_standing),
-        recorded_at=kernel_mod.now_iso(),
-    )
-    kernel_mod.jdump(run_folder.teardown_file(runs_dir, run_id), record.model_dump(mode="json"))
-    if event is not None:
-        for outcome in verification.outcomes:
-            _announce(event, outcome.ok, f"cleanup verification {outcome.resource}: {outcome.detail}")
-        _announce(event, dropped.ok, dropped.detail or mode)
-    return record
-
-
-def release_connection(runs_dir, run_id, *, event=None):
-    """Terminal fallback: release host networking even when product cleanup remains incomplete."""
-    existing = _record(runs_dir, run_id)
-    if existing.connection is not None and existing.connection.ok:
-        return existing.connection
-    mode = artifact_facts_mod.connection_mode(runs_dir, run_id)
-    dropped = _drop_connection(mode)
-    record = existing.model_copy(update={
-        "run_id": run_id,
-        "ok": dropped.ok and existing.cleanup_verified,
-        "connection": dropped,
-        "recorded_at": kernel_mod.now_iso(),
-    })
-    kernel_mod.jdump(run_folder.teardown_file(runs_dir, run_id), record.model_dump(mode="json"))
-    if event is not None:
-        _announce(event, dropped.ok, "terminal connection release: " + (dropped.detail or mode))
-    return dropped

@@ -14,7 +14,7 @@ from dastlib.domain.execution_state import OperationState
 from dastlib.domain.file_models import RelativePath
 from dastlib.domain.operation_models import OperationExecution
 from dastlib.preparation.executor import PreparationExecutor
-from dastlib.preparation.models import PreparationInput, PreparationSettings
+from dastlib.preparation.models import PreparationInput
 from dastlib.run import snapshot_sources
 from dastlib.scenarios import registry as scenarios
 from dastlib.workflow import launch_authority
@@ -41,7 +41,7 @@ class RunPreparation:
         self.repos = config.get("repos") or {}
         self.creds_path = config.get("creds_path")
         self.executor = PreparationExecutor(
-            Path(self.layout.preparation_dir), PreparationSettings.model_validate(config.get("preparation") or {}),
+            Path(self.layout.preparation_dir), org_config.preparation_settings(config),
             creds_path=self.creds_path,
             redactor=secret_scrub.project_redactor(self.layout.instance_root, self.layout.database_path),
         )
@@ -116,8 +116,11 @@ class RunPreparation:
         self.guard()
         spec, accounts = self._authority(request)
         with self._inputs(request, spec) as inputs:
-            self.executor.prepare(self.namespace, request, inputs=inputs, guard=self.guard,
-                                  credential_targets=accounts)
+            try:
+                self.executor.prepare(self.namespace, request, inputs=inputs, guard=self.guard,
+                                      credential_targets=accounts)
+            except ValueError as error:
+                raise JobInvalid(str(error)) from error
 
     def execute(self, operation):
         request = operation.request

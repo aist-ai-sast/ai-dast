@@ -1,10 +1,10 @@
-"""The runner's one same-session correction of a refused structured result."""
+"""One further turn of the same session, for a refused result or a wait that ended unanswered."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from dastlib.scan_launch import RESULT_REPAIR, build_correction_input, resume_job_launch_command
+from dastlib.scan_launch import resume_job_launch_command
 
 Accepted = TypeVar("Accepted")
 
@@ -19,12 +19,12 @@ class CorrectionResult(Generic[Accepted]):
 
 
 def correct_in_session(
-    *, command, refusal, launch: Callable, accept: Callable, invalid_result, repair: str = RESULT_REPAIR,
+    *, command, refusal, compose: Callable[[list[str]], str], launch: Callable, accept: Callable, invalid_result,
 ) -> CorrectionResult:
-    """Reuse the held session and its evidence; transport and publication stay with their owners."""
+    """Reuse the held session and its evidence; wording, transport and publication stay with their owners."""
     try:
         resumed = resume_job_launch_command(command)
-        instruction = build_correction_input([refusal], repair=repair)
+        instruction = compose([refusal])
     except (TypeError, ValueError) as error:
         return CorrectionResult(False, refusal=str(error))
     outcome = launch(resumed, instruction)

@@ -115,6 +115,11 @@ class ProjectLayout:
         return os.path.join(self.operator_workspace_dir, "preparation")
 
     @property
+    def run_services_dir(self) -> str:
+        """The records and sockets of what each run's preparation left running."""
+        return os.path.join(self.preparation_dir, "services")
+
+    @property
     def target_bundles_dir(self) -> str:
         return os.path.join(self.history_dir, "target-bundles")
 

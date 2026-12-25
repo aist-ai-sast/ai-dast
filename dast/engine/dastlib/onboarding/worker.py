@@ -46,6 +46,7 @@ class OnboardingWorker:
             corpus=Path(runtime.skills_dir),
             project_root=runtime.layout.project_root,
             history_dir=runtime.layout.history_dir,
+            masked_paths=(runtime.layout.preparation_dir,),
             redactor=self.store.redactor,
             org=runtime.settings.org,
             skill_catalog=check_catalog(runtime.layout.project_root),

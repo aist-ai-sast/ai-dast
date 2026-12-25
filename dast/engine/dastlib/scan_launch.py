@@ -201,6 +201,16 @@ def build_correction_input(refusals, *, repair: str = RESULT_REPAIR) -> str:
     )
 
 
+def build_wait_settlement_input(ended) -> str:
+    """The sole message a resumed session is given after the host ended its wait: settle without waiting again."""
+    return (
+        "\n".join(str(value) for value in ended)
+        + "\n\nRead what your stopped background work already wrote to the job's working directory, and settle from it "
+        "and the evidence you hold. Send nothing more to the target, start no new measurement and declare no further "
+        "wait. Return the final result through StructuredOutput, recording what stayed unmeasured as unsettled.\n"
+    )
+
+
 def build_continuation_input(agent_input: str) -> str:
     """The sole message a session is given when its job is handed out again to it.
 
@@ -218,7 +228,7 @@ def build_continuation_input(agent_input: str) -> str:
     return (
         "This session already holds your earlier work on this assignment and the methodology it was opened "
         "with. Continue from there: do not start over, and do not repeat work whose result you already hold. "
-        "Processes you left running and files under `/tmp` are gone.\n\n"
+        "Processes you left running in the session and files under `/tmp` are gone.\n\n"
         "AGENT_INPUT below is the assignment as it stands now and replaces the earlier copy. It states why "
         "you are asked again:\n"
         "- `prepared_context.recovery`: the previous attempt did not settle the job. Resolve every refusal it "

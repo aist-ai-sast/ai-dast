@@ -29,7 +29,11 @@ from dastlib.domain.workflow_models import (
     WorkflowOperation,
 )
 from dastlib.observability import token_usage as token_usage_mod
-from dastlib.run import operator_actions as operator_actions_mod, plan_state as plan_state_mod, teardown as teardown_mod
+from dastlib.run import (
+    host_release as host_release_mod,
+    operator_actions as operator_actions_mod,
+    plan_state as plan_state_mod,
+)
 from dastlib.store import sync_runtime as sync_runtime_mod
 from dastlib.workflow import (
     completion as completion_mod,
@@ -416,26 +420,27 @@ class RunFinalizer:
         return self.callables[handlers_mod.HANDLERS_BY_ID[handler_id].callable_name]
 
     def _teardown(self):
-        """Release networking on a terminal path while preserving cleanup failure, a raised one included."""
+        """Release the host on a terminal path while preserving cleanup failure, a raised one included."""
         released_by_stage = False
         try:
             status = self._stage_callable(TERMINAL_OPERATIONS[TerminalOperationKey.TEARDOWN].handler_id)()
             released_by_stage = status in (None, 0)
         finally:
             if not released_by_stage:
-                teardown_mod.release_connection(
+                host_release_mod.release_host(
                     self.runs_dir,
                     self.run_id,
+                    services_dir=self.runtime.layout.run_services_dir,
                     event=lambda operation, message: self.store.record_event(
                         self.run_id, operation, message, phase=RunPhase.TEARDOWN,
                     ),
                 )
         if released_by_stage:
             return status
-        # `release_connection` composes "the connection dropped AND cleanup was verified" and persists
-        # it as the artifact's own `ok`. Recomputing it here from the same file is a second place for
-        # the two halves to be combined, and the one that drifts is the terminal verdict.
-        released = teardown_mod.settled(self.runs_dir, self.run_id)
+        # `release_host` composes the services, the connection and the verified cleanup, and persists the
+        # answer as the artifact's own `ok`. Recomputing it here from the same file is a second place for
+        # them to be combined, and the one that drifts is the terminal verdict.
+        released = host_release_mod.settled(self.runs_dir, self.run_id)
         self.facts.teardown_complete = released
         return 0 if released else 4
 
@@ -445,7 +450,7 @@ class RunFinalizer:
 
     def _operation_callable(self, operation):
         """The callable for one terminal operation, which is the stage's own but for one override:
-        `teardown`, which the finalizer wraps to release the connection.
+        `teardown`, which the finalizer wraps to release the host.
         """
         if operation.key is TerminalOperationKey.TEARDOWN:
             return self._teardown
@@ -519,7 +524,7 @@ class RunFinalizer:
         # The teardown artifact owns this question. `self.facts.teardown_complete` only mirrors it when
         # the stage ran on this pass, and defaults to False when it did not — so the two are not
         # interchangeable and the artifact is the one that answers for the run.
-        teardown_complete = teardown_mod.settled(self.runs_dir, self.run_id)
+        teardown_complete = host_release_mod.settled(self.runs_dir, self.run_id)
         report_path = run_folder.run_file(self.runs_dir, self.run_id, aist_export_mod.REPORT_FILENAME)
         report = kernel_mod.json_file_or_default(report_path, None)
         validation = aist_export_mod.validate_report(report)

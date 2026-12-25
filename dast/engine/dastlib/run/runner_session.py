@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ from dastlib.domain.workflow_models import OperatorClassification, OperatorImpac
 from dastlib.run import session_registry
 from dastlib.run.result_correction import CorrectionResult
 from dastlib.run.runner_models import PreparedJobDecision, SessionOutcome
+from dastlib.run.session_sandbox import SessionBoundary
+from dastlib.scan_launch import build_correction_input, build_wait_settlement_input
 from dastlib.workflow import launch_authority
 
 logger = logging.getLogger("dast-runner")
@@ -50,6 +53,7 @@ class JobSessionServices:
     resume_launch_command: Callable[[list[str]], list[str]]
     prepare_repair_sandbox: Callable[..., Any]
     build_session_sandbox: Callable[..., Any]
+    reach_services: Callable[..., Any]
     record_terminal_issue: Callable[..., None]
     fail_prepared_job: Callable[..., None]
     stop_requested: Callable[[str], bool]
@@ -65,7 +69,9 @@ class JobSessionServices:
 
 
 @dataclass(frozen=True)
-class _PreparedLaunch:
+class PreparedLaunch:
+    """One session invocation, ready to be started."""
+
     command: list[str]
     instruction: str
     session_identity: str
@@ -111,26 +117,7 @@ def _run_connected_job(request, prepared, services, connection):
     if launch is None:
         return SessionOutcome(1, None)
 
-    outcome = services.launch_one_shot_job(
-        runs_root=request.runs_root,
-        project_root=request.project_root,
-        run_id=request.run_id,
-        command=launch.command,
-        instruction=launch.instruction,
-        session_identity=launch.session_identity,
-        job_id=prepared.job_id,
-        attempt=prepared.attempt,
-        phase=prepared.phase,
-        scan_run_dir=request.scan_run_dir,
-        spool_dir=request.spool_dir,
-        grace_seconds=request.grace_seconds,
-        poll_seconds=request.poll_seconds,
-        popen=request.popen,
-        engine_run=request.engine_run,
-        mirror_stop=request.mirror_stop,
-        watch_stop=prepared.watches_stop,
-        connection=connection,
-    )
+    outcome = services.launch_one_shot_job(request, prepared, launch)
     _settle_session_result(request, prepared, launch, outcome, services)
     if prepared.is_repair:
         services.finalize_settled_repair(
@@ -151,7 +138,7 @@ def _prepare_launch(
     prepared: PreparedJobDecision,
     services: JobSessionServices,
     connection: claude_backend.ClaudeConnection,
-) -> _PreparedLaunch | None:
+) -> PreparedLaunch | None:
     session_attempt = prepared.session_attempt or prepared.attempt
     identity = services.session_identity(request.run_id, prepared.job_id, session_attempt)
     services.register_session(
@@ -224,7 +211,7 @@ def _prepare_launch(
             execution_started=False,
         )
         return None
-    return _PreparedLaunch(list(command), instruction, identity, connection)
+    return PreparedLaunch(list(command), instruction, identity, connection)
 
 
 def _apply_read_boundary(
@@ -265,9 +252,9 @@ def _apply_read_boundary(
     writable = (str(connection.config_directory),) if connection.config_directory else ()
     if prepared.is_repair:
         return _prepare_repair_boundary(request, prepared, command, services, writable)
-    # Every job owns a PID namespace, including scenarios without read masks. A detached
+    # Every session owns a PID namespace, including scenarios without read masks. A detached
     # shell/setsid child must not outlive its claim and interfere with the next experiment.
-    return _prepare_session_boundary(request, prepared, command, services, writable)
+    return _prepare_session_boundary(request, prepared, command, services, writable, connection)
 
 
 def _prepare_repair_boundary(
@@ -323,15 +310,21 @@ def _prepare_session_boundary(
     command: list[str],
     services: JobSessionServices,
     writable_paths: tuple[str, ...],
+    connection: claude_backend.ClaudeConnection,
 ) -> list[str]:
+    boundary = SessionBoundary(request.project_root, request.scan_run_dir, prepared.session_read_boundary)
     try:
+        reach = services.reach_services(
+            services.job_layout(request.project_root, request.scan_run_dir).run_services_dir, request.run_id,
+            boundary, starts=prepared.starts_services, environment=connection.environment,
+        )
         sandbox = services.build_session_sandbox(
             command,
-            project_root=request.project_root,
-            note_dir=request.scan_run_dir,
-            masked_paths=prepared.session_read_boundary,
+            boundary,
             die_with_parent=True,
             writable_paths=writable_paths,
+            binds=reach.binds,
+            env=reach.env,
         )
     except services.session_sandbox_errors as error:
         logger.error(
@@ -345,10 +338,10 @@ def _prepare_session_boundary(
             request.run_id,
             classification=OperatorClassification.INFRASTRUCTURE,
             impact=OperatorImpact.AUDIT,
-            action="Verify bubblewrap support on the scanning host; this scenario's jobs do not run "
-            "without their read boundary, and the run stops rather than retrying every job against "
-            "the same missing mechanism",
-            error=f"session read boundary unavailable: {error}",
+            action="Provision the scanning host again: a session's boundary needs bubblewrap, and preparation "
+            "also needs tmux. This job does not run without them, and the run stops rather than retrying every "
+            "job against the same missing mechanism",
+            error=f"session boundary unavailable: {error}",
             phase=prepared.phase,
             stage=prepared.stage,
             job=prepared.job_id,
@@ -367,13 +360,14 @@ def _prepare_session_boundary(
 def _settle_session_result(
     request: JobSessionRequest,
     prepared: PreparedJobDecision,
-    launch: _PreparedLaunch,
+    launch: PreparedLaunch,
     outcome: SessionOutcome,
     services: JobSessionServices,
 ) -> None:
     if outcome.structured_output is None and outcome.wait_unanswered:
-        # The evidence is in the session; it settles from it in one correction turn like a refused result.
-        _correct_refused_result(request, prepared, launch, outcome.detail, services, answered=False)
+        # The evidence is in the session and in what its stopped work wrote; one correction turn settles from both.
+        _correct_in_session(request, prepared, launch, outcome.detail, services,
+                            compose=build_wait_settlement_input, answered=False)
         return
     if outcome.structured_output is None:
         services.fail_prepared_job(
@@ -392,7 +386,8 @@ def _settle_session_result(
             raw_result=outcome.structured_output,
         )
     except services.invalid_agent_result as error:
-        _correct_refused_result(request, prepared, launch, str(error), services, answered=True)
+        _correct_in_session(request, prepared, launch, str(error), services,
+                            compose=partial(build_correction_input, repair=prepared.result_repair), answered=True)
     except services.result_apply_errors as error:
         logger.error(
             "run %s: result for %s could not be applied: %s",
@@ -409,44 +404,30 @@ def _settle_session_result(
         )
 
 
-def _correct_refused_result(
+def _correct_in_session(
     request: JobSessionRequest,
     prepared: PreparedJobDecision,
-    launch: _PreparedLaunch,
+    launch: PreparedLaunch,
     refusal: str,
     services: JobSessionServices,
     *,
+    compose: Callable[[list[str]], str],
     answered: bool,
 ) -> None:
-    """Ask the session to correct its refused or missing answer, and fail the job if it cannot.
+    """Give the session its one turn to correct a refused or missing answer, and fail the job if it cannot.
 
+    `compose` words that turn from `refusal`, for whoever found the answer wanting.
     `answered` says whether the session returned a result in the first place, rather than only a wait; a
     result the correction turn returns counts too.
     """
     logger.error(
-        "run %s: result for %s was refused: %s",
+        "run %s: %s gets one correction turn: %s",
         request.run_id,
         prepared.job_id,
         refusal,
     )
     corrected = services.correct_in_session(
-        runs_root=request.runs_root,
-        project_root=request.project_root,
-        run_id=request.run_id,
-        command=launch.command,
-        refusal=refusal,
-        session_identity=launch.session_identity,
-        job_id=prepared.job_id,
-        attempt=prepared.attempt,
-        prepared=prepared,
-        scan_run_dir=request.scan_run_dir,
-        spool_dir=request.spool_dir,
-        grace_seconds=request.grace_seconds,
-        poll_seconds=request.poll_seconds,
-        popen=request.popen,
-        engine_run=request.engine_run,
-        mirror_stop=request.mirror_stop,
-        connection=launch.connection,
+        request, prepared, launch, refusal=refusal, compose=compose,
     )
     if corrected.accepted:
         return

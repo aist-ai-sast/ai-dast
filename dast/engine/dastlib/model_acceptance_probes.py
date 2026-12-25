@@ -236,9 +236,9 @@ class _Harness:
                                            agent_profile=None, result_schema=probe.schema,
                                            prompt_file=str(self.prompt_file))
         return list(session_sandbox.build(
-            command, project_root=str(self.project_root), note_dir=str(workspace),
+            command, session_sandbox.SessionBoundary(str(self.project_root), str(workspace)),
             writable_paths=(str(workspace), str(self.config_directory)), die_with_parent=True,
-            clear_environment=False, bwrap=self.bwrap,
+            bwrap=self.bwrap,
         ).command)
 
 

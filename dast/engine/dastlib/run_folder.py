@@ -205,12 +205,12 @@ def artifact_file(runs_dir, run_id, *parts):
     return run_file(runs_dir, run_id, "artifacts", *parts)
 
 
-#: Unredacted check workspace; also named in ``dast/config/backup-excludes.txt``.
+#: Unredacted job workspace; also named in ``dast/config/backup-excludes.txt``.
 CHECK_WORK_DIRNAME = "check-work"
 
 
 def check_work_dir(runs_dir, run_id, job_id):
-    """Where one check job writes the files its own techniques produce."""
+    """Where one job writes the files its own work produces."""
     return artifact_file(runs_dir, run_id, CHECK_WORK_DIRNAME, job_id)
 
 
@@ -367,13 +367,16 @@ def run_parameters(runs_dir, run_id):
     return parameters if isinstance(parameters, dict) else {}
 
 
+#: The gateway writes it into the run's spool, and the runner mirrors it into the run folder.
+STOP_SENTINEL_FILENAME = ".stop-requested"
+
+
 def stop_sentinel_file(runs_dir, run_id):
     """The cooperative-stop marker a running session checks at its next wave boundary.
 
-    Written by the gateway and by `dast request-stop`, and polled by the host runner, which is a
-    separate process outside the engine and spells the filename for itself.
+    Written by the gateway and by `dast request-stop`, and polled by the host runner.
     """
-    return run_file(runs_dir, run_id, ".stop-requested")
+    return run_file(runs_dir, run_id, STOP_SENTINEL_FILENAME)
 
 
 def armed_target_spec_file(runs_dir, run_id):
@@ -580,7 +583,7 @@ RUN_ARTIFACTS = (
     RunArtifact("evidence/auto/", auto_evidence_dir, ArtifactKind.DIR),
     RunArtifact("logs/", logs_dir, ArtifactKind.DIR),
     RunArtifact(AIST_REPORT_FILENAME, aist_report_file, ArtifactKind.JSON),
-    RunArtifact(".stop-requested", stop_sentinel_file, ArtifactKind.FILE),
+    RunArtifact(STOP_SENTINEL_FILENAME, stop_sentinel_file, ArtifactKind.FILE),
 )
 
 

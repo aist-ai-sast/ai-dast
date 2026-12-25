@@ -24,7 +24,6 @@ from dastlib.domain.workflow_models import (
     LaunchMode,
     WorkflowJob,
 )
-from dastlib.preparation.models import PreparationSettings
 from dastlib.run import lifecycle, run_prep as run_prep_mod
 from dastlib.workflow import facts, result_identity
 from dastlib.workflow.agent_input_context import is_unread
@@ -177,7 +176,7 @@ class AgentInvocationBuilder:
             ),
             work_dir=(
                 self.services.job_work_dir(self.runs_dir, self.decision.run_id, self.job)
-                if self.contract.needs_work_dir
+                if self.contract.delegates_operations(self.job.launch_mode)
                 else ""
             ),
             draft_file=(
@@ -332,6 +331,8 @@ class AgentInvocationBuilder:
         target,
         prior_tool_growth,
     ):
+        org = org_config_mod.load_org_config(self.instance_root)
+        delegating = self.contract.delegates_operations(self.job.launch_mode)
         return execution_models.AgentExecutionInput(
             identity=execution_models.AgentExecutionIdentity(
                 run_id=self.decision.run_id,
@@ -368,9 +369,8 @@ class AgentInvocationBuilder:
             target=target,
             prepared_context=prepared,
             operations=self.job.operations,
-            execution_profiles=(PreparationSettings.model_validate(
-                (org_config_mod.load_org_config(self.instance_root) or {}).get("preparation") or {}
-            ).profiles if self.contract.delegates_operations(self.job.launch_mode) else {}),
+            execution_profiles=org_config_mod.preparation_settings(org).profiles if delegating else {},
+            operation_policy=org_config_mod.operation_policy(org) if delegating else None,
             methodology=projected.methodology,
             methodology_invocation=list(projected.invocation),
             tool_growth_history=([prior_tool_growth] if isinstance(prior_tool_growth, dict) else []),

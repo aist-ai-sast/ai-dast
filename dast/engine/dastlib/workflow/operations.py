@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from datetime import timedelta
 
 from pydantic import TypeAdapter
 
@@ -85,11 +86,13 @@ class WorkflowOperationMixin:
             if isinstance(request, OperationRequest):
                 now = _instant(self.now())
                 policy = org_config.operation_policy(org_config.load_org_config(self.project_root))
-                if request.deadline <= now:
-                    raise JobInvalid("operation deadline must be in the future")
-                if (request.deadline - now).total_seconds() > policy.maximum_seconds:
+                latest = now + timedelta(seconds=policy.maximum_seconds)
+                if not now < request.deadline <= latest:
+                    # The turn that corrects this may run no command, so it cannot read the clock itself.
                     raise JobInvalid(
-                        f"operation deadline exceeds the {policy.maximum_seconds}s ceiling on one experiment"
+                        f"operation deadline {request.deadline.isoformat()} is outside what one wait may last: it is "
+                        f"now {now.isoformat()}, and the latest accepted is {latest.isoformat()}. Ask for no more "
+                        "than that, or return the result with what needs longer left unsettled"
                     )
             if request.model_dump(mode="json") != self._redacted(request.model_dump(mode="json")):
                 raise JobInvalid("operation arguments must reference the credential store, not embed secrets")

@@ -773,9 +773,7 @@ def prepare(
         raise RepairSandboxUnavailable("repair run directory does not exist")
     sandbox = session_sandbox_mod.build(
         command,
-        project_root=project_root,
-        note_dir=run_directory,
-        masked_paths=masked_paths,
+        session_sandbox_mod.SessionBoundary(project_root, run_directory, tuple(masked_paths)),
         read_only_root=True,
         hide_private_home=True,
         die_with_parent=True,

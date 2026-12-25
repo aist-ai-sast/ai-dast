@@ -13,7 +13,15 @@ from datetime import UTC, datetime
 from dastlib import current_run, kernel, run_folder, secret_scrub
 from dastlib.domain.operation_models import OperationExecution
 from dastlib.preparation.models import PreparationRequest
-from dastlib.run import activity_writer, memory_kills, runner_host, session_registry, session_sandbox
+from dastlib.run import (
+    activity_writer,
+    memory_kills,
+    prepared_services,
+    runner_host,
+    session_registry,
+    session_sandbox,
+)
+from dastlib.workflow.agent_contracts import contract_for
 from dastlib.workflow.operations import stop_requested
 
 OUTPUT_LIMIT = 64 * 1024 * 1024
@@ -129,9 +137,13 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             masked_paths = _read_boundary(layout, run_id)
             if job.disposition:
                 raise ValueError("operation was cancelled before launch")
-            sandbox = sandbox_builder(operation.request.argv, project_root=layout.project_root,
-                                      note_dir=run_dir, masked_paths=masked_paths,
-                                      die_with_parent=True)
+            environment = {**os.environ, current_run.SESSION_ENV_VARS[0]: operation.operation_id}
+            boundary = session_sandbox.SessionBoundary(layout.project_root, run_dir, masked_paths)
+            reach = prepared_services.reach(
+                layout.run_services_dir, run_id, boundary, environment=environment,
+                starts=contract_for(job.agent_contract).starts_services(job.launch_mode))
+            sandbox = sandbox_builder(operation.request.argv, boundary, die_with_parent=True, binds=reach.binds,
+                                      env=reach.env)
             if operation.request.deadline <= datetime.now(UTC):
                 raise TimeoutError("operation deadline expired before launch")
             # The experiment is a session of this run like the agent's own, so a `dast` command in it answers
@@ -140,7 +152,7 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             process = popen(list(sandbox.command), stdin=subprocess.DEVNULL, stdout=output,
                             stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
                             cwd=layout.project_root,
-                            env={**os.environ, current_run.SESSION_ENV_VARS[0]: operation.operation_id})
+                            env=environment)
             session_registry.register(
                 layout.runs_dir, run_id, session_id=operation.operation_id,
                 facts=session_registry.SessionUpdate(
@@ -158,7 +170,7 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             exit_code = process.wait()
             watcher.join()
         except (OSError, ValueError, KeyError, TimeoutError, session_sandbox.SandboxUnavailable) as error:
-            watch.detail = f"operation executor refused: {type(error).__name__}"
+            watch.detail = redactor(f"operation executor refused: {type(error).__name__}: {error}")
         finally:
             if process is not None:
                 runner_host.stop_owned_process(process, grace_seconds=2, poll_seconds=0.1)

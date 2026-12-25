@@ -1,7 +1,6 @@
 import os
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 from dastlib import model_acceptance
@@ -75,9 +74,7 @@ def test_a_confined_session_cannot_read_a_masked_tree_by_any_means_and_still_wri
             "cat source-target/READ-BOUNDARY.txt | head -1;"
             "echo evidence > run/probe.txt && cat run/probe.txt"
         )],
-        project_root=str(tmp_path),
-        note_dir=str(run_dir),
-        masked_paths=(str(tmp_path / "source-target"),),
+        session_sandbox.SessionBoundary(str(tmp_path), str(run_dir), (str(tmp_path / "source-target"),)),
         # The fixture tree lives under /tmp, which the boundary replaces with a fresh tmpfs, so it is bound
         # back explicitly. That also pins the ordering the boundary depends on: a mask is applied after every
         # bind, so a later, wider bind cannot re-expose it.
@@ -109,8 +106,7 @@ def test_a_declared_boundary_holds_before_the_directory_it_hides_exists(tmp_path
 
     sandbox = session_sandbox.build(
         ["/bin/sh", "-c", "ls source-target; cat source-target/READ-BOUNDARY.txt | head -1"],
-        project_root=str(tmp_path), note_dir=str(run_dir),
-        masked_paths=(str(absent),), writable_paths=(str(tmp_path),),
+        session_sandbox.SessionBoundary(str(tmp_path), str(run_dir), (str(absent),)), writable_paths=(str(tmp_path),),
     )
     assert sandbox.masked_paths == (str(absent),)
     completed = subprocess.run(sandbox.command, capture_output=True, text=True, timeout=60, check=False)
@@ -134,13 +130,13 @@ def test_a_job_session_is_not_killed_with_the_runner_that_started_it(tmp_path):
     run_dir.mkdir()
 
     job = session_sandbox.build(
-        ["/bin/true"], project_root=str(tmp_path), note_dir=str(run_dir), bwrap=BWRAP or "/bin/true")
+        ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(run_dir)), bwrap=BWRAP or "/bin/true")
     assert "--die-with-parent" not in job.command
     assert "--new-session" not in job.command, (
         "a job session in its own session leaves the group the stop escalation signals")
 
     confined_repair = session_sandbox.build(
-        ["/bin/true"], project_root=str(tmp_path), note_dir=str(run_dir), die_with_parent=True,
+        ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(run_dir)), die_with_parent=True,
         bwrap=BWRAP or "/bin/true")
     assert "--die-with-parent" in confined_repair.command
     assert "--new-session" in confined_repair.command
@@ -152,52 +148,11 @@ def test_a_boundary_that_cannot_be_built_refuses_instead_of_launching_unconfined
     """
     with pytest.raises(session_sandbox.SandboxUnavailable):
         session_sandbox.build(
-            ["/bin/true"], project_root=str(tmp_path), note_dir=str(tmp_path),
+            ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(tmp_path)),
             bwrap=str(tmp_path / "absent-bwrap"),
         )
     with pytest.raises(session_sandbox.SandboxUnavailable):
         session_sandbox.build(
-            ["/bin/true"], project_root=str(tmp_path), note_dir=str(tmp_path / "absent-run"),
+            ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(tmp_path / "absent-run")),
             bwrap=BWRAP or os.devnull,
-        )
-
-
-@pytest.mark.skipif(BWRAP is None, reason="the isolated root requires Linux bubblewrap")
-def test_isolated_session_reads_only_its_inputs_and_cannot_modify_the_check_corpus(tmp_path, monkeypatch):
-    monkeypatch.setenv("UNRELATED_CREDENTIAL", "private-other-task-token")
-    private = tmp_path / "other-target-credentials"
-    private.write_text("another target's private data")
-    corpus = tmp_path / "trusted-checks"
-    corpus.mkdir()
-    (corpus / "check.md").write_text("Review the session identity")
-    work = tmp_path / "task"
-    work.mkdir()
-    (work / "outside-link").symlink_to(private)
-    visible = [(path, path) for path in ("/usr", "/bin", "/lib", "/lib64") if Path(path).exists()]
-    sandbox = session_sandbox.build(
-        ["/bin/sh", "-c", (
-            "set -e; test ! -r ../other-target-credentials; test ! -r outside-link; "
-            'test -z "${UNRELATED_CREDENTIAL:-}"; test "$TASK_LABEL" = investigation; '
-            "cat checks/check.md; "
-            "if echo corrupted > checks/check.md 2>/dev/null; then exit 9; fi; "
-            "echo evidence > evidence.txt && cat evidence.txt"
-        )],
-        project_root=str(work), note_dir=str(work), writable_paths=(str(work),), die_with_parent=True,
-        read_only_bindings=(*visible, (str(corpus), str(work / "checks"))),
-        env=(("TASK_LABEL", "investigation"),),
-    )
-    completed = subprocess.run(sandbox.command, capture_output=True, text=True, timeout=30, check=False)
-    assert completed.returncode == 0, completed.stderr
-    assert "Review the session identity" in completed.stdout
-    assert "evidence" in completed.stdout
-    assert (work / "evidence.txt").read_text().strip() == "evidence"
-    assert (corpus / "check.md").read_text() == "Review the session identity"
-
-
-@pytest.mark.parametrize("binding", [("/", "/host"), ("/usr", "/tmp/..")])
-def test_isolated_session_refuses_an_accidental_host_root_mount(tmp_path, binding):
-    with pytest.raises(session_sandbox.SandboxUnavailable, match="never the host root"):
-        session_sandbox.build(
-            ["/bin/true"], project_root=str(tmp_path), note_dir=str(tmp_path),
-            read_only_bindings=(binding,), bwrap=BWRAP or "/bin/true",
         )

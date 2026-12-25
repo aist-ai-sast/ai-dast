@@ -24,7 +24,19 @@ import pytest
 from dastlib import claude_backend, host_run_spool as spool, run_folder, scan_launch
 from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.plan_models import TerminalOutcome
-from dastlib.run import gateway_spool, plan_state, runner_one_shot, session_registry
+from dastlib.run import (
+    gateway_spool,
+    plan_state,
+    runner_engine,
+    runner_jobs,
+    runner_one_shot,
+    runner_packages,
+    runner_session,
+    session_registry,
+)
+from dastlib.run.prepared_services import ServicesReach
+from dastlib.run.runner_models import PreparedJobDecision
+from dastlib.run.runner_session import JobSessionRequest, PreparedLaunch
 from dastlib.secret_scrub import ProjectRedactor
 
 from tests.conftest import check_handout, register_plan_rows
@@ -55,17 +67,26 @@ def _runner():
     module = importlib.util.module_from_spec(module_spec)
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
-    # Isolate the runner seam from the shared imported module: assigning the function on the module object
-    # itself leaks into later applicator tests in the same pytest process.
-    module.agent_result_mod = types.SimpleNamespace(**vars(module.agent_result_mod))
-    module.agent_result_mod.apply_agent_result = lambda **_kwargs: "completed"
-    # These tests exercise supervision with fake processes. The actual namespace builder and
-    # its fail-closed behavior are tested separately; no Linux namespace is available on dev macOS.
-    module.session_sandbox_mod = types.SimpleNamespace(**vars(module.session_sandbox_mod))
-    module.session_sandbox_mod.build = lambda command, **kwargs: module.session_sandbox_mod.SessionSandbox(
-        tuple(command), tuple(kwargs.get("masked_paths", ())),
-    )
     return module
+
+
+@pytest.fixture(autouse=True)
+def _host_operations(monkeypatch):
+    """Isolate the job seam: a case replaces what it needs on these copies, never on the shared modules.
+
+    These cases exercise supervision with fake processes. The namespace builder and its fail-closed behaviour are
+    tested separately; no Linux namespace is available on dev macOS.
+    """
+    sandbox = types.SimpleNamespace(**vars(runner_jobs.session_sandbox_mod))
+    sandbox.build = lambda command, boundary, **_kwargs: sandbox.SessionSandbox(
+        tuple(command), boundary.masked_paths)
+    results = types.SimpleNamespace(**vars(runner_jobs.agent_result_mod))
+    results.apply_agent_result = lambda **_kwargs: "completed"
+    monkeypatch.setattr(runner_jobs, "agent_result_mod", results)
+    monkeypatch.setattr(runner_jobs, "session_sandbox_mod", sandbox)
+    monkeypatch.setattr(runner_jobs, "prepared_services_mod", types.SimpleNamespace(
+        reach=lambda *_run, **_job: ServicesReach()))
+    monkeypatch.setattr(runner_jobs, "fail_prepared_job", runner_jobs.fail_prepared_job)
 
 
 def terminal_event(structured=None, *, subtype="success", is_error=False, **fields):
@@ -158,7 +179,7 @@ def _drive_job_session(runner, spool_root, tmp_path, decision, popen, **override
         "popen": popen,
         "run": lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, "", ""),
     }
-    return runner._run_job_session(**{**arguments, **overrides})
+    return runner_jobs.run_claimed_job(**{**arguments, **overrides})
 
 
 def _agent_decision(job_id="floor-1", *, attempt=1, claim_token="t1", phase="6", **fields):
@@ -552,7 +573,7 @@ def test_a_run_stopped_mid_flight_is_handed_back_recorded_stopped(spool_root, tm
     def stop_requested_on_the_second_pass(spool_dir):
         seen.append(spool_dir)
         if len(seen) > 1:
-            Path(spool_dir, runner.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+            Path(spool_dir, run_folder.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
             return True
         return False
 
@@ -730,7 +751,7 @@ def test_a_job_starts_while_the_worker_that_settled_its_key_is_still_returning(s
             successor_started.set()
         return runner_one_shot.SessionOutcome(0, None)
 
-    monkeypatch.setattr(runner, "_run_job_session", session)
+    monkeypatch.setattr(runner_jobs, "run_claimed_job", session)
     monkeypatch.setattr(runner, "_configured_session_capacity", lambda _value=None: 2)
 
     status, _ = _drive(runner, spool_root, tmp_path, engine)
@@ -762,9 +783,9 @@ def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_roo
 
     def prepare(command, **kwargs):
         wrapped.append((list(command), kwargs))
-        return runner.repair_mod.RepairSandbox("/staging/repair", ("bwrap", "--", *command))
+        return runner_jobs.repair_mod.RepairSandbox("/staging/repair", ("bwrap", "--", *command))
 
-    monkeypatch.setattr(runner.repair_mod, "prepare", prepare)
+    monkeypatch.setattr(runner_jobs.repair_mod, "prepare", prepare)
     launched = []
 
     status, _ = _drive(runner, spool_root, tmp_path, engine, launched=launched)
@@ -797,9 +818,9 @@ def test_failed_repair_diagnosis_is_finalized_outside_the_sandbox(spool_root, tm
         job_status={job_id: "failed"},
     )
     monkeypatch.setattr(
-        runner.repair_mod,
+        runner_jobs.repair_mod,
         "prepare",
-        lambda command, **_kwargs: runner.repair_mod.RepairSandbox("/staging/repair", ("bwrap", "--", *command)),
+        lambda command, **_kwargs: runner_jobs.repair_mod.RepairSandbox("/staging/repair", ("bwrap", "--", *command)),
     )
 
     status, _ = _drive(runner, spool_root, tmp_path, engine)
@@ -817,7 +838,7 @@ def test_a_stop_stops_the_dispatch_rather_than_the_session_in_flight(spool_root,
     _complete_the_run(tmp_path)
     _arm_the_run(tmp_path)
     engine = _Engine([{"kind": "RUN_AGENT", "job_id": "floor-1", "attempt": 1, "claim_token": "t1"}])
-    Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+    Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
     status, _ = _drive(runner, spool_root, tmp_path, engine)
 
     assert status == 0
@@ -1090,7 +1111,7 @@ def test_an_adopted_repair_session_cannot_publish_a_result_whose_stdout_pipe_was
         ),
     )
     claim = store.claim(RUN_ID, "runner", job_id=job_id)
-    stage = runner.repair_mod._secure_staging_dir(str(scan_runs), RUN_ID, job_id, 1, create=True)
+    stage = runner_jobs.repair_mod._secure_staging_dir(str(scan_runs), RUN_ID, job_id, 1, create=True)
     Path(stage, "result.json").write_text(json.dumps({"repair_publications": []}), encoding="utf-8")
     commands = []
 
@@ -1155,7 +1176,6 @@ def test_an_adopted_repair_session_cannot_publish_a_result_whose_stdout_pipe_was
 
 def test_a_protocol_response_with_operator_log_text_is_rejected_instead_of_hidden(tmp_path):
     """Progress is an AIST event, never a prefix the gateway silently ignores before the decision."""
-    runner = _runner()
     noisy = "\n".join(
         [
             "  [PASS] non-Bash ignored",
@@ -1168,21 +1188,20 @@ def test_a_protocol_response_with_operator_log_text_is_rejected_instead_of_hidde
         del kwargs
         return subprocess.CompletedProcess(command, 0, noisy + "\n", "")
 
-    status, decision = runner._engine_json(str(tmp_path), ["workflow-next", RUN_ID], run=noisy_run)
+    status, decision = runner_engine.engine_json(str(tmp_path), ["workflow-next", RUN_ID], run=noisy_run)
 
     assert status == 0
     assert decision is None
 
 
 def test_the_engine_protocol_accepts_exactly_one_json_object(tmp_path):
-    runner = _runner()
     expected = {"kind": "RUN_AGENT", "job_id": "floor-1"}
 
     def answer(command, **kwargs):
         del kwargs
         return subprocess.CompletedProcess(command, 0, f"  {json.dumps(expected)}\n", "")
 
-    status, decision = runner._engine_json(str(tmp_path), ["workflow-next", RUN_ID], run=answer)
+    status, decision = runner_engine.engine_json(str(tmp_path), ["workflow-next", RUN_ID], run=answer)
 
     assert status == 0
     assert decision == expected
@@ -1241,7 +1260,7 @@ def test_a_stopped_run_is_still_torn_down(spool_root, tmp_path):
             {"kind": "DONE", "complete": False},
         ]
     )
-    Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+    Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
     _drive(runner, spool_root, tmp_path, engine)
 
     # The dispatch handed out nothing; the one engine finalizer owns teardown and connection release.
@@ -1294,7 +1313,7 @@ def test_a_session_whose_log_cannot_be_armed_is_not_started(spool_root, tmp_path
     )
     launched = []
     failed = []
-    runner._fail_prepared_job = lambda _scan, _project, decision, detail, **kw: failed.append(
+    runner_jobs.fail_prepared_job = lambda _scan, _project, decision, detail, **kw: failed.append(
         (decision.job_id, detail, kw)
     )
 
@@ -1343,7 +1362,7 @@ def test_the_teardown_is_reached_even_with_earlier_work_still_pending(spool_root
             return super().__call__(command, **kwargs)
 
     engine = _OffersOldestFirst([])
-    Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+    Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
     _drive(runner, spool_root, tmp_path, engine)
 
     assert any(
@@ -1415,9 +1434,9 @@ def test_the_closing_session_does_not_see_the_stop_an_earlier_session_mirrored(s
     _complete_the_run(tmp_path)
     _arm_the_run(tmp_path)
     scan_run_dir = Path(tmp_path) / "dast" / "runtime" / "runs" / RUN_ID
-    mirrored = scan_run_dir / runner.STOP_SENTINEL_FILENAME
+    mirrored = scan_run_dir / run_folder.STOP_SENTINEL_FILENAME
     mirrored.write_text("stop requested\n", encoding="utf-8")
-    Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+    Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
     engine = _Engine(
         [
             {"kind": "RUN_AGENT", "job_id": "phase-9-skill-growth", "attempt": 1, "claim_token": "t9", "phase": "9"},
@@ -1429,7 +1448,7 @@ def test_the_closing_session_does_not_see_the_stop_an_earlier_session_mirrored(s
 
     assert mirrored.exists(), "the explicit stop remains durable for the finalizer"
     # The gateway's own record of the stop is untouched — that is not the runner's to erase.
-    assert Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME).exists()
+    assert Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).exists()
 
 
 def test_a_run_the_dispatcher_will_not_drive_still_gets_terminal_connection_release(spool_root, tmp_path, caplog):
@@ -1480,27 +1499,21 @@ def test_a_colocated_layout_keeps_the_gateway_s_own_stop_record(tmp_path):
     record that this run was stopped — and that record is what says the run may not rewrite the next run's
     instructions."""
     runner = _runner()
-    both = tmp_path / "runs" / RUN_ID
-    both.mkdir(parents=True)
-    spool.write_launch_request(str(tmp_path / "runs"), RUN_ID, target=TARGET, created_at="2026-08-24T00:00:00Z")
-    sentinel = both / runner.STOP_SENTINEL_FILENAME
+    _complete_the_run(tmp_path)
+    _arm_the_run(tmp_path)
+    runs_root = str(tmp_path / "dast" / "runtime" / "runs")
+    spool.write_launch_request(runs_root, RUN_ID, target=TARGET, created_at="2026-08-24T00:00:00Z")
+    Path(runs_root, RUN_ID, "integration-context.json").write_text(json.dumps({"target": TARGET}), encoding="utf-8")
+    sentinel = Path(run_folder.stop_sentinel_file(runs_root, RUN_ID))
     sentinel.write_text("stop\n", encoding="utf-8")
-    engine = _Engine([{"kind": "DONE", "complete": False}])
+    engine = _Engine([
+        {"kind": "RUN_AGENT", "job_id": "phase-9-skill-growth", "attempt": 1, "claim_token": "t9", "phase": "9"},
+        {"kind": "DONE", "complete": False},
+    ])
 
-    runner._close_run_down(
-        runs_root=str(tmp_path / "runs"),
-        project_root=str(tmp_path),
-        run_id=RUN_ID,
-        request={"target": TARGET},
-        scan_cli="/opt/scan-cli/claude",
-        scan_run_dir=str(both),
-        spool_dir=str(both),
-        grace_seconds=1,
-        poll_seconds=0,
-        popen=lambda *_a, **_k: _FakeProcess(),
-        run=engine,
-    )
+    _drive(runner, runs_root, tmp_path, engine)
 
+    assert engine.calls.count("workflow-finalize") == 1
     assert sentinel.exists(), "the gateway's record of the stop is not the runner's to erase"
 
 
@@ -1510,7 +1523,7 @@ def test_a_stop_arriving_mid_run_stops_the_dispatch_at_the_next_pass(spool_root,
     runner = _runner()
     _complete_the_run(tmp_path)
     _arm_the_run(tmp_path)
-    sentinel = Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME)
+    sentinel = Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME)
 
     class _StopsAfterTheFirstJob(_Engine):
         """A dispatcher that answers by the flag, and a stop that lands while the first job is running."""
@@ -1550,7 +1563,6 @@ def test_a_stop_arriving_mid_run_stops_the_dispatch_at_the_next_pass(spool_root,
 def test_a_stream_with_no_decision_in_it_is_read_as_no_decision(tmp_path):
     """A refusal whose stdout carries prose, or a torn last line, must not raise inside the dispatch loop:
     the driver would die mid-run rather than logging and closing the run down."""
-    runner = _runner()
 
     for stdout in ("  [PASS] nothing to report\nAUDIT: FAIL\n", '{"kind": "RUN_AGENT"', "", "[]\n"):
 
@@ -1558,7 +1570,7 @@ def test_a_stream_with_no_decision_in_it_is_read_as_no_decision(tmp_path):
             del kwargs
             return subprocess.CompletedProcess(command, 4, _stdout, "")
 
-        status, decision = runner._engine_json(str(tmp_path), ["workflow-next", RUN_ID], run=answer)
+        status, decision = runner_engine.engine_json(str(tmp_path), ["workflow-next", RUN_ID], run=answer)
 
         assert status == 4
         assert decision is None
@@ -1585,7 +1597,7 @@ def test_a_run_another_dispatch_loop_holds_is_left_alone_by_the_sweep(spool_root
 def test_a_session_that_cannot_be_forked_fails_its_prepared_job(spool_root, tmp_path):
     runner = _runner()
     failed = []
-    runner._fail_prepared_job = lambda _scan, _project, decision, detail, **kw: failed.append(
+    runner_jobs.fail_prepared_job = lambda _scan, _project, decision, detail, **kw: failed.append(
         (decision.job_id, detail, kw)
     )
 
@@ -1607,12 +1619,12 @@ def test_the_one_shot_session_keeps_only_the_stop_watch(spool_root, tmp_path, mo
 
         def __init__(self, *, target, kwargs=None, args=(), **_ignored):
             self._target, self._args, self._kwargs = target, args, kwargs or {}
-            if target is runner._watch_for_stop:
+            if target is runner.runner_host_mod.watch_for_stop:
                 watched["target"] = target
                 watched.update(self._kwargs)
 
         def start(self):
-            if self._target is not runner._watch_for_stop:
+            if self._target is not runner.runner_host_mod.watch_for_stop:
                 self._target(*self._args, **self._kwargs)
 
         def join(self, timeout=None):
@@ -1624,26 +1636,13 @@ def test_the_one_shot_session_keeps_only_the_stop_watch(spool_root, tmp_path, mo
 
     monkeypatch.setattr(runner.threading, "Thread", ImmediateThread)
     engine = _Engine([])
-    runner._launch_one_shot_job(
-        runs_root=spool_root,
-        project_root=str(tmp_path),
-        run_id=RUN_ID,
-        command=["claude"],
-        instruction="packet",
-        session_identity=scan_launch.job_session_id(RUN_ID, "phase-3-check", 1),
-        job_id="phase-3-check",
-        attempt=1,
-        phase="6",
+    _one_shot(
+        spool_root, tmp_path, popen=lambda *_args, **_kwargs: _FakeProcess(), engine=engine,
         scan_run_dir=str(tmp_path / "dast" / "runtime" / "runs" / RUN_ID),
-        spool_dir=str(Path(spool_root, RUN_ID)),
-        grace_seconds=1,
-        poll_seconds=1,
-        popen=lambda *_args, **_kwargs: _FakeProcess(),
-        engine_run=engine,
     )
 
-    assert watched["target"] is runner._watch_for_stop
-    assert watched["sentinel_path"] == os.path.join(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME)
+    assert watched["target"] is runner.runner_host_mod.watch_for_stop
+    assert watched["sentinel_path"] == os.path.join(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME)
 
 
 @pytest.mark.parametrize("stopped", [False, True])
@@ -1653,7 +1652,7 @@ def test_a_job_started_after_the_operator_stopped_the_run_does_not_wait_for_the_
     runner = _runner()
     monkeypatch.delenv(claude_backend.WAIT_OUT_CAPACITY, raising=False)
     if stopped:
-        Path(spool_root, RUN_ID, runner.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+        Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
     environments = []
 
     def popen(_command, **options):
@@ -1678,7 +1677,7 @@ def test_a_job_session_sends_one_packet_on_a_pipe_and_records_registry_and_exit(
     monkeypatch.setenv("DAST_INSTANCE_ROOT", str(instance))
     launched = {}
     applied = []
-    runner.agent_result_mod.apply_agent_result = lambda **kwargs: applied.append(kwargs) or "completed"
+    runner_jobs.agent_result_mod.apply_agent_result = lambda **kwargs: applied.append(kwargs) or "completed"
 
     def record(command, **kwargs):
         launched["command"] = command
@@ -1725,7 +1724,7 @@ def _real_claimed_check(runner, project_root, *, env_rules="read-only"):
     from dastlib.workflow import agent_result as real_agent_result
     from dastlib.workflow.store import WorkflowStore
 
-    runner.agent_result_mod = real_agent_result
+    runner_jobs.agent_result_mod = real_agent_result
     runs_dir = project_root / "dast" / "runtime" / "runs"
     run_dir = runs_dir / RUN_ID
     launch_path = run_dir / "work" / "launch.json"
@@ -1762,7 +1761,7 @@ def _real_claimed_check(runner, project_root, *, env_rules="read-only"):
         json.dumps({"seq": 1, "evidence_file": "evidence/auto/0001.txt"}) + "\n",
         encoding="utf-8",
     )
-    decision = runner.PreparedJobDecision.model_validate(
+    decision = PreparedJobDecision.model_validate(
         {
             "run_id": RUN_ID,
             "job_id": claim.job_id,
@@ -1793,7 +1792,7 @@ def _real_claimed_repair(runner, project_root):
     from dastlib.workflow import agent_result as real_agent_result
     from dastlib.workflow.store import WorkflowStore
 
-    runner.agent_result_mod = real_agent_result
+    runner_jobs.agent_result_mod = real_agent_result
     runs_dir = project_root / "dast" / "runtime" / "runs"
     store = WorkflowStore(str(runs_dir), project_root=str(project_root), redactor=ProjectRedactor((), ()))
     store.add_job(
@@ -1812,7 +1811,7 @@ def _real_claimed_repair(runner, project_root):
         ),
     )
     claim = store.claim(RUN_ID, "runner", job_id="phase-8-repair")
-    decision = runner.PreparedJobDecision.model_validate(
+    decision = PreparedJobDecision.model_validate(
         {
             "run_id": RUN_ID,
             "job_id": claim.job_id,
@@ -1883,8 +1882,13 @@ def test_real_one_shot_boundary_applies_the_result_and_settles_the_held_claim(sp
     assert settled.status == "completed" and settled.claim_token == ""
 
 
-def test_a_wait_that_ends_unanswered_is_settled_by_one_correction_turn_of_the_same_session(spool_root, tmp_path):
-    """The session's evidence is still in the session, so it is asked to settle from it rather than re-run."""
+def test_a_wait_that_ends_unanswered_is_settled_by_one_correction_turn_of_the_same_session(
+    spool_root, tmp_path, monkeypatch,
+):
+    """The session's evidence is still in the session, so it is asked to settle from it rather than re-run.
+    It is worded as a settlement: a refused result's correction forbids reading what the stopped work wrote."""
+    settle = lambda ended: f"settle: {ended[0]}"  # noqa: E731 — a stand-in for the wording, which has its own owner
+    monkeypatch.setattr(runner_session, "build_wait_settlement_input", settle)
     import datetime
 
     runner = _runner()
@@ -1911,12 +1915,35 @@ def test_a_wait_that_ends_unanswered_is_settled_by_one_correction_turn_of_the_sa
     assert len(launched) == 2
     (first_command, _first), (resumed_command, correction) = launched
     assert "--resume" in resumed_command and "--resume" not in first_command
-    assert "declared a wait for nuclei over the login host" in "".join(correction.instructions)
+    assert "".join(correction.instructions).startswith("settle: ")
     rows = json.loads(Path(run_folder.check_results_file(
         str(tmp_path / "dast" / "runtime" / "runs"), RUN_ID)).read_text(encoding="utf-8"))
     assert [(row["check_id"], row["status"]) for row in rows] == [("AUTH-1", "safe")]
     settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
     assert settled.status == "completed"
+
+
+def test_a_handed_over_command_the_host_refuses_is_corrected_in_the_same_session(spool_root, tmp_path):
+    """The request is the agent's answer: asking for too long a wait must not throw the investigation away."""
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+    late = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=4)).isoformat()
+    asked_for = {**_own_work_wait(claim), "operation": {
+        "argv": ["true"], "deadline": late, "description": "wait out the lockout"}}
+    sessions = iter([_FakeProcess(output=terminal_event(asked_for)),
+                     _FakeProcess(output=terminal_event(_check_result(claim)))])
+    launched = []
+
+    def popen(command, **_kwargs):
+        launched.append((command, next(sessions)))
+        return launched[-1][1]
+
+    _drive_job_session(runner, spool_root, tmp_path, decision, popen)
+
+    assert len(launched) == 2 and "--resume" in launched[1][0]
+    settled = next(row for row in store.ledger(RUN_ID).jobs if row.job_id == claim.job_id)
+    assert (settled.status, settled.attempt) == ("completed", claim.attempt)
 
 
 @pytest.mark.parametrize(("correction", "outcome"), [
@@ -1955,7 +1982,7 @@ def test_a_result_the_host_could_not_apply_is_recorded_as_an_answer_the_job_did_
     def unwritable(**_kwargs):
         raise OSError("no space left on device")
 
-    monkeypatch.setattr(runner.agent_result_mod, "apply_agent_result", unwritable)
+    monkeypatch.setattr(runner_jobs.agent_result_mod, "apply_agent_result", unwritable)
 
     _drive_job_session(runner, spool_root, tmp_path, decision,
                        lambda *_args, **_kwargs: _FakeProcess(output=terminal_event(_check_result(claim))))
@@ -1980,11 +2007,11 @@ def test_a_wait_on_the_sessions_own_work_is_refused_where_a_result_is_applied(sp
     runner = _runner()
     _arm_the_run(tmp_path)
     _store, claim, decision = _real_claimed_check(runner, tmp_path)
-    prepared = runner.PreparedJobDecision.model_validate(decision, context={"expected_run_id": RUN_ID})
+    prepared = PreparedJobDecision.model_validate(decision, context={"expected_run_id": RUN_ID})
 
     with pytest.raises(AgentResultInvalid, match="kept only inside a job session the runner spawned"):
-        runner.agent_result_mod.apply_agent_result(
-            layout=runner._job_layout(str(tmp_path), gateway_spool.scan_run_dir(str(tmp_path), RUN_ID)),
+        runner_jobs.agent_result_mod.apply_agent_result(
+            layout=runner_jobs.job_layout(str(tmp_path), gateway_spool.scan_run_dir(str(tmp_path), RUN_ID)),
             decision=prepared.result_decision(), raw_result=_own_work_wait(claim),
         )
 
@@ -2315,30 +2342,25 @@ def test_a_ledger_the_session_cannot_read_does_not_cost_its_valid_result(spool_r
     assert settled.status == "completed", "a transient read failure discarded the session's valid result"
 
 
-def _one_shot(runner, spool_root, tmp_path, process, *, engine=None):
-    return runner._launch_one_shot_job(
-        **_run_locations(spool_root, tmp_path),
-        command=["claude"],
-        instruction="packet",
-        session_identity=scan_launch.job_session_id(RUN_ID, "phase-3-check", 1),
-        job_id="phase-3-check",
-        attempt=1,
-        phase="6",
-        grace_seconds=1,
-        poll_seconds=1,
-        popen=lambda *_args, **_kwargs: process,
-        engine_run=engine or _Engine([]),
-        watch_stop=False,
-    )
+def _one_shot(spool_root, tmp_path, *, popen, engine=None, command=("claude",), job_id="phase-3-check", attempt=1,
+              **locations):
+    """Launch one session of a prepared job without judging its answer."""
+    decision = PreparedJobDecision.model_validate(
+        _agent_decision(job_id, attempt=attempt), context={"expected_run_id": RUN_ID})
+    request = JobSessionRequest(
+        **{**_run_locations(spool_root, tmp_path), **locations}, scan_cli="claude", grace_seconds=1, poll_seconds=1,
+        popen=popen, engine_run=engine or _Engine([]))
+    return runner_jobs.launch_claimed_session(request, decision, PreparedLaunch(
+        list(command), "packet", scan_launch.job_session_id(RUN_ID, job_id, attempt), None))
 
 
-def _redacting(runner, secret, named="creds.canary"):
+def _redacting(secret, named="creds.canary"):
     """The project redactor a run would build, bound to one known credential.
 
     The real `ProjectRedactor`, not a text-replacing stand-in: a stand-in answers whatever the test
     asks of it, and the behaviour at issue is which spelling of a credential this one recognises.
     """
-    return lambda *_a, **_k: runner.secret_scrub_mod.ProjectRedactor([(secret, named)], frozenset())
+    return lambda *_a, **_k: runner_jobs.secret_scrub_mod.ProjectRedactor([(secret, named)], frozenset())
 
 
 @pytest.mark.parametrize("ending", ["drain", "crash", "late-answer", "cancel", "cancel-clean", "kill"])
@@ -2432,7 +2454,6 @@ def test_narration_reaches_the_operator_log_while_the_session_is_still_working(s
     The stream is consumed line by line, so what has already been published is on disk before the
     session's terminal event arrives — which is what a single `communicate()` at exit cannot do.
     """
-    runner = _runner()
     published_midway = {}
 
     def events():
@@ -2451,7 +2472,7 @@ def test_narration_reaches_the_operator_log_while_the_session_is_still_working(s
     process = _FakeProcess()
     process.stdout = events()
 
-    outcome = _one_shot(runner, spool_root, tmp_path, process)
+    outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
 
     assert "probing the login form" in published_midway["log"], (
         "the first narration line must be readable before the session ends"
@@ -2461,9 +2482,8 @@ def test_narration_reaches_the_operator_log_while_the_session_is_still_working(s
 
 def test_a_credential_in_the_stream_is_redacted_before_the_durable_operator_copy(spool_root, tmp_path, monkeypatch):
     """Redaction happens at the one capture seam; the applied result stays the model's own words."""
-    runner = _runner()
     secret = "canary-credential-value"
-    monkeypatch.setattr(runner.secret_scrub_mod, "project_redactor", _redacting(runner, secret))
+    monkeypatch.setattr(runner_jobs.secret_scrub_mod, "project_redactor", _redacting(secret))
     process = _FakeProcess(
         lines=[
             json.dumps(
@@ -2476,7 +2496,7 @@ def test_a_credential_in_the_stream_is_redacted_before_the_durable_operator_copy
         ]
     )
 
-    outcome = _one_shot(runner, spool_root, tmp_path, process)
+    outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
 
     published = Path(spool.log_path(spool_root, RUN_ID)).read_text(encoding="utf-8")
     assert secret not in published and "«redacted:creds.canary»" in published
@@ -2491,7 +2511,6 @@ def test_a_refused_launch_names_its_cause_even_when_the_packet_could_not_be_deli
     Published cause first: an operator reading only "the job's packet could not be delivered" is back
     to the state this quoting exists to end.
     """
-    runner = _runner()
     process = _FakeProcess(
         status=1,
         lines=[],
@@ -2503,7 +2522,7 @@ def test_a_refused_launch_names_its_cause_even_when_the_packet_could_not_be_deli
 
     process.stdin.write = refuse
 
-    outcome = _one_shot(runner, spool_root, tmp_path, process)
+    outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
 
     assert "--json-schema is not a valid JSON Schema" in outcome.detail
     assert "could not be delivered" in outcome.detail
@@ -2518,12 +2537,11 @@ def test_a_session_that_wrote_a_diagnostic_still_settles_the_result_it_returned(
     A schema keyword it objects to without refusing is the case that pays for this: the session runs,
     answers, and the answer is a report the run would otherwise buy again.
     """
-    runner = _runner()
     objection = 'strict mode: missing type "string" for keyword "maxLength" at "#/properties/severity"'
     frame = terminal_event({"outcome": "completed", "detail": "the finding"})
     process = _FakeProcess(diagnostics=["", objection], lines=[frame])
 
-    outcome = _one_shot(runner, spool_root, tmp_path, process)
+    outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
 
     assert outcome.structured_output == {"outcome": "completed", "detail": "the finding"}
     assert outcome.detail == ""
@@ -2557,19 +2575,9 @@ def test_a_real_child_writing_both_channels_settles_its_result_and_records_its_m
         "sys.stdout.flush()\n"
     )
 
-    outcome = runner._launch_one_shot_job(
-        **_run_locations(spool_root, tmp_path),
-        command=[sys.executable, "-c", child],
-        instruction="packet",
-        session_identity=scan_launch.job_session_id(RUN_ID, claim.job_id, claim.attempt),
-        job_id=claim.job_id,
-        attempt=claim.attempt,
-        phase="6",
-        grace_seconds=1,
-        poll_seconds=1,
-        popen=subprocess.Popen,
-        engine_run=_Engine([]),
-        watch_stop=False,
+    outcome = _one_shot(
+        spool_root, tmp_path, popen=subprocess.Popen, command=[sys.executable, "-c", child],
+        job_id=claim.job_id, attempt=claim.attempt,
     )
 
     assert outcome.structured_output == {"outcome": "completed", "detail": "packet"}
@@ -2608,7 +2616,6 @@ def test_a_session_whose_diagnostic_channel_is_held_open_still_settles_its_resul
     the result settles, the session's own log says where its record stops, and the line that arrives
     after that is dropped rather than killing the drain on a handle that is gone.
     """
-    runner = _runner()
     monkeypatch.setattr(runner_one_shot, "THREAD_DRAIN_SECONDS", 0.1)
     recorded, released, written = threading.Event(), threading.Event(), threading.Event()
     raised = []
@@ -2622,7 +2629,7 @@ def test_a_session_whose_diagnostic_channel_is_held_open_still_settles_its_resul
     process.stderr = _held_channel("first line", "line after the log closed", recorded, released, written)
 
     with caplog.at_level(logging.ERROR, logger="dast-runner"):
-        outcome = _one_shot(runner, spool_root, tmp_path, process)
+        outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
     released.set()
     assert written.wait(timeout=10), "the drain never reached the line written after the log closed"
 
@@ -2663,7 +2670,7 @@ def test_a_failure_recording_the_stream_stops_the_drain_before_the_log_closes(
     process.stdout = _frame_once(recorded, terminal_event({"outcome": "completed"}))
     process.stderr = _held_channel("first line", "line after the log closed", recorded, released, written)
 
-    outcome = _one_shot(runner, spool_root, tmp_path, process)
+    outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
     released.set()
     assert written.wait(timeout=10), "the drain never reached the line written after the log closed"
 
@@ -2685,7 +2692,6 @@ def test_a_line_the_drain_cannot_record_costs_that_line_and_not_the_channel(
     A reader that stops reading lets the channel fill and the session block on its own write, which no
     wait above it can end — the session then emits no further frames and the job holds its claim.
     """
-    runner = _runner()
     raised = []
     monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
     frame = terminal_event({"outcome": "completed", "detail": "settled anyway"})
@@ -2700,7 +2706,7 @@ def test_a_line_the_drain_cannot_record_costs_that_line_and_not_the_channel(
     monkeypatch.setattr(runner_one_shot.OneShotStream, "note_diagnostic", refuse_the_first)
 
     with caplog.at_level(logging.ERROR, logger="dast-runner"):
-        outcome = _one_shot(runner, spool_root, tmp_path, process)
+        outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
 
     assert raised == [], "the drain died and stopped emptying the channel"
     assert outcome.structured_output == {"outcome": "completed", "detail": "settled anyway"}
@@ -2713,7 +2719,6 @@ def test_a_session_whose_log_cannot_be_written_settles_naming_that_cause(
     spool_root, tmp_path, monkeypatch, caplog,
 ):
     """A full disk is the case this cause exists for, and the operator is told once rather than per line."""
-    runner = _runner()
 
     class _RefusingLog:
         def write(self, _line):
@@ -2726,11 +2731,11 @@ def test_a_session_whose_log_cannot_be_written_settles_naming_that_cause(
     def refusing(*_args, **_kwargs):
         yield _RefusingLog()
 
-    monkeypatch.setattr(runner, "_open_session_log", refusing)
+    monkeypatch.setattr(runner_jobs.runner_host_mod, "open_session_log", refusing)
     process = _FakeProcess(lines=[terminal_event({"outcome": "completed"}), terminal_event({"outcome": "x"})])
 
     with caplog.at_level(logging.ERROR, logger="dast-runner"):
-        outcome = _one_shot(runner, spool_root, tmp_path, process)
+        outcome = _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
 
     assert outcome.structured_output is None
     assert outcome.detail == "the session's stream could not be recorded: no space left on device"
@@ -2772,12 +2777,11 @@ def test_a_credential_that_json_escapes_is_redacted_from_the_stored_transport_re
     `\\"`, so the value is not present under that spelling and the credential would be stored whole in
     the session registry, which the durable backup carries off-box.
     """
-    runner = _runner()
     secret = 'pa"ss\\word'
-    monkeypatch.setattr(runner.secret_scrub_mod, "project_redactor", _redacting(runner, secret))
+    monkeypatch.setattr(runner_jobs.secret_scrub_mod, "project_redactor", _redacting(secret))
     process = _FakeProcess(lines=[terminal_event({"outcome": "completed"}, result=f"signed in with {secret}")])
 
-    _one_shot(runner, spool_root, tmp_path, process)
+    _one_shot(spool_root, tmp_path, popen=lambda *_a, **_k: process)
 
     row = session_registry.lookup(
         _scan_runs_root(tmp_path),
@@ -2813,9 +2817,9 @@ def test_a_credential_that_json_escapes_is_redacted_from_the_stored_transport_re
 )
 def test_a_protocol_breach_yields_no_result_and_names_what_broke(spool_root, tmp_path, lines, status, expected):
     """Every departure from one successful terminal event is an execution failure, never a retry."""
-    runner = _runner()
 
-    outcome = _one_shot(runner, spool_root, tmp_path, _FakeProcess(status=status, lines=lines))
+    outcome = _one_shot(
+        spool_root, tmp_path, popen=lambda *_a, **_k: _FakeProcess(status=status, lines=lines))
 
     assert outcome.structured_output is None
     assert expected in outcome.detail
@@ -3040,18 +3044,59 @@ def test_a_job_is_launched_inside_the_read_boundary_its_run_declared(spool_root,
     )
     confined = []
 
-    def build(command, **kwargs):
-        confined.append((list(command), kwargs))
-        return runner.session_sandbox_mod.SessionSandbox(("bwrap", "--", *command), (hidden,))
+    def build(command, boundary, **_kwargs):
+        confined.append(boundary.masked_paths)
+        return runner_jobs.session_sandbox_mod.SessionSandbox(("bwrap", "--", *command), (hidden,))
 
-    monkeypatch.setattr(runner.session_sandbox_mod, "build", build)
+    monkeypatch.setattr(runner_jobs.session_sandbox_mod, "build", build)
     launched = []
 
     status, _ = _drive(runner, spool_root, tmp_path, engine, launched=launched)
 
     assert status == 0
-    assert [kwargs["masked_paths"] for _command, kwargs in confined] == [(hidden,)]
+    assert confined == [(hidden,)]
     assert launched[0][:4] == ["bwrap", "--", "/opt/scan-cli/claude", "-p"]
+
+
+@pytest.mark.parametrize(("contract", "starts"), [
+    ("check", False), ("environment-preparation", True), ("close", False),
+])
+def test_only_preparation_is_given_the_runs_services(spool_root, tmp_path, contract, starts):
+    """Any other job reaches a prepared service over the network and cannot stop it. The server the host keeps
+    is found again by the address teardown looks at, and reads no more than the session that starts it."""
+    from dastlib.workflow import agent_contracts
+
+    runner = _runner()
+    _complete_the_run(tmp_path)
+    hidden = str(tmp_path / "source-target")
+    engine = _Engine([
+        {"kind": "RUN_AGENT", "job_id": "job-1", "phase": "6", "attempt": 1, "claim_token": "claim-1",
+         "agent_contract": contract, "agent_profile": agent_contracts.contract_for(contract).profile,
+         "work_order": {"purpose": contract, "launch_mode": "unattended"}, "session_read_boundary": [hidden]},
+        {"kind": "DONE", "complete": True},
+    ])
+    offered = ServicesReach(binds=(("/host/services", "/tmp/services"),), env=(("SERVICES", "/tmp/services/s"),))
+    asked, given = [], []
+
+    def reach(services_dir, run_id, boundary, *, starts, environment):
+        del environment
+        asked.append((services_dir, run_id, boundary, starts))
+        return offered
+
+    def contain(command, boundary, **kwargs):
+        given.append((boundary, kwargs["binds"], kwargs["env"]))
+        return runner_jobs.session_sandbox_mod.SessionSandbox(tuple(command))
+
+    runner_jobs.prepared_services_mod.reach = reach
+    runner_jobs.session_sandbox_mod.build = contain
+
+    _drive(runner, spool_root, tmp_path, engine)
+
+    scan_run_dir = str(tmp_path / "dast" / "runtime" / "runs" / RUN_ID)
+    boundary = runner_jobs.session_sandbox_mod.SessionBoundary(str(tmp_path), scan_run_dir, (hidden,))
+    torn_down_at = runner_jobs.job_layout(str(tmp_path), scan_run_dir).run_services_dir
+    assert asked == [(torn_down_at, RUN_ID, boundary, starts)]
+    assert given == [(boundary, offered.binds, offered.env)]
 
 
 def test_a_run_without_read_masks_still_owns_a_process_namespace(spool_root, tmp_path, monkeypatch):
@@ -3073,19 +3118,19 @@ def test_a_run_without_read_masks_still_owns_a_process_namespace(spool_root, tmp
     )
     boundaries = []
 
-    def contain(command, **kwargs):
-        boundaries.append(kwargs)
-        return runner.session_sandbox_mod.SessionSandbox(tuple(command))
+    def contain(command, boundary, **kwargs):
+        boundaries.append((boundary, kwargs))
+        return runner_jobs.session_sandbox_mod.SessionSandbox(tuple(command))
 
-    monkeypatch.setattr(runner.session_sandbox_mod, "build", contain)
+    monkeypatch.setattr(runner_jobs.session_sandbox_mod, "build", contain)
     launched = []
 
     status, _ = _drive(runner, spool_root, tmp_path, engine, launched=launched)
 
     assert status == 0
     assert launched[0][:2] == ["/opt/scan-cli/claude", "-p"]
-    assert boundaries[0]["die_with_parent"] is True
-    assert boundaries[0]["masked_paths"] == ()
+    assert boundaries[0][1]["die_with_parent"] is True
+    assert boundaries[0][0].masked_paths == ()
 
 
 def test_a_failed_job_s_missing_tool_is_installed_before_its_next_attempt(spool_root, tmp_path):
@@ -3209,7 +3254,6 @@ def test_the_install_never_runs_from_the_job_s_own_worker(spool_root, tmp_path):
 
 
 def test_a_failed_install_is_recorded_as_attempted_not_installed(tmp_path, caplog):
-    runner = _runner()
     run_dir = tmp_path / "runs" / RUN_ID
     (run_dir / "work" / "results").mkdir(parents=True)
     (run_dir / "work" / "results" / "floor-1.json").write_text(
@@ -3224,7 +3268,7 @@ def test_a_failed_install_is_recorded_as_attempted_not_installed(tmp_path, caplo
         return subprocess.CompletedProcess(command, 1, "", "package unavailable")
 
     with caplog.at_level(logging.INFO, logger="dast-runner"):
-        runner._install_requested_host_packages(
+        runner_packages.install_requested_host_packages(
             str(tmp_path), RUN_ID, str(run_dir), pending, attempted, run=fail_install
         )
 
@@ -3248,7 +3292,7 @@ def test_a_handout_with_no_read_boundary_at_all_launches_nothing(spool_root, tmp
     engine = _Engine([])
     launched = []
     failed = []
-    runner._fail_prepared_job = lambda _scan, _project, decision, detail, *, repeat_is_futile=False, **kw: (
+    runner_jobs.fail_prepared_job = lambda _scan, _project, decision, detail, *, repeat_is_futile=False, **kw: (
         failed.append((decision.job_id, detail, repeat_is_futile))
     )
     decision = _agent_decision()
@@ -3286,16 +3330,16 @@ def test_a_boundary_that_cannot_be_built_launches_nothing_and_says_so_in_the_run
     _complete_the_run(tmp_path)
     hidden = str(tmp_path / "source-target")
     monkeypatch.setattr(
-        runner.session_sandbox_mod,
+        runner_jobs.session_sandbox_mod,
         "build",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            runner.session_sandbox_mod.SandboxUnavailable("bubblewrap is not installed or executable")
+            runner_jobs.session_sandbox_mod.SandboxUnavailable("bubblewrap is not installed or executable")
         ),
     )
     engine = _Engine([])
     launched = []
     failed = []
-    runner._fail_prepared_job = lambda _scan, _project, decision, detail, *, repeat_is_futile=False, **kw: (
+    runner_jobs.fail_prepared_job = lambda _scan, _project, decision, detail, *, repeat_is_futile=False, **kw: (
         failed.append((decision.job_id, detail, repeat_is_futile))
     )
 
@@ -3371,7 +3415,7 @@ def test_a_repair_handout_this_runner_cannot_apply_is_refused_like_any_other(spo
     # work-order mapping omits it — so setting the contract alone leaves this on the ordinary arm.
     decision = decision.model_copy(
         update={
-            "work_order": decision.work_order.model_copy(update={"repair_scope": runner.repair_mod.REPAIR_SCOPE}),
+            "work_order": decision.work_order.model_copy(update={"repair_scope": runner_jobs.repair_mod.REPAIR_SCOPE}),
             "session_read_boundary": ("./source-target",),
         }
     )
@@ -3379,7 +3423,7 @@ def test_a_repair_handout_this_runner_cannot_apply_is_refused_like_any_other(spo
     engine = _Engine([])
     launched = []
     prepared_sandboxes = []
-    monkeypatch_target = runner.repair_mod
+    monkeypatch_target = runner_jobs.repair_mod
     original_prepare = monkeypatch_target.prepare
     monkeypatch_target.prepare = lambda *a, **k: prepared_sandboxes.append(k) or original_prepare(*a, **k)
 
@@ -3550,7 +3594,7 @@ def test_a_handout_continuing_a_session_resumes_it_instead_of_opening_another(sp
         launched["process"] = process
         return process
 
-    decision = runner.PreparedJobDecision.model_validate(
+    decision = PreparedJobDecision.model_validate(
         {
             "run_id": RUN_ID,
             "job_id": "skill-audit-1",

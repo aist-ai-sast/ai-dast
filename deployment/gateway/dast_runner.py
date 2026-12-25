@@ -39,27 +39,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "dast" / "engine"))
 
 from dastlib import (  # noqa: E402  (import follows sys.path setup)
     host_run_spool as spool,
-    kernel as kernel_mod,
-    layout as layout_mod,
     observability,
     run_folder,
-    secret_scrub as secret_scrub_mod,
     settings as settings_mod,
 )
 from dastlib.domain import workflow_models as workflow_models_mod  # noqa: E402
-from dastlib.domain.agent_execution_models import AgentOutcome  # noqa: E402
 from dastlib.reporting.command_display import EngineSubcommand  # noqa: E402
 from dastlib.run import (  # noqa: E402
     driver_authority as driver_authority_mod,
     gateway_spool as gateway_spool_mod,
-    host_toolchain as host_toolchain_mod,
     plan_state as plan_state_mod,
-    repair as repair_mod,
-    result_correction as result_correction_mod,
     runner_cli as runner_cli_mod,
+    runner_engine as runner_engine_mod,
     runner_host as runner_host_mod,
+    runner_jobs as runner_jobs_mod,
+    runner_packages as runner_packages_mod,
     session_registry as session_registry_mod,
-    session_sandbox as session_sandbox_mod,
     snapshot_runtime as snapshot_runtime_mod,
 )
 from dastlib.run.runner_dispatch import (  # noqa: E402
@@ -67,35 +62,13 @@ from dastlib.run.runner_dispatch import (  # noqa: E402
     WorkflowRunServices,
     drive_workflow_run,
 )
-from dastlib.run.runner_models import (  # noqa: E402
-    PreparedJobDecision,
-    RecoveredJobClaim,
-    RepairFinalizationDecision,
-    SessionOutcome,
-)
-from dastlib.run.runner_one_shot import (  # noqa: E402
-    OneShotRequest,
-    OneShotServices,
-    launch_one_shot_job,
-    recovered_response,
-)
 from dastlib.run.runner_recovery import (  # noqa: E402
     OrphanRecovery as _OrphanRecovery,
     OrphanRecoveryServices,
 )
-from dastlib.run.runner_session import (  # noqa: E402
-    JobSessionRequest,
-    JobSessionServices,
-    run_job_session,
-)
 from dastlib.scan_launch import (  # noqa: E402
     ScanCliUnavailable,
-    build_continuation_input,
-    build_job_input,
-    build_job_launch_command,
-    job_session_id,
     resolve_scan_cli,
-    resume_job_launch_command,
 )
 from dastlib.session_pool import SessionPool  # noqa: E402
 from dastlib.workflow import (
@@ -104,40 +77,11 @@ from dastlib.workflow import (
     store as workflow_store_mod,  # noqa: E402
 )
 
-STOP_SENTINEL_FILENAME = ".stop-requested"
 #: The only slash command a run invokes. Run preparation is mechanical and belongs to
 #: `dast workflow-bootstrap`; a model session exists only for a job that needs judgement.
 DEFAULT_POLL_SECONDS = 5
 DEFAULT_STOP_GRACE_SECONDS = 1800
 logger = logging.getLogger("dast-runner")
-
-_HOST_ENGINE_OPERATIONS = frozenset(
-    (
-        EngineSubcommand.WORKFLOW_NEXT,
-        EngineSubcommand.WORKFLOW_OPERATION,
-        EngineSubcommand.WORKFLOW_FINALIZE,
-        EngineSubcommand.WORKFLOW_TERMINAL_ISSUE,
-        EngineSubcommand.WORKFLOW_REPAIR_COMMIT,
-        EngineSubcommand.WORKFLOW_REPAIR_DIAGNOSE,
-    )
-)
-_DRIVER_AUTHORITIES: dict[str, object] = {}
-_DRIVER_AUTHORITIES_LOCK = threading.Lock()
-
-
-@contextlib.contextmanager
-def _held_driver_authority(run_id: str, lease):
-    """Make one already-held kernel lease available only to this runner's engine subprocesses."""
-    with _DRIVER_AUTHORITIES_LOCK:
-        if run_id in _DRIVER_AUTHORITIES:
-            raise RuntimeError(f"run {run_id!r} already registered driver authority")
-        _DRIVER_AUTHORITIES[run_id] = lease
-    try:
-        yield
-    finally:
-        with _DRIVER_AUTHORITIES_LOCK:
-            if _DRIVER_AUTHORITIES.get(run_id) is lease:
-                del _DRIVER_AUTHORITIES[run_id]
 
 
 def _claimed_marker(run_directory: str) -> str:
@@ -162,7 +106,6 @@ def _claim(run_directory: str) -> bool:
 
 
 
-_process_is_alive = runner_host_mod.process_is_alive
 _process_is_the_session_for = runner_host_mod.process_is_the_session_for
 _AdoptedSession = runner_host_mod.AdoptedSession
 _stop_sessions = runner_host_mod.stop_sessions
@@ -211,10 +154,10 @@ def _supervise_adopted_sessions(
     del runs_root, spool_dir
     stopped = {(session.job_id, session.attempt) for session in sessions}
     _stop_sessions(sessions, grace_seconds=grace_seconds, poll_seconds=poll_seconds)
-    for claim in _running_agent_claims(project_root, scan_run_dir, run_id):
+    for claim in runner_jobs_mod.running_agent_claims(project_root, scan_run_dir, run_id):
         if (claim.job_id, claim.attempt) not in stopped:
             continue
-        _fail_recovered_job(
+        runner_jobs_mod.fail_recovered_job(
             project_root,
             scan_run_dir,
             claim,
@@ -231,8 +174,8 @@ def _fail_claims_no_worker_holds(project_root, scan_run_dir, run_id, *, detail):
     attended run's work is performed in the operator's own conversation and registers no process, so
     this must never be reached for one.
     """
-    for claim in _running_agent_claims(project_root, scan_run_dir, run_id):
-        _fail_recovered_job(project_root, scan_run_dir, claim, detail)
+    for claim in runner_jobs_mod.running_agent_claims(project_root, scan_run_dir, run_id):
+        runner_jobs_mod.fail_recovered_job(project_root, scan_run_dir, claim, detail)
 
 
 def _queue_needs_driver(project_root, run_id):
@@ -263,10 +206,10 @@ class OrphanRecovery(_OrphanRecovery):
             acquire_driver_authority=lambda project, run_id: driver_authority_mod.acquire(project, run_id),
             live_sessions_for_run=lambda *args, **kwargs: _live_sessions_for_run(*args, **kwargs),
             has_held_work=_queue_needs_driver,
-            running_agent_claims=lambda *args, **kwargs: _running_agent_claims(*args, **kwargs),
+            running_agent_claims=lambda *args, **kwargs: runner_jobs_mod.running_agent_claims(*args, **kwargs),
             scan_run_dir=lambda project, run_id: _scan_run_dir(project, run_id),
-            held_driver_authority=lambda run_id, lease: _held_driver_authority(run_id, lease),
-            engine_json=lambda *args, **kwargs: _engine_json(*args, **kwargs),
+            held_driver_authority=lambda run_id, lease: runner_engine_mod.held_driver_authority(run_id, lease),
+            engine_json=lambda *args, **kwargs: runner_engine_mod.engine_json(*args, **kwargs),
             bridge_result_into_spool=lambda *args: _bridge_result_into_spool(*args),
             end_run=lambda *args, **kwargs: _end_run(*args, **kwargs),
             stop_sessions=lambda *args, **kwargs: _stop_sessions(*args, **kwargs),
@@ -312,106 +255,16 @@ def _pending_run_ids(runs_root: str) -> list[str]:
 SCAN_CONTEXT_FILENAME = gateway_spool_mod.SCAN_CONTEXT_FILENAME
 SCAN_RESULT_FILENAME = gateway_spool_mod.SCAN_RESULT_FILENAME
 SCAN_STATE_FILENAME = gateway_spool_mod.SCAN_STATE_FILENAME
-WORKFLOW_LIVE_FILES = gateway_spool_mod.WORKFLOW_LIVE_FILES
-SESSION_STREAM_DIRNAME = runner_host_mod.SESSION_STREAM_DIRNAME
 _scan_run_dir = gateway_spool_mod.scan_run_dir
-_already_in_place = gateway_spool_mod._already_in_place
 _bridge_context_into_scan_tree = gateway_spool_mod.bridge_context_into_scan_tree
 _bridge_result_into_spool = gateway_spool_mod.bridge_result_into_spool
-_mirror_workflow_live_file = gateway_spool_mod._mirror_workflow_live_file
 _mirror_workflow_live_state = gateway_spool_mod.mirror_workflow_live_state
 _report_refused_tools = gateway_spool_mod.report_refused_tools
 
 
 _terminal_outcome_status = runner_host_mod.terminal_outcome_status
 _session_scratch_root = runner_host_mod.session_scratch_root
-_session_log_path = runner_host_mod.session_log_path
-_open_session_log = runner_host_mod.open_session_log
-_watch_for_stop = runner_host_mod.watch_for_stop
-
-
-def _engine_command(project_root: str, arguments: list[str]) -> list[str]:
-    """The engine invocation, built here so no caller assembles an interpreter path of its own."""
-    return [sys.executable, os.path.join(project_root, "dast", "engine", "dast_engine.py"), *arguments]
-
-
-def _engine_json(project_root: str, arguments: list[str], *, run=subprocess.run, timeout=None):
-    """Run one engine query and return `(exit status, parsed JSON or None)`.
-
-    The status is answered on rather than the output: the engine's refusal codes are the contract (3 is a
-    query refusal, 4 a blocker), and a caller that read only stdout would treat a refusal as an empty
-    answer.
-
-    `timeout` is for a caller that holds something the run needs afterwards; the queries that only read
-    leave it unset and wait as long as the engine takes.
-    """
-    protocol_arguments = list(arguments)
-    pass_fds = ()
-    if protocol_arguments and protocol_arguments[0] in _HOST_ENGINE_OPERATIONS:
-        run_id = str(protocol_arguments[1] if len(protocol_arguments) > 1 else "")
-        with _DRIVER_AUTHORITIES_LOCK:
-            authority = _DRIVER_AUTHORITIES.get(run_id)
-        if authority is not None:
-            descriptor = authority.fileno()
-            protocol_arguments.extend(["--authority-fd", str(descriptor)])
-            pass_fds = (descriptor,)
-    kwargs = {
-        "capture_output": True,
-        "text": True,
-        "check": False,
-        "timeout": timeout,
-    }
-    if pass_fds:
-        kwargs["pass_fds"] = pass_fds
-    result = run(_engine_command(project_root, protocol_arguments), **kwargs)
-    if result.stderr:
-        logger.info("engine %s: %s", arguments[0], result.stderr.strip())
-    return result.returncode, _protocol_json_object(result.stdout)
-
-
-def _protocol_json_object(text):
-    """The one JSON object allowed on an engine protocol command's stdout, or ``None``.
-
-    Mechanical progress belongs to the durable workflow journal and reaches AIST from there. Accepting a
-    trailing object after arbitrary prose would hide a regression that leaked operator logs back into the
-    machine protocol; the gateway therefore rejects the entire response unless stdout is exactly one JSON
-    object (surrounding whitespace is harmless).
-    """
-    candidate = (text or "").strip()
-    if not candidate:
-        return None
-    try:
-        parsed = json.loads(candidate)
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _arm_activity(
-    project_root: str, run_id: str, session_identity: str, *, disarm: bool = False, run=subprocess.run
-) -> bool:
-    """Arm (or disarm) one session's command log against this run, through the engine that owns the pointer.
-
-    Returns whether it worked. A session that starts UNARMED writes nothing to `activity.jsonl`, so every
-    verdict it records is downgraded to UNVERIFIED at the audit — after the run's whole spend. The caller
-    refuses to start such a session; a failed disarm is only a stale pointer for a session id nothing
-    reuses, so it is logged and left.
-    """
-    arguments = ["arm-activity", run_id, "--session", session_identity]
-    status, _ = _engine_json(project_root, [*arguments, *(["--disarm"] if disarm else [])], run=run)
-    if status != 0:
-        logger.error(
-            "run %s: could not %s the command log for session %s (exit %s)",
-            run_id,
-            "disarm" if disarm else "arm",
-            session_identity,
-            status,
-        )
-    return status == 0
-
-
-def _stop_requested(spool_dir: str) -> bool:
-    return os.path.exists(os.path.join(spool_dir, STOP_SENTINEL_FILENAME))
+_stop_requested = runner_host_mod.stop_requested
 
 
 def _driver_is_active(project_root: str, run_id: str) -> bool:
@@ -422,7 +275,6 @@ def _driver_is_active(project_root: str, run_id: str) -> bool:
     return False
 
 
-_process_argv = runner_host_mod.process_argv
 _run_has_footprint = runner_host_mod.run_has_footprint
 
 
@@ -440,7 +292,7 @@ def _record_execution_policy(scan_run_dir: str, capacity: int) -> None:
 
 def _execute_workflow_run(*, driver_lease, **arguments) -> int | dict:
     run_id = str(arguments.get("run_id") or "")
-    with _held_driver_authority(run_id, driver_lease):
+    with runner_engine_mod.held_driver_authority(run_id, driver_lease):
         return _drive_workflow_run(**arguments)
 
 
@@ -484,552 +336,19 @@ def _drive_workflow_run(
         run_has_footprint=_run_has_footprint,
         terminal_outcome_status=_terminal_outcome_status,
         settle_workflow_run=_settle_workflow_run,
-        engine_json=_engine_json,
-        record_terminal_issue=_record_terminal_issue,
-        close_run_down=_close_run_down,
+        engine_json=runner_engine_mod.engine_json,
+        record_terminal_issue=runner_engine_mod.record_terminal_issue,
+        hand_back=runner_engine_mod.hand_back,
         session_pool=SessionPool,
-        fail_recovered_job=_fail_recovered_job,
-        install_requested_host_packages=_install_requested_host_packages,
-        finalize_settled_repair=_finalize_settled_repair,
-        run_job_session=_run_job_session,
+        fail_recovered_job=runner_jobs_mod.fail_recovered_job,
+        install_requested_host_packages=runner_packages_mod.install_requested_host_packages,
+        finalize_settled_repair=runner_engine_mod.finalize_settled_repair,
+        run_job_session=runner_jobs_mod.run_claimed_job,
         replay_agent_result=lambda project, scan_dir, run_id, job_id: agent_result_mod.replay_agent_result(
-            layout=_job_layout(project, scan_dir), run_id=run_id, job_id=job_id,
+            layout=runner_jobs_mod.job_layout(project, scan_dir), run_id=run_id, job_id=job_id,
         ),
     )
     return drive_workflow_run(dispatch_request, services)
-
-
-def _close_run_down(
-    *,
-    runs_root,
-    project_root,
-    run_id,
-    request,
-    scan_cli,
-    scan_run_dir,
-    spool_dir,
-    grace_seconds,
-    poll_seconds,
-    popen,
-    run,
-    stopped=False,
-) -> None:
-    """Thin adapter to the engine-owned terminal finalization service."""
-    del runs_root, request, scan_cli, scan_run_dir, spool_dir
-    del grace_seconds, poll_seconds, popen
-    _hand_back_what_the_run_has(project_root, run_id, stopped=stopped, run=run)
-
-
-def _hand_back_what_the_run_has(
-    project_root: str,
-    run_id: str,
-    *,
-    stopped=False,
-    run=subprocess.run,
-) -> None:
-    """Invoke the one ledger-backed terminal hand-back service on every terminal path."""
-    status, outcome = _engine_json(
-        project_root,
-        [EngineSubcommand.WORKFLOW_FINALIZE, run_id, *(["--stopped"] if stopped else []), "--json"],
-        run=run,
-    )
-    if status != 0 or not isinstance(outcome, dict) or not outcome.get("complete"):
-        # Reported and carried on: teardown after a failed hand-back is still what releases the host's
-        # connection. The operator's own durable events name exactly which sub-operation failed.
-        logger.error("run %s: its closing result hand-back is incomplete (exit %s)", run_id, status)
-
-
-def _record_terminal_issue(
-    project_root: str,
-    run_id: str,
-    *,
-    classification: workflow_models_mod.OperatorClassification,
-    impact: workflow_models_mod.OperatorImpact,
-    action: str,
-    error: str,
-    phase: str = "",
-    stage: str = "",
-    job: str = "",
-    session: str = "",
-    run=subprocess.run,
-) -> None:
-    """Use the engine-owned operator-action accessor from the host runner."""
-    status, _payload = _engine_json(
-        project_root,
-        [
-            EngineSubcommand.WORKFLOW_TERMINAL_ISSUE,
-            run_id,
-            "--classification",
-            classification,
-            "--impact",
-            impact,
-            "--action",
-            action,
-            "--error",
-            error,
-            "--phase",
-            phase,
-            "--stage",
-            stage,
-            "--job",
-            job,
-            "--session",
-            session,
-        ],
-        run=run,
-    )
-    if status != 0:
-        logger.error("run %s: could not persist terminal operator issue (exit %s)", run_id, status)
-
-
-def _run_job_session(
-    *,
-    runs_root: str,
-    project_root: str,
-    run_id: str,
-    decision,
-    scan_cli: str,
-    scan_run_dir: str,
-    spool_dir: str,
-    grace_seconds: int,
-    poll_seconds: int,
-    popen,
-    run=subprocess.run,
-    mirror_stop: bool = True,
-    pending_installs=None,
-) -> SessionOutcome:
-    """Run one workflow job with the deployed host session operations."""
-    request = JobSessionRequest(
-        runs_root=runs_root,
-        project_root=project_root,
-        run_id=run_id,
-        scan_cli=scan_cli,
-        scan_run_dir=scan_run_dir,
-        spool_dir=spool_dir,
-        grace_seconds=grace_seconds,
-        poll_seconds=poll_seconds,
-        popen=popen,
-        engine_run=run,
-        mirror_stop=mirror_stop,
-        pending_installs=pending_installs,
-    )
-    services = JobSessionServices(
-        session_identity=job_session_id,
-        register_session=session_registry_mod.register,
-        build_launch_command=build_job_launch_command,
-        build_job_input=build_job_input,
-        build_continuation_input=build_continuation_input,
-        resume_launch_command=resume_job_launch_command,
-        prepare_repair_sandbox=repair_mod.prepare,
-        build_session_sandbox=session_sandbox_mod.build,
-        record_terminal_issue=_record_terminal_issue,
-        fail_prepared_job=_fail_prepared_job,
-        stop_requested=_stop_requested,
-        launch_one_shot_job=_launch_one_shot_job,
-        apply_agent_result=agent_result_mod.apply_agent_result,
-        job_layout=_job_layout,
-        correct_in_session=_corrected_in_session,
-        finalize_settled_repair=_finalize_settled_repair,
-        repair_sandbox_errors=(
-            OSError,
-            ValueError,
-            repair_mod.RepairSandboxUnavailable,
-        ),
-        session_sandbox_errors=(OSError, session_sandbox_mod.SandboxUnavailable),
-        invalid_agent_result=agent_result_mod.AgentResultInvalid,
-        result_apply_errors=(OSError, ValueError, workflow_store_mod.JobConflict),
-    )
-    return run_job_session(request, decision, services)
-
-
-def _corrected_in_session(
-    *,
-    runs_root,
-    project_root,
-    run_id,
-    command,
-    refusal,
-    session_identity,
-    job_id,
-    attempt,
-    prepared,
-    scan_run_dir,
-    spool_dir,
-    grace_seconds,
-    poll_seconds,
-    popen,
-    engine_run,
-    mirror_stop,
-    connection=None,
-):
-    """Give the same session one correction turn for a refused structured result.
-
-    Returns the turn's `CorrectionResult` and keeps both turns' usage on the same durable attempt.
-    """
-    logger.info("run %s: asking %s to repair its refused result in the same session", run_id, job_id)
-
-    def launch(resumed, instruction):
-        return _launch_one_shot_job(
-            runs_root=runs_root,
-            project_root=project_root,
-            run_id=run_id,
-            command=resumed,
-            instruction=instruction,
-            session_identity=session_identity,
-            job_id=job_id,
-            attempt=attempt,
-            phase=prepared.phase,
-            scan_run_dir=scan_run_dir,
-            spool_dir=spool_dir,
-            grace_seconds=grace_seconds,
-            poll_seconds=poll_seconds,
-            popen=popen,
-            engine_run=engine_run,
-            mirror_stop=mirror_stop,
-            watch_stop=prepared.watches_stop,
-            connection=connection,
-            waits_allowed=False,
-        )
-
-    def accept(raw_result):
-        return agent_result_mod.apply_agent_result(
-            layout=_job_layout(project_root, scan_run_dir),
-            decision=prepared.result_decision(),
-            raw_result=raw_result,
-        )
-
-    corrected = result_correction_mod.correct_in_session(
-        command=command, refusal=refusal, launch=launch, accept=accept,
-        invalid_result=(OSError, ValueError, workflow_store_mod.JobConflict), repair=prepared.result_repair,
-    )
-    if not corrected.accepted:
-        logger.error("run %s: corrected result for %s was refused too: %s", run_id, job_id, corrected.refusal)
-    return corrected
-
-
-def _job_layout(project_root, scan_run_dir):
-    runs_dir = os.path.abspath(os.path.dirname(scan_run_dir))
-    history_dir = os.path.dirname(runs_dir)
-    return layout_mod.resolve_project_layout(
-        {
-            **os.environ,
-            "DAST_PROJ": os.path.abspath(project_root),
-            "DAST_HIST": history_dir,
-        },
-        module_file=__file__,
-    )
-
-
-def _fail_claim(
-    project_root,
-    scan_run_dir,
-    decision,
-    detail,
-    *,
-    repeat_is_futile=False,
-    execution_started=True,
-    answered=False,
-    log_message,
-):
-    layout = _job_layout(project_root, scan_run_dir)
-    redactor = secret_scrub_mod.project_redactor(layout.project_root, layout.database_path)
-    store = workflow_store_mod.WorkflowStore(
-        layout.runs_dir,
-        reports_dir=layout.reports_dir,
-        project_root=layout.project_root,
-        redactor=redactor,
-        layout=layout,
-    )
-    if execution_started and workflow_models_mod.may_have_external_side_effects(
-        decision.agent_contract,
-        decision.work_order.env_rules,
-        decision.work_order.required_outputs,
-    ):
-        detail = f"side_effect_outcome_unknown: {detail}"
-    cause = workflow_models_mod.FailureCause(
-        futile=repeat_is_futile,
-        execution=workflow_models_mod.ExecutionFailure(started=execution_started),
-        answered=answered,
-    )
-    try:
-        if store.accepted_agent_result(decision.run_id, decision.job_id) is not None:
-            # The publication owner retains the claim and retries mechanical publication; never
-            # turn an accepted answer into a new paid investigation after a local write failure.
-            return
-        if store.acknowledge_stopped(decision.run_id, decision.job_id, decision.claim_token):
-            return
-        store.fail(
-            decision.run_id,
-            decision.job_id,
-            decision.claim_token,
-            workflow_models_mod.JobFailure(outcome=AgentOutcome.FAILED, detail=redactor(detail)),
-            cause=cause,
-        )
-    except (
-        workflow_store_mod.JobConflict,
-        workflow_store_mod.JobInvalid,
-        workflow_store_mod.JobNotFound,
-        workflow_store_mod.WorkflowRunNotFound,
-    ):
-        logger.exception(log_message, decision.job_id)
-
-
-def _fail_prepared_job(
-    scan_run_dir,
-    project_root,
-    decision: PreparedJobDecision,
-    detail,
-    *,
-    repeat_is_futile=False,
-    execution_started=True,
-    answered=False,
-):
-    """Fail the still-held claim without asking a model or parsing prose.
-
-    `repeat_is_futile` is judged by the caller against the rule `domain.workflow_models.RetryPolicy`
-    states, and is not restated here; `answered` says the session returned a result the job did not complete on.
-    The result stored is the host's own sentence either way, which is what `execution_failure` marks.
-    """
-    _fail_claim(
-        project_root,
-        scan_run_dir,
-        decision,
-        detail,
-        repeat_is_futile=repeat_is_futile,
-        execution_started=execution_started,
-        answered=answered,
-        log_message="could not fail refused agent result for %s",
-    )
-
-
-def _fail_recovered_job(project_root, scan_run_dir, decision: RecoveredJobClaim, detail):
-    """Replay a cleanly exited attempt's retained answer before considering new research."""
-    try:
-        response = recovered_response(
-            os.path.dirname(scan_run_dir), decision.run_id,
-            session_id=job_session_id(decision.run_id, decision.job_id,
-                                     decision.work_order.session_attempt or decision.attempt),
-            attempt=decision.attempt,
-        )
-        if response is not None and not decision.work_order.disposition:
-            held = agent_result_mod.held_decision_for(
-                decision.work_order, runs_dir=os.path.dirname(scan_run_dir),
-                run_id=decision.run_id, claim_token=decision.claim_token,
-            )
-            agent_result_mod.apply_agent_result(
-                layout=_job_layout(project_root, scan_run_dir), decision=held, raw_result=response,
-            )
-            return
-    except (OSError, ValueError, workflow_store_mod.JobConflict, workflow_store_mod.JobInvalid) as error:
-        logger.warning("run %s: retained answer for %s could not be replayed: %s",
-                       decision.run_id, decision.job_id, error)
-    _fail_claim(
-        project_root,
-        scan_run_dir,
-        decision,
-        detail,
-        log_message="could not fail recovered one-shot job %s",
-    )
-
-
-def _running_agent_claims(project_root: str, scan_run_dir: str, run_id: str):
-    """Return typed durable running claims; the registry is only process evidence."""
-    try:
-        layout = _job_layout(project_root, scan_run_dir)
-        store = workflow_store_mod.WorkflowStore(
-            layout.runs_dir,
-            reports_dir=layout.reports_dir,
-            project_root=layout.project_root,
-            layout=layout,
-        )
-        ledger = store.ledger(run_id)
-    except (
-        OSError,
-        ValueError,
-        workflow_store_mod.WorkflowRunNotFound,
-        workflow_store_mod.WorkflowRunInvalid,
-    ) as error:
-        logger.warning("run %s: cannot enumerate durable agent claims: %s", run_id, error)
-        return ()
-    claims = []
-    for job in ledger.jobs:
-        if (job.status != workflow_models_mod.JobStatus.RUNNING
-                or job.executor != workflow_models_mod.JobExecutor.AGENT):
-            continue
-        try:
-            claims.append(RecoveredJobClaim.from_job(run_id, job))
-        except ValueError as error:
-            logger.error("run %s: cannot recover job %s: %s", run_id, job.job_id, error)
-    return tuple(claims)
-
-
-def _launch_one_shot_job(
-    *,
-    runs_root,
-    project_root,
-    run_id,
-    command,
-    instruction,
-    session_identity,
-    job_id,
-    attempt,
-    phase,
-    scan_run_dir,
-    spool_dir,
-    grace_seconds,
-    poll_seconds,
-    popen,
-    engine_run,
-    mirror_stop=True,
-    watch_stop=True,
-    connection=None,
-    waits_allowed=True,
-):
-    """Launch one job through the one-packet session protocol."""
-    request = OneShotRequest(
-        runs_root=runs_root,
-        project_root=project_root,
-        run_id=run_id,
-        command=command,
-        instruction=instruction,
-        session_identity=session_identity,
-        attribution=session_registry_mod.SessionAttribution(job_id=job_id, attempt=attempt, phase=phase),
-        scan_run_dir=scan_run_dir,
-        sentinel_path=os.path.join(spool_dir, STOP_SENTINEL_FILENAME),
-        watches_stop=watch_stop,
-        mirror_path=os.path.join(scan_run_dir, STOP_SENTINEL_FILENAME) if mirror_stop and watch_stop else "",
-        grace_seconds=grace_seconds,
-        poll_seconds=poll_seconds,
-        popen=popen,
-        engine_run=engine_run,
-        connection=connection,
-        waits_allowed=waits_allowed,
-    )
-    services = OneShotServices(
-        arm_activity=_arm_activity,
-        job_layout=_job_layout,
-        project_redactor=secret_scrub_mod.project_redactor,
-        register_session=session_registry_mod.register,
-        watch_for_stop=_watch_for_stop,
-        thread=threading.Thread,
-        open_session_log=_open_session_log,
-        stream_appender=spool.stream_appender,
-    )
-    return launch_one_shot_job(request, services)
-
-
-def _requested_host_packages(scan_run_dir: str, job_id: str) -> tuple[str, ...]:
-    """The packages a job's own failure result asks for, read from the result file the session wrote.
-
-    From the deterministic result path rather than the ledger row: `requeue` clears the row's `error_ref`, and
-    on a run with several sessions in flight the row can be back to `pending` before this is read — which
-    would skip the install and let the retry meet the same missing binary.
-    """
-    runs_dir, run_id = os.path.dirname(scan_run_dir), os.path.basename(scan_run_dir)
-    result_path = run_folder.workflow_result_file(runs_dir, run_id, job_id)
-    try:
-        with open(result_path, encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, ValueError):
-        return ()
-    return host_toolchain_mod.requested_packages(payload)
-
-
-def _install_requested_host_packages(
-    project_root: str,
-    run_id: str,
-    scan_run_dir: str,
-    pending,
-    attempted,
-    *,
-    run=subprocess.run,
-) -> None:
-    """Install each requested package set once before affected jobs can be handed out again."""
-    while pending:
-        job_id = pending.pop(0)
-        try:
-            packages = _requested_host_packages(scan_run_dir, job_id)
-        except ValueError as error:
-            _record_terminal_issue(
-                project_root,
-                run_id,
-                classification=workflow_models_mod.OperatorClassification.CONTRACT_DEFECT,
-                impact=workflow_models_mod.OperatorImpact.AUDIT,
-                action="Correct the job's host_packages request to a short list of distro package names",
-                error=f"host package request from job {job_id} was refused: {error}",
-                job=job_id,
-                run=run,
-            )
-            continue
-        if not packages:
-            continue
-        requested = frozenset(packages)
-        if requested in attempted:
-            logger.info("run %s: install of %s was already attempted for this run", run_id, ", ".join(packages))
-            continue
-        attempted.add(requested)
-        command = host_toolchain_mod.normalized_apt_command(packages)
-        logger.info("run %s: installing %s for job %s", run_id, ", ".join(packages), job_id)
-        try:
-            completed = run(
-                command, capture_output=True, text=True, check=False, timeout=kernel_mod.HANG_BACKSTOP_SECONDS
-            )
-        except subprocess.TimeoutExpired:
-            logger.error("run %s: install of %s did not finish", run_id, ", ".join(packages))
-            continue
-        except OSError as error:
-            # A failed install of one package does not end the run: that invariant is the concurrency
-            # spec's, and this call sits on the thread that drives every remaining phase.
-            logger.error("run %s: install of %s could not run: %s", run_id, ", ".join(packages), error)
-            continue
-        if completed.returncode != 0:
-            logger.error(
-                "run %s: install of %s failed: %s", run_id, ", ".join(packages), (completed.stderr or "").strip()[:400]
-            )
-
-
-def _finalize_settled_repair(
-    project_root: str,
-    run_id: str,
-    job_id: str,
-    attempt: int,
-    *,
-    decision: PreparedJobDecision | RepairFinalizationDecision,
-    run=subprocess.run,
-) -> None:
-    """Publish a successful repair or persist a failed repair's typed terminal diagnosis."""
-    status, job = _engine_json(
-        project_root, [EngineSubcommand.WORKFLOW_JOB, run_id, "--job", job_id, "--json"], run=run
-    )
-    if status != 0 or not isinstance(job, dict):
-        return
-    job_status = job.get("status")
-    pending = workflow_models_mod.JobStatus.PUBLICATION_PENDING
-    if job_status not in {pending, workflow_models_mod.JobStatus.FAILED}:
-        return
-    operation = (
-        EngineSubcommand.WORKFLOW_REPAIR_COMMIT if job_status == pending else EngineSubcommand.WORKFLOW_REPAIR_DIAGNOSE
-    )
-    status, _outcome = _engine_json(
-        project_root,
-        [operation, run_id, "--job", job_id, "--attempt", str(attempt), "--json"],
-        run=run,
-    )
-    if status == 0:
-        return
-    logger.error("run %s: engine refused finalization for repair %s", run_id, job_id)
-    _record_terminal_issue(
-        project_root,
-        run_id,
-        classification=workflow_models_mod.OperatorClassification.CONTRACT_DEFECT,
-        impact=workflow_models_mod.OperatorImpact.AUDIT,
-        action="Inspect the repair manifest and authoritative artifact; do not publish the candidate manually",
-        error=f"{operation} exited {status}",
-        phase=decision.phase,
-        stage=decision.stage,
-        job=job_id,
-        run=run,
-    )
 
 
 def _end_run(
@@ -1253,8 +572,9 @@ def serve(
                         recovery_lease = driver_authority_mod.acquire(project_root, run_id)
                         if recovery_lease is not None:
                             try:
-                                with _held_driver_authority(run_id, recovery_lease):
-                                    _engine_json(project_root, [EngineSubcommand.WORKFLOW_FINALIZE, run_id, "--json"])
+                                with runner_engine_mod.held_driver_authority(run_id, recovery_lease):
+                                    runner_engine_mod.engine_json(
+                                        project_root, [EngineSubcommand.WORKFLOW_FINALIZE, run_id, "--json"])
                             finally:
                                 recovery_lease.close()
                     _bridge_result_into_spool(scan_run_dir, directory)

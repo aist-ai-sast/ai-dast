@@ -6,7 +6,7 @@ FROM kalilinux/kali-rolling@sha256:69a9a33d98a584a537bd0f7144d20c3b6d23f3bafa9ff
 
 RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        python3 python3-venv bubblewrap git curl ca-certificates util-linux procps \
+        python3 python3-venv bubblewrap tmux git curl ca-certificates util-linux procps \
         logrotate systemd-standalone-tmpfiles \
     && rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /opt/tests

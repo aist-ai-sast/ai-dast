@@ -11,11 +11,10 @@ import pytest
 from dastlib import model_acceptance
 from dastlib.domain.claude_models import ModelProvider
 from dastlib.onboarding.worker import OnboardingWorker
-from dastlib.run import runner_operation
+from dastlib.run import runner_jobs, runner_operation
 from dastlib.scenarios import registry as scenarios
 from dastlib.workflow import agent_input, engine, operations
 
-from deployment.gateway import dast_runner
 from tests.helpers.onboarding_targets import onboarding_integrator
 
 #: Read at import: the suite clears every `DAST_*` variable before each test runs, so a read inside a test
@@ -73,13 +72,13 @@ def live_worker(isolated_dast, *, preparation=None):
 def recorded_corrections():
     """The refusals the runner returned to the session, gathered while it still corrects them."""
     refused = []
-    correct = dast_runner.result_correction_mod.correct_in_session
+    correct = runner_jobs.result_correction_mod.correct_in_session
 
     def recorded(**request):
         refused.append(request["refusal"])
         return correct(**request)
 
-    with unittest.mock.patch.object(dast_runner.result_correction_mod, "correct_in_session", recorded):
+    with unittest.mock.patch.object(runner_jobs.result_correction_mod, "correct_in_session", recorded):
         yield refused
 
 
@@ -108,7 +107,7 @@ def run_live_job(runtime, store, run_id, job_id, spec, redactor):
             "result_schema": built.result_schema, "session_read_boundary": boundary,
         })
         with recorded_corrections() as refused:
-            outcome = dast_runner._run_job_session(
+            outcome = runner_jobs.run_claimed_job(
                 runs_root=layout.runs_dir, project_root=layout.project_root, run_id=run_id,
                 decision=prepared.wire_dump(), scan_cli=shutil.which("claude"), scan_run_dir=run_directory,
                 spool_dir=run_directory, grace_seconds=2, poll_seconds=1, popen=subprocess.Popen, mirror_stop=False,

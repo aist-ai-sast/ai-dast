@@ -290,6 +290,32 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
         thread.join(timeout=10)
 
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+def test_a_research_session_cannot_read_what_the_host_keeps_for_preparing_runs(isolated_dast, tmp_path):
+    """That state holds other runs' service sockets and staged secrets, beside this session's own workspace."""
+    worker, task, _owner = _task(isolated_dast, None)
+    layout = worker.runtime.layout
+    held = Path(layout.preparation_dir, "services", "another-run", "socket")
+    neighbour = Path(layout.operator_workspace_dir, "neighbour")
+    for path in (held, neighbour):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("kept by the host")
+    transport = tmp_path / "transport"
+    transport.write_text("#!/usr/bin/python3\n" + textwrap.dedent(f"""
+        import json, os, sys
+        sys.stdin.read()
+        seen = [os.path.exists(path) for path in ({str(neighbour)!r}, {str(held)!r})]
+        print(json.dumps({{'type': 'result', 'subtype': 'success', 'structured_output': {{'result': {{
+            'decision': 'question', 'message': json.dumps(seen)}}}}}}), flush=True)
+    """))
+    transport.chmod(0o755)
+    worker.runtime.settings.org["onboarding_worker"] = {"scan_cli": str(transport)}
+
+    OnboardingWorker(worker.runtime).run_once()
+
+    assert worker.store.get(task.owner, task.id).messages[-1].body == "[true, false]"
+
+
 def _task(isolated_dast, session):
     isolated_dast.own_project()
     runtime = isolated_dast.load_runtime()

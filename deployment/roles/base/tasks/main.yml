@@ -182,11 +182,50 @@
           model-requirements.txt pins.
         quiet: true
 
-- name: Install the session-boundary prerequisite
+- name: Install the session-boundary prerequisites
   ansible.builtin.apt:
-    name: bubblewrap
+    name:
+      - bubblewrap
+      - tmux
     state: present
     install_recommends: false
+    # Selected by itself, this task follows no other refresh of the package index.
+    update_cache: true
+    cache_valid_time: 3600
+  tags: [os, base, apt, gateway, triage, backup, logs]
+
+# Both are proven together, as the account that runs scans: a host that refuses the namespace, or where tmux
+# cannot serve inside it, would otherwise fail every run at environment preparation.
+- name: Verify a session boundary can hold a run's prepared services
+  ansible.builtin.command:
+    argv:
+      - bwrap
+      - --die-with-parent
+      - --unshare-pid
+      - --as-pid-1
+      - --bind
+      - /
+      - /
+      - --dev-bind
+      - /dev
+      - /dev
+      - --proc
+      - /proc
+      - --tmpfs
+      - /tmp
+      - --
+      - tmux
+      - -f
+      - /dev/null
+      - -S
+      - /tmp/verify
+      - new-session
+      - -d
+      - "true"
+    chdir: /
+  become: true
+  become_user: "{{ tools_user }}"
+  changed_when: false
   tags: [os, base, apt, gateway, triage, backup, logs]
 
 # Kali's sudo 1.9.17p2-11 ships `secure_path="/usr/sbin:/usr/bin:/sbin:/bin"`, dropping the /usr/local

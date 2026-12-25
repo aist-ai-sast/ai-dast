@@ -64,7 +64,7 @@ class WorkflowRunServices:
     settle_workflow_run: Callable[..., int]
     engine_json: Callable[..., tuple[int, Any]]
     record_terminal_issue: Callable[..., None]
-    close_run_down: Callable[..., None]
+    hand_back: Callable[..., None]
     session_pool: Callable[[int], Any]
     fail_recovered_job: Callable[..., None]
     install_requested_host_packages: Callable[..., None]
@@ -669,17 +669,4 @@ def _close_run(
     *,
     stopped: bool = False,
 ) -> None:
-    services.close_run_down(
-        runs_root=request.runs_root,
-        project_root=request.project_root,
-        run_id=request.run_id,
-        request=request.launch_request,
-        scan_cli=request.scan_cli,
-        scan_run_dir=request.scan_run_dir,
-        spool_dir=request.spool_dir,
-        grace_seconds=request.grace_seconds,
-        poll_seconds=request.poll_seconds,
-        popen=request.popen,
-        run=request.engine_run,
-        stopped=stopped,
-    )
+    services.hand_back(request.project_root, request.run_id, stopped=stopped, run=request.engine_run)

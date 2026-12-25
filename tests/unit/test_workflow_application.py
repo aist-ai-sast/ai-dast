@@ -14,7 +14,7 @@ from dastlib.cli import stage_callables
 from dastlib.domain import plan_models, workflow_models
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.registry.target_spec import TargetSpec
-from dastlib.run import snapshot_runtime, snapshot_sources
+from dastlib.run import host_release as host_release_mod, snapshot_runtime, snapshot_sources
 from dastlib.run.connection import ConnectionChange
 from dastlib.scenarios import base as scenario_base, fixed_host
 from dastlib.stand_selection import CandidateExclusion, CandidateExclusionCode
@@ -2313,10 +2313,10 @@ def test_a_settled_teardown_is_not_verified_and_dropped_a_second_time(tmp_path, 
     (artifacts / "teardown.json").write_text(
         json.dumps({"run_id": run_id, "ok": True, "cleanup_verified": True}), encoding="utf-8")
     monkeypatch.setattr(
-        application.teardown_mod, "close_down",
+        host_release_mod, "close_down",
         lambda *_a, **_k: pytest.fail("a settled teardown was verified again"))
     monkeypatch.setattr(
-        application.teardown_mod, "release_connection",
+        host_release_mod, "release_host",
         lambda *_a, **_k: pytest.fail("a settled teardown dropped the connection again"))
     callables, facts = registry_mod._stage_callables(runtime, run_id, "")
 
@@ -2872,7 +2872,7 @@ def test_a_run_with_no_unprovisionable_accounts_states_none(tmp_path, monkeypatc
 
 def test_the_terminal_release_reports_a_run_whose_cleanup_was_verified_as_torn_down(tmp_path, monkeypatch):
     """The finalizer's fallback drops host networking when the stage itself fell short, and the verdict
-    it then publishes is read back from the artifact `release_connection` wrote rather than recomposed
+    it then publishes is read back from the artifact `release_host` wrote rather than recomposed
     beside it. Only the "still not released" direction had evidence; this is the one where the terminal
     report flips to released, which is what an operator acts on when deciding the host is clean.
     """
@@ -2886,7 +2886,7 @@ def test_the_terminal_release_reports_a_run_whose_cleanup_was_verified_as_torn_d
         "run_id": run_id, "ok": False, "cleanup_verified": True,
         "connection": {"mode": "protonvpn", "ok": False, "detail": "not dropped yet"},
     }), encoding="utf-8")
-    monkeypatch.setattr(application.teardown_mod.connection_mod, "drop_connection", _dropped)
+    monkeypatch.setattr(host_release_mod.connection_mod, "drop_connection", _dropped)
 
     facts = StageFacts()
     outcome = application.finalize_run(
@@ -2913,7 +2913,7 @@ def test_a_teardown_stage_that_raises_still_leaves_the_host_off_the_runs_connect
         "run_id": run_id, "ok": False, "cleanup_verified": False,
         "connection": {"mode": "protonvpn", "ok": False, "detail": "not dropped yet"},
     }), encoding="utf-8")
-    monkeypatch.setattr(application.teardown_mod.connection_mod, "drop_connection", _dropped)
+    monkeypatch.setattr(host_release_mod.connection_mod, "drop_connection", _dropped)
 
     def unreadable():
         raise ValueError("the stored runbook does not validate")

@@ -134,9 +134,11 @@ not support is downgraded, and the run fails rather than rendering a clean resul
 ([backup and recovery](../operations/backup-and-recovery.md#persisting-is-a-hard-requirement)).
 
 Then the run releases what it created on the stand and records the techniques that produced confirmed
-findings. Only once that cleanup is verified does it drop the network path it raised. On a `full` tier,
+findings. While that cleanup can still be retried, it keeps the network path it raised and the services it kept
+running; it releases both once the cleanup is verified, or when the run ends without that. On a `full` tier,
 something it created that the access available to this run cannot remove (read-only access, or a
 removal the provider refused for permission), cannot prove the state of, or finds carrying a run marker
 missing or not this run's, is not removed and is handed to an operator, one action per resource; on its own that degrades the run rather
-than failing it. On any other tier everything it created stays where it is — [what the run cleans
+than failing it. On any other tier everything it created stays where it is, apart from the services the
+host itself kept running for the run, which end on every tier — [what the run cleans
 up](../operations/run-a-scan.md#what-the-run-cleans-up-and-what-it-hands-to-you).

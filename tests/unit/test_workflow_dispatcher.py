@@ -5289,6 +5289,17 @@ def test_unattended_prepared_packet_carries_exact_policy_overlay_and_registered_
     )
 
 
+def test_a_job_that_may_wait_is_told_how_long_the_operator_lets_it(tmp_path, monkeypatch):
+    """Told only when a wait is cut or refused, an agent plans a measurement that cannot finish."""
+    org = tmp_path / "org.yaml"
+    org.write_text("operation_policy: {maximum_seconds: 2700}\n", encoding="utf-8")
+    monkeypatch.setenv("DAST_ORG_CONFIG", str(org))
+
+    invocation, _secret = _prepared_check_invocation(tmp_path)
+
+    assert json.loads(invocation.agent_input)["operation_policy"] == {"maximum_seconds": 2700}
+
+
 def test_prepared_input_contract_matrix_is_closed_and_matches_the_plan():
     from dastlib.workflow import agent_contracts as agent_contracts_mod
 

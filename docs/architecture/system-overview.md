@@ -89,10 +89,12 @@ typed waiting request without a command: a deadline and a description of what it
 - The session stays alive and the client wakes it when that work ends; it then answers, or waits again,
   in the same session.
 - Every wait of one attempt shares one bound, counted from the first: the declared deadline, capped by the
-  operator's operation ceiling. The session keeps its model slot and the research reservation meanwhile.
-- At the bound, or when nothing of the session's own is running to wake it, the host stops the session
-  and its work and asks it once, in the same session, to settle from the evidence it holds. No correction
-  turn may wait, whatever it corrects, so a correction never opens a second bound.
+  operator's operation ceiling, which the job's packet states. The session keeps its model slot and the
+  research reservation meanwhile.
+- At the bound, or when nothing of the session's own is running to wake it, the host stops the session and
+  its work and asks it once, in the same session, to settle from what that work wrote to the job's working
+  directory and the evidence it holds. No correction turn may wait, whatever it corrects, so a correction
+  never opens a second bound.
 - Only a session the runner spawned for one job is kept this way. An attended session is not offered the
   form, and a result carrying it is refused where results are applied.
 - A run stop during a wait stops the session at once: it takes no turn while it waits, so it cannot use

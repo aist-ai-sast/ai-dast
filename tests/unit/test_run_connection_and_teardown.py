@@ -10,7 +10,12 @@ from dastlib.domain.agent_execution_models import ClosePayload
 from dastlib.domain.operation_models import OwnedOperation
 from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.preparation.models import PreparationRequest
-from dastlib.run import connection as connection_mod, skill_updates as skill_updates_mod, teardown as teardown_mod
+from dastlib.run import (
+    connection as connection_mod,
+    host_release as host_release_mod,
+    skill_updates as skill_updates_mod,
+    teardown as teardown_mod,
+)
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.agent_input_context import _Projection
 from dastlib.workflow.agent_input_projection import project_close
@@ -50,6 +55,14 @@ def test_a_missing_tool_is_a_failure_a_caller_can_act_on(monkeypatch):
 
 
 CLOSER = PHASE_NINE_CLOSER
+
+
+
+def _close(runs_dir, run_id, **closing):
+    services_dir = str(Path(runs_dir).parent / "services")
+    return host_release_mod.close_down(runs_dir, run_id, services_dir=services_dir, **{**CLOSER, **closing})
+
+
 RUN_ID = "2026-08-20_qa_deep_teardown"
 
 
@@ -71,7 +84,7 @@ def test_non_full_teardown_verifies_left_standing_and_drops_connection(tmp_path)
         }]},
     )
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert result.connection.ok is True
     assert result.ok is True
@@ -88,11 +101,41 @@ def test_a_connection_that_would_not_drop_is_recorded_as_the_blocker_it_is(tmp_p
         tmp_path, mode="protonvpn", cleanup={"resources": []})
     monkeypatch.setattr(connection_mod.shutil, "which", lambda _name: None)
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert result.connection.ok is False
     assert result.ok is False
     assert result.left_standing == []
+
+
+@pytest.mark.parametrize("release", ["close", "terminal"])
+def test_services_the_host_cannot_account_for_never_keep_the_connection_up(tmp_path, monkeypatch, release):
+    """An unreadable record is not proof that nothing runs, and is no reason to leave the operator on a VPN."""
+    runs_dir, run_id = _run(tmp_path, mode="protonvpn", cleanup={"resources": []})
+    services_dir = tmp_path / "services"
+    (services_dir / run_id).mkdir(parents=True)
+    (services_dir / run_id / "process.json").write_text("{", encoding="utf-8")
+    dropped = []
+    monkeypatch.setattr(host_release_mod.connection_mod, "drop_connection",
+                        lambda mode: dropped.append(mode) or connection_mod.ConnectionChange(mode=mode, ok=True))
+
+    result = (_close(runs_dir, run_id) if release == "close"
+              else host_release_mod.release_host(runs_dir, run_id, services_dir=str(services_dir)))
+
+    assert dropped == ["protonvpn"]
+    assert (result.connection.ok, result.host_released, result.ok) == (True, False, False)
+
+
+def test_a_damaged_teardown_record_does_not_keep_the_connection_up(tmp_path, monkeypatch):
+    runs_dir, run_id = _run(tmp_path, mode="protonvpn")
+    kernel_mod.jdump(run_folder.teardown_file(runs_dir, run_id), {"connection": "down"})
+    dropped = []
+    monkeypatch.setattr(host_release_mod.connection_mod, "drop_connection",
+                        lambda mode: dropped.append(mode) or connection_mod.ConnectionChange(mode=mode, ok=True))
+
+    host_release_mod.release_host(runs_dir, run_id, services_dir=str(tmp_path / "services"))
+
+    assert dropped == ["protonvpn"]
 
 
 def test_prearmed_teardown_reads_connection_before_the_snapshot_exists(tmp_path, monkeypatch):
@@ -110,7 +153,7 @@ def test_prearmed_teardown_reads_connection_before_the_snapshot_exists(tmp_path,
         lambda mode: dropped.append(mode) or connection_mod.ConnectionChange(mode=mode, ok=True, detail="dropped"),
     )
 
-    teardown_mod.close_down(str(runs_dir), run_id, **CLOSER)
+    _close(str(runs_dir), run_id)
 
     assert dropped == ["tor"]
 
@@ -133,7 +176,7 @@ def test_full_teardown_refuses_success_when_agent_cleanup_is_missing(tmp_path, m
         lambda mode: dropped.append(mode) or connection_mod.ConnectionChange(mode=mode, ok=True),
     )
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert result.ok is False
     assert any(row.resource == "cleanup-artifact" for row in result.cleanup)
@@ -163,7 +206,7 @@ def test_full_teardown_rejects_evidence_from_another_job_attempt(tmp_path, monke
         lambda _mode: (_ for _ in ()).throw(AssertionError("connection was dropped")),
     )
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert result.cleanup_verified is False
     assert result.left_standing == ["dependency:server"]
@@ -187,7 +230,7 @@ def test_a_removal_proved_by_this_attempt_may_also_cite_what_preparation_recorde
     write_activity(runs_dir, run_id, seq=1, job_id="prepare", phase="3")
     write_closer_evidence(runs_dir, run_id, seq=2)
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert (result.ok, result.cleanup_verified) == (True, True), result
     assert result.left_standing == []
@@ -200,7 +243,7 @@ def test_full_teardown_holds_a_resource_it_could_not_reach_and_hands_it_to_a_per
     runs_dir, run_id = write_unreachable_object_run(tmp_path / "runs", RUN_ID, outcome="unverified")
     owed = []
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER, owe=owed.append)
+    result = _close(runs_dir, run_id, owe=owed.append)
 
     assert (result.ok, result.cleanup_verified, result.connection.ok) == (True, True, True)
     assert [row.resource for row in owed] == ["upload:object"]
@@ -223,7 +266,7 @@ def test_full_teardown_fails_a_removal_that_failed_or_an_unreachable_claim_it_ca
     )
     owed = []
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER, owe=owed.append)
+    result = _close(runs_dir, run_id, owe=owed.append)
 
     assert (result.ok, result.cleanup_verified) == (False, False)
     assert owed == []
@@ -238,12 +281,12 @@ def test_a_hand_off_that_failed_leaves_the_teardown_to_run_again(tmp_path):
         raise OSError("operator actions cannot be written")
 
     with pytest.raises(OSError):
-        teardown_mod.close_down(runs_dir, run_id, **CLOSER, owe=unwritable)
-    assert teardown_mod.settled(runs_dir, run_id) is False
+        _close(runs_dir, run_id, owe=unwritable)
+    assert host_release_mod.settled(runs_dir, run_id) is False
 
     owed = []
-    teardown_mod.close_down(runs_dir, run_id, **CLOSER, owe=owed.append)
-    assert teardown_mod.settled(runs_dir, run_id) is True
+    _close(runs_dir, run_id, owe=owed.append)
+    assert host_release_mod.settled(runs_dir, run_id) is True
     assert [row.resource for row in owed] == ["upload:object"]
 
 
@@ -278,7 +321,7 @@ def test_full_teardown_accepts_only_owned_cleanup_with_logged_evidence(tmp_path,
             job_id=closing["job_id"], attempt=closing["attempt"], phase="9", operations=[operation],
         )])
         Path(run_folder.workflow_jobs_file(runs_dir, run_id)).write_text(ledger.model_dump_json())
-    result = teardown_mod.close_down(runs_dir, run_id, **closing)
+    result = _close(runs_dir, run_id, **closing)
 
     assert result.ok is True
     assert result.cleanup_verified is True
@@ -301,7 +344,7 @@ def test_non_full_teardown_rejects_an_agent_claim_that_it_deleted_a_resource(tmp
         }]},
     )
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert result.ok is False
     assert result.cleanup_verified is False
@@ -327,7 +370,7 @@ def test_a_cleanup_record_naming_one_resource_twice_is_refused_rather_than_read_
     )
     write_closer_evidence(runs_dir, run_id)
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert (result.ok, result.cleanup_verified) == (False, False)
     assert result.left_standing == ["dependency:server"]
@@ -350,7 +393,7 @@ def test_a_cleanup_record_naming_its_attempt_as_text_is_not_taken_for_this_attem
         }]},
     )
 
-    result = teardown_mod.close_down(runs_dir, run_id, **CLOSER)
+    result = _close(runs_dir, run_id)
 
     assert (result.ok, result.cleanup_verified) == (False, False)
     assert any("is not a cleanup record" in row.detail for row in result.cleanup), result.cleanup
@@ -398,7 +441,7 @@ def test_the_closer_is_asked_only_what_it_may_remove_and_the_host_records_the_re
 
     stored = json.loads(Path(run_folder.cleanup_file(runs_dir, run_id)).read_text(encoding="utf-8"))
     assert {row["resource"]: row["outcome"] for row in stored["resources"]} == outcomes
-    assert teardown_mod.close_down(runs_dir, run_id, **CLOSER).ok is True
+    assert _close(runs_dir, run_id).ok is True
 
 
 def test_a_created_resource_the_closer_did_not_answer_for_is_refused(tmp_path):
@@ -509,7 +552,7 @@ def test_a_repeated_close_is_not_asked_about_what_the_first_one_removed(tmp_path
     assert close(2, {"upload": "failed"}) == ["upload"]
     assert close(3, {"upload": "cleaned"}) == ["upload"]
     assert teardown_mod.removed_accounts(runs_dir, run_id, job_id=CLOSER["job_id"]) == ("customer@test",)
-    record = teardown_mod.close_down(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=3)
+    record = _close(runs_dir, run_id, attempt=3)
     assert (record.ok, record.left_standing) == (True, [])
     assert not any(row.owes_operator for row in record.cleanup)
 

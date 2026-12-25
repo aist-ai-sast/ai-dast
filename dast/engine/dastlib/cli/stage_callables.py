@@ -32,6 +32,7 @@ from dastlib.domain.workflow_models import (
 from dastlib.run import (
     access_preflight as access_preflight_mod,
     check_backlog,
+    host_release as host_release_mod,
     operator_actions as operator_actions_mod,
     plan_state as plan_state_mod,
     skill_updates as skill_updates_mod,
@@ -335,7 +336,7 @@ class StageCallableBuilder:
         self.event_store.record_event(self.run_id, operation, message, level=level, phase=self.current_phase())
 
     def teardown(self):
-        if teardown_mod.settled(self.layout.runs_dir, self.run_id):
+        if host_release_mod.settled(self.layout.runs_dir, self.run_id):
             self.facts.teardown_complete = True
             return 0
         closer = next(
@@ -353,9 +354,10 @@ class StageCallableBuilder:
             self.facts.phase_nine_closed = False
             return 4
         self.facts.phase_nine_closed = True
-        record = teardown_mod.close_down(
+        record = host_release_mod.close_down(
             self.layout.runs_dir,
             self.run_id,
+            services_dir=self.layout.run_services_dir,
             job_id=closer.job_id,
             attempt=closer.attempt,
             event=self._event,

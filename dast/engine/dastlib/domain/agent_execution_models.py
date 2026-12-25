@@ -20,7 +20,7 @@ from dastlib.domain import (
     verify_artifact_models,
     workflow_models,
 )
-from dastlib.domain.operation_models import DelegatedOperationRequest, OwnedOperation, SessionWait
+from dastlib.domain.operation_models import DelegatedOperationRequest, OperationPolicy, OwnedOperation, SessionWait
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import AgentOutcome  # declared beside the job results that record it
 from dastlib.preparation.models import ExecutionProfile
@@ -203,6 +203,8 @@ class AgentExecutionInput(_ClosedModel):
     tool_growth_history: list[AgentToolGrowthArtifact] = Field(default_factory=list)
     operations: list[OwnedOperation] = Field(default_factory=list)
     execution_profiles: dict[str, ExecutionProfile] = Field(default_factory=dict)
+    #: The operator's bound on a wait this job may declare; absent for a job that may declare none.
+    operation_policy: OperationPolicy | None = None
     result_contract: AgentResultContract
 
 

@@ -183,8 +183,9 @@ A stop is **asked, not guaranteed**.
 - That closing process is deliberately **not** stopped by the sentinel already on disk: it gets the
   bounded cleanup authority and closes exactly as at the end of any run — see [what the run cleans up,
   and what it hands to you](#what-the-run-cleans-up-and-what-it-hands-to-you).
-- After a completed closing result, mechanical teardown verifies it and disconnects; the finalizer
-  records the stopped outcome. Earlier pending checks are not performed merely to reach teardown.
+- After a completed closing result, mechanical teardown verifies it, ends the services preparation
+  started and disconnects; the finalizer records the stopped outcome. Earlier pending checks are not
+  performed merely to reach teardown.
 - A process that does not stop within the grace period is signalled, and the caller's event stream
   says which happened. **A run cut by a signal has no audited report to deliver**, whatever partial
   evidence it holds.
@@ -203,14 +204,15 @@ A stop is **asked, not guaranteed**.
 Every run ends with a closing assignment, a stopped run included. It releases what the run created on
 the stand. It may remove a resource only when the run's own record says this run created it, and only
 after re-checking that resource's ownership marker. Removal happens only on a tier whose rules allow
-it (`full`); on any other tier everything the run created stays where it is.
+it (`full`); on any other tier everything the run created stays where it is. A service the host kept
+running for the run is the host's own process, and it ends with the teardown on every tier.
 
 Each resource the run recorded ends with one outcome:
 
 | Outcome | What it means | What follows |
 |---|---|---|
 | `cleaned` | removed, its ownership re-checked first and its absence verified | nothing |
-| `not-created` | it existed before the run, and was left unchanged | nothing |
+| `not-created` | it existed before the run and was left unchanged, or it is a service the host keeps for the run, which teardown ends | nothing |
 | `left-standing` | kept, because the tier's rules forbid removing it | nothing |
 | `unverified` | created by this run, but the access available to this run cannot remove it (read-only access, or a removal the provider refused for permission), cannot prove its state, or finds its run marker missing or not this run's, so nothing was removed. The closing session must say what blocked it; an `unverified` outcome that does not is refused, and the cleanup fails | it becomes an operator action for you, and the run ends `completed_with_degradation` unless something else fails it |
 | `failed` | a removal was attempted and the resource's absence is not verified — still there, the removal errored for any reason other than a permission refusal, or its result is unknown | cleanup is incomplete: the closing assignment is retried within [its limits](../architecture/system-overview.md#what-a-jobs-limits-count), and a run whose cleanup never completes fails |

@@ -14,9 +14,9 @@ from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import EventLevel, WorkflowOperation
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
+    host_release as host_release_mod,
     operator_actions as operator_actions_mod,
     skill_updates as skill_updates_mod,
-    teardown as teardown_mod,
 )
 from dastlib.workflow import (
     application as workflow_application_mod,
@@ -70,9 +70,10 @@ def configure_workflow_release_connection(parser):
 def run_workflow_release_connection(args, runtime, *, services):
     store = services.workflow_store(runtime, writes=True)
     try:
-        result = teardown_mod.release_connection(
+        result = host_release_mod.release_host(
             runtime.layout.runs_dir,
             args.run_id,
+            services_dir=runtime.layout.run_services_dir,
             event=lambda operation, message: store.record_event(
                 args.run_id, operation, message, phase=RunPhase.TEARDOWN,
             ),
@@ -80,8 +81,9 @@ def run_workflow_release_connection(args, runtime, *, services):
     except (OSError, ValueError) as error:
         print(f"workflow-release-connection: {error}", file=sys.stderr)
         return 4
-    print(json.dumps(result.model_dump(mode="json"), sort_keys=True) if args.json else result.detail)
-    return 0 if result.ok else 4
+    print(json.dumps(result.model_dump(mode="json"), sort_keys=True) if args.json
+          else f"{result.connection.detail or result.connection.mode}; prepared services: {result.services}")
+    return 0 if result.host_released else 4
 
 
 def configure_workflow_status(parser):

@@ -93,8 +93,12 @@ class AgentResultApplication:
         self._announce_normalized_fields(store, job, result, withheld_fields)
         self._require_held_claim(decision, result, job)
         if result.outcome == AgentOutcome.WAITING:
-            store.wait_for_operation(result.run_id, result.job_id, decision.claim_token,
-                                     attempt=result.attempt, request=result.operation)
+            try:
+                store.wait_for_operation(result.run_id, result.job_id, decision.claim_token,
+                                         attempt=result.attempt, request=result.operation)
+            except workflow_store_mod.JobInvalid as error:
+                # The request is the agent's own answer, so refusing it is refusing the answer.
+                raise AgentResultInvalid(str(error)) from error
             return JobStatus.WAITING
 
         prepared_tool_growth = self.services.prepare_tool_growth(self.layout, decision, job, result)

@@ -176,7 +176,7 @@ _CLIENT = textwrap.dedent('''
 def client(tmp_path, monkeypatch):
     # The boundary binary is not on every test host; the probes' own sandbox call is what this replaces.
     monkeypatch.setattr(model_acceptance_probes.session_sandbox, "build",
-                        lambda command, **_kwargs: session_sandbox.SessionSandbox(tuple(command)))
+                        lambda command, _boundary, **_kwargs: session_sandbox.SessionSandbox(tuple(command)))
     path = tmp_path / "claude"
     path.write_text(f"#!{sys.executable}\n{_CLIENT}")
     path.chmod(0o755)
