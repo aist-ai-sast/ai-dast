@@ -34,7 +34,6 @@ from dastlib.run import (
     runner_session,
     session_registry,
 )
-from dastlib.run.prepared_services import ServicesReach
 from dastlib.run.runner_models import PreparedJobDecision
 from dastlib.run.runner_session import JobSessionRequest, PreparedLaunch
 from dastlib.secret_scrub import ProjectRedactor
@@ -85,7 +84,7 @@ def _host_operations(monkeypatch):
     monkeypatch.setattr(runner_jobs, "agent_result_mod", results)
     monkeypatch.setattr(runner_jobs, "session_sandbox_mod", sandbox)
     monkeypatch.setattr(runner_jobs, "prepared_services_mod", types.SimpleNamespace(
-        reach=lambda *_run, **_job: ServicesReach()))
+        reach=lambda *_run, **_job: ""))
     monkeypatch.setattr(runner_jobs, "fail_prepared_job", runner_jobs.fail_prepared_job)
 
 
@@ -783,7 +782,7 @@ def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_roo
 
     def prepare(command, **kwargs):
         wrapped.append((list(command), kwargs))
-        return runner_jobs.repair_mod.RepairSandbox("/staging/repair", ("bwrap", "--", *command))
+        return runner_jobs.repair_mod.RepairSandbox("/staging/repair", ("confined", "--", *command))
 
     monkeypatch.setattr(runner_jobs.repair_mod, "prepare", prepare)
     launched = []
@@ -793,7 +792,7 @@ def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_roo
     assert status == 0
     assert len(wrapped) == 1
     assert wrapped[0][1]["job_id"] == "repair-phase-8-audit-1"
-    assert launched[0][:2] == ["bwrap", "--"]
+    assert launched[0][:2] == ["confined", "--"]
     assert launched[0][2:4] == ["/opt/scan-cli/claude", "-p"]
     commit = next(command for command in engine.commands if command[2] == "workflow-repair-commit")
     assert commit[3:8] == [RUN_ID, "--job", "repair-phase-8-audit-1", "--attempt", "1"]
@@ -820,7 +819,8 @@ def test_failed_repair_diagnosis_is_finalized_outside_the_sandbox(spool_root, tm
     monkeypatch.setattr(
         runner_jobs.repair_mod,
         "prepare",
-        lambda command, **_kwargs: runner_jobs.repair_mod.RepairSandbox("/staging/repair", ("bwrap", "--", *command)),
+        lambda command, **_kwargs: runner_jobs.repair_mod.RepairSandbox(
+            "/staging/repair", ("confined", "--", *command)),
     )
 
     status, _ = _drive(runner, spool_root, tmp_path, engine)
@@ -3048,7 +3048,7 @@ def test_a_job_is_launched_inside_the_read_boundary_its_run_declared(spool_root,
 
     def build(command, boundary, **_kwargs):
         confined.append(boundary.masked_paths)
-        return runner_jobs.session_sandbox_mod.SessionSandbox(("bwrap", "--", *command), (hidden,))
+        return runner_jobs.session_sandbox_mod.SessionSandbox(("confined", "--", *command), (hidden,))
 
     monkeypatch.setattr(runner_jobs.session_sandbox_mod, "build", build)
     launched = []
@@ -3057,7 +3057,7 @@ def test_a_job_is_launched_inside_the_read_boundary_its_run_declared(spool_root,
 
     assert status == 0
     assert confined == [(hidden,)]
-    assert launched[0][:4] == ["bwrap", "--", "/opt/scan-cli/claude", "-p"]
+    assert launched[0][:4] == ["confined", "--", "/opt/scan-cli/claude", "-p"]
 
 
 @pytest.mark.parametrize(("contract", "starts"), [
@@ -3077,7 +3077,7 @@ def test_only_preparation_is_given_the_runs_services(spool_root, tmp_path, contr
          "work_order": {"purpose": contract, "launch_mode": "unattended"}, "session_read_boundary": [hidden]},
         {"kind": "DONE", "complete": True},
     ])
-    offered = ServicesReach(binds=(("/host/services", "/tmp/services"),), env=(("SERVICES", "/tmp/services/s"),))
+    offered = "/run/services/own/s"
     asked, given = [], []
 
     def reach(services_dir, run_id, boundary, *, starts, environment):
@@ -3086,7 +3086,7 @@ def test_only_preparation_is_given_the_runs_services(spool_root, tmp_path, contr
         return offered
 
     def contain(command, boundary, **kwargs):
-        given.append((boundary, kwargs["binds"], kwargs["env"]))
+        given.append((boundary, kwargs["services_socket"]))
         return runner_jobs.session_sandbox_mod.SessionSandbox(tuple(command))
 
     runner_jobs.prepared_services_mod.reach = reach
@@ -3095,10 +3095,10 @@ def test_only_preparation_is_given_the_runs_services(spool_root, tmp_path, contr
     _drive(runner, spool_root, tmp_path, engine)
 
     scan_run_dir = str(tmp_path / "dast" / "runtime" / "runs" / RUN_ID)
-    boundary = runner_jobs.session_sandbox_mod.SessionBoundary(str(tmp_path), scan_run_dir, (hidden,))
+    boundary = runner_jobs.session_sandbox_mod.SessionBoundary(str(tmp_path), (hidden,))
     torn_down_at = runner_jobs.job_layout(str(tmp_path), scan_run_dir).run_services_dir
     assert asked == [(torn_down_at, RUN_ID, boundary, starts)]
-    assert given == [(boundary, offered.binds, offered.env)]
+    assert given == [(boundary, offered)]
 
 
 def test_a_run_without_read_masks_still_owns_a_process_namespace(spool_root, tmp_path, monkeypatch):
@@ -3121,8 +3121,9 @@ def test_a_run_without_read_masks_still_owns_a_process_namespace(spool_root, tmp
     boundaries = []
 
     def contain(command, boundary, **kwargs):
-        boundaries.append((boundary, kwargs))
-        return runner_jobs.session_sandbox_mod.SessionSandbox(tuple(command))
+        del kwargs
+        boundaries.append(boundary)
+        return runner_jobs.session_sandbox_mod.SessionSandbox(("confined", *command))
 
     monkeypatch.setattr(runner_jobs.session_sandbox_mod, "build", contain)
     launched = []
@@ -3130,9 +3131,8 @@ def test_a_run_without_read_masks_still_owns_a_process_namespace(spool_root, tmp
     status, _ = _drive(runner, spool_root, tmp_path, engine, launched=launched)
 
     assert status == 0
-    assert launched[0][:2] == ["/opt/scan-cli/claude", "-p"]
-    assert boundaries[0][1]["die_with_parent"] is True
-    assert boundaries[0][0].masked_paths == ()
+    assert launched[0][:3] == ["confined", "/opt/scan-cli/claude", "-p"]
+    assert boundaries[0].masked_paths == ()
 
 
 def test_a_failed_job_s_missing_tool_is_installed_before_its_next_attempt(spool_root, tmp_path):
@@ -3335,7 +3335,7 @@ def test_a_boundary_that_cannot_be_built_launches_nothing_and_says_so_in_the_run
         runner_jobs.session_sandbox_mod,
         "build",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            runner_jobs.session_sandbox_mod.SandboxUnavailable("bubblewrap is not installed or executable")
+            runner_jobs.session_sandbox_mod.SandboxUnavailable("firejail is not installed")
         ),
     )
     engine = _Engine([])
@@ -3407,7 +3407,7 @@ def test_a_repair_handout_this_runner_cannot_apply_is_refused_like_any_other(spo
     """A repair session applies a read boundary too, so the same refusal has to reach it.
 
     Repair builds its sandbox through a different call, so a guard placed on the arm that builds the
-    ordinary one leaves this arm launching bubblewrap with a mask it cannot apply — and the failure then
+    ordinary one leaves this arm launching a sandbox with a mask it cannot apply — and the failure then
     settles as "no answer came back", which is handed out again without end.
     """
     runner = _runner()

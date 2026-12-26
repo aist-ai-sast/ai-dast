@@ -19,11 +19,15 @@ from dastlib.domain.operation_models import (
 from dastlib.domain.queue_control_models import QueueAction
 from dastlib.domain.workflow_models import JobStatus, WorkflowOperation
 from dastlib.preparation.models import PreparationRequest
+from dastlib.run import runner_host
 from dastlib.workflow.engine_models import Decision, DecisionKind
 from dastlib.workflow.errors import JobConflict, JobInvalid
 from dastlib.workflow.store_core import _instant
 
 _REQUEST = TypeAdapter(DelegatedOperationRequest)
+
+#: How long an ended experiment is given to leave by itself, and how often it is looked at.
+OPERATION_STOP = {"grace_seconds": 2, "poll_seconds": 0.1}
 
 
 def _existing(job, attempt, request):
@@ -173,11 +177,21 @@ class WorkflowOperationMixin:
             self._tell_person_at_bound(run_id, job, bound, reason=detail)
         return True
 
+    def _end_abandoned(self, run_id, operation_id):
+        """End a command whose executor is gone. One that stays keeps its job held, and the refusal says why."""
+        try:
+            runner_host.stop_sessions(
+                [row for row in runner_host.live_sessions_for_run(self.runs_dir, run_id)
+                 if row.session_id == operation_id], **OPERATION_STOP)
+        except (OSError, RuntimeError) as error:
+            raise JobConflict(f"the host could not end the command of a lost executor: {error}") from error
+
     def recover_operations(self, run_id):
         """Reconcile every issued experiment whose executor is gone.
 
         Only the driver holding the run's lease may ask, and only while it runs no experiment itself: then
         whatever the ledger still records as issued has no process left to settle it, however that process ended.
+        The command itself may still run, and is ended before its job can be handed out beside it.
         """
         for job in self.ledger(run_id).jobs:
             if (job.status == JobStatus.WAITING and job.disposition and job.operations
@@ -198,6 +212,7 @@ class WorkflowOperationMixin:
                         held.failed_attempts = losses
                         self._write_ledger(run_id, ledger)
                     continue
+                self._end_abandoned(run_id, job.operations[-1].operation_id)
                 self.finish_operation(run_id, job.job_id, job.claim_token,
                                       operation_id=job.operations[-1].operation_id, exit_code=None,
                                       evidence_seq=0, detail="executor lost; reconcile before continuing",

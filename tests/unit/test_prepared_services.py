@@ -9,15 +9,15 @@ import tempfile
 import time
 
 import pytest
-from dastlib.run import host_release, prepared_services, session_sandbox
+from dastlib import layout
+from dastlib.run import host_release, prepared_services, repair, session_sandbox
 from dastlib.run.prepared_services import ServicesState
 
-from tests.conftest import PHASE_NINE_CLOSER, write_closing_run
+from tests.conftest import PHASE_NINE_CLOSER, needs_session_sandbox, write_closing_run
 
 RUN_ID = "prepared"
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("bwrap") and shutil.which("tmux")), reason="process namespaces need their Linux tools")
+pytestmark = [needs_session_sandbox, pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")]
 
 
 class _Run:
@@ -36,11 +36,9 @@ class _Run:
 
     def session(self, script, *, starts=False):
         """Run one job session to its end; what it exited with."""
-        boundary = session_sandbox.SessionBoundary(
-            self.workspace, os.path.join(self.runs, RUN_ID), (self.hidden, self.services))
-        reach = prepared_services.reach(self.services, RUN_ID, boundary, starts=starts, environment=dict(os.environ))
-        sandbox = session_sandbox.build(
-            ["sh", "-c", script], boundary, die_with_parent=True, binds=reach.binds, env=reach.env)
+        boundary = session_sandbox.SessionBoundary(self.workspace, (self.hidden, self.services))
+        socket = prepared_services.reach(self.services, RUN_ID, boundary, starts=starts, environment=dict(os.environ))
+        sandbox = session_sandbox.build(["sh", "-c", script], boundary, services_socket=socket)
         return subprocess.run(sandbox.command, capture_output=True, timeout=30, check=False).returncode
 
     def prepare(self, script):
@@ -67,10 +65,12 @@ class _Run:
 
 
 @pytest.fixture
-def run():
-    # Outside /tmp, which the boundary replaces for the server as for every session.
-    with tempfile.TemporaryDirectory(dir="/var/tmp") as workspace:
-        prepared = _Run(workspace)
+def run(host_path, monkeypatch):
+    # Short, as the host's is: a socket's path is limited.
+    with tempfile.TemporaryDirectory(prefix="s", dir=os.path.expanduser("~")) as given:
+        sockets = os.path.join(given, "dast-services")
+        monkeypatch.setattr(layout, "services_sockets_dir", lambda: sockets)
+        prepared = _Run(str(host_path))
         yield prepared
         prepared_services.end(prepared.services, RUN_ID)
 
@@ -82,7 +82,7 @@ def test_a_prepared_service_outlives_its_session(run):
 
 
 @pytest.mark.parametrize("attack", [
-    f"ls {{services}}/{RUN_ID}/mount",
+    f"ls {{sockets}}/{RUN_ID}",
     "test -n \"$DAST_SERVICES_SOCKET\"",
     "pkill -KILL tmux",
 ], ids=["find-socket", "told-socket", "kill-server"])
@@ -90,9 +90,45 @@ def test_another_job_finds_neither_the_server_nor_the_service(run, attack):
     """Each command succeeds where it finds what it looks for, so its failure is the boundary holding."""
     run.start_service()
 
-    assert run.session(attack.format(services=run.services)) in (1, 2)
+    assert run.session(attack.format(sockets=layout.services_sockets_dir())) in (1, 2)
 
     assert run.beating()
+
+
+def test_a_repair_cannot_have_the_runs_services_act_for_it(run):
+    """The server runs outside a repair's read-only boundary, so a repair that reached it could rewrite the evidence
+    it was called to mend around."""
+    run.start_service()
+    socket = os.path.join(layout.services_sockets_dir(), RUN_ID, "tmux")
+    confined = repair.prepare(
+        ["tmux", "-N", "-S", socket, "new-session", "-d", f"touch {run.workspace}/written"],
+        project_root=run.workspace, runs_dir=run.runs, run_id=RUN_ID, job_id="repair-1", session_attempt=1)
+
+    refused = subprocess.run(confined.command, capture_output=True, text=True, timeout=30, check=False)
+    time.sleep(0.5)
+
+    assert "Permission denied" in refused.stderr
+    assert not os.path.exists(os.path.join(run.workspace, "written"))
+
+
+def test_a_session_older_than_every_service_does_not_find_one_started_later(run):
+    """After a restart of the host the first session may start before any run has prepared."""
+    boundary = session_sandbox.SessionBoundary(run.workspace, (run.hidden, run.services))
+    early = session_sandbox.build(["sh", "-c", f"read go; ls {layout.services_sockets_dir()}/{RUN_ID}"], boundary)
+    with subprocess.Popen(early.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as session:
+        run.start_service()
+        found, said = session.communicate("go\n", timeout=30)
+
+    assert (found, "Permission denied" in said) == ("", True)
+
+
+def test_a_service_runs_in_the_shell_its_command_was_written_for(run):
+    """The account's own shell may read the same line differently, or be none at all."""
+    run.prepare(f"$t new-session -d 'echo $SHELL > {run.beat}; readlink /proc/$$/exe >> {run.beat}'; sleep 0.5")
+
+    with open(run.beat, encoding="utf-8") as handle:
+        assert handle.read().splitlines() == ["/bin/sh", os.path.realpath("/bin/sh")]
 
 
 def test_only_what_is_started_as_a_service_outlives_the_preparation(run):

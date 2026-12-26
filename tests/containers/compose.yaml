@@ -38,9 +38,10 @@ services:
 
   tests:
     <<: *test-runtime
-    security_opt:
-      - seccomp=unconfined
-      - systempaths=unconfined
+    # The session launcher is root's and recognises a container by the processes it sees.
+    privileged: true
+    pid: host
+    cap_drop: []
     depends_on:
       model-init:
         condition: service_completed_successfully

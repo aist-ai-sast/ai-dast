@@ -287,7 +287,7 @@ def _prepare_repair_boundary(
             request.run_id,
             classification=OperatorClassification.INFRASTRUCTURE,
             impact=OperatorImpact.AUDIT,
-            action="Verify bubblewrap support on the scanning host before retrying repair",
+            action="Verify that firejail confines a command on the scanning host before retrying repair",
             error=f"repair sandbox unavailable: {error}",
             phase=prepared.phase,
             stage=prepared.stage,
@@ -312,19 +312,17 @@ def _prepare_session_boundary(
     writable_paths: tuple[str, ...],
     connection: claude_backend.ClaudeConnection,
 ) -> list[str]:
-    boundary = SessionBoundary(request.project_root, request.scan_run_dir, prepared.session_read_boundary)
+    boundary = SessionBoundary(request.project_root, prepared.session_read_boundary)
     try:
-        reach = services.reach_services(
+        services_socket = services.reach_services(
             services.job_layout(request.project_root, request.scan_run_dir).run_services_dir, request.run_id,
             boundary, starts=prepared.starts_services, environment=connection.environment,
         )
         sandbox = services.build_session_sandbox(
             command,
             boundary,
-            die_with_parent=True,
-            writable_paths=writable_paths,
-            binds=reach.binds,
-            env=reach.env,
+            used_paths=writable_paths,
+            services_socket=services_socket,
         )
     except services.session_sandbox_errors as error:
         logger.error(
@@ -338,7 +336,7 @@ def _prepare_session_boundary(
             request.run_id,
             classification=OperatorClassification.INFRASTRUCTURE,
             impact=OperatorImpact.AUDIT,
-            action="Provision the scanning host again: a session's boundary needs bubblewrap, and preparation "
+            action="Provision the scanning host again: a session's boundary needs firejail, and preparation "
             "also needs tmux. This job does not run without them, and the run stops rather than retrying every "
             "job against the same missing mechanism",
             error=f"session boundary unavailable: {error}",

@@ -1,0 +1,28 @@
+---
+# tmpfiles makes it at every boot, before any service, so a session started from a shell finds what the units find.
+- name: Install the directory for the sockets of runs' prepared services
+  ansible.builtin.template:
+    src: dast-runner.tmpfiles.j2
+    dest: /etc/tmpfiles.d/dast-runner.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the directory for the sockets of runs' prepared services
+  ansible.builtin.command:
+    argv: [systemd-tmpfiles, --create, /etc/tmpfiles.d/dast-runner.conf]
+  changed_when: false
+
+# Proven with the engine's own launcher call, as the account that runs scans, in the project and history its sessions
+# work in. The units' own restrictions are not applied here.
+- name: Verify a session boundary can hold a run's prepared services
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ lookup('ansible.builtin.file', 'session_boundary_check.py') }}"
+      - "{{ dast_gateway_services_socket_root }}"
+  environment: "{{ dast_gateway_runner_environment }}"
+  changed_when: false

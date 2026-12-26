@@ -179,7 +179,7 @@
   become_user: "{{ dast_runner_user }}"
   ansible.builtin.command:
     argv: ["python3", "{{ dast_runner_project_root }}/dast/engine/dast_engine.py", "targets", "validate"]
-  environment: "{{ {'HOME': dast_runner_home, 'PATH': dast_runner_path} | combine(dast_gateway_engine_locations) }}"
+  environment: "{{ dast_gateway_runner_environment }}"
   changed_when: false
 
 - name: Preflight — validate the scan runner's configured model backend
@@ -190,7 +190,7 @@
       {{ ['python3', dast_runner_project_root ~ '/dast/engine/dast_engine.py',
           'model-check', '--scan-cli', dast_runner_scan_cli_path]
          + (['--onboarding'] if 'targets:onboard' in dast_gateway_capabilities else []) }}
-  environment: "{{ {'HOME': dast_runner_home, 'PATH': dast_runner_path} | combine(dast_gateway_engine_locations) }}"
+  environment: "{{ dast_gateway_runner_environment }}"
   changed_when: false
 
 - name: Preflight — verify an sso-session block exists in the scan runner's AWS config
@@ -1350,6 +1350,10 @@
     executable: /bin/bash
   register: dast_gateway_runner_groups
   changed_when: false
+
+# Before the workers run the new engine: a host that confines no session keeps the one it has.
+- name: Verify the boundary every session runs behind
+  ansible.builtin.include_tasks: session_boundary.yml
 
 - name: Decide whether the host services must restart
   ansible.builtin.set_fact:

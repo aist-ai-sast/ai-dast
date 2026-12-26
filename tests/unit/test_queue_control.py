@@ -1,7 +1,12 @@
 """Operator commands exercise the same store used by dispatch and publication."""
 
+import contextlib
 import json
+import multiprocessing
+import os
+import signal
 import sqlite3
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -11,7 +16,7 @@ from dastlib.domain.queue_control_models import QueueAction
 from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, ScopePublication, WorkflowJob
 from dastlib.integration_contract import DastRunState
 from dastlib.observability import token_usage
-from dastlib.run import check_backlog, session_registry
+from dastlib.run import check_backlog, runner_host, session_registry
 from dastlib.scenarios.registry import SCENARIOS
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store.db_schema import apply_schema
@@ -19,6 +24,7 @@ from dastlib.store.history_store import HistoryDatabase, insert_integration_run
 from dastlib.workflow.store import JobConflict, JobInvalid, WorkflowStore
 
 from tests.conftest import TEST_SKILL_PROJECT, instance_layout, register_plan_rows, write_check_plan
+from tests.helpers.waiting import wait_until
 
 
 @pytest.fixture
@@ -289,6 +295,68 @@ def test_an_uncertain_experiment_is_recorded_and_its_job_is_handed_out_again(que
     assert store.claim(run_id, "worker", job_id=held.job_id).status == "running"
 
 
+def _supervise(runs_dir, workspace, run_id, job_id, claim_token, attempt):
+    """Execute a job's registered command as the runner does, in a process of its own."""
+    from dastlib.run import runner_operation, session_sandbox
+
+    def launched_as(argv, _boundary, *, session_id, **_kwargs):
+        # The name the executor gives it, on the command line as the launcher carries it, on a host without one.
+        return session_sandbox.SessionSandbox((*argv, session_sandbox.name_argument(session_id)))
+
+    runner_operation.execute(WorkflowStore(runs_dir, redactor=ProjectRedactor((), ())), run_id, job_id, claim_token,
+                             attempt=attempt, layout=instance_layout(workspace, runs_dir=runs_dir),
+                             sandbox_builder=launched_as)
+
+
+def _operation_whose_executor_died(store, run_id, tmp_path):
+    """A job whose command still runs after the process supervising it was killed; the job and the command's pid."""
+    from dastlib.workflow import operations
+
+    held = store.claim(run_id, "worker", job_id="research")
+    store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt, request={
+        "argv": [sys.executable, "-c", "import time; time.sleep(60)"], "deadline": _deadline(store),
+        "description": "Measure one owned experiment"})
+    assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
+
+    executor = multiprocessing.get_context("spawn").Process(
+        target=_supervise, args=(store.runs_dir, tmp_path, run_id, held.job_id, held.claim_token, held.attempt))
+    executor.start()
+    try:
+        live = wait_until(lambda: runner_host.live_sessions_for_run(store.runs_dir, run_id), "the command started")
+    finally:
+        executor.kill()
+        executor.join()
+    return held, live[0].process_id
+
+
+def test_a_command_whose_executor_died_does_not_run_beside_the_attempt_that_replaces_it(queue, tmp_path):
+    store, run_id = queue
+    held, command = _operation_whose_executor_died(store, run_id, tmp_path)
+    try:
+        store.recover_operations(run_id)
+
+        assert runner_host.live_sessions_for_run(store.runs_dir, run_id) == ()
+        assert store.claim(run_id, "worker", job_id=held.job_id).status == "running"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(command, signal.SIGKILL)
+
+
+def test_a_command_the_host_cannot_end_keeps_its_job_held_and_says_why(queue, tmp_path, monkeypatch):
+    """Handing the job out would run the experiment twice at once, and the operator has a process to look at."""
+    store, run_id = queue
+    held, command = _operation_whose_executor_died(store, run_id, tmp_path)
+    try:
+        with monkeypatch.context() as stuck:
+            stuck.setattr(runner_host.os, "killpg", lambda *_sent: None)
+            with pytest.raises(JobConflict, match="did not exit"):
+                store.recover_operations(run_id)
+        job = next(row for row in store.ledger(run_id).jobs if row.job_id == held.job_id)
+        assert (job.status, job.claim_token) == ("waiting", held.claim_token)
+    finally:
+        os.kill(command, signal.SIGKILL)
+
+
 def test_hold_is_immediate_durable_and_multiple_holds_need_individual_release(queue):
     store, run_id = queue
     first = store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
@@ -542,7 +610,6 @@ def test_a_command_preparation_hands_over_reaches_the_runs_services_as_its_sessi
     from types import SimpleNamespace
 
     from dastlib.run import runner_operation
-    from dastlib.run.prepared_services import ServicesReach
     from dastlib.workflow import operations
 
     store, run_id = queue
@@ -555,7 +622,7 @@ def test_a_command_preparation_hands_over_reaches_the_runs_services_as_its_sessi
         request={"argv": ["true"], "deadline": _deadline(store), "description": "start the server"},
     )
     assert operations.next_action(store, run_id).kind == "RUN_OPERATION"
-    offered = ServicesReach(binds=(("/host/services", "/tmp/services"),), env=(("SERVICES", "/tmp/services/s"),))
+    offered = "/run/services/own/s"
     asked, given = [], []
 
     def reach(services_dir, run, boundary, *, starts, environment):
@@ -564,7 +631,7 @@ def test_a_command_preparation_hands_over_reaches_the_runs_services_as_its_sessi
         return offered
 
     def capture(argv, boundary, **kwargs):
-        given.append((boundary, kwargs["binds"], kwargs["env"]))
+        given.append((boundary, kwargs["services_socket"]))
         return SimpleNamespace(command=tuple(argv))
 
     monkeypatch.setattr(runner_operation.prepared_services, "reach", reach)
@@ -575,7 +642,7 @@ def test_a_command_preparation_hands_over_reaches_the_runs_services_as_its_sessi
 
     ((services_dir, run, boundary, started),) = asked
     assert (services_dir, run, started) == (layout.run_services_dir, run_id, starts)
-    assert given == [(boundary, offered.binds, offered.env)]
+    assert given == [(boundary, offered)]
 
 
 def test_a_delegated_experiment_answers_for_its_own_run_and_not_the_one_armed_last(queue, tmp_path):

@@ -4,36 +4,29 @@ Every job session owns its process namespace, so whatever it started ends with i
 has to serve the whole run, so the preparation asks a `tmux` server of this run to start it instead. That server
 runs behind the same read boundary as the sessions, in a namespace of its own, and outlives them. The host starts
 it for the job that prepares and ends it with everything it runs at teardown, whatever the run's environment rules: it
-is the host's own process, not a resource on the target. Its socket and record live in host-owned state that
-sessions have masked; only the preparing job is given the socket.
+is the host's own process, not a resource on the target. Its record lives in host-owned state that sessions have
+masked, and its socket in a directory `session_sandbox` hides from every session not given it.
 """
 
 from __future__ import annotations
 
 import contextlib
 import errno
-import json
 import os
 import select
 import shutil
 import signal
 import subprocess
 import time
-from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from dastlib import kernel as kernel_mod
+from dastlib import kernel as kernel_mod, layout
 from dastlib.run import session_sandbox
 
-#: Where a session given the services finds their socket: a fixed short path, because a socket's is limited.
-_MOUNT = "/tmp/dast-services"  # noqa: S108 — inside the session's own private tmpfs
-_SOCKET = "tmux"
-SOCKET_ENV = "DAST_SERVICES_SOCKET"
-
-#: How long the server is given to open its socket, and the kernel to end every process of a killed namespace.
+#: How long the server is given to open its socket, and its launcher to end every process of its namespace.
 _START_SECONDS = 10
 _END_SECONDS = 30
 
@@ -47,16 +40,8 @@ class ServicesState(StrEnum):
     ENDED = "ended"
 
 
-@dataclass(frozen=True)
-class ServicesReach:
-    """What a session boundary adds for a job that may use the run's services."""
-
-    binds: tuple[tuple[str, str], ...] = ()
-    env: tuple[tuple[str, str], ...] = ()
-
-
-class _FirstProcess(BaseModel):
-    """The server, the first process of its namespace, identified so that a reused pid is never taken for it."""
+class _Launcher(BaseModel):
+    """The server's launcher, identified so that a reused pid is never taken for it."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -66,10 +51,10 @@ class _FirstProcess(BaseModel):
     boot_id: str
 
 
-def _identify(pid: int) -> _FirstProcess:
+def _identify(pid: int) -> _Launcher:
     # The command name may hold spaces and parentheses; the numbered fields follow its last parenthesis.
     fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()
-    return _FirstProcess(pid=pid, started=int(fields[19]),
+    return _Launcher(pid=pid, started=int(fields[19]),
                          boot_id=Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip())
 
 
@@ -87,7 +72,7 @@ def _held(directory: Path):
     if recorded is None:
         yield ServicesState.NOT_HELD, None
         return
-    first = _FirstProcess.model_validate(recorded)
+    first = _Launcher.model_validate(recorded)
     descriptor = _pinned(first)
     if descriptor is None:
         yield ServicesState.ENDED, None
@@ -98,7 +83,7 @@ def _held(directory: Path):
         os.close(descriptor)
 
 
-def _pinned(first: _FirstProcess) -> int | None:
+def _pinned(first: _Launcher) -> int | None:
     """A descriptor of `first` while it runs. After a reboot, or once it exited, its pid may name anything."""
     try:
         descriptor = os.pidfd_open(first.pid)
@@ -124,57 +109,49 @@ def _exited(descriptor, seconds) -> bool:
 
 
 def reach(services_dir, run_id, boundary: session_sandbox.SessionBoundary, *, starts: bool,
-          environment) -> ServicesReach:
-    """Offer this run's services to a session whose job `starts` them, with a server when none is running.
+          environment) -> str:
+    """The socket of this run's server for a session whose job `starts` services, started when none is running.
 
-    Any other job is offered nothing: it reaches a service over the network, like any target.
+    Any other job is given none: it reaches a service over the network, like any target.
     """
     if not starts:
-        return ServicesReach()
+        return ""
     directory = Path(services_dir) / run_id
     with _held(directory) as (current, _descriptor):
         running = current is ServicesState.RUNNING
     if not running:
         _start(directory, boundary, environment)
-    return _reach(directory)
+    return str(_socket(run_id))
 
 
-def _reach(directory: Path) -> ServicesReach:
-    return ServicesReach(binds=((str(directory / "mount"), _MOUNT),), env=((SOCKET_ENV, f"{_MOUNT}/{_SOCKET}"),))
+def _socket(run_id) -> Path:
+    sockets = layout.services_sockets_dir()
+    if not sockets:
+        raise session_sandbox.SandboxUnavailable("this host has no directory under /run for a run's services' sockets")
+    return Path(sockets, run_id, "tmux")
 
 
 def _start(directory: Path, boundary: session_sandbox.SessionBoundary, environment) -> None:
     tmux = shutil.which("tmux")
     if not tmux:
         raise session_sandbox.SandboxUnavailable("tmux, which keeps a run's prepared services, is not installed")
-    socket = directory / "mount" / _SOCKET
+    socket = _socket(directory.name)
     socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     socket.unlink(missing_ok=True)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     log = directory / "server.log"
-    reading, writing = os.pipe()
-    with os.fdopen(reading, encoding="utf-8") as report, log.open("wb") as output:
-        try:
-            offered = _reach(directory)
-            command = session_sandbox.build(
-                [tmux, "-D", "-f", "/dev/null", "-S", f"{_MOUNT}/{_SOCKET}"], boundary,
-                binds=offered.binds, env=offered.env, report_fd=writing,
-                # Were bubblewrap's init the first process, a child that detached itself would keep the namespace,
-                # and so the record of a running server, alive after the server had died.
-                as_first_process=True,
-            ).command
-            # In a session of its own, so a signal to the runner's process group misses it. The shell is named
-            # because tmux otherwise runs commands in the account's own, and a service account may have none.
-            server = subprocess.Popen(command, pass_fds=(writing,), start_new_session=True,
-                                      env={**environment, "SHELL": "/bin/sh"},
-                                      stdin=subprocess.DEVNULL, stdout=output, stderr=output)
-        finally:
-            os.close(writing)
-        try:
-            first = _identify(json.load(report)["child-pid"])
-        except (ValueError, KeyError, OSError) as error:
-            raise _refused(log) from error
-    descriptor = os.pidfd_open(first.pid)
+    # The shell is named because tmux otherwise runs commands in the account's own, and a service account may have
+    # none. It is named inside the boundary because the launcher sets it to the account's.
+    command = session_sandbox.build([tmux, "-D", "-f", "/dev/null", "-S", str(socket)], boundary,
+                                    services_socket=str(socket), env=(("SHELL", "/bin/sh"),)).command
+    with log.open("wb") as output:
+        # In a session of its own, so a signal to the runner's process group misses it.
+        server = subprocess.Popen(command, start_new_session=True, env=environment,
+                                  stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+    # Not waited for yet, so its pid is still its own even if it has already exited.
+    descriptor = os.pidfd_open(server.pid)
     try:
+        first = _identify(server.pid)
         kernel_mod.atomic_jdump(_record(directory), first.model_dump())
         deadline = time.monotonic() + _START_SECONDS
         while not socket.exists():
@@ -183,7 +160,7 @@ def _start(directory: Path, boundary: session_sandbox.SessionBoundary, environme
             time.sleep(0.05)
     except BaseException:
         with contextlib.suppress(ProcessLookupError):
-            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
         raise
     finally:
         os.close(descriptor)
@@ -203,13 +180,15 @@ def state(services_dir, run_id) -> ServicesState:
 def end(services_dir, run_id) -> ServicesState:
     """End every service of this run, and say whether anything of them is left.
 
-    The record stays, so the answer is the same whenever it is asked again.
+    The launcher is asked rather than killed: it then waits for its namespace, so its exit is the end of them all,
+    and it kills what does not leave by itself. The record stays, so the answer is the same whenever it is asked again.
     """
     with _held(Path(services_dir) / run_id) as (current, descriptor):
         if current is ServicesState.RUNNING:
             with contextlib.suppress(ProcessLookupError):
-                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
             if not _exited(descriptor, _END_SECONDS):
                 return ServicesState.RUNNING
+            shutil.rmtree(_socket(run_id).parent, ignore_errors=True)
             return ServicesState.ENDED
         return current

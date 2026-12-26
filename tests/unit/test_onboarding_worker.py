@@ -2,10 +2,8 @@
 
 import io
 import json
-import shutil
 import subprocess
 import sys
-import tempfile
 import textwrap
 import threading
 import time
@@ -15,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
-from dastlib import claude_backend, model_acceptance
+from dastlib import claude_backend, layout as layout_mod, model_acceptance
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import (
     OnboardingClaim,
@@ -53,6 +51,7 @@ from dastlib.workflow import agent_input_context, agent_input_projection, facts
 from dastlib.workflow.agent_result_models import AgentResultInvalid
 from git import Actor, Repo
 
+from tests.conftest import needs_session_sandbox
 from tests.helpers.onboarding_targets import (
     onboarding_document,
     onboarding_integrator,
@@ -62,11 +61,9 @@ from tests.helpers.onboarding_targets import (
 
 
 @pytest.fixture
-def tmp_path():
+def tmp_path(host_path):
     """Outside /tmp: a research session gets a private /tmp, so what it must reach lives where host paths live."""
-    directory = Path(tempfile.mkdtemp(prefix="dast-onboarding-", dir="/var/tmp"))
-    yield directory
-    shutil.rmtree(directory, ignore_errors=True)
+    return host_path
 
 
 class Researcher:
@@ -228,7 +225,7 @@ def test_delete_waits_for_active_turn_and_preserves_published_targets(isolated_d
     assert worker.runtime.load_valid_spec("researched").bundle.revision == published.published_targets[0].revision
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@needs_session_sandbox
 def test_deleting_running_research_stops_detached_children_before_removing_task(isolated_dast, tmp_path, monkeypatch):
     worker, task, _owner = _task(isolated_dast, Researcher({
         "decision": "question", "message": "Unused", "notes": "Unused",
@@ -297,21 +294,23 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
         thread.join(timeout=10)
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
-def test_a_research_session_cannot_read_what_the_host_keeps_for_preparing_runs(isolated_dast, tmp_path):
-    """That state holds other runs' service sockets and staged secrets, beside this session's own workspace."""
+@needs_session_sandbox
+def test_a_research_session_cannot_read_what_the_host_keeps_for_preparing_runs(isolated_dast, tmp_path, monkeypatch):
+    """Staged secrets beside this session's own workspace, and the sockets of other runs' services."""
     worker, task, _owner = _task(isolated_dast, None)
     layout = worker.runtime.layout
-    held = Path(layout.preparation_dir, "services", "another-run", "socket")
+    held = Path(layout.preparation_dir, "secrets", "staged")
+    socket = tmp_path / "sockets" / "another-run" / "tmux"
+    monkeypatch.setattr(layout_mod, "services_sockets_dir", lambda: str(tmp_path / "sockets"))
     neighbour = Path(layout.operator_workspace_dir, "neighbour")
-    for path in (held, neighbour):
+    for path in (held, socket, neighbour):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("kept by the host")
     transport = tmp_path / "transport"
     transport.write_text("#!/usr/bin/python3\n" + textwrap.dedent(f"""
         import json, os, sys
         sys.stdin.readline()
-        seen = [os.path.exists(path) for path in ({str(neighbour)!r}, {str(held)!r})]
+        seen = [os.path.exists(path) for path in ({str(neighbour)!r}, {str(held)!r}, {str(socket)!r})]
         print(json.dumps({{'type': 'result', 'subtype': 'success', 'structured_output': {{'result': {{
             'decision': 'question', 'message': json.dumps(seen)}}}}}}), flush=True)
     """))
@@ -320,7 +319,7 @@ def test_a_research_session_cannot_read_what_the_host_keeps_for_preparing_runs(i
 
     OnboardingWorker(worker.runtime).run_once()
 
-    assert worker.store.get(task.owner, task.id).messages[-1].body == "[true, false]"
+    assert worker.store.get(task.owner, task.id).messages[-1].body == "[true, false, false]"
 
 
 def _task(isolated_dast, session):
@@ -727,7 +726,7 @@ def _scripted_session(tmp_path, monkeypatch, script):
                            history_dir=tmp_path / "history"), workspace
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@needs_session_sandbox
 def test_a_session_that_ends_on_a_refused_hand_in_reports_the_refusal(tmp_path, monkeypatch):
     session, workspace = _scripted_session(tmp_path, monkeypatch, """
         import json, sys
@@ -762,7 +761,7 @@ def test_a_wait_for_the_model_is_told_once_until_the_model_answers(tmp_path, mon
     assert told == [waits, {"said": "Reading the documents"}, waits]
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@needs_session_sandbox
 @pytest.mark.parametrize("corrected", [True, False])
 @pytest.mark.parametrize("linger", [False, True], ids=["natural-exit", "post-result-notification"])
 def test_research_repairs_output_in_the_same_session_without_repeating_research(
@@ -810,7 +809,7 @@ def test_research_repairs_output_in_the_same_session_without_repeating_research(
         assert accepted == []
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@needs_session_sandbox
 @pytest.mark.parametrize("compatible", [False, True], ids=["native", "configured-backend"])
 def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
     tmp_path, monkeypatch, compatible, isolated_dast, model_url,
@@ -1454,7 +1453,7 @@ def test_a_stop_ends_the_running_recipe_and_keeps_its_receipt(isolated_dast, mon
     assert [receipt.state for receipt in result.preparation] == ["uncertain"]
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@needs_session_sandbox
 @pytest.mark.parametrize("kept", [True, False], ids=["kept", "expired"])
 def test_a_stopped_session_is_continued_with_what_changed_or_replaced_once_it_is_gone(tmp_path, monkeypatch, kept):
     opened = job_session_id("onboarding-stopped", "opened", 1)
@@ -1554,7 +1553,7 @@ def test_a_stop_during_recovery_ends_the_recipe_and_waits(isolated_dast, monkeyp
     assert settled.state == OnboardingState.WAITING and settled.pending_preparation is None
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires a Linux namespace")
+@needs_session_sandbox
 def test_a_stop_before_the_correction_begins_still_names_the_session(tmp_path, monkeypatch):
     session, workspace = _scripted_session(tmp_path, monkeypatch, """
         import json, sys, time

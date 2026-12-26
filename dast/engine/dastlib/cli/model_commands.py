@@ -9,7 +9,6 @@ from pathlib import Path
 
 from dastlib import model_acceptance, model_acceptance_probes
 from dastlib.claude_backend import prepare_connection, selected_backend
-from dastlib.onboarding.research_session import ResearchSessionSettings
 from dastlib.scan_launch import AGENT_EXECUTION_PROMPT, resolve_scan_cli
 from dastlib.secret_scrub import project_redactor
 
@@ -66,13 +65,13 @@ def _run_acceptance(args, runtime, redact):
     """Probe, keep the record where sessions look for it, and answer whether the backend was accepted."""
     try:
         executable = resolve_scan_cli(args.scan_cli)
-        with tempfile.TemporaryDirectory(prefix="dast-model-acceptance-") as temporary:
+        # Beside the record it makes: a confined session has a /tmp of its own and could not reach this one.
+        os.makedirs(runtime.layout.history_dir, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="dast-model-acceptance-", dir=runtime.layout.history_dir) as temporary:
             record = model_acceptance_probes.run_acceptance(
                 runtime.settings.org, scan_cli=executable, project_root=Path(runtime.layout.project_root),
                 prompt_file=Path(runtime.layout.project_root) / AGENT_EXECUTION_PROMPT,
                 root=Path(temporary), inherited=os.environ, redactor=redact,
-                # The same boundary binary research sessions run in.
-                bwrap=ResearchSessionSettings.model_validate(runtime.settings.org.get("onboarding_worker") or {}).bwrap,
             )
         path = model_acceptance.write_record(Path(runtime.layout.history_dir), record)
     except (OSError, ValueError, RuntimeError) as error:

@@ -14,7 +14,8 @@ import time
 from typing import Protocol
 
 from dastlib import run_folder
-from dastlib.run import plan_state as plan_state_mod, session_registry
+from dastlib.run import plan_state as plan_state_mod, session_registry, session_sandbox
+from dastlib.run.activity_writer import ActivitySource
 from dastlib.scan_launch import AGENT_EXECUTION_PROMPT, job_session_id
 
 SESSION_STREAM_DIRNAME = "streams"
@@ -221,6 +222,8 @@ def process_is_the_session_for(pid: int, session_id: str, prompt_file: str = AGE
     carry the runner's system prompt. Unreadable process metadata fails closed as "not this session".
     """
     argv = process_argv(pid)
+    if session_sandbox.name_argument(session_id) in argv:
+        return True
     # The flag AND its value, adjacent. The value alone is a bare UUID, and the same CLI takes one as the
     # argument of `--resume` — which is what an operator inspecting a stuck run types, and whose process
     # group this answer would then arm a signal at.
@@ -259,6 +262,9 @@ def live_sessions_for_run(runs_dir: str, run_id: str, *, prompt_file: str = AGEN
         # Session identity follows the opening attempt; legacy rows fall back to the serving attempt.
         session_attempt = int(row.session_attempt or 0) or attempt
         expected_session_id = job_session_id(run_id, job_id, session_attempt) if job_id else ""
+        if row.agent_type == ActivitySource.HOST_OPERATION.value:
+            # A host operation has an identity of its own, and its launcher carries it.
+            expected_session_id = str(row.session_id or "")
         if pid < 1 or pid in seen:
             continue
         if str(row.session_id or "") != expected_session_id:

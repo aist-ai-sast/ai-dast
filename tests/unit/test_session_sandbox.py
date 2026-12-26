@@ -1,20 +1,26 @@
+import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
+import time
 
 import pytest
 from dastlib import model_acceptance
 from dastlib.claude_backend import prepare_connection
 from dastlib.domain.claude_models import ClaudeSettings
-from dastlib.run import repair, session_sandbox
+from dastlib.run import repair, runner_host, session_registry, session_sandbox
+from dastlib.run.activity_writer import ActivitySource
 from dastlib.secret_scrub import ProjectRedactor
 
-BWRAP = shutil.which("bwrap")
+from tests.conftest import needs_session_sandbox
+from tests.helpers.waiting import wait_until
 
 
-@pytest.mark.skipif(BWRAP is None, reason="requires the real Linux repair namespace")
-def test_repair_can_persist_selected_backend_state_without_modifying_run_evidence(tmp_path, model_url):
-    project = tmp_path / "project"
+@needs_session_sandbox
+def test_repair_can_persist_selected_backend_state_without_modifying_run_evidence(host_path, model_url):
+    project = host_path / "project"
     runs = project / "runs"
     run = runs / "test-run"
     (run / "work").mkdir(parents=True)
@@ -24,13 +30,13 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
         "base_url": model_url, "model": "configured-model",
     }}}}
     # A compatible backend serves sessions only once it has passed acceptance.
-    model_acceptance.write_record(tmp_path / "history", model_acceptance.AcceptanceRecord(
+    model_acceptance.write_record(host_path / "history", model_acceptance.AcceptanceRecord(
         identity=model_acceptance.BackendIdentity.of(ClaudeSettings.model_validate(org["claude"]).backends["default"]),
         probes=[model_acceptance.ProbeOutcome(probe=probe, passed=True) for probe in model_acceptance.ProbeName],
     ))
-    with prepare_connection(org, state_directory=tmp_path / "model-state", inherited=os.environ,
+    with prepare_connection(org, state_directory=host_path / "model-state", inherited=os.environ,
                             redactor=ProjectRedactor((), ()),
-                            acceptance_directory=tmp_path / "history") as connection:
+                            acceptance_directory=host_path / "history") as connection:
         sandbox = repair.prepare(
             ["/usr/bin/python3", "-c", (
                 "import json, os, pathlib, sys\n"
@@ -49,110 +55,171 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
         assert completed.returncode == 0, completed.stderr
         assert (connection.config_directory / "session.json").read_text() == "{}"
         assert evidence.read_text() == "original evidence"
-    assert not list((tmp_path / "model-state").rglob("connection-*.json"))
+    assert not list((host_path / "model-state").rglob("connection-*.json"))
 
 
-@pytest.mark.skipif(BWRAP is None, reason="the read boundary is a Linux bubblewrap mount namespace")
-def test_a_confined_session_cannot_read_a_masked_tree_by_any_means_and_still_writes_its_run(tmp_path):
+def _run(command, boundary, **options):
+    sandbox = session_sandbox.build(command, boundary, **options)
+    return subprocess.run(sandbox.command, capture_output=True, text=True, timeout=30, check=False)
+
+
+@needs_session_sandbox
+def test_a_confined_session_cannot_read_a_masked_tree_by_any_means_and_still_writes_its_run(host_path):
     """The boundary has to hold against every way a session can read a file, because the session chooses the
     tool: a permission rule that stops `Read` and `cat` is walked straight past by `python3 -c open(...)`.
-    So this runs real commands inside the real boundary. It also asserts the other half — evidence, artifacts
-    and verdicts are written throughout the run tree, so a boundary that made the tree read-only would stop
-    every job instead of stopping one kind of reading.
+    The other half matters as much: evidence and verdicts are written throughout the run tree, so a boundary
+    that made it read-only would stop every job.
     """
-    hidden = tmp_path / "source-target" / "product"
-    hidden.mkdir(parents=True)
-    (hidden / "handler.py").write_text("SECRET_SINK = 1\n", encoding="utf-8")
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
+    source = host_path / "source-target" / "product" / "handler.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("SECRET_SINK = 1\n", encoding="utf-8")
+    boundary = session_sandbox.SessionBoundary(str(host_path), (str(host_path / "source-target"),))
 
+    for reader in (
+        ["cat", str(source)], ["cat", f"/proc/1/root{source}"],
+        [sys.executable, "-c", f"print(open({str(source)!r}).read())"], ["find", str(host_path), "-name", "handler.py"],
+    ):
+        assert "handler.py" not in _run(reader, boundary).stdout
+        assert "SECRET_SINK" not in _run(reader, boundary).stdout
+
+    assert _run(["sh", "-c", "echo evidence > probe.txt"], boundary).returncode == 0
+    assert (host_path / "probe.txt").read_text(encoding="utf-8") == "evidence\n"
+    assert source.read_text(encoding="utf-8") == "SECRET_SINK = 1\n"
+
+
+@needs_session_sandbox
+def test_a_declared_boundary_holds_before_the_directory_it_hides_exists(host_path):
+    """Dropping an absent path instead is the one failure worse than a refused job: the session launches, the log
+    names an empty list, and target source stays readable once something puts it there."""
+    absent = host_path / "source-target"
+    boundary = session_sandbox.SessionBoundary(str(host_path), (str(absent),))
+    sandbox = session_sandbox.build(["sh", "-c", "read go; cat source-target/late; echo looked"], boundary)
+    with subprocess.Popen(sandbox.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True) as session:
+        (absent / "late").write_text("fetched later", encoding="utf-8")
+        assert session.communicate("go\n", timeout=30)[0] == "looked\n"
+
+
+@needs_session_sandbox
+def test_a_repair_writes_to_its_staging_directory_alone(host_path):
+    """Its answer is a candidate the engine has yet to validate, so nothing else may change under it."""
+    (host_path / "runs" / "run-1" / "work").mkdir(parents=True)
+    sandbox = repair.prepare(
+        ["sh", "-c", f'for d in "{host_path}" "{host_path}/runs/run-1/work" ~ "$DAST_REPAIR_STAGING"; do '
+                     'touch "$d/authored" && echo "$d"; done'],
+        project_root=str(host_path), runs_dir=str(host_path / "runs"), run_id="run-1", job_id="repair-1",
+        session_attempt=2)
+
+    completed = subprocess.run(sandbox.command, capture_output=True, text=True, timeout=30, check=False)
+
+    assert completed.stdout.splitlines() == [sandbox.staging_dir]
+
+
+@needs_session_sandbox
+@pytest.mark.parametrize("command", [
+    ["nmap", "-sS", "-Pn", "-p", "9", "127.0.0.1"], ["ssh", "-G", "relay.example"],
+], ids=["raw-sockets", "root-owned-configuration"])
+def test_a_tool_that_needs_its_file_s_rights_works_in_a_session_as_on_the_host(host_path, command):
+    """Where a boundary takes these away, every port scan and every ssh fails, and a check can read the silence as
+    a clean target."""
+    if shutil.which(command[0]) is None:
+        pytest.skip(f"needs {command[0]}")
+    on_host = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+
+    if on_host.returncode:
+        pytest.skip(f"this host's own account cannot do it either: {on_host.stderr.strip()[:200]}")
+    assert _run(command, session_sandbox.SessionBoundary(str(host_path))).returncode == 0
+
+
+@needs_session_sandbox
+@pytest.mark.parametrize("ends", ["command", "stop"])
+def test_nothing_a_session_detached_outlives_it(host_path, ends):
+    """A helper left behind would overlap the next attempt and keep probing the target."""
+    beat = host_path / "beat"
+    detached = f"setsid --fork sh -c 'while :; do date +%s%N > {beat}; sleep 0.1; done' </dev/null >/dev/null 2>&1"
     sandbox = session_sandbox.build(
-        ["/bin/sh", "-c", (
-            "cat source-target/product/handler.py 2>&1 | head -1;"
-            "python3 -c \"print(open('source-target/product/handler.py').read())\" 2>&1 | tail -1;"
-            "find source-target -name '*.py' | wc -l;"
-            "cat source-target/READ-BOUNDARY.txt | head -1;"
-            "echo evidence > run/probe.txt && cat run/probe.txt"
-        )],
-        session_sandbox.SessionBoundary(str(tmp_path), str(run_dir), (str(tmp_path / "source-target"),)),
-        # The fixture tree lives under /tmp, which the boundary replaces with a fresh tmpfs, so it is bound
-        # back explicitly. That also pins the ordering the boundary depends on: a mask is applied after every
-        # bind, so a later, wider bind cannot re-expose it.
-        writable_paths=(str(tmp_path),),
-    )
-    completed = subprocess.run(sandbox.command, capture_output=True, text=True, timeout=60, check=False)
+        ["sh", "-c", f"trap '' TERM; {detached}; while [ ! -s {beat} ]; do sleep 0.05; done; "
+                     + ("true" if ends == "command" else "while :; do sleep 1; done")],
+        session_sandbox.SessionBoundary(str(host_path)))
+    session = subprocess.Popen(sandbox.command, start_new_session=True, stdin=subprocess.DEVNULL)
+    wait_until(beat.exists, "the detached process started")
+    if ends == "command":
+        assert session.wait(30) == 0
+    else:
+        assert runner_host.stop_owned_process(session, grace_seconds=1, poll_seconds=0.1) is not None
 
-    assert "SECRET_SINK" not in completed.stdout, completed.stdout
-    assert "No such file" in completed.stdout
-    assert "FileNotFoundError" in completed.stdout
-    # No file survives the mask, and the note names the reason so a session does not read the empty
-    # directory as source that needs fetching.
-    assert "\n0\n" in completed.stdout
-    assert "does not read what was here" in completed.stdout
-    assert completed.stdout.strip().endswith("evidence")
-    # The host's own copy is untouched: the mask hides a path for one session, it does not move anything.
-    assert (hidden / "handler.py").read_text(encoding="utf-8") == "SECRET_SINK = 1\n"
+    def quiet():
+        before = beat.read_text(encoding="utf-8")
+        time.sleep(0.4)
+        return beat.read_text(encoding="utf-8") == before
+
+    wait_until(quiet, "the detached process ended", 3)
 
 
-@pytest.mark.skipif(BWRAP is None, reason="the read boundary is a Linux bubblewrap mount namespace")
-def test_a_declared_boundary_holds_before_the_directory_it_hides_exists(tmp_path):
-    """The path a scenario declares is masked whether or not the host has populated it yet. Dropping an
-    absent path instead is the one failure worse than a refused job: the session launches, the log names an
-    empty list, and target source stays readable wherever it actually is.
-    """
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    absent = tmp_path / "source-target"
+@needs_session_sandbox
+def test_a_host_operation_that_outlived_its_supervisor_is_found_and_ended(host_path):
+    """Its supervisor may be killed at any moment, and the attempt that follows must not meet the old one."""
+    sandbox = session_sandbox.build(["sleep", "60"], session_sandbox.SessionBoundary(str(host_path)),
+                                    session_id="operation-1")
+    supervisor = subprocess.Popen(
+        [sys.executable, "-c", "import subprocess, sys, time\n"
+                               "print(subprocess.Popen(sys.argv[1:], start_new_session=True).pid, flush=True)\n"
+                               "time.sleep(60)", *sandbox.command], stdout=subprocess.PIPE, text=True)
+    operation = int(supervisor.stdout.readline())
+    supervisor.send_signal(signal.SIGKILL)
+    supervisor.wait()
+    (host_path / "run-1").mkdir()
+    session_registry.register(str(host_path), "run-1", session_id="operation-1", facts=session_registry.SessionUpdate(
+        job_id="floor-1", attempt=1, agent_type=ActivitySource.HOST_OPERATION.value, process_id=operation,
+        process_state=session_registry.ProcessState.RUNNING))
 
-    sandbox = session_sandbox.build(
-        ["/bin/sh", "-c", "ls source-target; cat source-target/READ-BOUNDARY.txt | head -1"],
-        session_sandbox.SessionBoundary(str(tmp_path), str(run_dir), (str(absent),)), writable_paths=(str(tmp_path),),
-    )
-    assert sandbox.masked_paths == (str(absent),)
-    completed = subprocess.run(sandbox.command, capture_output=True, text=True, timeout=60, check=False)
-    # The note is the only thing in it: nothing of the host's content is reachable.
-    assert completed.stdout.splitlines()[0] == "READ-BOUNDARY.txt", completed.stdout
-    assert "does not read what was here" in completed.stdout
-    # The mount point is created rather than the mask being dropped, and it is empty on the host too.
-    assert absent.is_dir() and list(absent.iterdir()) == []
+    live = runner_host.live_sessions_for_run(str(host_path), "run-1")
+    assert [row.process_id for row in live] == [operation]
+    runner_host.stop_sessions(live, grace_seconds=1, poll_seconds=0.1)
 
-
-def test_a_job_session_is_not_killed_with_the_runner_that_started_it(tmp_path):
-    """`KillMode=process` and A92: a scan session outlives a release restart, and hours of work with it.
-    Only the late-phase repair session, which is short and authors into staging, dies with its parent.
-
-    `--new-session` travels with `--die-with-parent` and only with it, which is measured rather than argued:
-    it puts the confined process in its own session, so `os.killpg` on the launched pid — the runner's stop
-    escalation — no longer reaches it. Paired the other way round, a stop kills the wrapper and leaves the
-    agent probing the target.
-    """
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-
-    job = session_sandbox.build(
-        ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(run_dir)), bwrap=BWRAP or "/bin/true")
-    assert "--die-with-parent" not in job.command
-    assert "--new-session" not in job.command, (
-        "a job session in its own session leaves the group the stop escalation signals")
-
-    confined_repair = session_sandbox.build(
-        ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(run_dir)), die_with_parent=True,
-        bwrap=BWRAP or "/bin/true")
-    assert "--die-with-parent" in confined_repair.command
-    assert "--new-session" in confined_repair.command
+    assert runner_host.live_sessions_for_run(str(host_path), "run-1") == ()
 
 
-def test_a_boundary_that_cannot_be_built_refuses_instead_of_launching_unconfined(tmp_path):
-    """A boundary that degrades to none is the one outcome worse than a refused job: the job runs and
-    nothing says it was unconfined.
-    """
+@pytest.mark.parametrize("launcher", [None, "exec_unconfined"], ids=["absent", "does-not-confine"])
+def test_a_boundary_that_cannot_be_drawn_refuses_instead_of_launching_unconfined(host_path, monkeypatch, launcher):
+    """A boundary that degrades to none is the one outcome worse than a refused job: the job runs and nothing says
+    it was unconfined. Inside a container the launcher does exactly that."""
+    tools = host_path / "bin"
+    tools.mkdir()
+    if launcher:
+        # Runs what follows its options, as the real one does where it cannot confine.
+        (tools / "firejail").write_text(
+            '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done; PATH=/usr/bin:/bin exec "$@"\n', encoding="utf-8")
+        (tools / "firejail").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools))
+
     with pytest.raises(session_sandbox.SandboxUnavailable):
-        session_sandbox.build(
-            ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(tmp_path)),
-            bwrap=str(tmp_path / "absent-bwrap"),
-        )
-    with pytest.raises(session_sandbox.SandboxUnavailable):
-        session_sandbox.build(
-            ["/bin/true"], session_sandbox.SessionBoundary(str(tmp_path), str(tmp_path / "absent-run")),
-            bwrap=BWRAP or os.devnull,
-        )
+        session_sandbox.build(["true"], session_sandbox.SessionBoundary(str(host_path)))
+
+
+@needs_session_sandbox
+def test_a_command_reaches_the_program_as_it_was_given(host_path):
+    """An agent's command is data the job chose; a shell between the two would change it or run part of it."""
+    given = ["a b", "*", "$HOME", "it's \"quoted\"", "", "--name=x", "line\nbreak"]
+
+    said = _run([sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", *given],
+                session_sandbox.SessionBoundary(str(host_path))).stdout
+
+    assert json.loads(said) == given
+
+
+@needs_session_sandbox
+def test_a_command_too_long_for_the_launcher_is_refused_and_the_longest_accepted_one_runs(host_path):
+    """The launcher would refuse it with an exit code a job reads as its own command's."""
+    boundary = session_sandbox.SessionBoundary(str(host_path))
+    fitting = ["true", *["it's" * 160] * 99]
+
+    assert _run(fitting, boundary).returncode == 0
+    with pytest.raises(session_sandbox.SandboxUnavailable, match="file"):
+        session_sandbox.build(["true", *["x" * 30_000] * 5], boundary)
+
+
+def test_a_session_whose_work_lies_in_a_temporary_directory_is_refused(tmp_path):
+    """The session has a temporary directory of its own, so it would start in an empty tree and lose its answer."""
+    with pytest.raises(session_sandbox.SandboxUnavailable, match="temporary directory"):
+        session_sandbox.build(["true"], session_sandbox.SessionBoundary(str(tmp_path)))

@@ -760,7 +760,6 @@ def prepare(
     session_attempt: int,
     masked_paths=(),
     writable_paths=(),
-    bwrap: str = "",
 ) -> RepairSandbox:
     """Confine a repair session: a read-only root plus its own staging directory to author in.
 
@@ -773,12 +772,8 @@ def prepare(
         raise RepairSandboxUnavailable("repair run directory does not exist")
     sandbox = session_sandbox_mod.build(
         command,
-        session_sandbox_mod.SessionBoundary(project_root, run_directory, tuple(masked_paths)),
-        read_only_root=True,
-        hide_private_home=True,
-        die_with_parent=True,
-        writable_paths=(stage, *writable_paths),
+        session_sandbox_mod.SessionBoundary(project_root, tuple(masked_paths)),
+        read_only_root=session_sandbox_mod.ReadOnlyRoot((stage, *map(str, writable_paths))),
         env=(("DAST_REPAIR_STAGING", stage), ("DAST_REPAIR_SCOPE", REPAIR_SCOPE)),
-        bwrap=bwrap,
     )
     return RepairSandbox(stage, sandbox.command)

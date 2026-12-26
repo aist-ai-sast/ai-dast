@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.environ["DAST_PROJ"], "dast", "engine"))
 
-from dastlib import org_config  # noqa: E402
+from dastlib import oob, org_config  # noqa: E402
 
 
 def fail(message):
@@ -45,8 +45,7 @@ if not os.access(key, os.R_OK):
     fail(f"the staging key {key} named by oob.stage_ref is not readable by this account")
 # The options the engine's own staging calls use, so a pass here means a pass at run time.
 probe = subprocess.run(
-    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
-     "-i", key, f"{transport['user']}@{transport['host']}",
+    ["ssh", *oob.ssh_options(transport), f"{transport['user']}@{transport['host']}",
      f"test -d {transport['root']} && test -w {transport['root']}"],
     capture_output=True, text=True, timeout=60, check=False,
 )

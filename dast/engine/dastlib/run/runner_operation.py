@@ -10,7 +10,7 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from dastlib import current_run, kernel, run_folder, secret_scrub
+from dastlib import current_run, kernel, secret_scrub
 from dastlib.domain.operation_models import OperationExecution
 from dastlib.preparation.models import PreparationRequest
 from dastlib.run import (
@@ -22,7 +22,7 @@ from dastlib.run import (
     session_sandbox,
 )
 from dastlib.workflow.agent_contracts import contract_for
-from dastlib.workflow.operations import stop_requested
+from dastlib.workflow.operations import OPERATION_STOP, stop_requested
 
 OUTPUT_LIMIT = 64 * 1024 * 1024
 
@@ -128,7 +128,6 @@ def execute(store, run_id, job_id, claim_token, *, attempt, layout, popen=subpro
 def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, operation, job, redactor,
                      popen, sandbox_builder):
     phase = job.phase
-    run_dir = run_folder.run_dir(layout.runs_dir, run_id)
     process = None
     exit_code = 125
     with tempfile.TemporaryFile() as output:
@@ -138,12 +137,12 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             if job.disposition:
                 raise ValueError("operation was cancelled before launch")
             environment = {**os.environ, current_run.SESSION_ENV_VARS[0]: operation.operation_id}
-            boundary = session_sandbox.SessionBoundary(layout.project_root, run_dir, masked_paths)
-            reach = prepared_services.reach(
+            boundary = session_sandbox.SessionBoundary(layout.project_root, masked_paths)
+            services_socket = prepared_services.reach(
                 layout.run_services_dir, run_id, boundary, environment=environment,
                 starts=contract_for(job.agent_contract).starts_services(job.launch_mode))
-            sandbox = sandbox_builder(operation.request.argv, boundary, die_with_parent=True, binds=reach.binds,
-                                      env=reach.env)
+            sandbox = sandbox_builder(operation.request.argv, boundary, session_id=operation.operation_id,
+                                      services_socket=services_socket)
             if operation.request.deadline <= datetime.now(UTC):
                 raise TimeoutError("operation deadline expired before launch")
             # The experiment is a session of this run like the agent's own, so a `dast` command in it answers
@@ -163,8 +162,8 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             )
 
             watcher = threading.Thread(target=runner_host.watch_for_stop, kwargs={
-                "process": process, "sentinel_path": "",
-                "grace_seconds": 2, "poll_seconds": 1, "requested": watch,
+                "process": process, "sentinel_path": "", "requested": watch,
+                **OPERATION_STOP, "poll_seconds": 1,
             }, daemon=True)
             watcher.start()
             exit_code = process.wait()
@@ -173,7 +172,7 @@ def _execute_process(store, run_id, job_id, claim_token, *, attempt, layout, ope
             watch.detail = redactor(f"operation executor refused: {type(error).__name__}: {error}")
         finally:
             if process is not None:
-                runner_host.stop_owned_process(process, grace_seconds=2, poll_seconds=0.1)
+                runner_host.stop_owned_process(process, **OPERATION_STOP)
                 session_registry.register(
                     layout.runs_dir, run_id, session_id=operation.operation_id,
                     facts=session_registry.SessionUpdate(

@@ -116,7 +116,7 @@ class ProjectLayout:
 
     @property
     def run_services_dir(self) -> str:
-        """The records and sockets of what each run's preparation left running."""
+        """The records of what each run's preparation left running."""
         return os.path.join(self.preparation_dir, "services")
 
     @property
@@ -160,6 +160,20 @@ def resolve_instance_root(project_root: str, env: Mapping[str, str] | None = Non
     """Resolve installation data independently of engine code, retaining the colocated default."""
     effective_env = os.environ if env is None else env
     return os.path.abspath(_env_get(effective_env, "INSTANCE_ROOT") or project_root)
+
+
+def services_sockets_dir() -> str:
+    """Where this account's runs keep the sockets of their prepared services, or "" on a host with no place for them.
+
+    Every process of the account gets one answer whatever its environment, so a session started from a shell hides
+    the sockets of a run the service drives. The directory is under /run because a socket's path is limited to about
+    a hundred characters, which an installation's own paths exceed. A deployment makes the first; the login manager
+    makes the second.
+    """
+    for given in ("/run/dast-runner", f"/run/user/{os.getuid()}"):
+        if os.access(given, os.W_OK):
+            return os.path.join(given, "dast-services")
+    return ""
 
 
 def resolve_project_layout(

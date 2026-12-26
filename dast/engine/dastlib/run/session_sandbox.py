@@ -1,31 +1,52 @@
-"""Filesystem boundary for a job's session: what it may read, and where it may write.
+"""The process and filesystem boundary of a job's session: what it may read, where it may write, what ends with it.
 
 One builder for every confined session, so the boundary a run gets is the scenario's declaration rather than
 whichever call site launched it. A session that cannot be confined does not launch: a boundary that silently
 degrades to none is worse than a refused job, which is visible.
+
+`firejail` draws it. It is started by the ordinary account and makes no user namespace, so the host's files keep
+their owners inside and a scanner keeps the raw-socket capabilities its file carries.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
-#: Filename of the note left in place of hidden content, so a session reads why rather than concluding the
-#: directory is empty and setting out to populate it.
-BOUNDARY_NOTE = "READ-BOUNDARY.txt"
-
-_NOTE_TEXT = (
-    "This run's scenario does not read what was here.\n"
-    "The directory is hidden for the life of this session; its content is unchanged on the host.\n"
-    "What this run may read, and what its evidence rests on, is stated in its scenario contract.\n"
-)
+from dastlib import layout
 
 #: Directories under the operator's home that a late-artifact repair never needs and whose leak would outlive
-#: the run. Hidden only where the caller asks: an ordinary check job legitimately reaches a cloud account —
+#: the run. Hidden only behind a read-only root: an ordinary check job legitimately reaches a cloud account —
 #: correlating Security Hub and Inspector signals is declared work — and hiding these from it would turn a
 #: missing credential into a silently skipped cross-check rather than a refusal.
 _PRIVATE_HOME_DIRS = (".aws", ".ssh", ".config", ".docker", ".kube", ".gnupg")
+
+#: What every session is started with. Its processes end when its command does, however they detached themselves
+#: (`--deterministic-shutdown`), the capabilities kept are the ones scanners carry on their files, and what the
+#: launcher would otherwise change about /var and other accounts' homes stays as the host has it.
+_CONFINEMENT = (
+    "--quiet", "--noprofile", "--ignore=nonewprivs", "--caps.keep=net_raw,net_admin,net_bind_service",
+    "--ipc-namespace", "--private-tmp", "--deterministic-exit-code", "--deterministic-shutdown",
+    "--writable-var", "--writable-var-log", "--allusers",
+)
+
+#: Replaced by empty directories of the session's own, so nothing a session needs may lie there.
+_PRIVATE_TEMPORARY = ("/tmp", "/var/tmp")  # noqa: S108 — named to refuse them, not to write there
+
+#: Mounts the kernel, the session or the launcher itself provides; a read-only root covers the rest of the host's.
+_SYSTEM_MOUNTS = ("/dev", "/proc", "/sys", "/run/firejail", *_PRIVATE_TEMPORARY)
+
+_PROBE_SECONDS = 30
+
+#: The launcher's own bound on the command it is given, quoted and joined. No setting raises it.
+_COMMAND_BYTES = 128 * 1024
+
+#: Tells a job where its run's services are asked for.
+SERVICES_SOCKET_ENV = "DAST_SERVICES_SOCKET"
 
 
 class SandboxUnavailable(RuntimeError):
@@ -34,124 +55,135 @@ class SandboxUnavailable(RuntimeError):
 
 @dataclass(frozen=True)
 class SessionBoundary:
-    """What a session may not read, and where the note saying so is kept: one value for all that must share it."""
+    """What a session may not read: one value for every process that must share it."""
 
     project_root: str
-    note_dir: str
     masked_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReadOnlyRoot:
+    """A session that may change nothing on the host but these paths, and sees none of the account's own keys."""
+
+    writable_paths: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class SessionSandbox:
     command: tuple[str, ...]
     masked_paths: tuple[str, ...] = ()
-    staging_dir: str = ""
 
 
-def _executable(bwrap: str = "") -> str:
-    candidate = bwrap or shutil.which("bwrap") or ""
-    if not candidate or not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
-        raise SandboxUnavailable("bubblewrap is not installed or executable")
-    return candidate
+def name_argument(session_id: str) -> str:
+    """The launcher's own argument naming a session, by which a process found later is proven to be its."""
+    return f"--name=dast-{session_id}"
 
 
-def _note_file(note_dir: str) -> str:
-    """The boundary note, written once per directory rather than once per session.
+def _launcher() -> str:
+    """The launcher, proven to confine here: inside a container it runs its command without a boundary and says
+    nothing, so its presence alone proves nothing."""
+    launcher = shutil.which("firejail")
+    if not launcher:
+        raise SandboxUnavailable("firejail is not installed")
+    namespace = "/proc/self/ns/pid"
+    try:
+        probe = subprocess.run([launcher, *_CONFINEMENT, *_directly(["readlink", namespace])], capture_output=True,
+                               text=True, timeout=_PROBE_SECONDS, check=False, stdin=subprocess.DEVNULL)
+        ours = os.readlink(namespace)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SandboxUnavailable(f"firejail could not be tried: {error}") from error
+    if probe.returncode or not probe.stdout.strip():
+        raise SandboxUnavailable(f"firejail does not start here: {probe.stderr.strip()[-400:]}")
+    if probe.stdout.strip() == ours:
+        raise SandboxUnavailable("firejail runs commands without confining them here, as it does inside a container")
+    return launcher
 
-    Several sessions of one run are confined at the same time and every one of them binds this file read-only;
-    rewritten per session, a reader could see it truncated. Its content does not vary, so the first writer is
-    the only one that needs to write.
-    """
-    path = os.path.join(note_dir, BOUNDARY_NOTE)
-    if not os.path.exists(path):
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(_NOTE_TEXT)
-    return path
+
+def _directly(command, *, chdir="", env=()) -> list[str]:
+    """The command as the launcher starts it itself. After a `--` it would hand the line to the account's login
+    shell, which reads its startup files first and may be none at all."""
+    return ["/usr/bin/env", *([f"--chdir={chdir}"] if chdir else []), *(f"{name}={value}" for name, value in env),
+            *map(str, command)]
 
 
-def _masks(masked_paths, note_path):
-    """A `--tmpfs` over each declared path, plus the note in place of its content.
+def _below(path: str, roots) -> bool:
+    return any(Path(path).is_relative_to(root) for root in roots)
 
-    The mount point is created when absent, so a declared boundary is never quietly reduced to nothing by a
-    directory the host has not populated yet — the failure that leaves a session reading what it may not.
 
-    Each path must be absolute, and this function does not check it. This process and the confined one
-    have different working directories, so a relative mask names one directory here and another there —
-    and a caller that supplies one gets a stray directory created and a tmpfs mounted somewhere else.
-    `resolve_project_layout` guarantees absoluteness for every address the engine composes, which is
-    where every caller's masks come from today. A caller that composes a mask any other way, or receives
-    one from another process, refuses a relative path itself, at the point where it can say whose fault
-    it is; `dast_runner` does that for the boundary it receives over the wire.
-    """
-    argv = []
-    for path in masked_paths:
-        os.makedirs(path, exist_ok=True)
-        argv.extend(("--tmpfs", path))
-        argv.extend(("--ro-bind", note_path, os.path.join(path, BOUNDARY_NOTE)))
-    return argv
+def _host_mounts() -> tuple[str, ...]:
+    """The host's own mounts below its root, which a read-only root does not reach."""
+    try:
+        listed = subprocess.run(["findmnt", "--json", "--list", "--output", "TARGET"], capture_output=True, text=True,
+                                timeout=_PROBE_SECONDS, check=True, stdin=subprocess.DEVNULL).stdout
+        points = [row["target"] for row in json.loads(listed)["filesystems"]]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        raise SandboxUnavailable(f"the host's mounts could not be listed: {error}") from error
+    # The launcher keeps its state in /run itself; what is mounted below it is covered.
+    return tuple(dict.fromkeys(
+        point for point in points if point not in ("/", "/run") and not _below(point, _SYSTEM_MOUNTS)))
+
+
+def _hidden_sockets(services_socket: str) -> tuple[str, ...]:
+    """Every run's sockets, or all but the directory of the one this session is given."""
+    sockets = layout.services_sockets_dir()
+    if not sockets:
+        return ()
+    # Made before it is hidden: a session may start before the first run that keeps services.
+    os.makedirs(sockets, mode=0o700, exist_ok=True)
+    if not services_socket:
+        return (sockets,)
+    return tuple(entry.path for entry in os.scandir(sockets) if entry.path != os.path.dirname(services_socket))
+
+
+def _read_only(root: ReadOnlyRoot, project: str):
+    home = os.path.expanduser("~")
+    # The launcher keeps the account's home writable under a read-only root unless it is named.
+    yield from (f"--read-only={path}" for path in dict.fromkeys(("/", home, *_host_mounts(), project)))
+    yield from (f"--read-write={path}" for path in root.writable_paths)
+    private = (*(os.path.join(home, name) for name in _PRIVATE_HOME_DIRS), "/run/secrets")
+    yield from (f"--blacklist={path}" for path in private if os.path.isdir(path))
 
 
 def build(
     command,
     boundary: SessionBoundary,
     *,
-    read_only_root: bool = False,
-    hide_private_home: bool = False,
-    die_with_parent: bool = False,
-    writable_paths=(),
-    binds=(),
-    report_fd: int | None = None,
-    as_first_process: bool = False,
+    session_id: str = "",
+    read_only_root: ReadOnlyRoot | None = None,
+    used_paths=(),
+    services_socket: str = "",
     env=(),
-    bwrap: str = "",
 ) -> SessionSandbox:
-    """Wrap argv in bubblewrap or fail closed when confinement is unavailable.
+    """Wrap argv in the session's boundary, or fail closed when it cannot be drawn.
 
-    The session keeps the host's mounts and the caller's network; execution profiles own network isolation.
-    `binds` are `(host path, path in the session)` pairs, writable, for what the session finds at another address.
-    `report_fd` receives bubblewrap's own account of the namespace's first process. That is bubblewrap's init unless
-    the command itself runs `as_first_process`: then everything in the namespace ends when the command does.
+    The session keeps the caller's network; execution profiles own network isolation. It outlives a supervisor that
+    died, and `session_id` names it on the launcher's command line for a command that carries no identity of its
+    own. `used_paths` are what the command works in besides the project. The sockets of every run's services are
+    hidden from it, except the one it is given as `services_socket`. A mask the host has not populated yet is
+    created first, so that a declared boundary is never reduced to nothing.
+
+    Every path must be absolute: this process and the confined one have different working directories.
+    `resolve_project_layout` guarantees it for the addresses the engine composes, and a caller that receives a mask
+    from another process refuses a relative one itself, where it can say whose fault it is.
     """
-    executable = _executable(bwrap)
     project = os.path.abspath(boundary.project_root)
-    if not os.path.isdir(boundary.note_dir):
-        raise SandboxUnavailable(f"session boundary note directory does not exist: {boundary.note_dir}")
-    root_flag = "--ro-bind" if read_only_root else "--bind"
-    argv = [
-        executable,
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--share-net",
-        root_flag, "/", "/",
-        "--dev-bind", "/dev", "/dev",
-        "--proc", "/proc",
-        "--tmpfs", "/tmp",
-    ]
-    if die_with_parent:
-        # A child that must die with its supervisor can safely leave the stop-signalled process group.
-        argv[1:1] = ["--die-with-parent", "--new-session"]
-    if hide_private_home:
-        home = os.path.expanduser("~")
-        for relative in _PRIVATE_HOME_DIRS:
-            private_path = os.path.join(home, relative)
-            if os.path.isdir(private_path):
-                argv.extend(("--tmpfs", private_path))
-        if os.path.isdir("/run/secrets"):
-            argv.extend(("--tmpfs", "/run/secrets"))
+    for path in (project, *map(str, used_paths), *(read_only_root.writable_paths if read_only_root else ())):
+        if _below(os.path.realpath(path), _PRIVATE_TEMPORARY):
+            raise SandboxUnavailable(f"a session has a temporary directory of its own and cannot reach {path}")
+    given = ((SERVICES_SOCKET_ENV, services_socket),) if services_socket else ()
+    started = _directly(command, chdir=project, env=(*env, *given))
+    # As the launcher quotes them: a space and two quotes around each, and four more for a quote inside.
+    size = sum(len(os.fsencode(value)) + 3 + 4 * value.count("'") for value in started)
+    if size >= _COMMAND_BYTES:
+        raise SandboxUnavailable(f"the command is {size} bytes long and a session's launcher takes less than "
+                                 f"{_COMMAND_BYTES}; put long content in a file and name the file")
+    argv = [_launcher(), *_CONFINEMENT]
+    if session_id:
+        argv.append(name_argument(session_id))
     if read_only_root:
-        argv.extend(("--ro-bind", project, project))
-    for source, destination in (*((path, path) for path in writable_paths), *binds):
-        argv.extend(("--bind", source, destination))
-    if as_first_process:
-        argv.append("--as-pid-1")
-    if report_fd is not None:
-        argv.extend(("--info-fd", str(report_fd)))
-    # After every bind, so a mask is never re-exposed by a wider bind applied later.
-    resolved_masks = tuple(str(path) for path in boundary.masked_paths if str(path).strip())
-    if resolved_masks:
-        argv.extend(_masks(resolved_masks, _note_file(boundary.note_dir)))
-    for name, value in env:
-        argv.extend(("--setenv", name, value))
-    argv.extend(("--chdir", project, "--", *[str(value) for value in command]))
-    return SessionSandbox(tuple(argv), resolved_masks)
+        argv.extend(_read_only(read_only_root, project))
+    masks = tuple(str(path) for path in boundary.masked_paths if str(path).strip())
+    for path in masks:
+        os.makedirs(path, exist_ok=True)
+    argv.extend(f"--blacklist={path}" for path in (*_hidden_sockets(services_socket), *masks))
+    return SessionSandbox((*argv, *started), masks)

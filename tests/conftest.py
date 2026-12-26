@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -906,3 +907,14 @@ def write_plan(runs_dir, run_id, sections):
 def write_armed_spec(runs_dir, run_id, spec):
     (runs_dir / run_id / "snapshot").mkdir(parents=True, exist_ok=True)
     (runs_dir / run_id / "snapshot" / "target-spec.armed.json").write_text(json.dumps(spec), encoding="utf-8")
+
+
+#: For what only the real boundary can show. Where the launcher is installed and does not confine, these cases fail.
+needs_session_sandbox = pytest.mark.skipif(shutil.which("firejail") is None, reason="firejail is not installed")
+
+
+@pytest.fixture
+def host_path():
+    """A directory a confined session reaches: its /tmp and /var/tmp are its own, so `tmp_path` is not one."""
+    with tempfile.TemporaryDirectory(prefix="dast-test-", dir=os.path.expanduser("~")) as directory:
+        yield Path(directory)

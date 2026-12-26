@@ -1,0 +1,9 @@
+---
+# The first release that reads the bounds below; an older one refuses to start on a line it does not know.
+base_minimum_firejail_version: "0.9.78"
+# The launcher takes 128 KiB of command in all and has no setting for that. These let one argument use it.
+base_session_launcher_limits:
+  arg-max-len: 131072
+  arg-max-count: 4096
+  env-max-len: 131072
+  env-max-count: 4096

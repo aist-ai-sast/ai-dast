@@ -6,14 +6,19 @@ FROM kalilinux/kali-rolling@sha256:69a9a33d98a584a537bd0f7144d20c3b6d23f3bafa9ff
 
 RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        python3 python3-venv bubblewrap tmux git curl ca-certificates util-linux procps \
+        python3 python3-venv firejail tmux git openssh-client curl ca-certificates util-linux procps passwd \
         logrotate systemd-standalone-tmpfiles \
     && rm -rf /var/lib/apt/lists/*
+# The session launcher starts nothing for an account without an entry of its own, nor for `nobody`.
+RUN useradd --create-home --uid 1000 tests
 RUN python3 -m venv /opt/tests
 ENV PATH="/opt/tests/bin:/usr/local/bin:/usr/bin:/bin"
 COPY requirements-dev.txt /opt/requirements/requirements-dev.txt
 COPY deployment /opt/requirements/deployment
 RUN pip install --disable-pip-version-check -r /opt/requirements/requirements-dev.txt
+# The limits a provisioned host gives the session launcher, from the role that sets them there.
+RUN python -c "import yaml; limits = yaml.safe_load(open('/opt/requirements/deployment/roles/base/vars/main.yml')); \
+[print(name, value) for name, value in limits['base_session_launcher_limits'].items()]" >> /etc/firejail/firejail.config
 COPY --from=restic /usr/bin/restic /usr/local/bin/restic
 WORKDIR /workspace
 
@@ -28,23 +33,7 @@ RUN ansible-playbook -i localhost, -c local /opt/install-model-client.yml \
     && chmod 0755 /usr/local/bin/claude \
     && rm -rf /root/.local /root/.claude \
     && mkdir /artifacts \
-    && chown 65534:65534 /artifacts
-USER 65534:65534
-ENV HOME=/tmp PYTHONPYCACHEPREFIX=/tmp/dast-pycache
-
-# A disposable native x64 host for the actual Ansible roles, with its own systemd
-# and Docker daemon. Never mount the outer host's Docker socket into this image.
-FROM live-model AS deployment-host
-USER root
-ENV HOME=/root container=docker PATH="/opt/tests/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        systemd systemd-sysv dbus docker.io docker-cli openssh-server openssh-client sudo rsync iproute2 nodejs npm \
-    && rm -rf /var/lib/apt/lists/*
-RUN useradd --create-home --shell /bin/bash dast-test-runner \
-    && printf 'dast-test-runner ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/deployment-test \
-    && chmod 0440 /etc/sudoers.d/deployment-test \
-    && truncate -s 0 /etc/machine-id
-COPY --from=docker-client /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
-STOPSIGNAL SIGRTMIN+3
-CMD ["/sbin/init"]
+    && chown tests:tests /artifacts
+USER tests
+# A session has a /tmp of its own, so the client's state cannot live there.
+ENV HOME=/home/tests PYTHONPYCACHEPREFIX=/tmp/dast-pycache

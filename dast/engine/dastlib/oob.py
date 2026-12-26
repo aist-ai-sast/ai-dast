@@ -215,8 +215,8 @@ def _stage_settings(transport):
     return settings
 
 
-def _ssh_base(settings):
-    """Return the non-interactive, explicit-identity SSH prefix for staging calls."""
+def ssh_options(settings):
+    """The non-interactive, explicit-identity `ssh` and `scp` options of every call to the relay."""
     return [
         "-o",
         "BatchMode=yes",
@@ -289,22 +289,25 @@ def stage(runs_dir, run_id, job_id, *, file_path, name="", server="", transport=
     target = f"{settings['user']}@{settings['host']}"
     send = runner or _run_transport
     send(
-        ["ssh", *_ssh_base(settings), target, shlex.join(["mkdir", "-p", "--", prefix])],
+        ["ssh", *ssh_options(settings), target, shlex.join(["mkdir", "-p", "--", prefix])],
         "creating this job's staging directory",
     )
     owner = _shared_owner(settings, run_id, job_id, served_as) if shared else ""
     upload = f"{owner}.{uuid.uuid4().hex}.upload" if shared else f"{prefix}/{served_as}"
     if shared:
         send(
-            ["ssh", *_ssh_base(settings), target, shlex.join(["mkdir", "-p", "--", str(PurePosixPath(owner).parent)])],
+            [
+                "ssh", *ssh_options(settings), target,
+                shlex.join(["mkdir", "-p", "--", str(PurePosixPath(owner).parent)]),
+            ],
             "creating the shared file owner's directory",
         )
-    send(["scp", *_ssh_base(settings), "--", source, f"{target}:{upload}"], f"staging {served_as}")
+    send(["scp", *ssh_options(settings), "--", source, f"{target}:{upload}"], f"staging {served_as}")
     if shared:
         send(
             [
                 "ssh",
-                *_ssh_base(settings),
+                *ssh_options(settings),
                 target,
                 _shared_command(SharedAction.STAGE.value, settings, owner, f"{prefix}/{served_as}", upload),
             ],
@@ -354,7 +357,7 @@ def listener_connections(*, transport=None, runner=None, unit="", since="", unti
     # Quoted as ONE remote word each: ssh joins its arguments and the login shell splits them again, so
     # a value holding a space (`--since "-24 hours"`, a unit glob) would arrive as two arguments.
     remote = " ".join(shlex.quote(part) for part in argv)
-    out = send(["ssh", *_ssh_base(settings), target, remote], "reading the raw listener's records")
+    out = send(["ssh", *ssh_options(settings), target, remote], "reading the raw listener's records")
     rows, unreadable = [], 0
     for line in str(out or "").splitlines():
         line = line.strip()
@@ -402,7 +405,7 @@ def _relay_capture_window(settings, send, since, until):
     _capture_window(since, until)
     before = time.time()
     observed = send(
-        ["ssh", *_ssh_base(settings), f"{settings['user']}@{settings['host']}", "date -u +%s.%N"],
+        ["ssh", *ssh_options(settings), f"{settings['user']}@{settings['host']}", "date -u +%s.%N"],
         "reading the relay clock",
     )
     after = time.time()
@@ -443,7 +446,7 @@ def ntlm_hashes(*, transport=None, runner=None, logs_dir="", since="", until="")
     send = runner or _run_transport
     start, end = _relay_capture_window(settings, send, since, until)
     remote = shlex.join(["python3", "-c", _NTLM_METADATA_QUERY, path, start, end])
-    out = send(["ssh", *_ssh_base(settings), target, remote], "reading the NTLM endpoint's captures")
+    out = send(["ssh", *ssh_options(settings), target, remote], "reading the NTLM endpoint's captures")
     rows = []
     for line in str(out or "").splitlines():
         if not line.strip():
@@ -484,7 +487,7 @@ def unstage_run(runs_dir, run_id, *, transport=None, runner=None):
                     continue
                 result = send(
                     [
-                        "ssh", *_ssh_base(settings), target,
+                        "ssh", *ssh_options(settings), target,
                         _shared_command(SharedAction.RELEASE.value, settings, owner, remote_path),
                     ],
                     "releasing this job's shared file",
@@ -505,7 +508,7 @@ if p.exists():
         p.unlink()
 """
             result = send(
-                ["ssh", *_ssh_base(settings), target, shlex.join(["python3", "-c", script, remote_path, digest])],
+                ["ssh", *ssh_options(settings), target, shlex.join(["python3", "-c", script, remote_path, digest])],
                 "removing this run's staged file",
             )
             if result.strip():

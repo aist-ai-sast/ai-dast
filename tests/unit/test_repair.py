@@ -24,60 +24,9 @@ class _Redactor:
         return self
 
 
-def _executable(path):
-    path.write_text("#!/bin/sh\n", encoding="utf-8")
-    path.chmod(0o755)
-    return str(path)
-
-
-def test_repair_command_keeps_project_run_work_and_claude_state_read_only_except_staging(tmp_path):
-    project = tmp_path / "project"
-    run = project / "runs" / "run-1"
-    (run / "work").mkdir(parents=True)
-    bwrap = _executable(tmp_path / "bwrap")
-
-    sandbox = repair.prepare(
-        ["/usr/bin/claude", "-p"],
-        project_root=str(project),
-        runs_dir=str(project / "runs"),
-        run_id="run-1",
-        job_id="repair-phase-8-audit-1",
-        session_attempt=2,
-        bwrap=bwrap,
-    )
-
-    argv = list(sandbox.command)
-    assert ["--ro-bind", str(project), str(project)] == argv[
-        argv.index(str(project)) - 1 : argv.index(str(project)) + 2
-    ]
-    # The whole root is bound read-only, so the run tree is readable and unwritable without a bind of its
-    # own; the staging directory is the ONE writable bind.
-    assert argv[argv.index("--ro-bind") + 1 : argv.index("--ro-bind") + 3] == ["/", "/"]
-    writable = [argv[index + 1] for index, word in enumerate(argv) if word == "--bind"]
-    assert writable == [sandbox.staging_dir]
-    work_path = str(run / "work")
-    assert ["--bind", work_path, work_path] not in [argv[index : index + 3] for index in range(len(argv))]
-    assert sandbox.staging_dir.startswith(work_path + os.sep)
-    assert argv[-3:] == ["--", "/usr/bin/claude", "-p"]
-    assert argv[argv.index("DAST_REPAIR_STAGING") + 1] == sandbox.staging_dir
-
-
-def test_repair_sandbox_fails_closed_and_rejects_traversal(tmp_path):
-    project = tmp_path / "project"
-    (project / "runs" / "run-1" / "work").mkdir(parents=True)
-
-    with pytest.raises(repair.RepairSandboxUnavailable):
-        repair.prepare(
-            ["claude"],
-            project_root=str(project),
-            runs_dir=str(project / "runs"),
-            run_id="run-1",
-            job_id="repair-1",
-            session_attempt=1,
-            bwrap=str(tmp_path / "missing"),
-        )
+def test_a_repair_staging_directory_stays_inside_its_run(tmp_path):
     with pytest.raises(ValueError):
-        repair.staging_dir(str(project / "runs"), "run-1", "../source", 1)
+        repair.staging_dir(str(tmp_path / "runs"), "run-1", "../source", 1)
 
 
 def test_repair_sandbox_rejects_a_preplanted_staging_symlink(tmp_path):
@@ -98,7 +47,6 @@ def test_repair_sandbox_rejects_a_preplanted_staging_symlink(tmp_path):
             run_id="run-1",
             job_id="repair-1",
             session_attempt=1,
-            bwrap=_executable(tmp_path / "bwrap"),
         )
 
 

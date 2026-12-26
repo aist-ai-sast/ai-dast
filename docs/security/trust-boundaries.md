@@ -94,14 +94,14 @@ other way an attempt can end settles without one.
 The runner applies that declaration as a filesystem boundary, so it holds against whatever the
 process tries rather than depending on the process remembering a rule.
 
-- **The declared directory is empty for the life of that process**, apart from a note saying this run
-  does not read what was there — so the process finds a stated reason, not a missing tree it might set
-  about rebuilding. It is created first if the host has not made it, so the boundary is never quietly
-  reduced to nothing. Nothing on the host changes; the content is there as before for a run whose
-  scenario may read it.
-- **A process that cannot be confined does not start.** No confinement mechanism, or a boundary that
-  cannot be built for any other reason → the job is refused and recorded as an infrastructure failure.
-  A boundary that silently degrades to none is worse than a job that visibly did not run.
+- **The declared directory answers "Permission denied" for the life of that process**, whether it is read
+  or written — so the process meets a refusal, not a missing tree it might set about rebuilding. It is
+  created first if the host has not made it, so the boundary is never quietly reduced to nothing. Nothing on
+  the host changes; the content is there as before for a run whose scenario may read it.
+- **A process that cannot be confined does not start.** No confinement mechanism, one that runs a command
+  without confining it (as `firejail` does inside a container), or a boundary that cannot be built for any
+  other reason → the job is refused and recorded as an infrastructure failure. A boundary that silently
+  degrades to none is worse than a job that visibly did not run.
 - **Work handed out with no boundary stated at all is refused on the same grounds** — never read as
   "this scenario hides nothing". That case is a host-side runner newer than the engine it drives, and
   it is recorded as an engine mismatch to fix.
@@ -111,16 +111,24 @@ one that draws a boundary, and it hides the directory holding target source: a v
 outsider can reach has to be reproducible by somebody with no access to the code. The scenarios that
 reason *from* source declare no source mask.
 
-Every session the runner spawns runs inside an owned process namespace, so detached helpers cannot outlive a
-confirmed shutdown and overlap the next attempt. A server or emulator that has to serve the whole run is
+Every session the runner spawns runs inside an owned process namespace drawn by `firejail`, so detached helpers
+cannot outlive a confirmed shutdown and overlap the next attempt. The launcher belongs to root and is started by
+the ordinary account: a session makes no user namespace, so the host's files keep their owners, a tool keeps the
+raw-socket rights its file carries, and `sudo` is refused. Its adjustable limits on a command are raised to the
+128 KiB it can take at all, because an agent's launch command exceeds the package's; that is one hardening of a
+root-owned program given up. A longer command is refused before it starts, with the reason. A session outlives a runner that died. The next runner finds it by the identity its command carries, a host
+operation's included, and ends it before the job is handed out again. A server or emulator that has to serve the whole run is
 started by a `tmux` server the host keeps for that run, behind the same read boundary. Only environment
-preparation is given its socket; other jobs reach the service over the network and cannot see or signal it.
+preparation is given its socket; every other session the engine starts, a repair and target research included, has
+the sockets hidden, reaches the service over the network and cannot signal it. A preparation and the services it
+starts have the sockets of other runs hidden as well, except those of a run that began preparing after them.
 Teardown ends the server and every process in its namespace under every environment rule, on a stopped run
 too. What a service creates outside it, such as a container, is a resource the run created. An attended job
 runs in the operator's own session, so the host keeps no server for it, and what that session itself starts is
 a resource the run created. The namespace is process ownership — not network isolation, and not filesystem
 isolation: a session whose scenario declares no mask sees the whole account except the host's own preparation
-state and `/tmp`, read-write, including its cloud and SSH material and the credentials store for every target.
+state, `/tmp` and `/var/tmp`, including its cloud and SSH material and the credentials store for every target. It
+writes wherever the account may, except in `/etc` and `/usr`.
 
 ### The repair process is confined whatever the scenario says
 
@@ -128,7 +136,7 @@ A late-phase process sent to reconstruct a derived artifact the run is missing �
 — sees the tree read-only and authors only into its own staging directory. What it writes is a
 candidate; publishing stays an engine operation after validation.
 
-Empty inside it, wherever the account has them: the cloud configuration and its cached session, the
+Refused inside it in the same way, wherever the account has them: the cloud configuration and its cached session, the
 SSH keys, the user configuration directory, the container, Kubernetes and GPG configuration, and the
 host's secrets directory.
 
@@ -183,9 +191,9 @@ What keeps it narrow:
   with. Adding a repository, a signing key or a package-manager hook is not reachable through it, and
   the host grant permits that exact command form and nothing else.
 - A request that is not a short list of package names is refused and recorded as a defect.
-- A confined process could not perform it at all — its boundary bars the privilege transition. Where a
-  scenario hides no directories, only the process's own contract keeps it from reaching for the grant,
-  since the grant belongs to the account every process runs as.
+- A session the runner spawned could not perform it at all, whatever its scenario hides — its boundary bars
+  the privilege transition. In an attended session, which has no such boundary, only the process's own
+  contract keeps it from reaching for the grant, since the grant belongs to the account it runs as.
 - Identical with an operator driving and with the gateway admitting.
 
 Two limits in the same breath. The current driver suppresses an identical package set after

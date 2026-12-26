@@ -13,7 +13,7 @@
       - python3
       - -c
       - "{{ lookup('ansible.builtin.file', 'oob_channel_check.py') }}"
-  environment: "{{ {'HOME': dast_runner_home, 'PATH': dast_runner_path} | combine(dast_gateway_engine_locations) }}"
+  environment: "{{ dast_gateway_runner_environment }}"
   register: dast_gateway_oob_channel
   changed_when: false
 

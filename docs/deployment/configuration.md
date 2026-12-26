@@ -306,7 +306,7 @@ Onboarding researches directly through the host runner's tools and environment.
 Existing checkouts use the ordinary instance `source-target` root and Git authentication.
 The [onboarding research authority](../security/trust-boundaries.md#onboarding-research-and-preparation)
 comes from the host account; there is no `onboarding grant` step or task-specific access database.
-The obsolete `onboarding_worker.runtime_mounts` setting is ignored when reading older
+The obsolete `onboarding_worker` settings `runtime_mounts` and `bwrap` are ignored when reading older
 configuration. Existing checkouts and working changes remain research inputs; the subsequent scan uses
 its normal source synchronization and pinning mechanisms.
 

@@ -13,7 +13,6 @@ import logging
 import os
 import stat
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -33,28 +32,12 @@ from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store import history_store
 from dastlib.workflow.store import WorkflowStore
 
+from tests.helpers.waiting import wait_until
+
 RUN_ONE = "1" * 32
 RUN_TWO = "2" * 32
 ORPHAN_DONE = "3" * 32
 ORPHAN_ALIVE = "4" * 32
-
-
-#: How long a case waits for the supervisor's own thread to reach a state. Generous rather than tight:
-#: the suite runs distributed over every core, each worker spawning engine processes, so a bound that
-#: held in a quiet serial run turns into an intermittent red under load — which is how
-#: `test_a_published_run_settles_from_the_exit_status_the_runner_records` failed at four seconds.
-_SETTLE_TIMEOUT = 30.0
-
-
-def _wait_until(predicate, what):
-    """Poll until `predicate` holds, and fail naming `what` rather than on the assertion after it."""
-    deadline = time.monotonic() + _SETTLE_TIMEOUT
-    while time.monotonic() < deadline:
-        value = predicate()
-        if value:
-            return value
-        time.sleep(0.05)
-    raise AssertionError(f"the supervisor never {what} within {_SETTLE_TIMEOUT}s")
 
 
 def _fresh_run_supervisor(isolated_dast):
@@ -1043,7 +1026,7 @@ def test_a_published_run_settles_from_the_exit_status_the_runner_records(isolate
     spool.write_exit_status(runtime.layout.runs_dir, RUN_ONE, 0)
 
     # Terminal, not merely "not running": a run just started can still read `accepted`/`selecting`.
-    _wait_until(lambda: DastRunState(run_supervisor.get_status(RUN_ONE)).terminal, "settled the run")
+    wait_until(lambda: DastRunState(run_supervisor.get_status(RUN_ONE)).terminal, "settled the run")
 
     assert run_supervisor.get_status(RUN_ONE) == DastRunState.SUCCEEDED
     lines, cursor = run_supervisor.get_logs(RUN_ONE)
@@ -1366,13 +1349,13 @@ def test_reconcile_on_startup_resumes_a_still_running_run_and_blocks_concurrency
             history_dir=runtime.layout.history_dir,
         )
 
-    lines = _wait_until(lambda: run_supervisor.get_logs(ORPHAN_ALIVE)[0], "logged the session start")
+    lines = wait_until(lambda: run_supervisor.get_logs(ORPHAN_ALIVE)[0], "logged the session start")
     assert lines == ["[INFO] autonomous session started"]
 
     # The runner records a non-zero exit with no "session finished" line ever logged: an
     # unexplained exit reads as an error, never a silently-assumed success.
     spool.write_exit_status(runtime.layout.runs_dir, ORPHAN_ALIVE, 1)
-    _wait_until(lambda: DastRunState(run_supervisor.get_status(ORPHAN_ALIVE)).terminal, "settled the run")
+    wait_until(lambda: DastRunState(run_supervisor.get_status(ORPHAN_ALIVE)).terminal, "settled the run")
     assert run_supervisor.get_status(ORPHAN_ALIVE) == DastRunState.FAILED
     assert run_supervisor.has_active_run() is False
 

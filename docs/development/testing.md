@@ -25,54 +25,24 @@ The business-component command's exit code 2 remains a visible warning with its
 JSON report, while test failures remain blocking. Optional Docker/model tests
 require the environments below; their skips do not certify those capabilities.
 
-## Deployment in an isolated Kali host
+## Deployment on a disposable Kali host
 
-Use a native x64 Linux Docker host for the systemd deployment lane. Build and start
-the disposable host from the reviewed checkout:
+Use a disposable x64 Kali virtual machine, reached over SSH, for the deployment lane. A container cannot stand in
+for one: the session launcher recognises it and confines nothing there, so the deployment's own boundary check
+refuses the host. Give the machine an ordinary account with passwordless sudo, and never reuse a host that holds
+runs or credentials you need.
 
-```sh
-docker build --platform linux/amd64 --target deployment-host \
-  -f tests/containers/Dockerfile -t dast-tests:deployment-host .
-docker compose -f tests/containers/compose.deployment.yaml up -d
-docker compose -f tests/containers/compose.deployment.yaml exec host systemctl is-system-running
-docker compose -f tests/containers/compose.deployment.yaml exec host docker info
-```
+Check out the reviewed engine in that account's home, and create the instance and the external credential
+directory beside it. Supply the runner's normal model configuration and authentication through the existing
+backend mechanism, outside the engine checkout. For release and rollback acceptance use local commits: the
+ordinary deploy entry point requires a clean revision.
 
-This fixture has its own systemd, Docker daemon, network and volumes. Do not mount
-the outer Docker socket or a production checkout into it. Its extra capabilities
-allow nested containers and systemd mounts; `SYS_PTRACE` lets the nested daemon
-open network namespace handles for containers running as another UID. These are
-fixture permissions, not changes to the product's research or recipe boundaries.
-The CPU and RAM bounds apply to this disposable host, not model context capacity.
-
-An Ubuntu outer host can additionally restrict unprivileged user namespaces even
-for an unconfined container. Its documented [per-profile userns permission](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)
-can be scoped to this fixture. Load `tests/containers/deployment.apparmor` with
-`sudo apparmor_parser --add`, then set
-`DAST_DEPLOYMENT_APPARMOR=dast-deployment-acceptance` for its Compose commands.
-This profile has no executable-path attachment and is selected only for the fixture;
-do not change the host-wide namespace restriction or another application's profile.
-After stopping the fixture, unload it with `sudo apparmor_parser --remove` using the
-same file. A Kali host without this Ubuntu restriction needs no additional profile.
-
-Copy the reviewed engine into `/home/dast-test-runner/engine` inside the fixture,
-and create the instance and external credential directory beside it. Supply the
-runner's normal model configuration and authentication through the existing backend
-mechanism. Keep them outside the engine checkout. For release/rollback acceptance,
-use local fixture commits: the ordinary deploy entry point requires a clean revision.
-
-Follow [deployment prerequisites and commands](../../deployment/README.md) inside
-the container, as `dast-test-runner`. Its passwordless sudo exists only in this
-fixture. Use the inner daemon's bridge address for SSH-to-self and gateway binding,
-and `deployment/deploy setup-ssh` for the ephemeral SSH identity. Perform provision,
-release and rollback through `deployment/deploy`, including its refusal checks.
-Verify both systemd workers, authenticated gateway access and retained instance,
-target, conversation and run state; a started container alone is not a pass.
-
-`docker compose -f tests/containers/compose.deployment.yaml down` stops only this
-fixture. Its named volumes retain the runner's authentication and acceptance state;
-remove those fixture volumes with `down --volumes` after collecting private evidence.
-Do not publish a fixture image or volume containing authentication or instance data.
+Follow [deployment prerequisites and commands](../../deployment/README.md), with `deployment/deploy setup-ssh` for
+the SSH identity. Perform provision, release and rollback through `deployment/deploy`, including its refusal
+checks. Verify both systemd workers, authenticated gateway access and retained instance, target, conversation and
+run state; a started service alone is not a pass. Then run
+[the session boundary cases](#session-boundary-and-prepared-services-on-real-processes) on the same machine. Do
+not publish an image of it: it holds authentication and instance data.
 
 ## Container preparation and application access
 
@@ -103,9 +73,9 @@ recipe using the external credential file. Anonymous `whoami` and a wrong passwo
 are negative controls. The test recipe is explicit: this case verifies execution
 and credential handoff, not model research or temporary-mail delivery.
 
-Keep the shared directory outside `/tmp` when also running live-model cases. The
-ordinary session namespace replaces `/tmp`; placing the test instance there hides
-its project, prompts and source inputs from the real CLI. The controller user must
+Keep the shared directory outside `/tmp` and `/var/tmp` when also running live-model
+cases. A session has both to itself, so the engine refuses to start one whose project
+or work directory lies there. The controller user must
 be able to write the shared directory.
 
 The run lifecycle case publishes a target bundle, bootstraps an ordinary run and
@@ -151,15 +121,13 @@ the pinned test images remain available for subsequent runs.
 
 ## Session boundary and prepared services on real processes
 
-The cases that start real namespaces skip where `bwrap` or `tmux` is missing, and the default unit lane has
-neither. Run them before a release that changes the session boundary, the services a run keeps, or teardown:
+The cases that start real sessions skip where `firejail` or `tmux` is not installed. Where `firejail` is installed
+and does not confine, as in an ordinary container, they fail. Run them before a release that changes the session boundary, the services a run keeps, or teardown:
 
 ```sh
 docker build --target tests -t dast-tests:base -f tests/containers/Dockerfile .
-docker run --rm --init --user 65534:65534 --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
-  --cap-drop ALL \
-  --security-opt seccomp=unconfined \
-  --security-opt systempaths=unconfined \
+docker run --rm --pid=host --privileged --user tests --env HOME=/home/tests \
+  --env PYTHONDONTWRITEBYTECODE=1 \
   --mount "type=bind,src=$PWD,dst=/workspace,readonly" \
   dast-tests:base \
   pytest -q -rs -p no:cacheprovider \
@@ -167,7 +135,8 @@ docker run --rm --init --user 65534:65534 --env HOME=/tmp --env PYTHONDONTWRITEB
   tests/unit/test_onboarding_worker.py
 ```
 
-A skipped case in this lane is a failed check: its tools are missing from the image.
+The launcher is root's and recognises a container by the processes it sees, hence both options; the tests run as
+an ordinary account. A skipped case in this lane is a failed check, except the raw-socket one, which needs `nmap`.
 
 ## Temporary inbox and verified account acceptance
 
@@ -247,6 +216,8 @@ The named `models` volume retains weights. The `results` volume retains JUnit
 results, research streams, test workspaces and backend metadata after a failure.
 Copy it out with `docker compose ... cp tests:/artifacts ./test-artifacts` while
 the test container exists, or mount the named volume in a temporary container.
+The tests write to it as the image's `tests` account; one kept from an image that ran them as `nobody` has to be
+given to UID 1000 first.
 `docker compose ... down` stops the stack; omit `--volumes` to preserve evidence
 and avoid downloading the weights again.
 
@@ -256,10 +227,7 @@ Use the same model name in the following command (the shortened example names
 the current candidate):
 
 ```sh
-docker run --rm --init \
-  --cap-drop ALL \
-  --security-opt seccomp=unconfined \
-  --security-opt systempaths=unconfined \
+docker run --rm --pid=host --privileged \
   --mount "type=bind,src=$PWD,dst=/workspace,readonly" \
   --mount type=volume,src=dast-live-tests_results,dst=/artifacts \
   --env TMPDIR=/artifacts \
@@ -273,12 +241,12 @@ docker run --rm --init \
 A compatible backend serves no session until it has passed acceptance
 (`docs/deployment/configuration.md`, "Accepting a new model backend"), so run
 `dast model-check --acceptance` for the live backend first, in the same container and
-against the same endpoint, with `DAST_HIST` pointing at a writable directory. Pass that
+against the same endpoint, with `DAST_HIST` pointing at a writable
+directory outside `/tmp` and `/var/tmp`. Pass that
 directory to the suite as `DAST_LIVE_ACCEPTANCE_DIR`; each live case copies the record
 into its own isolated history and skips with that instruction when it is missing.
 
-The security options let the non-root CLI enter its nested bubblewrap namespace;
-the source checkout remains read-only. On a Linux container host, supply a model
+The container options let `firejail` confine the CLI; the source checkout remains read-only. On a Linux container host, supply a model
 endpoint reachable from that container. Do not disable the DAST namespace to make
 the test pass. For an authenticated backend, set `DAST_LIVE_AUTH_TOKEN_ENV` to the
 name of a protected variable and pass that variable into the container.
@@ -320,9 +288,8 @@ model client. A native-backend pass does not qualify the Ollama candidate.
 The live application case additionally requires the application image and Docker
 socket from the OCI lane. Mount its working directory at the same absolute daemon
 path and set `TMPDIR` there. Run the controller as a non-root user with access to
-that directory and the socket; on the Docker Desktop test daemon this is `65534:0`.
-Dropping root capabilities while retaining UID 0 prevents nested bubblewrap from
-mapping its user namespace. The recipe containers still receive no daemon socket.
+that directory and the socket; on the Docker Desktop test daemon this is `1000:0`.
+The recipe containers still receive no daemon socket.
 Select the case with:
 
 ```sh

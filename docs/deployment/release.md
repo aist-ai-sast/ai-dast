@@ -35,11 +35,11 @@ changes would leave that marker naming a commit that is not what is actually dep
 record would be wrong from then on.
 
 **A scan running on the target.** The question is asked of the host, not of the controller, because
-the controller cannot know. A release restarts the service that launches scans; that restart stops
-the launcher alone and a scan already in flight keeps running, but the release still declines to
-proceed. The one session that does not survive it is a late-phase repair session, which ends with the
-runner by design — its work is a candidate the engine had yet to publish, not a verdict. If the host
-cannot be asked at all, that is also a refusal — not an assumption that nothing is running.
+the controller cannot know. A release restarts the service that launches scans; the run itself
+continues, but the restarted service ends every session in flight and hands its job out again
+([how](../security/trust-boundaries.md#a-scenario-can-declare-what-its-processes-may-not-read)), so
+the release declines to proceed. If the host cannot be asked at all, that is also a refusal — not an
+assumption that nothing is running.
 
 **Moving the host backwards.** A release whose revision does not descend from the host's current one
 is refused, because that is far more often an accident than an intention. Deploying a revert is a

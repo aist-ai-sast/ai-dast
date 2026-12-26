@@ -24,7 +24,13 @@ from dastlib.onboarding.research_models import (
     research_target_schema,
 )
 from dastlib.onboarding.resources import ResourceMount
-from dastlib.run import result_correction, runner_host, session_registry, session_sandbox, stopped_session
+from dastlib.run import (
+    result_correction,
+    runner_host,
+    session_registry,
+    session_sandbox,
+    stopped_session,
+)
 from dastlib.run.runner_one_shot import ProcessRequest, invoke_process
 from dastlib.run.session_messages import SessionInbox
 from dastlib.scaffold import scaffold_target_spec
@@ -82,7 +88,6 @@ class ResearchSessionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     scan_cli: str = ""
-    bwrap: str = ""
     lease_seconds: float = Field(default=90, gt=0, allow_inf_nan=False)
     poll_seconds: float = Field(default=1, gt=0, allow_inf_nan=False)
     stop_grace_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
@@ -90,10 +95,10 @@ class ResearchSessionSettings(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def discard_legacy_mounts(cls, value):
-        """Old installation files may still name the retired research mount allowlist."""
-        if isinstance(value, dict) and "runtime_mounts" in value:
-            return {key: item for key, item in value.items() if key != "runtime_mounts"}
+    def discard_retired(cls, value):
+        """Old installation files may still name the retired mount allowlist and sandbox executable."""
+        if isinstance(value, dict):
+            return {key: item for key, item in value.items() if key not in ("runtime_mounts", "bwrap")}
         return value
 
 
@@ -169,10 +174,8 @@ class ResearchSession:
             writable.append(str(connection.config_directory))
         sandbox = session_sandbox.build(
             command,
-            session_sandbox.SessionBoundary(str(self.project_root), str(workspace), self.masked_paths),
-            writable_paths=tuple(writable),
-            die_with_parent=True,
-            bwrap=settings.bwrap,
+            session_sandbox.SessionBoundary(str(self.project_root), self.masked_paths),
+            used_paths=tuple(writable),
         )
         environment = {**connection.environment, CLAIM_ENVIRONMENT: turn.claim.model_dump_json()}
         return sandbox.command, replace(connection, environment=environment)

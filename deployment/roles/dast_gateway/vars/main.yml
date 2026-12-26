@@ -89,3 +89,9 @@ dast_gateway_engine_locations:
   DAST_ORG_CONFIG: "{{ dast_gateway_org_config }}"
 # The systemd slice both host services and the containers they create run in.
 dast_workload_slice: dast.slice  # noqa: var-naming[no-role-prefix]
+# What a play task running the engine as the scan runner is given.
+dast_gateway_runner_environment: >-
+  {{ {'HOME': dast_runner_home, 'PATH': dast_runner_path} | combine(dast_gateway_engine_locations) }}
+# Where the engine keeps the sockets of runs' prepared services (`layout.services_sockets_dir`); the boundary check
+# fails when the two differ.
+dast_gateway_services_socket_root: /run/dast-runner
