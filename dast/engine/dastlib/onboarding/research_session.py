@@ -136,19 +136,17 @@ class ResearchTurn:
 class ResearchSession:
     def __init__(
         self, settings: ResearchSessionSettings, *, corpus: Path, redactor: ProjectRedactor,
-        execution_profiles=None, org=None, skill_catalog=(), project_root=None, history_dir,
-        masked_paths=(),
+        boundary: session_sandbox.SessionBoundary, history_dir, execution_profiles=None, org=None, skill_catalog=(),
     ):
         self.settings = settings
         self.corpus = corpus
-        self.project_root = Path(project_root) if project_root is not None else corpus.parent.parent
+        self.boundary = boundary
         self.redactor = redactor
         self.execution_profiles = execution_profiles or {}
         self.org = org or {}
         self.skill_catalog = skill_catalog
         #: Where the host keeps model acceptance records; research runs only on an accepted backend.
         self.history_dir = Path(history_dir)
-        self.masked_paths = tuple(masked_paths)
 
     def _launch(self, turn: ResearchTurn, cleanup):
         settings, task, workspace = self.settings, turn.task, turn.workspace
@@ -174,7 +172,7 @@ class ResearchSession:
             writable.append(str(connection.config_directory))
         sandbox = session_sandbox.build(
             command,
-            session_sandbox.SessionBoundary(str(self.project_root), self.masked_paths),
+            self.boundary,
             used_paths=tuple(writable),
         )
         environment = {**connection.environment, CLAIM_ENVIRONMENT: turn.claim.model_dump_json()}
@@ -298,7 +296,7 @@ class ResearchSession:
                         progress(said=block[kind])
 
         request = ProcessRequest(
-            command=list(command), project_root=str(self.project_root), instruction=packet,
+            command=list(command), project_root=self.boundary.project_root, instruction=packet,
             attribution=attribution,
             grace_seconds=self.settings.stop_grace_seconds,
             poll_seconds=min(self.settings.poll_seconds, self.settings.lease_seconds / 3), inbox=turn.inbox,

@@ -29,7 +29,7 @@ from dastlib.onboarding.store import (
     turn_inputs,
     turn_workspace,
 )
-from dastlib.run import runner_host
+from dastlib.run import runner_host, session_processes, session_sandbox
 from dastlib.run.stopped_session import SessionStopped
 from dastlib.shared_files import remove_tree
 from dastlib.workflow.skill_arguments import check_catalog
@@ -55,9 +55,8 @@ class OnboardingWorker:
         self.session = session or ResearchSession(
             self.settings,
             corpus=Path(runtime.skills_dir),
-            project_root=runtime.layout.project_root,
+            boundary=session_sandbox.SessionBoundary.of(runtime.layout),
             history_dir=runtime.layout.history_dir,
-            masked_paths=(runtime.layout.preparation_dir,),
             redactor=self.store.redactor,
             org=runtime.settings.org,
             skill_catalog=check_catalog(runtime.layout.project_root),
@@ -118,10 +117,10 @@ class OnboardingWorker:
                 try:
                     namespace = task_directory(self.runtime.layout, task)
                     prompt = str(Path(self.runtime.skills_dir) / "onboarding-research.md")
-                    sessions = runner_host.live_sessions_for_run(
+                    sessions = session_processes.live_sessions_for_run(
                         str(namespace), f"onboarding-{task.id}", prompt_file=prompt,
                     )
-                    runner_host.stop_sessions(
+                    session_processes.stop_sessions(
                         sessions, grace_seconds=self.settings.stop_grace_seconds,
                         poll_seconds=self.settings.poll_seconds, prompt_file=prompt,
                     )

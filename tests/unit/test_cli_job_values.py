@@ -13,6 +13,8 @@ their silence would read as the product having no such route — which is the fa
 exists to remove.
 """
 
+import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -25,6 +27,7 @@ import pytest
 from dastlib import kernel, run_folder
 from dastlib.cli import registry as cli_registry_mod
 from dastlib.domain.workflow_models import AgentContractName, JobStatus, WorkflowJob
+from dastlib.org_config import RelayTransport
 from dastlib.workflow import facts
 
 from tests.conftest import write_sealed_launch
@@ -275,8 +278,8 @@ def test_ntlm_read_includes_late_capture_without_exporting_hashes(monkeypatch, t
     monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime: _store([job]))
     monkeypatch.setattr(kernel, "now_iso", lambda: "2026-09-02T12:00:00Z")
     monkeypatch.setattr(cli_registry_mod.org_config_mod, "load_org_config", lambda root: {})
-    transport = {"host": "relay.invalid", "user": "svc", "key": "/dev/null",
-                 "root": str(tmp_path), "ntlm_logs": str(tmp_path / "logs")}
+    transport = RelayTransport(host="relay.invalid", user="svc", key="/dev/null", root=str(tmp_path),
+                               ntlm_logs=str(tmp_path / "logs"))
     monkeypatch.setattr(cli_registry_mod.org_config_mod, "stage_transport", lambda *args: transport)
     with sqlite3.connect(tmp_path / "Responder.db") as db:
         db.execute("CREATE TABLE responder(timestamp TEXT,module TEXT,type TEXT,client TEXT,user TEXT,hash TEXT)")
@@ -305,3 +308,32 @@ def test_ntlm_read_includes_late_capture_without_exporting_hashes(monkeypatch, t
     assert "before-claim" not in printed
     assert "after-observation" not in printed
     assert "secret-hash" not in printed
+
+
+def test_a_connection_the_raw_listener_recorded_reaches_the_job(monkeypatch, tmp_path, capsys):
+    """No row here reads as "the target never called back"."""
+    from dastlib import oob
+
+    job = WorkflowJob(job_id="job-1", status="running", claimed_at="2026-09-01T10:00:00Z",
+                      updated_at="2026-09-01T11:00:00Z")
+    monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime: _store([job]))
+    monkeypatch.setattr(cli_registry_mod.org_config_mod, "load_org_config", lambda root: {})
+    monkeypatch.setattr(kernel, "now_iso", lambda: "2026-09-02T12:00:00Z")
+    transport = RelayTransport(host="relay.invalid", user="svc", key="/dev/null", root=str(tmp_path),
+                               listener_unit="raw listener.service")
+    monkeypatch.setattr(cli_registry_mod.org_config_mod, "stage_transport", lambda *args: transport)
+    # Answers only for the unit it is asked about, as the relay's journal does.
+    journal = tmp_path / "journalctl"
+    journal.write_text('#!/bin/sh\n[ "$2" = "raw listener.service" ] && cat "$0.rows"\n')
+    journal.chmod(0o755)
+    (tmp_path / "journalctl.rows").write_text(json.dumps({
+        "MESSAGE": "N accepting connection from AF=2 198.51.100.7:40000 on AF=2 192.0.2.1:4444"}))
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(oob, "_run_transport",
+                        lambda argv, what: subprocess.check_output(shlex.split(argv[-1]), text=True))
+
+    result = cli_registry_mod._run_oob_capture(
+        Namespace(run_id="run-1", job="job-1", action="connections"), _runtime(tmp_path))
+
+    assert result is None
+    assert json.loads(capsys.readouterr().out)["peer"] == "198.51.100.7"

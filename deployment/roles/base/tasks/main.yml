@@ -182,10 +182,12 @@
           model-requirements.txt pins.
         quiet: true
 
-- name: Install the session-boundary prerequisites
+- name: Install the session-boundary prerequisites (docs/deployment/release.md covers a source without this version)
   ansible.builtin.apt:
     name:
-      - firejail
+      # The bound makes an older installed package an upgrade. On a host without one, the module installs whatever
+      # the source has, so what it installed is judged below.
+      - "firejail>={{ base_minimum_firejail_version }}"
       - tmux
     state: present
     install_recommends: false
@@ -200,12 +202,13 @@
   changed_when: false
   tags: [os, base, apt, gateway, triage, backup, logs]
 
-- name: Refuse a session launcher this engine cannot configure
+- name: Refuse a session launcher older than the proven series
   ansible.builtin.assert:
     that: base_firejail_version.stdout is version(base_minimum_firejail_version, '>=')
     fail_msg: >-
-      The configured APT source installs firejail {{ base_firejail_version.stdout }}; sessions need
-      {{ base_minimum_firejail_version }} or later. Move `apt_snapshot_date` to a snapshot that carries it.
+      The configured APT source installed firejail {{ base_firejail_version.stdout }}; sessions need
+      {{ base_minimum_firejail_version }} or later. Move `apt_snapshot_date` to a snapshot that carries it, reconcile
+      the exact package pins with that snapshot, run `provision`, then release again.
     quiet: true
   tags: [os, base, apt, gateway, triage, backup, logs]
 

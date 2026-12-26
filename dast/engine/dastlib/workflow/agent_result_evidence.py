@@ -163,10 +163,16 @@ def _refuse_safe_from_an_unusable_channel(runs_dir, run_id, job, verdict):
     """
     if verdict.status != VerdictStatus.SAFE:
         return
-    if not oob_mod.reached(runs_dir, run_id, job.job_id):
-        return
-    channel = oob_mod.read_channel(runs_dir, run_id, job.job_id)
-    if oob_mod.refused(runs_dir, run_id, job.job_id):
+    address = oob_mod.ChannelAddress(runs_dir, run_id, job.job_id)
+    try:
+        if not oob_mod.reached(address):
+            return
+    except oob_mod.OobError as error:
+        raise AgentResultInvalid(
+            f"check {verdict.check_id} settles `safe`, but {error} — record `inconclusive` naming the channel"
+        ) from error
+    channel = oob_mod.read_channel(address)
+    if oob_mod.refused(address):
         raise AgentResultInvalid(
             f"check {verdict.check_id} settles `safe` from an absent callback, but this job's channel "
             f"refused its poll — nothing was tested; record `inconclusive` naming the channel"

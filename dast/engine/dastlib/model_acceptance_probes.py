@@ -277,7 +277,7 @@ class _Harness:
     run_id: str
     root: Path
     runs_dir: Path
-    project_root: Path
+    boundary: session_sandbox.SessionBoundary
     config_directory: Path
     connection: object
     scan_cli: str
@@ -289,7 +289,7 @@ class _Harness:
                                            agent_profile=None, result_schema=probe.schema,
                                            prompt_file=str(self.prompt_file))
         return list(session_sandbox.build(
-            command, session_sandbox.SessionBoundary(str(self.project_root)),
+            command, self.boundary,
             used_paths=(str(workspace), str(self.config_directory)),
         ).command)
 
@@ -382,8 +382,8 @@ def _probe_outcome(probe: _Probe, harness: _Harness, redactor, sessions: list[_S
     return ProbeOutcome(probe=probe.name, passed=passed, detail=redactor(kernel_mod.one_line(detail, 600)))
 
 
-def run_acceptance(org, *, scan_cli: str, project_root: Path, prompt_file: Path, root: Path, inherited,
-                   redactor) -> AcceptanceRecord:
+def run_acceptance(org, *, scan_cli: str, boundary: session_sandbox.SessionBoundary, prompt_file: Path, root: Path,
+                   inherited, redactor) -> AcceptanceRecord:
     """Probe the selected backend and return its record; the caller decides where it is kept."""
     name, backend = claude_backend.selected_backend(org, inherited)
     run_id = f"{RUN_PREFIX}-{uuid.uuid4().hex[:8]}"
@@ -394,7 +394,7 @@ def run_acceptance(org, *, scan_cli: str, project_root: Path, prompt_file: Path,
                                            redactor=redactor, acceptance_directory=None) as connection:
         config_directory = Path(connection.environment.get("CLAUDE_CONFIG_DIR")
                                 or connection.config_directory or os.path.expanduser("~/.claude"))
-        harness = _Harness(run_id, root, runs_dir, project_root, config_directory, connection, scan_cli, prompt_file)
+        harness = _Harness(run_id, root, runs_dir, boundary, config_directory, connection, scan_cli, prompt_file)
         sessions: list[_Session] = []
         outcomes = [_probe_outcome(probe, harness, redactor, sessions) for probe in _probes(config_directory)]
         outcomes.append(_token_accounting(sessions, harness))

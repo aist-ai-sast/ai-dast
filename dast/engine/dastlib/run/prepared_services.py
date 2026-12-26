@@ -5,7 +5,7 @@ has to serve the whole run, so the preparation asks a `tmux` server of this run 
 runs behind the same read boundary as the sessions, in a namespace of its own, and outlives them. The host starts
 it for the job that prepares and ends it with everything it runs at teardown, whatever the run's environment rules: it
 is the host's own process, not a resource on the target. Its record lives in host-owned state that sessions have
-masked, and its socket in a directory `session_sandbox` hides from every session not given it.
+masked, and its socket in a directory `session_sandbox` hides from sessions.
 """
 
 from __future__ import annotations
@@ -124,11 +124,16 @@ def reach(services_dir, run_id, boundary: session_sandbox.SessionBoundary, *, st
     return str(_socket(run_id))
 
 
-def _socket(run_id) -> Path:
+def _socket_directory(run_id) -> Path | None:
     sockets = layout.services_sockets_dir()
-    if not sockets:
+    return Path(sockets, run_id) if sockets else None
+
+
+def _socket(run_id) -> Path:
+    directory = _socket_directory(run_id)
+    if directory is None:
         raise session_sandbox.SandboxUnavailable("this host has no directory under /run for a run's services' sockets")
-    return Path(sockets, run_id, "tmux")
+    return directory / "tmux"
 
 
 def _start(directory: Path, boundary: session_sandbox.SessionBoundary, environment) -> None:
@@ -189,6 +194,8 @@ def end(services_dir, run_id) -> ServicesState:
                 signal.pidfd_send_signal(descriptor, signal.SIGTERM)
             if not _exited(descriptor, _END_SECONDS):
                 return ServicesState.RUNNING
-            shutil.rmtree(_socket(run_id).parent, ignore_errors=True)
-            return ServicesState.ENDED
+            current = ServicesState.ENDED
+        # Owed however the server went: one that died by itself, or never started, leaves its directory too.
+        if sockets := _socket_directory(run_id):
+            shutil.rmtree(sockets, ignore_errors=True)
         return current

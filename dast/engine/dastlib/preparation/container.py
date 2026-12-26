@@ -16,7 +16,7 @@ from dastlib.preparation.container_models import (
     ObjectInspection,
 )
 from dastlib.preparation.models import PreparationReceipt, PreparationSettings
-from dastlib.run import memory_kills, runner_host
+from dastlib.run import memory_kills, session_processes
 
 _IMAGE_INSPECTION = TypeAdapter(tuple[ObjectInspection], config=ConfigDict(hide_input_in_errors=True))
 _CONTAINER_INSPECTION = TypeAdapter(tuple[ContainerInspection], config=ConfigDict(hide_input_in_errors=True))
@@ -235,7 +235,8 @@ class ContainerExecutor:
                 return process.returncode
             finally:
                 if process.poll() is None:
-                    runner_host.stop_owned_process(process, grace_seconds=1, poll_seconds=self.settings.poll_seconds)
+                    session_processes.stop_owned_process(
+                        process, grace_seconds=1, poll_seconds=self.settings.poll_seconds)
                 process.wait()
                 reader.join()
 

@@ -122,21 +122,24 @@ the pinned test images remain available for subsequent runs.
 ## Session boundary and prepared services on real processes
 
 The cases that start real sessions skip where `firejail` or `tmux` is not installed. Where `firejail` is installed
-and does not confine, as in an ordinary container, they fail. Run them before a release that changes the session boundary, the services a run keeps, or teardown:
+and does not confine, as in an ordinary container, they fail. Run them before a release that changes the session
+boundary, the services a run keeps, or teardown:
 
 ```sh
 docker build --target tests -t dast-tests:base -f tests/containers/Dockerfile .
 docker run --rm --pid=host --privileged --user tests --env HOME=/home/tests \
+  --tmpfs /run/user/1000:uid=1000,mode=0700 \
   --env PYTHONDONTWRITEBYTECODE=1 \
   --mount "type=bind,src=$PWD,dst=/workspace,readonly" \
   dast-tests:base \
   pytest -q -rs -p no:cacheprovider \
   tests/unit/test_prepared_services.py tests/unit/test_session_sandbox.py \
-  tests/unit/test_onboarding_worker.py
+  tests/unit/test_onboarding_worker.py tests/unit/test_model_acceptance_boundary.py
 ```
 
 The launcher is root's and recognises a container by the processes it sees, hence both options; the tests run as
-an ordinary account. A skipped case in this lane is a failed check, except the raw-socket one, which needs `nmap`.
+an ordinary account. A skipped case in this lane is a failed check, except those about the account's
+service manager: a container runs none, and a provisioned host does.
 
 ## Temporary inbox and verified account acceptance
 
@@ -246,8 +249,8 @@ directory outside `/tmp` and `/var/tmp`. Pass that
 directory to the suite as `DAST_LIVE_ACCEPTANCE_DIR`; each live case copies the record
 into its own isolated history and skips with that instruction when it is missing.
 
-The container options let `firejail` confine the CLI; the source checkout remains read-only. On a Linux container host, supply a model
-endpoint reachable from that container. Do not disable the DAST namespace to make
+The container options let `firejail` confine the CLI; the source checkout remains read-only. On a Linux
+container host, supply a model endpoint reachable from that container. Do not disable the DAST namespace to make
 the test pass. For an authenticated backend, set `DAST_LIVE_AUTH_TOKEN_ENV` to the
 name of a protected variable and pass that variable into the container.
 The test selects the Ollama provider by default and discovers the model's running

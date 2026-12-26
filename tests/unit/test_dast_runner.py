@@ -363,8 +363,9 @@ def test_session_recovery_rejects_a_registry_identity_not_derived_from_its_job(t
             process_state=runner.session_registry_mod.ProcessState.RUNNING,
         ),
     )
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_alive", lambda _pid: True)
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda _pid, _session_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        runner.session_processes_mod, "process_is_the_session_for", lambda _pid, _session_id, *_args: True)
 
     assert runner._live_sessions_for_run(str(tmp_path), RUN_ID) == ()
 
@@ -392,8 +393,9 @@ def test_a_session_serving_a_later_attempt_than_it_opened_is_still_found_live(tm
             process_state=runner.session_registry_mod.ProcessState.RUNNING,
         ),
     )
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_alive", lambda _pid: True)
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda _pid, _session_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        runner.session_processes_mod, "process_is_the_session_for", lambda _pid, _session_id, *_args: True)
 
     live = runner._live_sessions_for_run(str(tmp_path), RUN_ID)
 
@@ -450,7 +452,7 @@ def test_a_claimed_run_whose_session_is_still_alive_is_scheduled_for_recovery_on
     _publish(spool_root)
     runner._claim(spool.run_dir(spool_root, RUN_ID))
     _register_live_session(runner, tmp_path, os.getpid())
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
 
     recovery = _recovery(runner, spool_root, tmp_path)
     supervise, released = _releasing_supervisor()
@@ -512,7 +514,7 @@ def test_an_adopted_one_shot_fails_its_lost_result_claim_then_drives_the_run_on(
     monkeypatch.setattr(runner, "_bridge_result_into_spool", recording_bridge)
     monkeypatch.setattr(runner.spool, "write_exit_status", recording_status)
     # Treat the registered process as already gone; the result pipe disappeared with its supervisor.
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_alive", lambda pid: False)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_alive", lambda pid: False)
     failures = []
     monkeypatch.setattr(
         runner.runner_jobs_mod,
@@ -588,7 +590,7 @@ def test_a_live_run_is_adopted_once_however_often_the_sweep_runs(spool_root, tmp
     _publish(spool_root)
     runner._claim(spool.run_dir(spool_root, RUN_ID))
     _register_live_session(runner, tmp_path, os.getpid())
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
 
     started = []
     supervise, ran = _releasing_supervisor(started)
@@ -616,14 +618,14 @@ def test_an_adopted_run_is_not_raced_to_the_exit_file_by_the_sweep(spool_root, t
     _publish(spool_root)
     runner._claim(spool.run_dir(spool_root, RUN_ID))
     _register_live_session(runner, tmp_path, os.getpid())
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
 
     recovery = _recovery(runner, spool_root, tmp_path)
     supervise, released = _releasing_supervisor()
     monkeypatch.setattr(recovery, "_supervise", supervise)
     assert recovery.sweep() == []  # adopted while alive
 
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_alive", lambda pid: False)  # the session ends
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_alive", lambda pid: False)  # the session ends
 
     assert recovery.sweep() == []  # left to its own thread, not settled here
     assert spool.read_exit_status(spool_root, RUN_ID) is None
@@ -641,7 +643,7 @@ def test_serve_sweeps_and_keeps_one_recovery_across_passes(spool_root, tmp_path,
     _publish(spool_root)
     runner._claim(spool.run_dir(spool_root, RUN_ID))
     _register_live_session(runner, tmp_path, os.getpid())
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
 
     adopted = []
     supervise, ran = _releasing_supervisor(adopted)
@@ -702,7 +704,7 @@ def test_an_adopted_run_whose_thread_dies_is_returned_to_the_sweep(spool_root, t
     _publish(spool_root)
     runner._claim(spool.run_dir(spool_root, RUN_ID))
     _register_live_session(runner, tmp_path, os.getpid())
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
 
     recovery = _recovery(runner, spool_root, tmp_path)
 
@@ -724,7 +726,7 @@ def test_an_adopted_run_whose_thread_dies_is_returned_to_the_sweep(spool_root, t
     assert ran.wait(5), "the adoption thread never ran"
 
     assert recovery._adopted == set()
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_alive", lambda pid: False)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_alive", lambda pid: False)
     assert recovery.sweep() == [RUN_ID]
     assert spool.read_exit_status(spool_root, RUN_ID) is not None
 
@@ -737,7 +739,7 @@ def test_a_thread_that_finishes_before_adopt_returns_does_not_leave_the_run_mark
     _publish(spool_root)
     runner._claim(spool.run_dir(spool_root, RUN_ID))
     _register_live_session(runner, tmp_path, os.getpid())
-    monkeypatch.setattr(runner.runner_host_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
+    monkeypatch.setattr(runner.session_processes_mod, "process_is_the_session_for", lambda pid, run_id, *_args: True)
     recovery = _recovery(runner, spool_root, tmp_path)
 
     def hand_back_that_fails(run_id, pid):
@@ -1060,7 +1062,8 @@ def test_stop_escalation_signals_the_session_process_group(spool_root, monkeypat
     monkeypatch.setattr(runner.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(runner.os, "killpg", lambda pgid, sig: signalled.update(pgid=pgid, sig=sig))
 
-    runner.runner_host_mod.watch_for_stop(process=_Alive(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
+    runner.session_processes_mod.watch_for_stop(
+        process=_Alive(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
 
     assert signalled["pgid"] == 5150
 
@@ -1079,7 +1082,8 @@ def test_no_signal_is_sent_while_no_stop_was_requested(spool_root, monkeypatch):
 
     monkeypatch.setattr(runner.os, "killpg", lambda *_args: signalled.append(_args))
 
-    runner.runner_host_mod.watch_for_stop(process=_Finishes(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
+    runner.session_processes_mod.watch_for_stop(
+        process=_Finishes(), sentinel_path=sentinel, grace_seconds=0, poll_seconds=0)
 
     assert signalled == []
 
@@ -1174,7 +1178,7 @@ def test_a_cooperative_stop_is_mirrored_where_the_session_polls_for_it(spool_roo
             self._polls += 1
             return None if self._polls < 2 else 0
 
-    runner.runner_host_mod.watch_for_stop(
+    runner.session_processes_mod.watch_for_stop(
         process=_AliveThenGone(),
         sentinel_path=spool_sentinel,
         grace_seconds=3600,

@@ -54,6 +54,7 @@ from dastlib.run import (  # noqa: E402
     runner_host as runner_host_mod,
     runner_jobs as runner_jobs_mod,
     runner_packages as runner_packages_mod,
+    session_processes as session_processes_mod,
     session_registry as session_registry_mod,
     snapshot_runtime as snapshot_runtime_mod,
 )
@@ -106,14 +107,14 @@ def _claim(run_directory: str) -> bool:
 
 
 
-_process_is_the_session_for = runner_host_mod.process_is_the_session_for
-_AdoptedSession = runner_host_mod.AdoptedSession
-_stop_sessions = runner_host_mod.stop_sessions
+_process_is_the_session_for = session_processes_mod.process_is_the_session_for
+_AdoptedSession = session_processes_mod.AdoptedSession
+_stop_sessions = session_processes_mod.stop_sessions
 
 
 def _live_sessions_for_run(project_root: str, run_id: str, *, runs_dir: str = ""):
     scan_run_dir = run_folder.run_dir(runs_dir, run_id) if runs_dir else _scan_run_dir(project_root, run_id)
-    return runner_host_mod.live_sessions_for_run(os.path.dirname(scan_run_dir), run_id)
+    return session_processes_mod.live_sessions_for_run(os.path.dirname(scan_run_dir), run_id)
 
 
 def _claimed_unfinished_runs(runs_root: str) -> list[tuple[str, str]]:

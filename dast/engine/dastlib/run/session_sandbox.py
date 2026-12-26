@@ -32,7 +32,21 @@ _CONFINEMENT = (
     "--quiet", "--noprofile", "--ignore=nonewprivs", "--caps.keep=net_raw,net_admin,net_bind_service",
     "--ipc-namespace", "--private-tmp", "--deterministic-exit-code", "--deterministic-shutdown",
     "--writable-var", "--writable-var-log", "--allusers",
+    # Host services that would run a command for this account outside its session: cron and at, and the account's
+    # own service manager.
+    "--blacklist=/var/spool/cron", "--dbus-user=none",
 )
+
+#: What a session keeps of its caller's environment although the launch would change it: the launcher sets SHELL to
+#: the account's, and the C library removes the others from a setuid program. The rest of what it removes,
+#: `LD_PRELOAD` among them, stays removed.
+_KEPT_VARIABLES = (
+    "SHELL", "TZDIR", "LD_LIBRARY_PATH", "LOCPATH", "NLSPATH", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS",
+    "RESOLV_HOST_CONF",
+)
+
+#: Where a program looks for its scratch directory. The C library removes the first from a setuid program.
+_SCRATCH_VARIABLES = ("TMPDIR", "TMP", "TEMP")
 
 #: Replaced by empty directories of the session's own, so nothing a session needs may lie there.
 _PRIVATE_TEMPORARY = ("/tmp", "/var/tmp")  # noqa: S108 — named to refuse them, not to write there
@@ -42,8 +56,9 @@ _SYSTEM_MOUNTS = ("/dev", "/proc", "/sys", "/run/firejail", *_PRIVATE_TEMPORARY)
 
 _PROBE_SECONDS = 30
 
-#: The launcher's own bound on the command it is given, quoted and joined. No setting raises it.
-_COMMAND_BYTES = 128 * 1024
+#: The longest command a session is given: the launcher's fixed 128 KiB for all of it, quoted and joined, less a
+#: reserve for what `build` puts before the command.
+_COMMAND_BYTES = (128 - 8) * 1024
 
 #: Tells a job where its run's services are asked for.
 SERVICES_SOCKET_ENV = "DAST_SERVICES_SOCKET"
@@ -60,10 +75,22 @@ class SessionBoundary:
     project_root: str
     masked_paths: tuple[str, ...] = ()
 
+    @classmethod
+    def of(cls, project, scenario_masks=()) -> SessionBoundary:
+        """The boundary of a session of this project layout: what its scenario hides, and always the host's own
+        preparation state, which holds staged secrets."""
+        return cls(project.project_root, (*scenario_masks, project.preparation_dir))
+
+    def __post_init__(self):
+        relative = tuple(path for path in self.masked_paths if not os.path.isabs(path))
+        if relative:
+            # This process and the confined one have different working directories.
+            raise ValueError("a session read boundary is not absolute: " + ", ".join(relative))
+
 
 @dataclass(frozen=True)
 class ReadOnlyRoot:
-    """A session that may change nothing on the host but these paths, and sees none of the account's own keys."""
+    """A session that sees the host's file systems read-only but for these paths, and none of `_PRIVATE_HOME_DIRS`."""
 
     writable_paths: tuple[str, ...]
 
@@ -104,6 +131,25 @@ def _directly(command, *, chdir="", env=()) -> list[str]:
     shell, which reads its startup files first and may be none at all."""
     return ["/usr/bin/env", *([f"--chdir={chdir}"] if chdir else []), *(f"{name}={value}" for name, value in env),
             *map(str, command)]
+
+
+def refuse_unlaunchable(command) -> None:
+    """Raise when this command is longer than a session is given."""
+    # As the launcher quotes them: a space and two quotes around each, and four more for a quote inside.
+    size = sum(len(os.fsencode(value)) + 3 + 4 * value.count("'") for value in map(str, command))
+    if size >= _COMMAND_BYTES:
+        raise SandboxUnavailable(f"the command is {size} bytes long and a session takes less than {_COMMAND_BYTES}; "
+                                 "long content belongs in a file the command names")
+
+
+def _kept_environment(read_only_root) -> dict[str, str]:
+    kept = {name: os.environ[name] for name in _KEPT_VARIABLES if name in os.environ}
+    for name in _SCRATCH_VARIABLES:
+        if directory := os.environ.get(name):
+            # A session cannot use the host's behind a read-only root, nor one below the /tmp its own replaces.
+            reachable = not read_only_root and not _below(os.path.realpath(directory), _PRIVATE_TEMPORARY)
+            kept[name] = directory if reachable else "/tmp"  # noqa: S108 — the session's own
+    return kept
 
 
 def _below(path: str, roots) -> bool:
@@ -158,31 +204,25 @@ def build(
 
     The session keeps the caller's network; execution profiles own network isolation. It outlives a supervisor that
     died, and `session_id` names it on the launcher's command line for a command that carries no identity of its
-    own. `used_paths` are what the command works in besides the project. The sockets of every run's services are
-    hidden from it, except the one it is given as `services_socket`. A mask the host has not populated yet is
-    created first, so that a declared boundary is never reduced to nothing.
-
-    Every path must be absolute: this process and the confined one have different working directories.
-    `resolve_project_layout` guarantees it for the addresses the engine composes, and a caller that receives a mask
-    from another process refuses a relative one itself, where it can say whose fault it is.
+    own. `used_paths` are what the command works in besides the project. Every run's services sockets are hidden from
+    it; a session given its run's own as `services_socket` keeps that one, and sees those of runs that begin
+    preparing after it. A mask the host has not populated yet is created first, so that a declared boundary is never
+    reduced to nothing.
     """
+    refuse_unlaunchable(command)
     project = os.path.abspath(boundary.project_root)
     for path in (project, *map(str, used_paths), *(read_only_root.writable_paths if read_only_root else ())):
         if _below(os.path.realpath(path), _PRIVATE_TEMPORARY):
             raise SandboxUnavailable(f"a session has a temporary directory of its own and cannot reach {path}")
-    given = ((SERVICES_SOCKET_ENV, services_socket),) if services_socket else ()
-    started = _directly(command, chdir=project, env=(*env, *given))
-    # As the launcher quotes them: a space and two quotes around each, and four more for a quote inside.
-    size = sum(len(os.fsencode(value)) + 3 + 4 * value.count("'") for value in started)
-    if size >= _COMMAND_BYTES:
-        raise SandboxUnavailable(f"the command is {size} bytes long and a session's launcher takes less than "
-                                 f"{_COMMAND_BYTES}; put long content in a file and name the file")
+    given = {SERVICES_SOCKET_ENV: services_socket} if services_socket else {}
+    environment = {**_kept_environment(read_only_root), **dict(env), **given}
+    started = _directly(command, chdir=project, env=environment.items())
     argv = [_launcher(), *_CONFINEMENT]
     if session_id:
         argv.append(name_argument(session_id))
     if read_only_root:
         argv.extend(_read_only(read_only_root, project))
-    masks = tuple(str(path) for path in boundary.masked_paths if str(path).strip())
+    masks = tuple(map(str, boundary.masked_paths))
     for path in masks:
         os.makedirs(path, exist_ok=True)
     argv.extend(f"--blacklist={path}" for path in (*_hidden_sockets(services_socket), *masks))

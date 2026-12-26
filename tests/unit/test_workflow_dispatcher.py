@@ -14,6 +14,7 @@ from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.plan_models import PHASES, PlanRow, RunPhase, RunState
 from dastlib.domain.workflow_models import (
+    REPAIR_SCOPE,
     FailureCause,
     GrantedAuthority,
     JobLedger,
@@ -29,6 +30,7 @@ from dastlib.run import (
     host_toolchain as host_toolchain_mod,
     operator_actions as operator_actions_mod,
     repair as repair_mod,
+    repair_staging as repair_staging_mod,
     skill_updates as skill_updates_mod,
 )
 from dastlib.scenarios import registry as scenarios_registry_mod
@@ -1495,7 +1497,7 @@ def test_phase_six_repairs_a_missing_decision_trace_before_the_between_wave_sync
     assert repair.job_id.startswith("repair-phase-6-wave-1-decisions-")
     assert "admin bypass" in repair.work_order.objective
     assert repair.agent_contract == "repair"
-    assert repair.work_order.repair_scope == repair_mod.REPAIR_SCOPE
+    assert repair.work_order.repair_scope == REPAIR_SCOPE
     assert repair.work_order.repair_destinations == ["decisions.json"]
     assert [row.model_dump(by_alias=True, exclude_unset=True) for row in repair.work_order.repair_decision_keys] == [
         {
@@ -1506,7 +1508,7 @@ def test_phase_six_repairs_a_missing_decision_trace_before_the_between_wave_sync
     ]
     assert engine_mod.WAVE_BARRIER not in stages.calls
 
-    stage = pathlib.Path(repair_mod.staging_dir(str(runs_dir), run_id, repair.job_id, repair.attempt))
+    stage = pathlib.Path(repair_staging_mod.staging_dir(str(runs_dir), run_id, repair.job_id, repair.attempt))
     stage.parent.mkdir(mode=0o700)
     stage.mkdir(mode=0o700)
     (stage / "decisions.json").write_text(
@@ -4221,7 +4223,7 @@ def _channel_for(tmp_path, job_id, payload):
     from dastlib import oob as oob_mod
 
     runs_dir = str(tmp_path / "project" / "runs")
-    path = pathlib.Path(oob_mod.channel_file(runs_dir, "run-prepared-check", job_id))
+    path = pathlib.Path(oob_mod.channel_file(oob_mod.ChannelAddress(runs_dir, "run-prepared-check", job_id)))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -7802,7 +7804,7 @@ def _job_reached_for_the_channel(layout, run_id, job_id, *, reached):
     if reached:
         from dastlib import oob as oob_mod
 
-        oob_mod.record_reach(layout.runs_dir, run_id, job_id, "poll")
+        oob_mod.record_reach(oob_mod.ChannelAddress(layout.runs_dir, run_id, job_id), "poll")
 
 
 def test_a_blind_check_may_not_settle_safe_when_its_channel_was_never_usable(tmp_path):
@@ -7894,7 +7896,7 @@ def test_the_same_verdict_stands_once_the_job_had_a_working_channel(tmp_path):
 
     agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
     _job_reached_for_the_channel(layout, decision.run_id, claim.job_id, reached=True)
-    channel = pathlib.Path(oob_mod.channel_file(layout.runs_dir, decision.run_id, claim.job_id))
+    channel = pathlib.Path(oob_mod.channel_file(oob_mod.ChannelAddress(layout.runs_dir, decision.run_id, claim.job_id)))
     channel.parent.mkdir(parents=True, exist_ok=True)
     channel.write_text(
         json.dumps(
@@ -7924,7 +7926,7 @@ def test_a_safe_is_refused_when_the_poll_told_the_job_nothing_was_tested(tmp_pat
     from dastlib import oob as oob_mod
 
     agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
-    channel = pathlib.Path(oob_mod.channel_file(layout.runs_dir, decision.run_id, claim.job_id))
+    channel = pathlib.Path(oob_mod.channel_file(oob_mod.ChannelAddress(layout.runs_dir, decision.run_id, claim.job_id)))
     channel.parent.mkdir(parents=True, exist_ok=True)
     channel.write_text(
         json.dumps(
@@ -7938,7 +7940,7 @@ def test_a_safe_is_refused_when_the_poll_told_the_job_nothing_was_tested(tmp_pat
         ),
         encoding="utf-8",
     )
-    oob_mod.record_reach(layout.runs_dir, decision.run_id, claim.job_id, "poll", refused=True)
+    oob_mod.record_reach(oob_mod.ChannelAddress(layout.runs_dir, decision.run_id, claim.job_id), "poll", refused=True)
     result = _grouped_result(claim)
     result["run_id"] = decision.run_id
 
@@ -8400,7 +8402,7 @@ def test_repair_records_a_missing_host_tool_without_requesting_or_misclassifying
             agent_execution_version=1,
             purpose="troubleshoot",
             phase="8",
-            repair_scope=repair_mod.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             repair_destinations=["decisions.json"],
         ),
     )
@@ -8649,7 +8651,7 @@ def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publish
             phase="6",
             inputs=[_repair_identity()],
             required_outputs=["decision-traces"],
-            repair_scope=repair_mod.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             repair_source="check_results.json and decisions.json",
             repair_destinations=["decisions.json"],
             repair_decision_keys=[
@@ -8662,7 +8664,7 @@ def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publish
         ),
     )
     claim = store.claim(run_id, "runner", job_id="repair-decisions-1")
-    stage = pathlib.Path(repair_mod.staging_dir(str(runs_dir), run_id, claim.job_id, claim.attempt))
+    stage = pathlib.Path(repair_staging_mod.staging_dir(str(runs_dir), run_id, claim.job_id, claim.attempt))
     stage.parent.mkdir(mode=0o700)
     stage.mkdir(mode=0o700)
     (stage / "decisions.json").write_text(

@@ -1009,7 +1009,7 @@ def _run_with_channel(isolated_dast, run_id, job_id, channel):
     runs_dir = isolated_dast.history_dir / "runs"
     (runs_dir / run_id).mkdir(parents=True, exist_ok=True)
     if channel is not None:
-        path = Path(oob_mod.channel_file(str(runs_dir), run_id, job_id))
+        path = Path(oob_mod.channel_file(oob_mod.ChannelAddress(str(runs_dir), run_id, job_id)))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(channel), encoding="utf-8")
     return runs_dir
@@ -1074,13 +1074,37 @@ def test_oob_records_the_visit_even_when_it_refuses_so_a_blind_safe_can_be_caugh
     runtime = isolated_dast.load_runtime()
 
     assert _oob(isolated_dast, runtime, "poll", run_id) == 4
-    assert oob_mod.reached(str(runs_dir), run_id, _JOB)
-    assert not oob_mod.reached(str(runs_dir), run_id, "row-floor-XSS-2")
+    assert oob_mod.reached(oob_mod.ChannelAddress(str(runs_dir), run_id, _JOB))
+    assert not oob_mod.reached(oob_mod.ChannelAddress(str(runs_dir), run_id, "row-floor-XSS-2"))
 
     # A mistyped run id is answered, not filed: it must not leave a run folder behind for a run that
     # does not exist, which the history index would then have to explain.
     assert _oob(isolated_dast, runtime, "poll", "2026-06-22_qa_lite") == 4
     assert not (runs_dir / "2026-06-22_qa_lite").exists()
+
+
+@pytest.mark.parametrize("stored", [{}, {"oob": {"token": "filed under another field"}}])
+def test_oob_poll_without_the_declared_server_token_is_an_untested_claim(
+        isolated_dast, monkeypatch, tmp_path, capsys, stored):
+    """Polling without the token would fail for a reason the server's answer does not name."""
+    from dastlib import oob as oob_mod
+
+    run_id = "2026-06-22_qa_light"
+    runs_dir = _run_with_channel(isolated_dast, run_id, _JOB, _BOUND_CHANNEL)
+    store = tmp_path / "creds.json"
+    store.write_text(json.dumps(stored))
+    store.chmod(0o600)
+    isolated_dast.overlay_org(oob={"token_ref": "oob"}, creds_path=str(store))
+    isolated_dast.export_env(monkeypatch)
+    runtime = isolated_dast.load_runtime()
+
+    assert _oob(isolated_dast, runtime, "poll", run_id) == 4
+    assert "the credentials store" in capsys.readouterr().err
+    assert oob_mod.refused(oob_mod.ChannelAddress(str(runs_dir), run_id, _JOB))
+    # What only reads this host's record needs no token: a check still finds what already arrived.
+    capsys.readouterr()
+    assert not _oob(isolated_dast, runtime, "status", run_id)
+    assert json.loads(capsys.readouterr().out)["status"] == "bound"
 
 
 def test_oob_poll_exits_zero_and_names_what_arrived_without_reprinting_the_bodies(
@@ -1103,7 +1127,8 @@ def test_oob_poll_exits_zero_and_names_what_arrived_without_reprinting_the_bodie
     assert status is None
     assert "1 interaction(s)" in printed
     # The whole path: a check opens the file without knowing how a run folder is laid out.
-    assert f"records in {oob_mod.interactions_file(str(isolated_dast.history_dir / 'runs'), run_id, _JOB)}\n" in printed
+    address = oob_mod.ChannelAddress(str(isolated_dast.history_dir / "runs"), run_id, _JOB)
+    assert f"records in {oob_mod.interactions_file(address)}\n" in printed
     assert "akia." in printed
     assert "secret" not in printed
 

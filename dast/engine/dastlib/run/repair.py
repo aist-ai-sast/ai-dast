@@ -1,8 +1,7 @@
-"""Filesystem boundary for late-phase repair sessions.
+"""Publication of what a late-phase repair session authored.
 
-Repair agents may inspect the project and authoritative run facts, but they author candidate derived
-artifacts only in their staging directory. Publication remains an engine operation after validation; this
-module never treats a write in staging as an accepted run artifact.
+A repair writes candidates in its staging directory (`repair_staging`). This module validates them and publishes
+the accepted ones; it never treats a write in staging as an accepted run artifact.
 """
 
 from __future__ import annotations
@@ -12,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import stat
 from dataclasses import dataclass
 
 from pydantic import ValidationError
@@ -35,10 +33,8 @@ from dastlib.findings import (
     check_publication as check_publication_mod,
 )
 from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod, session_sandbox as session_sandbox_mod
+from dastlib.run import lifecycle as lifecycle_mod, repair_staging as repair_staging_mod
 
-REPAIR_SCOPE = workflow_models_mod.REPAIR_SCOPE
-_SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _PRIMARY_FINDING_DESTINATION = re.compile(
     r"finding-reports/([A-Za-z0-9][A-Za-z0-9._-]{0,127})/"
     r"([A-Za-z0-9][A-Za-z0-9._-]{0,255}\.json)"
@@ -58,17 +54,7 @@ _REPAIRABLE_PRIMARY_FIELDS = frozenset(
     }
 )
 
-#: The boundary is one mechanism for every confined session; repair keeps the name its callers catch.
-RepairSandboxUnavailable = session_sandbox_mod.SandboxUnavailable
-
-
 RepairPublicationError = workflow_models_mod.RepairResultInvalid
-
-
-@dataclass(frozen=True)
-class RepairSandbox:
-    staging_dir: str
-    command: tuple[str, ...]
 
 
 def _sha256(path: str) -> str:
@@ -94,6 +80,8 @@ def _json_object(path: str) -> tuple[dict, str]:
 
 
 RepairPublication = workflow_models_mod.RepairPublication
+CommittedPublication = workflow_models_mod.CommittedPublication
+RepairCommit = workflow_models_mod.RepairCommit
 
 
 def validate_result_manifest(result) -> tuple[RepairPublication, ...]:
@@ -104,7 +92,8 @@ def validate_result_manifest(result) -> tuple[RepairPublication, ...]:
 def validate_staged_candidates(store, run_id, job, result) -> tuple[RepairPublication, ...]:
     """Resolve every declared candidate inside the owned staging boundary without publishing it."""
     manifest = validate_result_manifest(result)
-    stage = _secure_staging_dir(store.runs_dir, run_id, job.job_id, job.session_attempts.start, create=False)
+    stage = repair_staging_mod.secure_staging_dir(
+        store.runs_dir, run_id, job.job_id, job.session_attempts.start, create=False)
     for publication in manifest:
         candidate = _inside_regular_file(stage, publication.staged_path)
         _json_object(candidate)
@@ -112,70 +101,8 @@ def validate_staged_candidates(store, run_id, job, result) -> tuple[RepairPublic
     return manifest
 
 
-def is_repair_decision(decision) -> bool:
-    work_order = decision.get("work_order") if isinstance(decision, dict) else None
-    return isinstance(work_order, dict) and work_order.get("repair_scope") == REPAIR_SCOPE
-
-
-def staging_dir(runs_dir: str, run_id: str, job_id: str, session_attempt: int) -> str:
-    """One contained staging directory per repair session, so a continued one finds what it already wrote.
-
-    `session_attempt` is the attempt that opened the session; identifiers never become traversal components.
-    """
-    if not run_id or not _SAFE_COMPONENT.fullmatch(str(job_id or "")) or int(session_attempt) < 1:
-        raise ValueError("repair staging requires a safe job id and positive attempt")
-    run_directory = os.path.abspath(run_folder.run_dir(runs_dir, run_id))
-    root = os.path.abspath(os.path.join(run_directory, "work", "repair-staging"))
-    candidate = os.path.abspath(os.path.join(root, f"{job_id}-{int(session_attempt)}"))
-    if os.path.commonpath((root, candidate)) != root or candidate == root:
-        raise ValueError("repair staging escaped its owning run")
-    return candidate
-
-
-def _secure_staging_dir(runs_dir: str, run_id: str, job_id: str, session_attempt: int, *, create: bool) -> str:
-    """Resolve the existing staging path only through runner-owned private directories."""
-    stage = staging_dir(runs_dir, run_id, job_id, session_attempt)
-    root = os.path.dirname(stage)
-    run_work = os.path.abspath(os.path.join(run_folder.run_dir(runs_dir, run_id), "work"))
-    if not os.path.isdir(run_work):
-        raise RepairSandboxUnavailable("repair run work directory does not exist")
-    for path in (root, stage):
-        if create:
-            try:
-                os.mkdir(path, 0o700)
-            except FileExistsError:
-                pass
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            descriptor = os.open(path, flags)
-        except OSError as error:
-            raise RepairSandboxUnavailable(
-                f"repair staging component is not a safe directory: {path}: {error}"
-            ) from error
-        try:
-            metadata = os.fstat(descriptor)
-            if (
-                not stat.S_ISDIR(metadata.st_mode)
-                or metadata.st_uid != os.geteuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o700
-            ):
-                raise RepairSandboxUnavailable("repair staging directories must be runner-owned mode 0700")
-        finally:
-            os.close(descriptor)
-        real = os.path.realpath(path)
-        if real != os.path.abspath(path) or os.path.commonpath((run_work, real)) != run_work:
-            raise RepairSandboxUnavailable("repair staging path contains a symlink or escapes run work")
-    return stage
-
-
-def submission_paths(runs_dir: str, run_id: str, job_id: str, session_attempt: int) -> tuple[str, str]:
-    """The two mutually exclusive structured outcomes a confined repair session may author."""
-    stage = _secure_staging_dir(runs_dir, run_id, job_id, session_attempt, create=False)
-    return os.path.join(stage, "result.json"), os.path.join(stage, "error.json")
-
-
 def _destination(store, run_id: str, relative: str) -> str:
-    if relative == "decisions.json":
+    if relative == run_folder.DECISIONS_FILE:
         return run_folder.decisions_file(store.runs_dir, run_id)
     primary = _PRIMARY_FINDING_DESTINATION.fullmatch(relative)
     if primary and store.reports_dir:
@@ -189,13 +116,22 @@ def _destination(store, run_id: str, relative: str) -> str:
     )
 
 
-@dataclass(frozen=True)
-class DecisionRepairCandidate:
-    publication: RepairPublication
-    destination: str
-    traces: analysis_models_mod.DecisionTraceSet
-    before_sha256: str
-    before_text: str
+def _record_commit(store, run_id, job, publications) -> RepairCommit:
+    return store._record_repair_commit(
+        run_id, job.job_id,
+        RepairCommit(version=1, committed_at=kernel_mod.now_iso(), publications=tuple(publications)))
+
+
+def _announce_commit(store, run_id, job, committed: RepairCommit) -> None:
+    changes = ", ".join(
+        f"{row.destination} {row.before_sha256[:12]}->{row.after_sha256[:12]}" for row in committed.publications)
+    store.record_event(
+        run_id,
+        WorkflowOperation.REPAIR_PUBLISHED,
+        f"repair {job.job_id} published {changes}",
+        phase=job.phase,
+        once=True,
+    )
 
 
 def _commit_decision_repair(store, run_id, job, row, stage, redactor):
@@ -230,13 +166,7 @@ def _commit_decision_repair(store, run_id, job, row, stage, redactor):
         if trace is None or not trace.is_adequate_for_finding():
             raise RepairPublicationError(f"decision repair did not supply an adequate trace for {identity.key!r}")
     before_hash = _destination_hash(destination)
-    prepared = DecisionRepairCandidate(
-        publication=row,
-        destination=destination,
-        traces=traces,
-        before_sha256=before_hash,
-        before_text=kernel_mod.read_text(destination) if before_hash != ABSENT_DESTINATION else "",
-    )
+    before_text = kernel_mod.read_text(destination) if before_hash != ABSENT_DESTINATION else ""
     with lifecycle_mod.transaction(store.runs_dir, run_id):
         for identity in required:
             check_publication_mod.store_decision_trace(
@@ -248,28 +178,16 @@ def _commit_decision_repair(store, run_id, job, row, stage, redactor):
                 trace=traces.get(str(identity.key)),
                 redactor=redactor,
             )
-        actual_after = _sha256(destination)
-        committed = {
-            "version": 1,
-            "committed_at": kernel_mod.now_iso(),
-            "publications": [
-                {
-                    "destination": row.destination,
-                    "before_sha256": before_hash,
-                    "after_sha256": actual_after,
-                    "diff": _bounded_diff(prepared.before_text, kernel_mod.read_text(destination), redactor),
-                    "reason": row.reason,
-                }
-            ],
-        }
-        store._record_repair_commit(run_id, job.job_id, committed)
-    store.record_event(
-        run_id,
-        WorkflowOperation.REPAIR_PUBLISHED,
-        f"repair {job.job_id} published decisions.json {before_hash[:12]}->{actual_after[:12]}",
-        phase=job.phase,
-        once=True,
-    )
+        committed = _record_commit(store, run_id, job, [
+            CommittedPublication(
+                destination=row.destination,
+                before_sha256=before_hash,
+                after_sha256=_sha256(destination),
+                diff=_bounded_diff(before_text, kernel_mod.read_text(destination), redactor),
+                reason=row.reason,
+            )
+        ])
+    _announce_commit(store, run_id, job, committed)
     shutil.rmtree(stage, ignore_errors=True)
     return committed
 
@@ -483,8 +401,8 @@ class PreparedRepairPublication:
 class RepairCommitState:
     ledger: object
     job: object
-    result: dict
     manifest: tuple[RepairPublication, ...]
+    committed: RepairCommit | None
 
 
 def _load_repair_commit_state(store, run_id, job_id, attempt):
@@ -493,7 +411,7 @@ def _load_repair_commit_state(store, run_id, job_id, attempt):
     if (
         job is None
         or job.status not in {JobStatus.PUBLICATION_PENDING, JobStatus.COMPLETED}
-        or getattr(job, "repair_scope", "") != REPAIR_SCOPE
+        or getattr(job, "repair_scope", "") != workflow_models_mod.REPAIR_SCOPE
         or int(job.attempt) != int(attempt)
     ):
         raise RepairPublicationError("only the matching publication-pending repair attempt may be published")
@@ -505,45 +423,26 @@ def _load_repair_commit_state(store, run_id, job_id, attempt):
     if job.status == JobStatus.PUBLICATION_PENDING:
         if "repair_commit" in result:
             raise RepairPublicationError("publication-pending repair result contains a forged repair_commit")
-        manifest = validate_result_manifest(result)
+        manifest, committed = validate_result_manifest(result), None
     else:
-        if set(result) != {"outcome", "outputs", "repair_publications", "repair_commit"}:
-            raise RepairPublicationError("completed repair result has no committed publication record")
-        manifest = validate_result_manifest(
-            {
-                "outcome": result["outcome"],
-                "outputs": result["outputs"],
-                "repair_publications": result["repair_publications"],
-            }
-        )
+        try:
+            settled = workflow_models_mod.JobSettlement.model_validate(result)
+        except ValidationError as error:
+            raise RepairPublicationError(f"completed repair result cannot be read: {error}") from error
+        manifest, committed = tuple(settled.repair_publications or ()), settled.repair_commit
     authorized = {str(value) for value in getattr(job, "repair_destinations", ()) if value}
     if not authorized or {row.destination for row in manifest} != authorized:
         raise RepairPublicationError("repair manifest does not match its engine-authorized destinations")
-    return RepairCommitState(ledger, job, result, manifest)
+    return RepairCommitState(ledger, job, manifest, committed)
 
 
 def _completed_repair_commit(store, run_id, job_id, state):
     if state.job.status != JobStatus.COMPLETED:
         return None
-    committed = state.result.get("repair_commit")
-    if isinstance(committed, dict):
-        expected = {row.destination for row in state.manifest}
-        recorded = {row.get("destination") for row in committed.get("publications", ()) if isinstance(row, dict)}
-        if expected == recorded:
-            summary = ", ".join(
-                f"{row.get('destination')} {str(row.get('before_sha256') or '')[:12]}"
-                f"->{str(row.get('after_sha256') or '')[:12]}"
-                for row in committed.get("publications", ())
-                if isinstance(row, dict)
-            )
-            store.record_event(
-                run_id,
-                WorkflowOperation.REPAIR_PUBLISHED,
-                f"repair {job_id} published {summary}",
-                phase=state.job.phase,
-                once=True,
-            )
-            return committed
+    committed = state.committed
+    if committed and {row.destination for row in committed.publications} == {row.destination for row in state.manifest}:
+        _announce_commit(store, run_id, state.job, committed)
+        return committed
     raise RepairPublicationError("completed repair result has no committed publication record")
 
 
@@ -618,7 +517,7 @@ def _publish_primary_publications(
     prepared,
     publish_primary,
     redactor,
-) -> tuple[dict, list[dict]]:
+) -> RepairCommit:
     publications = []
     with lifecycle_mod.transaction(store.runs_dir, run_id):
         for candidate in prepared:
@@ -635,21 +534,15 @@ def _publish_primary_publications(
             if os.path.realpath(published) != os.path.realpath(candidate.destination):
                 raise RepairPublicationError("artifact owner resolved a different destination")
             publications.append(
-                {
-                    "destination": row.destination,
-                    "before_sha256": candidate.before_sha256,
-                    "after_sha256": candidate.after_sha256,
-                    "diff": _bounded_diff(candidate.before_text, candidate.after_text, redactor),
-                    "reason": row.reason,
-                }
+                CommittedPublication(
+                    destination=row.destination,
+                    before_sha256=candidate.before_sha256,
+                    after_sha256=candidate.after_sha256,
+                    diff=_bounded_diff(candidate.before_text, candidate.after_text, redactor),
+                    reason=row.reason,
+                )
             )
-        committed = {
-            "version": 1,
-            "committed_at": kernel_mod.now_iso(),
-            "publications": publications,
-        }
-        store._record_repair_commit(run_id, job.job_id, committed)
-    return committed, publications
+        return _record_commit(store, run_id, job, publications)
 
 
 def commit_completed(
@@ -660,14 +553,15 @@ def commit_completed(
     *,
     redactor=None,
     publish_primary=None,
-) -> dict:
+) -> RepairCommit:
     """Publish one validated repair attempt under the run lifecycle lock."""
     state = _load_repair_commit_state(store, run_id, job_id, attempt)
     if committed := _completed_repair_commit(store, run_id, job_id, state):
         return committed
 
-    stage = _secure_staging_dir(store.runs_dir, run_id, job_id, state.job.session_attempts.start, create=False)
-    if {row.destination for row in state.manifest} == {"decisions.json"}:
+    stage = repair_staging_mod.secure_staging_dir(
+        store.runs_dir, run_id, job_id, state.job.session_attempts.start, create=False)
+    if {row.destination for row in state.manifest} == {run_folder.DECISIONS_FILE}:
         if len(state.manifest) != 1:
             raise RepairPublicationError("decision repair accepts one decisions.json publication")
         return _commit_decision_repair(store, run_id, state.job, state.manifest[0], stage, redactor)
@@ -685,7 +579,7 @@ def commit_completed(
         expected_target,
         redactor,
     )
-    committed, publications = _publish_primary_publications(
+    committed = _publish_primary_publications(
         store,
         run_id,
         state.job,
@@ -693,16 +587,7 @@ def commit_completed(
         publish_primary,
         redactor,
     )
-    summary = ", ".join(
-        f"{row['destination']} {row['before_sha256'][:12]}->{row['after_sha256'][:12]}" for row in publications
-    )
-    store.record_event(
-        run_id,
-        WorkflowOperation.REPAIR_PUBLISHED,
-        f"repair {job_id} published {summary}",
-        phase=state.job.phase,
-        once=True,
-    )
+    _announce_commit(store, run_id, state.job, committed)
     shutil.rmtree(stage, ignore_errors=True)
     return committed
 
@@ -716,7 +601,7 @@ def record_terminal_diagnosis(store, run_id: str, job_id: str, attempt: int) -> 
     if (
         job is None
         or job.status != JobStatus.FAILED
-        or getattr(job, "repair_scope", "") != REPAIR_SCOPE
+        or getattr(job, "repair_scope", "") != workflow_models_mod.REPAIR_SCOPE
         or int(job.attempt) != int(attempt)
     ):
         raise RepairPublicationError("only the matching failed repair attempt may record a diagnosis")
@@ -746,34 +631,6 @@ def record_terminal_diagnosis(store, run_id: str, job_id: str, attempt: int) -> 
         ),
         phase=job.phase,
     )
-    shutil.rmtree(staging_dir(store.runs_dir, run_id, job_id, job.session_attempts.start), ignore_errors=True)
+    stage = repair_staging_mod.staging_dir(store.runs_dir, run_id, job_id, job.session_attempts.start)
+    shutil.rmtree(stage, ignore_errors=True)
     return {"recorded": True, "issue_id": row["issue_id"]}
-
-
-def prepare(
-    command,
-    *,
-    project_root: str,
-    runs_dir: str,
-    run_id: str,
-    job_id: str,
-    session_attempt: int,
-    masked_paths=(),
-    writable_paths=(),
-) -> RepairSandbox:
-    """Confine a repair session: a read-only root plus its own staging directory to author in.
-
-    The boundary itself is `session_sandbox`'s; what repair adds is the staging directory and the checks that
-    it is the runner's own.
-    """
-    run_directory = os.path.abspath(run_folder.run_dir(runs_dir, run_id))
-    stage = _secure_staging_dir(runs_dir, run_id, job_id, session_attempt, create=True)
-    if not os.path.isdir(run_directory):
-        raise RepairSandboxUnavailable("repair run directory does not exist")
-    sandbox = session_sandbox_mod.build(
-        command,
-        session_sandbox_mod.SessionBoundary(project_root, tuple(masked_paths)),
-        read_only_root=session_sandbox_mod.ReadOnlyRoot((stage, *map(str, writable_paths))),
-        env=(("DAST_REPAIR_STAGING", stage), ("DAST_REPAIR_SCOPE", REPAIR_SCOPE)),
-    )
-    return RepairSandbox(stage, sandbox.command)

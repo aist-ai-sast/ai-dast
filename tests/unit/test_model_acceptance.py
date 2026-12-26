@@ -217,8 +217,8 @@ def _accept(tmp_path, client, **env):
     root = tmp_path / "acceptance"
     root.mkdir()
     return model_acceptance_probes.run_acceptance(
-        LOCAL, scan_cli=client, project_root=tmp_path, prompt_file=Path(__file__), root=root,
-        inherited={**os.environ, **env}, redactor=ProjectRedactor((), ()),
+        LOCAL, scan_cli=client, boundary=session_sandbox.SessionBoundary(str(tmp_path)),
+        prompt_file=Path(__file__), root=root, inherited={**os.environ, **env}, redactor=ProjectRedactor((), ()),
     )
 
 

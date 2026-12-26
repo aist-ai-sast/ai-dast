@@ -6,8 +6,8 @@ import pathlib
 import pytest
 from dastlib import finding_sidecar, report_tree, run_folder, secret_scrub
 from dastlib.domain import check_result_models
-from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, WorkflowJob
-from dastlib.run import lifecycle, repair
+from dastlib.domain.workflow_models import REPAIR_SCOPE, ExecutionFailure, FailureCause, WorkflowJob
+from dastlib.run import lifecycle, repair, repair_staging, session_sandbox
 from dastlib.workflow.store import JobInvalid, WorkflowStore
 
 from tests.conftest import result_identity
@@ -26,7 +26,7 @@ class _Redactor:
 
 def test_a_repair_staging_directory_stays_inside_its_run(tmp_path):
     with pytest.raises(ValueError):
-        repair.staging_dir(str(tmp_path / "runs"), "run-1", "../source", 1)
+        repair_staging.staging_dir(str(tmp_path / "runs"), "run-1", "../source", 1)
 
 
 def test_repair_sandbox_rejects_a_preplanted_staging_symlink(tmp_path):
@@ -39,20 +39,15 @@ def test_repair_sandbox_rejects_a_preplanted_staging_symlink(tmp_path):
     outside.mkdir()
     (root / "repair-1-1").symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(repair.RepairSandboxUnavailable, match="safe directory"):
-        repair.prepare(
+    with pytest.raises(session_sandbox.SandboxUnavailable, match="safe directory"):
+        repair_staging.prepare(
             ["claude"],
-            project_root=str(project),
+            session_sandbox.SessionBoundary(str(project)),
             runs_dir=str(project / "runs"),
             run_id="run-1",
             job_id="repair-1",
             session_attempt=1,
         )
-
-
-def test_only_explicit_engine_repair_work_is_sandboxed():
-    assert repair.is_repair_decision({"work_order": {"repair_scope": repair.REPAIR_SCOPE}})
-    assert not repair.is_repair_decision({"job_id": "repair-looking-name", "work_order": {}})
 
 
 def _primary_finding(*, asset="api.example.test", summary="Description", payload=""):
@@ -138,14 +133,14 @@ def _completed_repair(
             job_id="repair-phase-8-audit-1",
             purpose="troubleshoot",
             phase="8",
-            repair_scope=repair.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             repair_destinations=[destination],
             agent_contract="repair",
             agent_execution_version=1,
         ),
     )
     claimed = store.claim(run_id, "engine", job_id="repair-phase-8-audit-1")
-    stage = repair.staging_dir(str(runs), run_id, claimed.job_id, claimed.attempt)
+    stage = repair_staging.staging_dir(str(runs), run_id, claimed.job_id, claimed.attempt)
     if continued:
         store.fail(run_id, claimed.job_id, claimed.claim_token, {"error": "the session was cut off"},
                    cause=FailureCause(execution=ExecutionFailure()))
@@ -198,13 +193,13 @@ def test_completed_repair_is_validated_and_atomically_published_with_audit(tmp_p
     stored = json.loads(published.read_text(encoding="utf-8"))
     assert stored["endpoints"][0]["path"] == "records/{id}"
     assert stored == {**candidate, "endpoints": [{**candidate["endpoints"][0], "path": "records/{id}"}]}
-    assert len(committed["publications"][0]["before_sha256"]) == 64
-    assert len(committed["publications"][0]["after_sha256"]) == 64
-    assert "Finding One" in committed["publications"][0]["diff"]
+    assert len(committed.publications[0].before_sha256) == 64
+    assert len(committed.publications[0].after_sha256) == 64
+    assert "Finding One" in committed.publications[0].diff
     result = json.loads(
         (tmp_path / "runs" / run_id / "work" / "results" / "repair-phase-8-audit-1.json").read_text(encoding="utf-8")
     )
-    assert result["repair_commit"] == committed
+    assert result["repair_commit"] == committed.model_dump(mode="json")
     # Re-entry is an idempotent read of the same publication record.
     assert repair.commit_completed(store, run_id, claimed.job_id, claimed.attempt) == committed
 
@@ -222,7 +217,7 @@ def test_a_continued_repair_publishes_what_its_session_staged_before_it_was_cut_
     committed = repair.commit_completed(
         store, run_id, claimed.job_id, claimed.attempt, redactor=_Redactor(), publish_primary=publisher)
 
-    assert len(committed["publications"]) == 1
+    assert len(committed.publications) == 1
 
 
 def _adequate_trace(conclusion):
@@ -262,7 +257,7 @@ def _decision_repair(tmp_path, *, candidate_for, authorized_key, existing_traces
             job_id="repair-phase-6-wave-1-decisions-1",
             purpose="troubleshoot",
             phase="6",
-            repair_scope=repair.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             repair_destinations=["decisions.json"],
             repair_decision_keys=[
                 {
@@ -276,7 +271,7 @@ def _decision_repair(tmp_path, *, candidate_for, authorized_key, existing_traces
         ),
     )
     claimed = store.claim(run_id, "engine", job_id="repair-phase-6-wave-1-decisions-1")
-    stage = repair.staging_dir(str(runs), run_id, claimed.job_id, claimed.attempt)
+    stage = repair_staging.staging_dir(str(runs), run_id, claimed.job_id, claimed.attempt)
     os.makedirs(stage, exist_ok=True)
     os.chmod(os.path.dirname(stage), 0o700)
     os.chmod(stage, 0o700)
@@ -331,7 +326,7 @@ def test_a_decision_repair_publishes_its_own_trace_and_keeps_one_the_engine_adde
     assert published[identity]["conclusion"] == "Confirmed: the credential is live."
     assert synthesized in published, "a trace the candidate never carried was removed"
     assert published[synthesized] == engine_wrote
-    assert len(committed["publications"][0]["after_sha256"]) == 64
+    assert len(committed.publications[0].after_sha256) == 64
 
 
 def test_a_decision_repair_may_not_alter_a_trace_it_was_not_authorized_to_touch(tmp_path):
@@ -385,7 +380,7 @@ def test_repair_recovers_a_missing_primary_from_its_unique_report_writer_source(
         store, run_id, claimed.job_id, claimed.attempt, redactor=_Redactor(), publish_primary=publisher
     )
 
-    assert committed["publications"][0]["before_sha256"] == "absent"
+    assert committed.publications[0].before_sha256 == "absent"
     # Canonical, not verbatim: the endpoint separator is settled on the field, so this boundary stores
     # the same location the report boundary would rather than refusing the authored form.
     stored = json.loads(published.read_text(encoding="utf-8"))
@@ -585,14 +580,14 @@ def test_workflow_repair_commit_recovers_the_primary_through_its_real_owner(
             job_id="repair-phase-8-bookmark",
             purpose="troubleshoot",
             phase="8",
-            repair_scope=repair.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             repair_destinations=[destination],
             agent_contract="repair",
             agent_execution_version=1,
         ),
     )
     claimed = store.claim(run_id, "engine", job_id="repair-phase-8-bookmark")
-    stage = repair.staging_dir(
+    stage = repair_staging.staging_dir(
         str(isolated_dast.history_dir / "runs"),
         run_id,
         claimed.job_id,
@@ -620,6 +615,8 @@ def test_workflow_repair_commit_recovers_the_primary_through_its_real_owner(
         },
     )
 
+    # A callback token the store does not hold costs a run its blind checks, never a finished repair.
+    isolated_dast.overlay_org(oob={"token_ref": "absent-token"})
     completed = isolated_dast.run(
         "workflow-repair-commit",
         run_id,
@@ -674,7 +671,7 @@ def test_agent_cannot_claim_that_a_repair_was_already_published(tmp_path):
             job_id="repair-phase-8-audit-1",
             purpose="troubleshoot",
             phase="8",
-            repair_scope=repair.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             repair_destinations=["finding-reports/program/run-1_finding-one.json"],
             agent_contract="repair",
             agent_execution_version=1,
@@ -698,7 +695,11 @@ def test_agent_cannot_claim_that_a_repair_was_already_published(tmp_path):
                 ],
                 "repair_commit": {
                     "version": 1,
-                    "publications": [{"destination": "finding-reports/program/run-1_finding-one.json"}],
+                    "committed_at": "2026-09-01T10:00:00Z",
+                    "publications": [{
+                        "destination": "finding-reports/program/run-1_finding-one.json", "before_sha256": "absent",
+                        "after_sha256": "absent", "diff": "", "reason": "forged publication",
+                    }],
                 },
             },
         )
@@ -741,10 +742,10 @@ def test_repair_redacts_the_payload_before_publication_validation_hash_and_diff(
     assert "top-secret-token" not in published_text
     assert "redacted:tests.password" in published_text
     assert (
-        committed["publications"][0]["after_sha256"]
+        committed.publications[0].after_sha256
         == __import__("hashlib").sha256(published_text.encode("utf-8")).hexdigest()
     )
-    assert "top-secret-token" not in committed["publications"][0]["diff"]
+    assert "top-secret-token" not in committed.publications[0].diff
 
 
 def test_repair_refuses_source_destination_and_never_writes_it(tmp_path):
@@ -791,7 +792,7 @@ def test_typed_source_defect_is_not_retried_and_becomes_operator_action(tmp_path
             job_id="repair-phase-8-audit-1",
             purpose="troubleshoot",
             phase="8",
-            repair_scope=repair.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             agent_contract="repair",
             agent_execution_version=1,
         ),
@@ -840,7 +841,7 @@ def test_repair_failure_refuses_arbitrary_or_extra_result_fields(tmp_path):
         WorkflowJob(
             job_id="repair-1",
             purpose="troubleshoot",
-            repair_scope=repair.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             agent_contract="repair",
             agent_execution_version=1,
         ),

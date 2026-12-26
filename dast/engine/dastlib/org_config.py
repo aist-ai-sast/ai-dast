@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from dastlib.credentials_store import load_credentials_store
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from dastlib.credentials_store import CredentialsUnavailable, stored_records
 from dastlib.layout import resolve_instance_root
 
 try:
@@ -96,30 +98,49 @@ def oob_token_ref(org):
     return str(((org or {}).get("oob") or {}).get("token_ref") or "").strip()
 
 
-def oob_token(org, creds_path):
+def oob_token(org):
     """The shared token the interactsh server requires from a registering client, or "".
 
     A self-hosted server runs with a token so that strangers cannot register channels on it — an open
     one is a free callback service for anybody who finds it. The token is a secret, so this file names
     only the credentials-store ref and the value lives in the store, which is also what puts it in front
-    of the redactor. Empty means the organisation runs no token, which is the case for a public server.
+    of the redactor. Empty means the organisation runs no token, which is the case for a public server. Raises
+    `CredentialsUnavailable` for a declared token that cannot be read: a registration without it fails for a
+    reason the server's answer does not name.
     """
     ref = oob_token_ref(org)
     if not ref:
         return ""
-    store = load_credentials_store(creds_path) or {}
-    entry = store.get(ref)
-    return str((entry or {}).get("secret") or "") if isinstance(entry, dict) else ""
+    token = str(stored_records([ref], org.get("creds_path"))[ref].get("secret") or "")
+    if not token:
+        raise CredentialsUnavailable(f"the credentials store's record {ref} holds no `secret`")
+    return token
 
 
-#: What the credentials-store entry naming the relay carries. Closed, for the reason
-#: `OPERATOR_INFRASTRUCTURE` is: a misspelled field would read as "this organisation cannot stage", and
-#: every check needing a served file would settle `inconclusive` for the wrong reason.
-STAGE_TRANSPORT = ("host", "user", "key", "root", "listener_unit", "ntlm_logs")
+class RelayTransport(BaseModel):
+    """How the relay is reached and where its served root is.
+
+    The fields are closed: a misspelled optional one would read as an endpoint this organisation does not run.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
+
+    host: str = Field(min_length=1)
+    user: str = Field(min_length=1)
+    key: str = Field(min_length=1)
+    root: str = Field(min_length=1)
+    #: An organisation can serve staged files without running the raw listener or the NTLM endpoint; the absence
+    #: of one is a lead naming it rather than a reason to refuse every staging call.
+    listener_unit: str = ""
+    ntlm_logs: str = ""
+
+    @property
+    def account(self) -> str:
+        return f"{self.user}@{self.host}"
 
 
 class StageTransportInvalid(Exception):
-    """The credentials-store entry for the relay names something outside the closed set."""
+    """The credentials-store entry for the relay is not one this engine can use."""
 
 
 def oob_stage_ref(org):
@@ -131,8 +152,8 @@ def oob_stage_ref(org):
     return str(((org or {}).get("oob") or {}).get("stage_ref") or "").strip()
 
 
-def stage_transport(org, creds_path):
-    """Where the relay's document root is and how to reach it, as a mapping; `{}` when undeclared.
+def stage_transport(org) -> RelayTransport | None:
+    """Where the relay's document root is and how to reach it; None when undeclared.
 
     A payload that makes the target FETCH AND PARSE a file needs bytes behind the path, and the relay
     serves them from a directory on a host that is deliberately NOT the scanning host. So the engine
@@ -143,20 +164,16 @@ def stage_transport(org, creds_path):
     """
     ref = oob_stage_ref(org)
     if not ref:
-        return {}
-    store = load_credentials_store(creds_path) or {}
-    entry = store.get(ref)
-    if entry is None:
-        raise StageTransportInvalid(f"`oob.stage_ref` names `{ref}`, which the credentials store does not hold")
-    if not isinstance(entry, dict):
-        raise StageTransportInvalid(f"the credentials-store entry `{ref}` is not a mapping")
-    unknown = sorted(key for key in entry if key not in STAGE_TRANSPORT and not key.startswith("_"))
-    if unknown:
-        raise StageTransportInvalid(
-            f"the credentials-store entry `{ref}` names {', '.join(unknown)}, which this engine does "
-            f"not read; it reads {', '.join(STAGE_TRANSPORT)}"
-        )
-    return {key: str(entry.get(key) or "").strip() for key in STAGE_TRANSPORT}
+        return None
+    try:
+        entry = stored_records([ref], org.get("creds_path"))[ref]
+    except CredentialsUnavailable as error:
+        raise StageTransportInvalid(f"`oob.stage_ref` names `{ref}`: {error}") from error
+    try:
+        return RelayTransport.model_validate(
+            {key: value for key, value in entry.items() if value is not None and not key.startswith("_")})
+    except ValidationError as error:
+        raise StageTransportInvalid(f"the credentials-store entry `{ref}` cannot be used: {error}") from error
 
 
 #: Infrastructure the organisation runs itself, which the callback relay cannot stand in for. Closed,

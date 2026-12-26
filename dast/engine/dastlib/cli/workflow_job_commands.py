@@ -19,7 +19,7 @@ from dastlib.domain.workflow_models import (
     JobStatus,
 )
 from dastlib.registry import targets as targets_mod
-from dastlib.run import repair as repair_mod
+from dastlib.run import session_sandbox as session_sandbox_mod
 from dastlib.workflow import (
     agent_check_admission as agent_check_admission_mod,
     agent_result as agent_result_mod,
@@ -103,7 +103,7 @@ def run_workflow_apply(args, runtime, *, services):
         payload = {"run_id": args.run_id, "job_id": row.job_id, "outcome": settled.status}
         print(json.dumps(payload, sort_keys=True) if args.json else f"{row.job_id}: {settled.status}")
         return 0
-    except (*services.refusal_types, OSError, ValueError, repair_mod.RepairSandboxUnavailable) as error:
+    except (*services.refusal_types, OSError, ValueError, session_sandbox_mod.SandboxUnavailable) as error:
         return services.workflow_refusal("workflow-apply", args.run_id, error)
     payload = {"run_id": args.run_id, "job_id": row.job_id, "outcome": outcome}
     print(json.dumps(payload, sort_keys=True) if args.json else f"{row.job_id}: {outcome}")

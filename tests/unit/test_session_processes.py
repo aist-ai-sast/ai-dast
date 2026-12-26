@@ -6,7 +6,7 @@ import threading
 import time
 
 import pytest
-from dastlib.run.runner_host import watch_for_stop
+from dastlib.run.session_processes import watch_for_stop
 
 
 @pytest.mark.parametrize("run_stop", [False, True])

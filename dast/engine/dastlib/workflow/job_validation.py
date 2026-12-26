@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 from dastlib.domain import (
     check_result_models,
     plan_models as plan_models_mod,
@@ -19,16 +17,10 @@ from dastlib.domain.workflow_models import (
     JobPurpose,
     JobStatus,
     RequiredOutput,
+    is_safe_job_id,
 )
 from dastlib.workflow import skill_arguments
 from dastlib.workflow.errors import JobFieldInvalid, JobInvalid
-
-_SAFE_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-
-
-def is_safe_job_id(value):
-    """Whether ``value`` is a stable job id that is also safe as a result filename."""
-    return bool(_SAFE_JOB_ID.fullmatch(str(value or "")))
 
 
 def validate_new_job(job, ledger, *, project_root=""):

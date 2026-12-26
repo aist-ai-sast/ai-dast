@@ -21,7 +21,7 @@ from dastlib import claude_backend, kernel as kernel_mod, message_blocks, org_co
 from dastlib.domain.agent_execution_models import declared_session_wait
 from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import JobStatus
-from dastlib.run import runner_host, session_registry
+from dastlib.run import session_processes, session_registry
 from dastlib.run.runner_models import SessionOutcome
 from dastlib.run.session_messages import MessageCourier, SessionInbox, user_frame
 from dastlib.scan_launch import LIVE_INPUT_FLAGS
@@ -543,7 +543,7 @@ class _StopPolicy:
 
 def invoke_process(
     request: ProcessRequest, connection, log_file, *, register, requested, record=None,
-    popen=subprocess.Popen, thread=threading.Thread, watch_for_stop=runner_host.watch_for_stop,
+    popen=subprocess.Popen, thread=threading.Thread, watch_for_stop=session_processes.watch_for_stop,
 ) -> SessionOutcome:
     """Own launch, live capture, terminal receipts and confirmed process exit for one turn."""
     invocation = uuid.uuid4().hex
@@ -594,7 +594,7 @@ def invoke_process(
     finally:
         stream.input_over.set()
         if process.poll() is None:
-            runner_host.stop_owned_process(process, grace_seconds=request.grace_seconds,
+            session_processes.stop_owned_process(process, grace_seconds=request.grace_seconds,
                                            poll_seconds=request.poll_seconds)
         for helper in (writer, monitor):
             if helper is not None:

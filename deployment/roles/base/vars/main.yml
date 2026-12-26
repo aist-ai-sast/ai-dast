@@ -1,6 +1,7 @@
 ---
-# The first release that reads the bounds below; an older one refuses to start on a line it does not know.
-base_minimum_firejail_version: "0.9.78"
+# The series every session was proven in. 0.9.80 can refuse a session beside a container with many image layers, and
+# before 0.9.78 the launcher does not start on the bounds below.
+base_minimum_firejail_version: "0.9.82"
 # The launcher takes 128 KiB of command in all and has no setting for that. These let one argument use it.
 base_session_launcher_limits:
   arg-max-len: 131072

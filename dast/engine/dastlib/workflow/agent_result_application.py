@@ -23,7 +23,7 @@ from dastlib.domain.workflow_models import (
 )
 from dastlib.registry.targets import load_target_spec
 from dastlib.run import (
-    repair as repair_mod,
+    repair_staging as repair_staging_mod,
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
@@ -205,6 +205,8 @@ class AgentResultApplication:
     def _apply_failed(self, context, result, prepared_tool_growth, tool_estate):
         if context.job.agent_contract == AgentContractName.CLOSE:
             return self._apply_failed_close(context, result, prepared_tool_growth, tool_estate)
+        if context.job.agent_contract == AgentContractName.REPAIR:
+            return self._apply_failed_repair(context, result, prepared_tool_growth)
         return self._apply_failed_result(context, result, prepared_tool_growth)
 
     def _apply_failed_close(self, context, result, prepared_tool_growth, tool_estate):
@@ -248,25 +250,28 @@ class AgentResultApplication:
             host_packages=list(result.host_packages) or None,
             partial_domain_published=partial_domain_published,
         )
-        repair_tool_gap = False
-        if context.job.agent_contract == AgentContractName.REPAIR:
-            repair_result = result.payload.repair_result
-            repair_tool_gap = isinstance(repair_result, agent_execution_models.EmptyPayload)
-            if repair_tool_gap:
-                failed = JobFailure(
-                    outcome=AgentOutcome.FAILED,
-                    detail=context.redactor(result.detail),
-                    host_tool_unavailable=True,
-                )
-            else:
-                failed = JobFailure(repair_terminal_issue=repair_result.repair_terminal_issue)
-                _success_path, error_path = repair_mod.submission_paths(
-                    context.layout.runs_dir,
-                    context.run_id,
-                    context.job_id,
-                    context.job.session_attempts.start,
-                )
-                self.services.store_json(error_path, repair_result.model_dump(mode="json"), context.redactor)
+        return self._fail(context, result, failed, prepared_tool_growth)
+
+    def _apply_failed_repair(self, context, result, prepared_tool_growth):
+        repair_result = result.payload.repair_result
+        if isinstance(repair_result, agent_execution_models.EmptyPayload):
+            failed = JobFailure(
+                outcome=AgentOutcome.FAILED,
+                detail=context.redactor(result.detail),
+                host_tool_unavailable=True,
+            )
+            return self._fail(context, result, failed, prepared_tool_growth, tool_gap=True)
+        _success_path, error_path = repair_staging_mod.submission_paths(
+            context.layout.runs_dir,
+            context.run_id,
+            context.job_id,
+            context.job.session_attempts.start,
+        )
+        self.services.store_json(error_path, repair_result.model_dump(mode="json"), context.redactor)
+        failed = JobFailure(repair_terminal_issue=repair_result.repair_terminal_issue)
+        return self._fail(context, result, failed, prepared_tool_growth)
+
+    def _fail(self, context, result, failed, prepared_tool_growth, *, tool_gap=False):
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)
         terminal_tool_gap = bool(
             prepared_tool_growth and prepared_tool_growth.repeated_missing and not result.host_packages
@@ -276,7 +281,7 @@ class AgentResultApplication:
             context.job_id,
             context.job.claim_token,
             failed,
-            cause=self._failure_cause(result, tool_gap=repair_tool_gap or terminal_tool_gap),
+            cause=self._failure_cause(result, tool_gap=tool_gap or terminal_tool_gap),
         )
         return JobStatus.FAILED
 

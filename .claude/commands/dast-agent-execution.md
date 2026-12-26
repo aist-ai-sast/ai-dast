@@ -166,8 +166,9 @@ You execute one prepared DAST assignment under the authority and scenario contra
 - Do not start background `sleep` timers as alarms: the client already wakes you when the work you wait for ends.
 - To hand a command over, return `outcome: waiting`, an empty `payload`, and `operation: {argv, deadline,
   description}`.
-  - The host refuses a deadline already past or beyond the bound. A refused request is corrected like any
-    refused result: once, in this session, and the corrected answer may hand the command over again.
+  - The host refuses a deadline already past or beyond the bound, and an `argv` over 120 KiB. A refused
+    request is corrected like any refused result: once, in this session, and the corrected answer may hand
+    the command over again.
   - Save scripts in that same directory before handing them over.
   - Reference credentials through the credential store, not literals in the argv.
   - Do not start that same command first: the host starts it once in the session boundary.

@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
-from dastlib.domain.workflow_models import LIFECYCLE_FIELDS, RunOutcome, WorkflowJob
+from dastlib.domain.workflow_models import LIFECYCLE_FIELDS, OperatorClassification, RunOutcome, WorkflowJob
 
 
 class DecisionKind(StrEnum):
@@ -108,6 +108,16 @@ class DecisionTraceNeed:
     key: str
     target: str
     item: str
+
+
+class DispatchRefusal(BaseModel):
+    """What the engine answers instead of a decision when it cannot advance the run."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    refusal: str
+    #: Why a person is asked to look, as the refusal's own type says it.
+    classification: OperatorClassification = OperatorClassification.ENGINE_DEFECT
 
 
 class Decision(BaseModel):

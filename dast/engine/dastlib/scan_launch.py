@@ -22,6 +22,10 @@ LAUNCH_FLAGS = [
 #: Lets a one-shot session take messages while it works and tell when it reads each.
 LIVE_INPUT_FLAGS = ("--input-format", "stream-json", "--replay-user-messages")
 
+#: How the client is told which session it opens or continues; a launched process is recognised by them.
+SESSION_FLAG = "--session-id"
+RESUME_FLAG = "--resume"
+
 AGENT_EXECUTION_PROMPT = ".claude/commands/dast-agent-execution.md"
 
 
@@ -112,7 +116,7 @@ def build_job_launch_command(
     return [
         scan_cli,
         "-p",
-        "--session-id",
+        SESSION_FLAG,
         job_session_id(run_id, job_id, attempt),
         *(["--agent", agent_profile] if agent_profile is not None else []),
         "--output-format",
@@ -160,14 +164,14 @@ def resume_job_launch_command(command: list[str], session: str = "") -> list[str
     rewrote it whole.
     """
     resumed = list(command)
-    if "--resume" in resumed:
+    if RESUME_FLAG in resumed:
         # Already continuing its session, so this is the answer. Idempotent because two callers ask for
         # it independently and one can follow the other: a handout that continues a session is launched
         # through here, and a refused result from that same turn is repaired through here again.
-        index = resumed.index("--resume")
-    elif "--session-id" in resumed:
-        index = resumed.index("--session-id")
-        resumed[index] = "--resume"
+        index = resumed.index(RESUME_FLAG)
+    elif SESSION_FLAG in resumed:
+        index = resumed.index(SESSION_FLAG)
+        resumed[index] = RESUME_FLAG
     else:
         raise ValueError("only a launch carrying --session-id can be resumed")
     if session:
@@ -250,4 +254,4 @@ def build_continuation_input(agent_input: str) -> str:
 
 def build_integration_launch_command(run_id: str, *, scan_cli: str) -> list[str]:
     """Build argv for an autonomous run; its prompt is supplied over stdin."""
-    return [scan_cli, "-p", "--session-id", session_id(run_id), *LAUNCH_FLAGS]
+    return [scan_cli, "-p", SESSION_FLAG, session_id(run_id), *LAUNCH_FLAGS]

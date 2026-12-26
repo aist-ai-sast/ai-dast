@@ -41,7 +41,6 @@ from dastlib.workflow.errors import (
     WorkflowRunInvalid as WorkflowRunInvalid,
     WorkflowRunNotFound as WorkflowRunNotFound,
 )
-from dastlib.workflow.job_validation import is_safe_job_id
 from dastlib.workflow.queue_updates import (
     QUEUE_NAMES as QUEUE_NAMES,
 )
@@ -520,7 +519,7 @@ class WorkflowTransitionsMixin:
         cannot repair what was already written.
         """
         # Re-checked on the way out: the id arrives from the ledger file, which validation does not re-run.
-        if not is_safe_job_id(job_id):
+        if not workflow_models_mod.is_safe_job_id(job_id):
             raise JobInvalid(f"job id {job_id!r} is not a path-safe result name")
         path = run_folder.workflow_result_file(self.runs_dir, run_id, job_id)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -659,13 +658,13 @@ class WorkflowTransitionsMixin:
             if job.result_ref != expected_ref:
                 raise JobInvalid(f"job {job_id!r} has a non-canonical result_ref")
             settled = _as_result(JobSettlement, _json_if_present(path, {}))
-            recorded = self._redacted(commit)
+            recorded = workflow_models_mod.RepairCommit.model_validate(self._redacted(commit.model_dump(mode="json")))
             self._write_result(run_id, job_id, settled.model_copy(update={"repair_commit": recorded}))
             job.status = JobStatus.COMPLETED
             job.updated_at = self.now()
             self._record_transition(ledger, WorkflowOperation.COMPLETED, job)
             self._write_ledger(run_id, ledger)
-            return dict(recorded)
+            return recorded
 
     def _required_output_holds(self, run_id, job, requirement, result):
         return self._required_output_verifier.holds(run_id, job, requirement, result)

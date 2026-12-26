@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import datetime
 import difflib
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +177,21 @@ def atomic_jdump(path, obj, *, sort_keys=False, ensure_ascii=True, mode=0o666, d
     os.makedirs(os.path.dirname(path), exist_ok=True)
     atomic_write(path, json.dumps(obj, indent=2, sort_keys=sort_keys, ensure_ascii=ensure_ascii) + "\n",
                  mode=mode, durable=durable)
+
+
+@contextmanager
+def locked_json(path: str) -> Iterator[dict]:
+    """A JSON object to change in place: read under its lock and stored on leaving, unless the block raised.
+
+    Raises `ValueError` for a file that cannot be read, as `json_if_present` does.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Locked beside the file, which is replaced whole: a write that fails leaves the earlier content standing.
+    with open(f"{path}.lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        payload = json_if_present(path, {})
+        yield payload
+        atomic_jdump(path, payload)
 
 
 # ---------------------------------------------------------------------------

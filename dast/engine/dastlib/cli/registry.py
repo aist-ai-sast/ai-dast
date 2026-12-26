@@ -11,7 +11,6 @@ from dataclasses import dataclass
 
 from dastlib import (
     current_run as current_run_mod,
-    org_config as org_config_mod,
     run_folder,
     scenario_services as scenario_services_mod,
     secret_scrub as secret_scrub_mod,
@@ -125,7 +124,7 @@ from dastlib.cli.workflow_lifecycle_commands import (
 )
 from dastlib.cli.workflow_next import WorkflowNextServices, run_workflow_next
 from dastlib.domain import finding_models as finding_models_mod
-from dastlib.domain.workflow_models import EventLevel, LaunchMode, WorkflowOperation
+from dastlib.domain.workflow_models import EventLevel, LaunchMode, OperatorClassification, WorkflowOperation
 from dastlib.findings import authored_artifact_store as artifact_store_mod
 from dastlib.reporting.command_display import EngineSubcommand
 from dastlib.run import (
@@ -143,7 +142,7 @@ from dastlib.workflow import (
     launch_authority as launch_authority_mod,
     store as workflow_store_mod,
 )
-from dastlib.workflow.engine_models import DecisionKind
+from dastlib.workflow.engine_models import DecisionKind, DispatchRefusal
 
 plan_state_mod = _plan_state_mod
 skill_updates_mod = _skill_updates_mod
@@ -350,12 +349,17 @@ _WORK_BLOCKER = (
 )
 
 
-def _workflow_refusal(name, run_id, error):
-    """Print one refusal and answer with this project's code for its kind."""
-    if isinstance(error, workflow_store_mod.WorkflowRunNotFound):
-        print(f"{name}: run {run_id!r} not found", file=sys.stderr)
-        return 3
-    print(f"{name}: {error}", file=sys.stderr)
+def _workflow_refusal(name, run_id, error, *, as_json=False):
+    """Print one refusal and answer with this project's code for its kind.
+
+    `as_json` also gives the reason to a caller that reads its answer from stdout.
+    """
+    reason = f"run {run_id!r} not found" if isinstance(error, workflow_store_mod.WorkflowRunNotFound) else str(error)
+    print(f"{name}: {reason}", file=sys.stderr)
+    if as_json:
+        kind = (OperatorClassification.INFRASTRUCTURE if isinstance(error, workflow_store_mod.HostRefusal)
+                else OperatorClassification.ENGINE_DEFECT)
+        print(DispatchRefusal(refusal=reason, classification=kind).model_dump_json())
     return 3 if isinstance(error, _QUERY_REFUSAL) else 4
 
 
@@ -509,7 +513,6 @@ def _run_workflow_repair_commit(args, runtime):
     _require_driver_authority(args, runtime)
     store = _workflow_store(runtime, writes=True)
     redactor = secret_scrub_mod.project_redactor(runtime.layout.project_root, runtime.layout.database_path)
-    server, token = _oob_settings(runtime)
     try:
         committed = repair_mod.commit_completed(
             store,
@@ -527,9 +530,9 @@ def _run_workflow_repair_commit(args, runtime):
         print(f"workflow-repair-commit: {error}", file=sys.stderr)
         return 3
     if args.json:
-        print(json.dumps(committed, sort_keys=True))
+        print(json.dumps(committed.model_dump(mode="json"), sort_keys=True))
     else:
-        print(f"repair {args.job} published {len(committed.get('publications', ()))} artifact(s)")
+        print(f"repair {args.job} published {len(committed.publications)} artifact(s)")
     return 0
 
 
@@ -640,12 +643,6 @@ def _run_audit(args, runtime):
     return run_audit(args, runtime)
 
 
-def _oob_settings(runtime):
-    """Which interactsh server this organisation uses, and the token it requires."""
-    org = org_config_mod.load_org_config(runtime.layout.project_root)
-    return org_config_mod.oob_server(org), org_config_mod.oob_token(org, org.get("creds_path"))
-
-
 def _run_scope(args, runtime):
     """Apply the engagement's exclusions to what a check found."""
     return scope_query_mod.run_scope(args, runtime)
@@ -665,7 +662,6 @@ def _run_oob(args, runtime):
         args,
         runtime,
         workflow_store=lambda *a, **kw: _workflow_store(*a, **kw),
-        oob_settings=lambda *a, **kw: _oob_settings(*a, **kw),
         capture=lambda *a, **kw: _run_oob_capture(*a, **kw),
         print_found=lambda *a, **kw: _print_interactions(*a, **kw),
     )
@@ -679,8 +675,8 @@ def _run_oob_capture(args, runtime):
     )
 
 
-def _print_interactions(runs_dir, run_id, job_id, found):
-    return print_interactions(runs_dir, run_id, job_id, found)
+def _print_interactions(address, found):
+    return print_interactions(address, found)
 
 
 def _run_activity(args, runtime):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -23,7 +24,7 @@ from dastlib.run.runner_models import (
 )
 from dastlib.session_pool import ExecutionKind
 from dastlib.workflow import engine_models
-from dastlib.workflow.engine_models import DecisionKind
+from dastlib.workflow.engine_models import DecisionKind, DispatchRefusal
 
 logger = logging.getLogger("dast-runner")
 
@@ -323,18 +324,18 @@ def _next_step(
         run=request.engine_run,
     )
     if status != 0 or not isinstance(decision, dict):
-        logger.error(
-            "run %s: the dispatcher refused to advance it (exit %s)",
-            request.run_id,
-            status,
-        )
+        refused = DispatchRefusal(refusal="it gave no reason")
+        with contextlib.suppress(ValidationError):
+            refused = DispatchRefusal.model_validate(decision)
+        logger.error("run %s: the dispatcher refused to advance it (exit %s): %s", request.run_id, status,
+                     refused.refusal)
         services.record_terminal_issue(
             request.project_root,
             request.run_id,
-            classification=OperatorClassification.ENGINE_DEFECT,
+            classification=refused.classification,
             impact=OperatorImpact.COVERAGE,
-            action="Inspect the workflow refusal and repair the engine or run artifacts",
-            error=f"workflow dispatcher exited {status}",
+            action="Act on the stated refusal; repair the host, the engine or run artifacts, whichever it names",
+            error=f"workflow dispatcher exited {status}: {refused.refusal}",
             stage="workflow-next",
             run=request.engine_run,
         )

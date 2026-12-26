@@ -22,10 +22,11 @@ from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.agent_execution_models import AgentOutcome
 from dastlib.run import (
     prepared_services as prepared_services_mod,
-    repair as repair_mod,
+    repair_staging as repair_staging_mod,
     result_correction as result_correction_mod,
     runner_engine as runner_engine_mod,
     runner_host as runner_host_mod,
+    session_processes as session_processes_mod,
     session_registry as session_registry_mod,
     session_sandbox as session_sandbox_mod,
 )
@@ -87,7 +88,7 @@ def run_claimed_job(
         build_job_input=build_job_input,
         build_continuation_input=build_continuation_input,
         resume_launch_command=resume_job_launch_command,
-        prepare_repair_sandbox=repair_mod.prepare,
+        prepare_repair_sandbox=repair_staging_mod.prepare,
         build_session_sandbox=session_sandbox_mod.build,
         reach_services=prepared_services_mod.reach,
         record_terminal_issue=runner_engine_mod.record_terminal_issue,
@@ -98,12 +99,7 @@ def run_claimed_job(
         job_layout=job_layout,
         correct_in_session=_corrected_in_session,
         finalize_settled_repair=runner_engine_mod.finalize_settled_repair,
-        repair_sandbox_errors=(
-            OSError,
-            ValueError,
-            repair_mod.RepairSandboxUnavailable,
-        ),
-        session_sandbox_errors=(OSError, ValueError, session_sandbox_mod.SandboxUnavailable),
+        sandbox_errors=(OSError, ValueError, session_sandbox_mod.SandboxUnavailable),
         invalid_agent_result=agent_result_mod.AgentResultInvalid,
         result_apply_errors=(OSError, ValueError, workflow_store_mod.JobConflict),
     )
@@ -172,7 +168,7 @@ def launch_claimed_session(
             job_layout=job_layout,
             project_redactor=secret_scrub_mod.project_redactor,
             register_session=session_registry_mod.register,
-            watch_for_stop=runner_host_mod.watch_for_stop,
+            watch_for_stop=session_processes_mod.watch_for_stop,
             thread=threading.Thread,
             open_session_log=runner_host_mod.open_session_log,
             stream_appender=spool_mod.stream_appender,
@@ -281,7 +277,7 @@ def fail_recovered_job(project_root, scan_run_dir, decision: RecoveredJobClaim, 
         response = recovered_response(
             os.path.dirname(scan_run_dir), decision.run_id,
             session_id=job_session_id(decision.run_id, decision.job_id,
-                                     decision.work_order.session_attempt or decision.attempt),
+                                     decision.work_order.session_attempts.start),
             attempt=decision.attempt,
         )
         if response is not None and not decision.work_order.disposition:

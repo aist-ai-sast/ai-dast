@@ -122,11 +122,9 @@ def _callback_facts(runs_dir, run_id, job, project_root, redactor):
     try:
         org = org_config_mod.load_org_config(project_root)
         return oob_mod.callback_for(
-            runs_dir,
-            run_id,
-            job.job_id,
+            oob_mod.ChannelAddress(runs_dir, run_id, job.job_id),
             server=org_config_mod.oob_server(org),
-            token=org_config_mod.oob_token(org, org.get("creds_path")),
+            token=org_config_mod.oob_token(org),
             redactor=redactor,
         )
     except Exception as error:  # noqa: BLE001 - carried as an unusable channel, never out of here

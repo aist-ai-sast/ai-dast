@@ -151,7 +151,7 @@ closed set.
 | **Black box** | a deployed target described only by operator- or recon-supplied facts — one URL or a set of hosts, subdomains and addresses per tier | no source, no build, no diff — version identification becomes fingerprinting, and the attack surface beyond the declared assets comes from reconnaissance |
 | **Network perimeter** | an organisation's internet-facing estate, not one product | discover the asset pool afresh, measure it from outside rather than from this machine, slice it by what has been covered least recently; the floor is generated from the selected assets |
 
-The perimeter scenario is also the one that **hides the target-source directory from its own
+The black-box and perimeter scenarios also **hide the target-source directory from their own
 sessions** — a verdict about what an outsider can reach has to be reproducible without the code. See
 [Trust boundaries](../security/trust-boundaries.md#the-boundary-inside-the-trusted-account).
 

@@ -16,12 +16,12 @@ from dastlib.domain.queue_control_models import QueueAction
 from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, ScopePublication, WorkflowJob
 from dastlib.integration_contract import DastRunState
 from dastlib.observability import token_usage
-from dastlib.run import check_backlog, runner_host, session_registry
+from dastlib.run import check_backlog, session_processes, session_registry
 from dastlib.scenarios.registry import SCENARIOS
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store.db_schema import apply_schema
 from dastlib.store.history_store import HistoryDatabase, insert_integration_run
-from dastlib.workflow.store import JobConflict, JobInvalid, WorkflowStore
+from dastlib.workflow.store import HostRefusal, JobConflict, JobInvalid, WorkflowStore
 
 from tests.conftest import TEST_SKILL_PROJECT, instance_layout, register_plan_rows, write_check_plan
 from tests.helpers.waiting import wait_until
@@ -322,7 +322,8 @@ def _operation_whose_executor_died(store, run_id, tmp_path):
         target=_supervise, args=(store.runs_dir, tmp_path, run_id, held.job_id, held.claim_token, held.attempt))
     executor.start()
     try:
-        live = wait_until(lambda: runner_host.live_sessions_for_run(store.runs_dir, run_id), "the command started")
+        live = wait_until(
+            lambda: session_processes.live_sessions_for_run(store.runs_dir, run_id), "the command started")
     finally:
         executor.kill()
         executor.join()
@@ -335,7 +336,7 @@ def test_a_command_whose_executor_died_does_not_run_beside_the_attempt_that_repl
     try:
         store.recover_operations(run_id)
 
-        assert runner_host.live_sessions_for_run(store.runs_dir, run_id) == ()
+        assert session_processes.live_sessions_for_run(store.runs_dir, run_id) == ()
         assert store.claim(run_id, "worker", job_id=held.job_id).status == "running"
     finally:
         with contextlib.suppress(ProcessLookupError):
@@ -348,8 +349,8 @@ def test_a_command_the_host_cannot_end_keeps_its_job_held_and_says_why(queue, tm
     held, command = _operation_whose_executor_died(store, run_id, tmp_path)
     try:
         with monkeypatch.context() as stuck:
-            stuck.setattr(runner_host.os, "killpg", lambda *_sent: None)
-            with pytest.raises(JobConflict, match="did not exit"):
+            stuck.setattr(session_processes.os, "killpg", lambda *_sent: None)
+            with pytest.raises(HostRefusal, match="did not exit"):
                 store.recover_operations(run_id)
         job = next(row for row in store.ledger(run_id).jobs if row.job_id == held.job_id)
         assert (job.status, job.claim_token) == ("waiting", held.claim_token)
@@ -2198,3 +2199,16 @@ def test_queue_tokens_update_during_a_claim_without_changing_command_revision(qu
         }
         assert after.revision == before.revision
         assert after.presentation.active_item_ids == before.presentation.active_item_ids
+
+
+def test_a_host_command_no_session_takes_is_refused_while_its_job_still_holds_the_turn(queue):
+    """Accepted, it would end the session and cost the job a handout to learn the same."""
+    store, run_id = queue
+    held = store.claim(run_id, "worker", job_id="research")
+
+    with pytest.raises(JobInvalid, match="cannot run this operation"):
+        store.wait_for_operation(run_id, held.job_id, held.claim_token, attempt=held.attempt, request={
+            "argv": ["true", *["x" * 30_000] * 5], "deadline": _deadline(store), "description": "Run a long script"})
+
+    job = next(job for job in store.ledger(run_id).jobs if job.job_id == held.job_id)
+    assert (job.status, job.operations) == ("running", [])

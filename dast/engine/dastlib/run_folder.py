@@ -19,6 +19,9 @@ from dastlib import kernel as kernel_mod, shared_files
 RunDirectoryUnshared = shared_files.DirectoryUnshared
 create_run_directory = shared_files.create_directory
 
+#: The white-box decision traces, also the destination a decision repair is authorised to publish.
+DECISIONS_FILE = "decisions.json"
+
 _SOURCE_HEADS = "source-heads.json"
 _SNAPSHOT_PARTS = ("baseline.json", "endpoints.json", "headers.json", _SOURCE_HEADS)
 
@@ -283,7 +286,7 @@ def decisions_file(runs_dir, run_id):
     Runs recorded before identities were assigned key a trace `<target>|<item>`; `check_publication`
     is what resolves either, so a reader goes through it rather than opening this file.
     """
-    return run_file(runs_dir, run_id, "decisions.json")
+    return run_file(runs_dir, run_id, DECISIONS_FILE)
 
 
 def operator_actions_file(runs_dir, run_id):
@@ -550,7 +553,7 @@ RUN_ARTIFACTS = (
     RunArtifact("work/results/", workflow_results_dir, ArtifactKind.DIR),
     RunArtifact("change-analysis.json", change_analysis_file, ArtifactKind.JSON),
     RunArtifact("check_results.json", check_results_file, ArtifactKind.JSON, content_query=True),
-    RunArtifact("decisions.json", decisions_file, ArtifactKind.JSON, content_query=True),
+    RunArtifact(DECISIONS_FILE, decisions_file, ArtifactKind.JSON, content_query=True),
     RunArtifact("activity.jsonl", activity_log_file, ArtifactKind.JSONL, content_query=True),
     RunArtifact("artifacts/command-assets.jsonl", command_assets_file, ArtifactKind.JSONL),
     RunArtifact("phase-timeline.jsonl", phase_timeline_file, ArtifactKind.JSONL),

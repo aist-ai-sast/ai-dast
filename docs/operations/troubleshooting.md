@@ -88,7 +88,9 @@ This includes target specifications. Change those in the repository and deliver 
 **The read boundary could not be built.** A scenario that hides part of the machine from its own
 sessions does not fall back to running them wide open — the job is refused and recorded as an
 infrastructure failure, naming the boundary as the cause. The usual reason is a host without the
-confinement mechanism, which a deployment installs but a hand-built machine may not have.
+confinement mechanism, which a deployment installs but a hand-built machine may not have. The recorded error
+may instead say that the command is too long, or that the instance lies under `/tmp` or `/var/tmp`, which a
+session cannot reach: provisioning the host again fixes neither.
 
 **No boundary was stated for the work.** Recorded as an engine mismatch rather than as a missing
 mechanism: it means the host-side runner is newer than the engine it drives, so ship the two together.

@@ -42,6 +42,7 @@ from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.container import ContainerExecutor
 from dastlib.preparation.executor import operation_directory
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest, PreparationSettings
+from dastlib.run import session_sandbox
 from dastlib.run.session_registry import SessionAttribution
 from dastlib.run.stopped_session import SessionStopped
 from dastlib.scan_launch import job_session_id
@@ -183,7 +184,7 @@ def test_container_timeout_keeps_deletion_retryable_and_other_research_running(i
     executable.write_text("#!/usr/bin/python3\nimport time\nprint('private-diagnostic', flush=True)\ntime.sleep(10)\n")
     executable.chmod(0o755)
     executor.containers = ContainerExecutor(PreparationSettings(
-        executable=str(executable), control_timeout_seconds=.05,
+        executable=str(executable), control_timeout_seconds=1,
     ))
     with pytest.raises(RuntimeError, match="timed out") as failure:
         executor.containers.command("container", "ls")
@@ -252,7 +253,7 @@ def test_deleting_running_research_stops_detached_children_before_removing_task(
             "scan_cli": str(executable), "poll_seconds": .05, "stop_grace_seconds": .1,
             "runtime_mounts": ["/obsolete/allowlist"],
         }),
-        corpus=Path(worker.runtime.skills_dir), project_root=worker.runtime.layout.project_root,
+        corpus=Path(worker.runtime.skills_dir), boundary=session_sandbox.SessionBoundary.of(worker.runtime.layout),
         history_dir=worker.runtime.layout.history_dir, redactor=worker.store.redactor,
     )
     results = []
@@ -723,6 +724,7 @@ def _scripted_session(tmp_path, monkeypatch, script):
     executable.chmod(0o755)
     settings = ResearchSessionSettings(scan_cli=str(executable), stop_grace_seconds=0.05, poll_seconds=0.01)
     return ResearchSession(settings, corpus=corpus, redactor=ProjectRedactor([], []),
+                           boundary=session_sandbox.SessionBoundary(str(tmp_path)),
                            history_dir=tmp_path / "history"), workspace
 
 
@@ -877,6 +879,7 @@ def test_research_transport_reuses_host_access_and_keeps_secrets_out_of_output(
         corpus=corpus,
         redactor=ProjectRedactor([(secret, "model")], []),
         org=org,
+        boundary=session_sandbox.SessionBoundary(str(tmp_path)),
         history_dir=tmp_path / "history",
     )
     task = OnboardingTask(

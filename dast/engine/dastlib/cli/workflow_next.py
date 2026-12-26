@@ -18,7 +18,7 @@ from dastlib.domain.workflow_models import (
     RepairTerminalIssue,
 )
 from dastlib.registry import targets as targets_mod
-from dastlib.run import repair as repair_mod
+from dastlib.run import repair as repair_mod, session_sandbox
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
     agent_input as agent_input_mod,
@@ -70,13 +70,11 @@ class WorkflowNext:
         try:
             prepared = self._advance()
         except self.services.refusal_types as error:
-            self.services.record_dispatch_refusal(self.store, self.args.run_id, error)
-            return self.services.workflow_refusal("workflow-next", self.args.run_id, error)
+            return self._refuse(error)
 
         decision = prepared.decision.model_copy(
-            update={"session_read_boundary": (
-                *prepared.scenario.read_boundary(self.runtime.layout), self.runtime.layout.preparation_dir,
-            )}
+            update={"session_read_boundary": session_sandbox.SessionBoundary.of(
+                self.runtime.layout, prepared.scenario.read_boundary(self.runtime.layout)).masked_paths}
         )
         if decision.kind == DecisionKind.RUN_AGENT:
             decision, refused = self._prepare_agent(decision, prepared)
@@ -85,6 +83,10 @@ class WorkflowNext:
         self.services.record_decision(self.store, self.args.run_id, decision)
         self._print(decision)
         return None
+
+    def _refuse(self, error):
+        self.services.record_dispatch_refusal(self.store, self.args.run_id, error)
+        return self.services.workflow_refusal("workflow-next", self.args.run_id, error, as_json=self.args.json)
 
     def _advance(self):
         self.store.status(self.args.run_id)
@@ -212,8 +214,7 @@ class WorkflowNext:
             except (workflow_store_mod.JobConflict, workflow_store_mod.JobNotFound):
                 pass
         if not settled_this_job:
-            self.services.record_dispatch_refusal(self.store, self.args.run_id, error)
-            return decision, self.services.workflow_refusal("workflow-next", self.args.run_id, error)
+            return decision, self._refuse(error)
         self.services.record_dead_job(self.store, self.args.run_id, decision.job_id, error)
         return (
             workflow_engine_mod.unbuildable_job_decision(self.args.run_id, decision.job_id, decision.phase, str(error)),

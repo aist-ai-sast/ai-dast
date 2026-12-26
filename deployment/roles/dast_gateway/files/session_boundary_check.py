@@ -37,7 +37,9 @@ def verify(project, workspace, socket_root):
             boundary, used_paths=(workspace,), services_socket=socket)
         session = subprocess.run(sandbox.command, capture_output=True, text=True, timeout=60, check=False)
     finally:
-        prepared_services.end(workspace, RUN_ID)
+        ended = prepared_services.end(workspace, RUN_ID)
+    if ended is not prepared_services.ServicesState.ENDED:
+        return f"the server that keeps a run's services could not be ended ({ended})"
     if session.returncode == 3:
         return "a session reads a directory its boundary hides"
     if session.returncode == 4:

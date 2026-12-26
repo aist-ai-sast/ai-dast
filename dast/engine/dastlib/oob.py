@@ -12,14 +12,18 @@ import signal
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from importlib.resources import files as package_files
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
+from pydantic import BaseModel
+
 from dastlib import kernel as kernel_mod, oob_shared as oob_shared_mod, run_folder
 from dastlib.oob_shared import SharedAction
+from dastlib.org_config import RelayTransport
 
 #: The run-level directory the per-job channel directories sit under.
 ARTIFACT_DIR = "oob"
@@ -98,67 +102,80 @@ class Interactions:
     unreadable: int
 
 
-def channel_dir(runs_dir, run_id, job_id):
+@dataclasses.dataclass(frozen=True)
+class ChannelAddress:
+    """Which job's channel is meant."""
+
+    runs_dir: str
+    run_id: str
+    job_id: str
+
+
+def channel_dir(address: ChannelAddress):
     """Where one job's channel lives. A directory per job, so no two jobs share a file."""
-    return run_folder.artifact_file(runs_dir, run_id, ARTIFACT_DIR, _safe_job(job_id))
+    return run_folder.artifact_file(address.runs_dir, address.run_id, ARTIFACT_DIR, _safe_job(address.job_id))
 
 
-def session_file(runs_dir, run_id, job_id):
+def session_file(address):
     """The client's own session: the private key and correlation id a later poll resumes from."""
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "session.yaml")
+    return os.path.join(channel_dir(address), "session.yaml")
 
 
-def channel_file(runs_dir, run_id, job_id):
+def channel_file(address):
     """What was registered for this job, and when."""
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "channel.json")
+    return os.path.join(channel_dir(address), "channel.json")
 
 
-def interactions_file(runs_dir, run_id, job_id):
+def interactions_file(address):
     """Every interaction this job's polls have seen, de-duplicated, redacted, append-only."""
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "interactions.jsonl")
+    return os.path.join(channel_dir(address), "interactions.jsonl")
 
 
-def reached_file(runs_dir, run_id, job_id):
+def reached_file(address):
     """That a session went to this job's channel, and for what."""
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "reached.json")
+    return os.path.join(channel_dir(address), "reached.json")
 
 
-def record_reach(runs_dir, run_id, job_id, action, *, refused=False):
+def record_reach(address, action, *, refused=False):
     """Record a channel request and whether it was refused; ignore unknown runs."""
-    if not os.path.isdir(run_folder.run_dir(runs_dir, run_id)):
+    if not os.path.isdir(run_folder.run_dir(address.runs_dir, address.run_id)):
         return
-    stored = kernel_mod.jload(reached_file(runs_dir, run_id, job_id), default=False)
-    reaches = list(stored.get("reaches") or []) if isinstance(stored, dict) else []
-    reaches.append({"action": str(action), "at": kernel_mod.now_iso(), "refused": bool(refused)})
-    kernel_mod.jdump(reached_file(runs_dir, run_id, job_id), {"reaches": reaches})
+    try:
+        with kernel_mod.locked_json(reached_file(address)) as stored:
+            stored.setdefault("reaches", []).append(
+                {"action": str(action), "at": kernel_mod.now_iso(), "refused": bool(refused)})
+    except (ValueError, AttributeError) as error:
+        raise OobError(f"this job's visits to its channel cannot be recorded: {error}") from error
 
 
-def _reaches(runs_dir, run_id, job_id):
-    stored = kernel_mod.jload(reached_file(runs_dir, run_id, job_id), default=False)
-    return list(stored.get("reaches") or []) if isinstance(stored, dict) else []
+def _reaches(address):
+    try:
+        return kernel_mod.json_if_present(reached_file(address), {}).get("reaches", [])
+    except (ValueError, AttributeError) as error:
+        raise OobError(f"this job's visits to its channel cannot be read: {error}") from error
 
 
-def reached(runs_dir, run_id, job_id):
+def reached(address):
     """Whether this job's session went to its channel at all."""
-    return bool(_reaches(runs_dir, run_id, job_id))
+    return bool(_reaches(address))
 
 
-def refused(runs_dir, run_id, job_id):
+def refused(address):
     """Whether the channel turned this job down — the answer that means nothing was tested."""
-    return any(row.get("refused") for row in _reaches(runs_dir, run_id, job_id))
+    return any(row.get("refused") for row in _reaches(address))
 
 
-def _client_output_file(runs_dir, run_id, job_id):
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "client.jsonl")
+def _client_output_file(address):
+    return os.path.join(channel_dir(address), "client.jsonl")
 
 
-def _client_log_file(runs_dir, run_id, job_id):
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "client.log")
+def _client_log_file(address):
+    return os.path.join(channel_dir(address), "client.log")
 
 
-def _client_payload_file(runs_dir, run_id, job_id):
+def _client_payload_file(address):
     """Where `-psf` makes the client write the payload domain it registered — as data, on its own."""
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "client-payload.txt")
+    return os.path.join(channel_dir(address), "client-payload.txt")
 
 
 def validate_job(job_id):
@@ -189,33 +206,12 @@ def _safe_segment(value, what):
     return text
 
 
-def staged_file(runs_dir, run_id, job_id):
+def staged_file(address):
     """What this job has put on the relay, so a later cleanup removes exactly that and nothing else."""
-    return os.path.join(channel_dir(runs_dir, run_id, job_id), "staged.json")
+    return os.path.join(channel_dir(address), "staged.json")
 
 
-def _stage_settings(transport):
-    """Return complete staging transport settings; refuse absent or partial declarations."""
-    settings = {key: str((transport or {}).get(key) or "").strip() for key in ("host", "user", "key", "root")}
-    # Not required: an organisation can serve staged files without running the raw listener, and the
-    # listener's absence is a lead naming it rather than a reason to refuse every staging call.
-    settings["listener_unit"] = str((transport or {}).get("listener_unit") or "").strip()
-    settings["ntlm_logs"] = str((transport or {}).get("ntlm_logs") or "").strip()
-    if not any(settings.values()):
-        raise OobError(
-            "this organisation declares no `oob.stage_ref`, so the engine cannot put a file in the "
-            "relay's document root; a payload needing a served file is an inconclusive lead naming "
-            "that file"
-        )
-    missing = sorted(key for key, value in settings.items() if not value and key not in ("listener_unit", "ntlm_logs"))
-    if missing:
-        raise OobError(
-            f"the relay's credentials-store entry is missing {', '.join(missing)}, so the file has nowhere to go"
-        )
-    return settings
-
-
-def ssh_options(settings):
+def ssh_options(transport: RelayTransport) -> list[str]:
     """The non-interactive, explicit-identity `ssh` and `scp` options of every call to the relay."""
     return [
         "-o",
@@ -225,13 +221,55 @@ def ssh_options(settings):
         "-o",
         "StrictHostKeyChecking=accept-new",
         "-i",
-        os.path.expanduser(settings["key"]),
+        os.path.expanduser(transport.key),
     ]
 
 
-def _remote_prefix(settings, run_id, job_id):
-    """The directory this job owns on the relay — the only place it may write or remove."""
-    return "/".join([settings["root"].rstrip("/"), _safe_segment(run_id, "run id"), _safe_segment(job_id, "job id")])
+@dataclasses.dataclass(frozen=True)
+class Relay:
+    """The declared relay and what sends to it; every request names what it was for."""
+
+    transport: RelayTransport
+    send: Callable[[list[str], str], str]
+    #: The callback zone its served files are fetched under; only staging needs one.
+    zone: str = ""
+
+    @property
+    def root(self) -> str:
+        return self.transport.root.rstrip("/")
+
+    def run(self, command, what) -> str:
+        # One remote word each: ssh joins its arguments and the login shell splits them again.
+        return self.send(["ssh", *ssh_options(self.transport), self.transport.account, shlex.join(command)], what)
+
+    def copy(self, source, destination, what) -> None:
+        self.send(["scp", *ssh_options(self.transport), "--", source, f"{self.transport.account}:{destination}"], what)
+
+
+def relay_for(transport: RelayTransport | None, *, zone="", runner=None) -> Relay:
+    """The relay this organisation declares, refused where it declares none or its key cannot be read."""
+    if transport is None:
+        raise OobError(
+            "this organisation declares no `oob.stage_ref`, so the engine cannot put a file in the "
+            "relay's document root; a payload needing a served file is an inconclusive lead naming "
+            "that file"
+        )
+    key = os.path.expanduser(transport.key)
+    if not os.access(key, os.R_OK):
+        raise OobError(f"the relay's key {key} cannot be read by this account")
+    return Relay(transport, runner or _run_transport, str(zone or "").strip().lower())
+
+
+def verify_staging(relay: Relay) -> None:
+    """Raise unless the relay lets this account write its served root, as staging a file will."""
+    relay.run(
+        ["sh", "-c", 'test -d "$0" && test -w "$0" || { echo "$0 is not a directory it may write" >&2; exit 1; }',
+         relay.transport.root], f"writing the served root as {relay.transport.account} with {relay.transport.key}")
+
+
+def _remote_prefix(relay, address):
+    """The directory this job owns on the relay."""
+    return "/".join([relay.root, _safe_segment(address.run_id, "run id"), _safe_segment(address.job_id, "job id")])
 
 
 def _run_transport(argv, what):
@@ -254,82 +292,96 @@ def _run_transport(argv, what):
 STAGE_SHARED_PREFIX = "jndi"
 
 
-def _shared_owner(settings, run_id, job_id, name):
-    return f"{_remote_prefix(settings, run_id, job_id)}/.oob-shared/{name}"
+def _shared_owner(relay, address, name):
+    return f"{_remote_prefix(relay, address)}/.oob-shared/{name}"
 
 
-def _shared_command(action, settings, owner, public, upload=""):
+def _shared_command(action, relay, owner, public, upload=""):
     script = package_files("dastlib").joinpath("oob_shared.py").read_text(encoding="utf-8")
-    return shlex.join(["python3", "-c", script, action, settings["root"], owner, public, upload])
+    return ["python3", "-c", script, action, relay.transport.root, owner, public, upload]
 
 
-def stage(runs_dir, run_id, job_id, *, file_path, name="", server="", transport=None, runner=None, shared=False):
-    """Stage one file under the job-owned relay prefix and return its URL."""
-    settings = _stage_settings(transport)
-    _safe_segment(run_id, "run id")
-    _safe_segment(job_id, "job id")
-    zone = str(server or "").strip().lower()
-    if not zone:
+@dataclasses.dataclass(frozen=True)
+class _Destination:
+    """Where one staged file is served from."""
+
+    path: str
+    url_path: str
+    #: This job's link to a file several runs share, or "" for a file that is this job's alone.
+    owner: str = ""
+
+    def new_upload(self) -> str:
+        """Where the bytes land first: a shared file is published from there, over whatever is served."""
+        return f"{self.owner}.{uuid.uuid4().hex}.upload" if self.owner else self.path
+
+
+class StagedFile(BaseModel):
+    """One file a job put on the relay, as its ledger keeps it for cleanup."""
+
+    name: str
+    url: str
+    sha256: str = ""
+    #: Absent in a row written before shared files had owners.
+    shared_owner: str = ""
+    at: str = ""
+
+
+def _ledger_rows(record) -> list[StagedFile]:
+    return [StagedFile.model_validate(row) for row in record.get("files") or []]
+
+
+def _staged_files(record_path) -> list[StagedFile]:
+    try:
+        return _ledger_rows(kernel_mod.json_if_present(record_path, {}))
+    except (ValueError, AttributeError, TypeError) as error:
+        raise OobError(f"the staging ledger {record_path} cannot be read: {error}") from error
+
+
+def _destination(relay, address, name, *, shared) -> _Destination:
+    if shared:
+        # Named by the relay's LDAP entry rather than by this run, so a second run staging the same
+        # name replaces it. Only a generic artifact belongs here — the class a JNDI reference points
+        # at carries no target and no run.
+        return _Destination(f"{relay.root}/{STAGE_SHARED_PREFIX}/{name}",
+                            f"{STAGE_URL_SEGMENT}/{STAGE_SHARED_PREFIX}/{name}",
+                            _shared_owner(relay, address, name))
+    return _Destination(f"{_remote_prefix(relay, address)}/{name}",
+                        f"{STAGE_URL_SEGMENT}/{address.run_id}/{address.job_id}/{name}")
+
+
+def stage(relay: Relay, address: ChannelAddress, file_path, *, name="", shared=False):
+    """Stage one file where `_destination` puts it, record it for cleanup, and return its URL."""
+    if not relay.zone:
         raise OobError("no callback zone: the staged file would have no URL to be fetched at")
     source = os.path.abspath(os.path.expanduser(str(file_path or "")))
     if not os.path.isfile(source):
         raise OobError(f"nothing to stage: {file_path!r} is not a file on this host")
     served_as = _safe_segment(name or os.path.basename(source), "staged name")
-    if shared:
-        # Named by the relay's LDAP entry rather than by this run, so a second run staging the same
-        # name replaces it. Only a generic artifact belongs here — the class a JNDI reference points
-        # at carries no target and no run.
-        prefix = "/".join([settings["root"].rstrip("/"), STAGE_SHARED_PREFIX])
-        url_path = f"{STAGE_URL_SEGMENT}/{STAGE_SHARED_PREFIX}/{served_as}"
-    else:
-        prefix = _remote_prefix(settings, run_id, job_id)
-        url_path = (
-            f"{STAGE_URL_SEGMENT}/{_safe_segment(run_id, 'run id')}/{_safe_segment(job_id, 'job id')}/{served_as}"
-        )
-    target = f"{settings['user']}@{settings['host']}"
-    send = runner or _run_transport
-    send(
-        ["ssh", *ssh_options(settings), target, shlex.join(["mkdir", "-p", "--", prefix])],
-        "creating this job's staging directory",
-    )
-    owner = _shared_owner(settings, run_id, job_id, served_as) if shared else ""
-    upload = f"{owner}.{uuid.uuid4().hex}.upload" if shared else f"{prefix}/{served_as}"
-    if shared:
-        send(
-            [
-                "ssh", *ssh_options(settings), target,
-                shlex.join(["mkdir", "-p", "--", str(PurePosixPath(owner).parent)]),
-            ],
-            "creating the shared file owner's directory",
-        )
-    send(["scp", *ssh_options(settings), "--", source, f"{target}:{upload}"], f"staging {served_as}")
-    if shared:
-        send(
-            [
-                "ssh",
-                *ssh_options(settings),
-                target,
-                _shared_command(SharedAction.STAGE.value, settings, owner, f"{prefix}/{served_as}", upload),
-            ],
-            "publishing the shared file",
-        )
-    url = f"https://{zone}/{quote(url_path, safe='/')}"
-    record = kernel_mod.jload(staged_file(runs_dir, run_id, job_id), default=False)
-    files = list(record.get("files") or []) if isinstance(record, dict) else []
-    digest = oob_shared_mod.digest(Path(source))
-    files = [row for row in files if row.get("url") != url]
-    files.append(
-        {
-            "name": served_as,
-            "url": url,
-            "sha256": digest,
-            "shared_owner": owner,
-            "remote_path": f"{prefix}/{served_as}",
-            "at": kernel_mod.now_iso(),
-        }
-    )
-    kernel_mod.jdump(staged_file(runs_dir, run_id, job_id), {"files": files})
+    destination = _destination(relay, address, served_as, shared=shared)
+    url = f"https://{relay.zone}/{quote(destination.url_path, safe='/')}"
+    # Read before anything is served: a ledger that cannot be read could not record the file.
+    _staged_files(staged_file(address))
+    upload = destination.new_upload()
+    directories = dict.fromkeys(str(PurePosixPath(path).parent) for path in (destination.path, upload))
+    relay.run(["mkdir", "-p", "--", *directories], "creating the staging directory")
+    relay.copy(source, upload, f"staging {served_as}")
+    if destination.owner:
+        relay.run(_shared_command(SharedAction.STAGE.value, relay, destination.owner, destination.path, upload),
+                  "publishing the shared file")
+    _record_staged(staged_file(address), StagedFile(
+        name=served_as, url=url, sha256=oob_shared_mod.digest(Path(source)), shared_owner=destination.owner,
+        at=kernel_mod.now_iso()))
     return url
+
+
+def _record_staged(record_path, staged: StagedFile) -> None:
+    """Add one file to the ledger, in place of an earlier one served at the same URL."""
+    try:
+        with kernel_mod.locked_json(record_path) as record:
+            kept = [row for row in _ledger_rows(record) if row.url != staged.url]
+            record["files"] = [row.model_dump() for row in (*kept, staged)]
+    except (ValueError, AttributeError, TypeError) as error:
+        raise OobError(f"{staged.url} is served but the staging ledger cannot record it: {error}") from error
 
 
 #: The peer in one of socat's accepted-connection lines. socat offers no structured output, so the
@@ -341,23 +393,18 @@ _SOCAT_PEER = re.compile(
 )
 
 
-def listener_connections(*, transport=None, runner=None, unit="", since="", until=""):
+def listener_connections(relay: Relay, *, since="", until=""):
     """Return time-bounded listener rows; callers attribute the unfiltered peer addresses."""
-    settings = _stage_settings(transport)
-    name = str(unit or "").strip()
-    if not name:
+    if not relay.transport.listener_unit:
         raise OobError(
             "this organisation runs no raw listener, so a payload whose only observable is a "
             "connection is an inconclusive lead naming that listener"
         )
-    target = f"{settings['user']}@{settings['host']}"
-    send = runner or _run_transport
-    start, end = _relay_capture_window(settings, send, since, until)
-    argv = ["journalctl", "-u", name, "-o", "json", "--no-pager", "--since", start, "--until", end]
-    # Quoted as ONE remote word each: ssh joins its arguments and the login shell splits them again, so
-    # a value holding a space (`--since "-24 hours"`, a unit glob) would arrive as two arguments.
-    remote = " ".join(shlex.quote(part) for part in argv)
-    out = send(["ssh", *ssh_options(settings), target, remote], "reading the raw listener's records")
+    start, end = _relay_capture_window(relay, since, until)
+    out = relay.run(
+        ["journalctl", "-u", relay.transport.listener_unit, "-o", "json", "--no-pager",
+         "--since", start, "--until", end],
+        "reading the raw listener's records")
     rows, unreadable = [], 0
     for line in str(out or "").splitlines():
         line = line.strip()
@@ -400,19 +447,16 @@ def _capture_window(since, until):
     return tuple(value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC") for value in (start, end))
 
 
-def _relay_capture_window(settings, send, since, until):
+def _relay_capture_window(relay, since, until):
     """Translate controller bounds to relay time, including clock-sample transit uncertainty."""
     _capture_window(since, until)
     before = time.time()
-    observed = send(
-        ["ssh", *ssh_options(settings), f"{settings['user']}@{settings['host']}", "date -u +%s.%N"],
-        "reading the relay clock",
-    )
+    observed = relay.run(["date", "-u", "+%s.%N"], "reading the relay clock")
     after = time.time()
     try:
-        relay = float(observed.strip())
-        start = datetime.fromisoformat(str(since)) + timedelta(seconds=relay - after)
-        end = datetime.fromisoformat(str(until)) + timedelta(seconds=relay - before)
+        clock = float(observed.strip())
+        start = datetime.fromisoformat(str(since)) + timedelta(seconds=clock - after)
+        end = datetime.fromisoformat(str(until)) + timedelta(seconds=clock - before)
         # Journald and SQLite bounds use whole seconds; round outwards, never discard an edge row.
         if end.microsecond:
             end += timedelta(seconds=1)
@@ -433,20 +477,16 @@ with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
 """
 
 
-def ntlm_hashes(*, transport=None, runner=None, logs_dir="", since="", until=""):
+def ntlm_hashes(relay: Relay, *, since="", until=""):
     """Return bounded NTLM metadata only; captured hashes never cross SSH."""
-    settings = _stage_settings(transport)
-    path = str(logs_dir or "").strip()
-    if not path:
+    if not relay.transport.ntlm_logs:
         raise OobError(
             "this organisation runs no NTLM endpoint, so a UNC-path payload can prove a connection "
             "but not which account authenticated"
         )
-    target = f"{settings['user']}@{settings['host']}"
-    send = runner or _run_transport
-    start, end = _relay_capture_window(settings, send, since, until)
-    remote = shlex.join(["python3", "-c", _NTLM_METADATA_QUERY, path, start, end])
-    out = send(["ssh", *ssh_options(settings), target, remote], "reading the NTLM endpoint's captures")
+    start, end = _relay_capture_window(relay, since, until)
+    out = relay.run(["python3", "-c", _NTLM_METADATA_QUERY, relay.transport.ntlm_logs, start, end],
+                    "reading the NTLM endpoint's captures")
     rows = []
     for line in str(out or "").splitlines():
         if not line.strip():
@@ -459,39 +499,27 @@ def ntlm_hashes(*, transport=None, runner=None, logs_dir="", since="", until="")
     return tuple(rows)
 
 
-def unstage_run(runs_dir, run_id, *, transport=None, runner=None):
+def unstage_run(relay: Relay, runs_dir, run_id):
     """Remove ledger-owned files, releasing shared files only after their last owner leaves."""
-    settings = _stage_settings(transport)
-    root = settings["root"].rstrip("/")
     _safe_segment(run_id, "run id")
-    target = f"{settings['user']}@{settings['host']}"
-    send = runner or _run_transport
     pattern = run_folder.artifact_file(runs_dir, run_id, ARTIFACT_DIR, "*", "staged.json")
     remaining = []
     for record_path in sorted(glob.glob(pattern)):
-        record = kernel_mod.jload(record_path, {})
         job_id = _safe_segment(os.path.basename(os.path.dirname(record_path)), "job id")
-        for row in record.get("files", []) if isinstance(record, dict) else []:
-            name = _safe_segment(row.get("name"), "staged name")
-            parts = PurePosixPath(unquote(urlsplit(row.get("url", "")).path)).parts
+        for row in _staged_files(record_path):
+            name = _safe_segment(row.name, "staged name")
+            parts = PurePosixPath(unquote(urlsplit(row.url).path)).parts
             shared = parts == ("/", STAGE_URL_SEGMENT, STAGE_SHARED_PREFIX, name)
             if not shared and parts != ("/", STAGE_URL_SEGMENT, run_id, job_id, name):
                 raise OobError("staging ledger URL does not belong to this run/job")
-            prefix = f"{root}/{STAGE_SHARED_PREFIX}" if shared else _remote_prefix(settings, run_id, job_id)
-            remote_path = f"{prefix}/{name}"
-            digest = str(row.get("sha256") or "")
+            staged = _destination(relay, ChannelAddress(runs_dir, run_id, job_id), name, shared=shared)
+            remote_path = staged.path
             if shared:
-                owner = _shared_owner(settings, run_id, job_id, name)
-                if row.get("shared_owner") != owner:
+                if row.shared_owner != staged.owner:
                     remaining.append(f"{remote_path}: legacy shared file has no ownership link; preserved")
                     continue
-                result = send(
-                    [
-                        "ssh", *ssh_options(settings), target,
-                        _shared_command(SharedAction.RELEASE.value, settings, owner, remote_path),
-                    ],
-                    "releasing this job's shared file",
-                )
+                result = relay.run(_shared_command(SharedAction.RELEASE.value, relay, staged.owner, remote_path),
+                                   "releasing this job's shared file")
                 if result.strip():
                     remaining.append(result.strip())
                 continue
@@ -507,21 +535,18 @@ if p.exists():
     else:
         p.unlink()
 """
-            result = send(
-                ["ssh", *ssh_options(settings), target, shlex.join(["python3", "-c", script, remote_path, digest])],
-                "removing this run's staged file",
-            )
+            result = relay.run(["python3", "-c", script, remote_path, row.sha256], "removing this run's staged file")
             if result.strip():
                 remaining.append(result.strip())
     return "\n".join(remaining)
 
 
-def _discard_client_capture(runs_dir, run_id, job_id):
+def _discard_client_capture(address):
     """Remove raw client captures after their redacted content has been merged."""
     for path in (
-        _client_output_file(runs_dir, run_id, job_id),
-        _client_log_file(runs_dir, run_id, job_id),
-        _client_payload_file(runs_dir, run_id, job_id),
+        _client_output_file(address),
+        _client_log_file(address),
+        _client_payload_file(address),
     ):
         try:
             os.unlink(path)
@@ -529,13 +554,13 @@ def _discard_client_capture(runs_dir, run_id, job_id):
             pass
 
 
-def _run_client(runs_dir, run_id, job_id, *, seconds, server="", token="", stop_when=None, popen=None):
+def _run_client(address, *, seconds, server="", token="", stop_when=None, popen=None):
     """Run the explicitly configured client for a bounded time and preserve its resumable session."""
     popen = popen or subprocess.Popen
-    os.makedirs(channel_dir(runs_dir, run_id, job_id), exist_ok=True)
-    log_path = _client_log_file(runs_dir, run_id, job_id)
-    output_path = _client_output_file(runs_dir, run_id, job_id)
-    payload_path = _client_payload_file(runs_dir, run_id, job_id)
+    os.makedirs(channel_dir(address), exist_ok=True)
+    log_path = _client_log_file(address)
+    output_path = _client_output_file(address)
+    payload_path = _client_payload_file(address)
     # Truncated per invocation, which is safe precisely because the directory belongs to one job: the merge
     # below reads this file as "what THIS run of the client saw", and only this job's polls write here.
     for path in (output_path, payload_path):
@@ -544,7 +569,7 @@ def _run_client(runs_dir, run_id, job_id, *, seconds, server="", token="", stop_
     argv = [
         "interactsh-client",
         "-sf",
-        session_file(runs_dir, run_id, job_id),
+        session_file(address),
         "-json",
         "-o",
         output_path,
@@ -580,9 +605,9 @@ def _run_client(runs_dir, run_id, job_id, *, seconds, server="", token="", stop_
     return kernel_mod.read_text(log_path)
 
 
-def _registered_domain(runs_dir, run_id, job_id, *, server=""):
+def _registered_domain(address, *, server=""):
     """Return the payload-store domain only when it belongs to the requested server zone."""
-    value = kernel_mod.read_text(_client_payload_file(runs_dir, run_id, job_id)).strip()
+    value = kernel_mod.read_text(_client_payload_file(address)).strip()
     if value.count(".") < 2 or any(character not in _DOMAIN_CHARACTERS for character in value):
         return ""
     if server and not value.endswith("." + server.strip().lower()):
@@ -590,29 +615,31 @@ def _registered_domain(runs_dir, run_id, job_id, *, server=""):
     return value
 
 
-def bind(runs_dir, run_id, job_id, *, server="", token="", redactor=None, popen=None):
+def record_unavailable(address: ChannelAddress, reason) -> Channel:
+    """Record that this job, or the run when it is the probe's, has no channel and why."""
+    channel = Channel("", "", kernel_mod.now_iso(), ChannelStatus.UNAVAILABLE, reason)
+    kernel_mod.jdump(channel_file(address), channel.to_dict())
+    return channel
+
+
+def bind(address, *, server="", token="", redactor=None, popen=None):
     """Idempotently register and record a job channel, redacting any retained failure reason."""
-    existing = read_channel(runs_dir, run_id, job_id)
+    existing = read_channel(address)
     if existing.usable:
         return existing
     try:
         log = _run_client(
-            runs_dir,
-            run_id,
-            job_id,
+            address,
             seconds=BIND_TIMEOUT_SECONDS,
             server=server,
             token=token,
-            stop_when=lambda: bool(_registered_domain(runs_dir, run_id, job_id, server=server)),
+            stop_when=lambda: bool(_registered_domain(address, server=server)),
             popen=popen,
         )
     except OSError as error:
-        channel = Channel(
-            "", "", kernel_mod.now_iso(), ChannelStatus.UNAVAILABLE,
-            f"interactsh-client could not be started: {error}",
-        )
+        channel = record_unavailable(address, f"interactsh-client could not be started: {error}")
     else:
-        domain = _registered_domain(runs_dir, run_id, job_id, server=server)
+        domain = _registered_domain(address, server=server)
         if domain:
             channel = Channel(
                 domain,
@@ -621,29 +648,30 @@ def bind(runs_dir, run_id, job_id, *, server="", token="", redactor=None, popen=
                 ChannelStatus.BOUND,
                 f"registered against {domain.split('.', 1)[1]}",
             )
+            kernel_mod.jdump(channel_file(address), channel.to_dict())
         else:
-            reason = kernel_mod.one_line(log, 300) or "the client printed no payload domain"
-            if redactor:
-                reason = redactor(reason)
-            channel = Channel("", "", kernel_mod.now_iso(), ChannelStatus.UNAVAILABLE, reason)
-    kernel_mod.jdump(channel_file(runs_dir, run_id, job_id), channel.to_dict())
+            # Redacted whole: a secret cut at the limit would no longer be recognised.
+            printed = redactor(log) if redactor else log
+            channel = record_unavailable(
+                address, kernel_mod.one_line(printed, 300) or "the client printed no payload domain")
     # The registration log is the client's own output; `channel.detail` already carries the one line
     # worth keeping from it, redacted above.
-    _discard_client_capture(runs_dir, run_id, job_id)
+    _discard_client_capture(address)
     return channel
 
 
 def probe(runs_dir, run_id, *, server="", token="", redactor=None, popen=None):
     """Record the run-level Phase-0 callback-channel diagnostic."""
-    return bind(runs_dir, run_id, PROBE_JOB_ID, server=server, token=token, redactor=redactor, popen=popen)
+    return bind(ChannelAddress(runs_dir, run_id, PROBE_JOB_ID), server=server, token=token, redactor=redactor,
+                popen=popen)
 
 
-def read_channel(runs_dir, run_id, job_id):
+def read_channel(address):
     """This job's channel, or an `unbound` one — never an exception for a job that has none."""
     # An explicit sentinel, because `jload`'s own default for a missing file is `{}` — which is a dict, so
     # an `isinstance` test would read "no file" as "a channel record with every field empty" and answer with
     # a blank reason where the caller needs one.
-    stored = kernel_mod.jload(channel_file(runs_dir, run_id, job_id), default=False)
+    stored = kernel_mod.jload(channel_file(address), default=False)
     if not isinstance(stored, dict) or not stored:
         return Channel("", "", "", ChannelStatus.UNBOUND, "no channel has been registered for this job")
     try:
@@ -660,9 +688,9 @@ def read_channel(runs_dir, run_id, job_id):
     )
 
 
-def host(runs_dir, run_id, job_id):
+def host(address):
     """Return the single-label callback host covered by the relay certificate."""
-    channel = read_channel(runs_dir, run_id, job_id)
+    channel = read_channel(address)
     if not channel.usable:
         raise OobError(f"the callback channel is {channel.status}: {channel.detail}")
     return channel.domain
@@ -670,23 +698,19 @@ def host(runs_dir, run_id, job_id):
 
 def run_has_no_channel(runs_dir, run_id) -> bool:
     """Return whether the run-level probe explicitly recorded an unavailable channel."""
-    return read_channel(runs_dir, run_id, PROBE_JOB_ID).status == ChannelStatus.UNAVAILABLE
+    return read_channel(ChannelAddress(runs_dir, run_id, PROBE_JOB_ID)).status == ChannelStatus.UNAVAILABLE
 
 
-def callback_for(runs_dir, run_id, job_id, *, server="", token="", redactor=None, popen=None):
+def callback_for(address, *, server="", token="", redactor=None, popen=None):
     """Return job callback facts, reusing a run-level unavailable result without retrying."""
-    probed = read_channel(runs_dir, run_id, PROBE_JOB_ID)
-    if run_has_no_channel(runs_dir, run_id):
-        channel = Channel(
-            "", "", probed.bound_at, ChannelStatus.UNAVAILABLE,
-            f"this run's channel probe could not register: {probed.detail}",
-        )
-        kernel_mod.jdump(channel_file(runs_dir, run_id, job_id), channel.to_dict())
+    probed = read_channel(ChannelAddress(address.runs_dir, address.run_id, PROBE_JOB_ID))
+    if run_has_no_channel(address.runs_dir, address.run_id):
+        channel = record_unavailable(address, f"this run's channel probe could not register: {probed.detail}")
     else:
-        channel = bind(runs_dir, run_id, job_id, server=server, token=token, redactor=redactor, popen=popen)
+        channel = bind(address, server=server, token=token, redactor=redactor, popen=popen)
     return callback_packet(
         status=channel.status, detail=channel.detail,
-        host_name=host(runs_dir, run_id, job_id) if channel.usable else "",
+        host_name=host(address) if channel.usable else "",
     )
 
 
@@ -723,25 +747,25 @@ def _identity(row):
     )
 
 
-def poll(runs_dir, run_id, job_id, *, seconds=POLL_SECONDS, server="", token="", redactor=None, popen=None):
+def poll(address, *, seconds=POLL_SECONDS, server="", token="", redactor=None, popen=None):
     """Merge new interactions after redaction; callers must attribute public-channel rows."""
-    channel = read_channel(runs_dir, run_id, job_id)
+    channel = read_channel(address)
     if not channel.usable:
         raise OobError(f"the callback channel is {channel.status}: {channel.detail}")
     try:
-        _run_client(runs_dir, run_id, job_id, seconds=seconds, server=server, token=token, popen=popen)
+        _run_client(address, seconds=seconds, server=server, token=token, popen=popen)
     except OSError as error:
         raise OobError(f"interactsh-client could not be started: {error}") from error
-    fresh, unreadable = _read_jsonl(_client_output_file(runs_dir, run_id, job_id))
-    stored, stored_unreadable = _read_jsonl(interactions_file(runs_dir, run_id, job_id))
+    fresh, unreadable = _read_jsonl(_client_output_file(address))
+    stored, stored_unreadable = _read_jsonl(interactions_file(address))
     known = {_identity(row) for row in stored}
     added = [row for row in fresh if _identity(row) not in known]
     if added:
         text = "".join(json.dumps(row, sort_keys=True) + "\n" for row in added)
         if redactor:
             text = redactor(text)
-        with open(interactions_file(runs_dir, run_id, job_id), "a", encoding="utf-8") as handle:
+        with open(interactions_file(address), "a", encoding="utf-8") as handle:
             handle.write(text)
-    _discard_client_capture(runs_dir, run_id, job_id)
-    rows, _ = _read_jsonl(interactions_file(runs_dir, run_id, job_id))
+    _discard_client_capture(address)
+    rows, _ = _read_jsonl(interactions_file(address))
     return Interactions(rows=tuple(rows), unreadable=unreadable + stored_unreadable)

@@ -437,7 +437,7 @@ def test_workflow_next_refuses_a_missing_run_through_the_row_that_wires_it(isola
     result = isolated_dast.run("workflow-next", "no-such-run", "--json", check=False)
 
     assert result.returncode == 3
-    assert result.stdout == ""
+    assert "not found" in json.loads(result.stdout)["refusal"]
     assert "not found" in result.stderr
 
 
@@ -450,7 +450,7 @@ def test_workflow_next_refuses_a_run_without_a_workflow_launch(isolated_dast):
 
     assert refused.returncode == 3
     assert "has no complete Phase 0 launch authority" in refused.stderr
-    assert refused.stdout == ""
+    assert "has no complete Phase 0 launch authority" in json.loads(refused.stdout)["refusal"]
     assert not (isolated_dast.history_dir / "runs" / RUN / "work" / "results").exists()
 
 

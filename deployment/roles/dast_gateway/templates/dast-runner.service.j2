@@ -20,25 +20,17 @@ UMask=0007
 ExecStart=/usr/bin/python3 {{ dast_gateway_app_root }}/deployment/gateway/dast_runner.py serve --runs-root {{ dast_gateway_runs_root }} --project-root {{ dast_runner_project_root }} --scan-cli {{ dast_runner_scan_cli_path }}
 Restart=always
 RestartSec={{ dast_runner_restart_seconds }}
-# A run outlives the supervisor that started it, which is what lets a release restart this unit
-# without destroying hours of work. systemd's default (`control-group`) takes down every process in the
-# unit's cgroup, and the agent session is one of them — so a release, or any `Restart=always` respawn,
-# would kill a running scan. `process` stops only the runner itself.
+# `process` stops only the runner. systemd's default would also end the servers `prepared_services` keeps for a run,
+# which its remaining jobs need and which no later job starts again.
 #
-# What makes the surviving run safe rather than orphaned is `OrphanRecovery`: the next runner's `sweep()` finds the
-# sessions left behind, ends them, hands their jobs out again and drives the run on. This directive may not be set
-# while that recovery is absent.
+# The sessions left behind are safe because of `OrphanRecovery`: the next runner's `sweep()` finds them, ends them,
+# hands their jobs out again and drives the run on. This directive may not be set while that recovery is absent.
 KillMode=process
 ExecStartPre=/usr/bin/install -d -m 0700 -o {{ dast_runner_user }} {{ dast_runner_home }}/.dast-scan-tmp
-# `KillMode=process` alone is not enough: a restart tears down the
-# private /tmp this unit creates, so the surviving session keeps running with its scratch directory gone —
-# it cannot even write there. The process survives and its work does not, which is worse than being killed,
-# because the run continues and produces nothing usable.
-#
-# So the session's scratch is placed under the runner's own home, which is in ReadWritePaths and is not a
-# per-invocation mount. The runner's home rather than the runtime tree because the role may not assert
-# ownership there — on a host where it is the scan working tree it is the operator's history and reports,
-# and a test holds that rule. `PrivateTmp` stays: what it isolates is anything that hardcodes /tmp, and
+# The runner's scratch, raw session streams included, and what its sessions' tools put in TMPDIR lie under its own
+# home: the private /tmp below is discarded at every restart. The runner's home rather than the runtime tree because
+# the role may not assert ownership there — on a host where it is the scan working tree it is the operator's history
+# and reports, and a test holds that rule. `PrivateTmp` stays: what it isolates is anything that hardcodes /tmp, and
 # nothing load-bearing may live there — this is what makes that true rather than hoped.
 #
 # This service performs the run's one privilege transition itself: the separately installed,

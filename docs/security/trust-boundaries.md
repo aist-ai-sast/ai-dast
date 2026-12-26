@@ -106,19 +106,25 @@ process tries rather than depending on the process remembering a rule.
   "this scenario hides nothing". That case is a host-side runner newer than the engine it drives, and
   it is recorded as an engine mismatch to fix.
 
-Today the [network perimeter scenario](../architecture/targets-and-scenarios.md#the-scenarios) is the
-one that draws a boundary, and it hides the directory holding target source: a verdict about what an
+Today the network perimeter and black-box [scenarios](../architecture/targets-and-scenarios.md#the-scenarios)
+draw a boundary, and it hides the directory holding target source: a verdict about what an
 outsider can reach has to be reproducible by somebody with no access to the code. The scenarios that
 reason *from* source declare no source mask.
+
+### Every session ends with its processes
 
 Every session the runner spawns runs inside an owned process namespace drawn by `firejail`, so detached helpers
 cannot outlive a confirmed shutdown and overlap the next attempt. The launcher belongs to root and is started by
 the ordinary account: a session makes no user namespace, so the host's files keep their owners, a tool keeps the
-raw-socket rights its file carries, and `sudo` is refused. Its adjustable limits on a command are raised to the
-128 KiB it can take at all, because an agent's launch command exceeds the package's; that is one hardening of a
-root-owned program given up. A longer command is refused before it starts, with the reason. A session outlives a runner that died. The next runner finds it by the identity its command carries, a host
-operation's included, and ends it before the job is handed out again. A server or emulator that has to serve the whole run is
-started by a `tmux` server the host keeps for that run, behind the same read boundary. Only environment
+raw-socket rights its file carries, and `sudo` is refused. The host services that would run a command for the
+account outside its session, cron and the account's own service manager, are out of its reach. The launcher's
+adjustable limits on a command are raised to the 128 KiB it can take at all, because an agent's launch command
+exceeds the package's; that is one hardening of a root-owned program given up. A command over 120 KiB is refused
+before it starts, with the reason; the rest is reserved for what the engine adds.
+
+A session outlives a runner that died. The next runner finds it by the identity its command carries, a host
+operation's included, and ends it before the job is handed out again. A server or emulator that has to serve the
+whole run is started by a `tmux` server the host keeps for that run, behind the same read boundary. Only environment
 preparation is given its socket; every other session the engine starts, a repair and target research included, has
 the sockets hidden, reaches the service over the network and cannot signal it. A preparation and the services it
 starts have the sockets of other runs hidden as well, except those of a run that began preparing after them.

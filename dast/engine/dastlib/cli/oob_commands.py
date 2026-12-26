@@ -14,6 +14,7 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.cli.asking_job import asking_job, asking_run
+from dastlib.credentials_store import CredentialsUnavailable
 from dastlib.workflow import store as workflow_store_mod
 
 
@@ -92,7 +93,6 @@ def run_oob(
     runtime,
     *,
     workflow_store,
-    oob_settings,
     capture,
     print_found,
 ):
@@ -112,25 +112,18 @@ def run_oob(
         return 4
     try:
         oob_mod.validate_job(args.job)
+        address = oob_mod.ChannelAddress(runs_dir, args.run_id, args.job)
+        oob_mod.record_reach(address, args.action)
     except oob_mod.OobError as error:
         print(str(error), file=sys.stderr)
         return 4
     if args.action in _CAPTURE_ACTIONS:
         return capture(args, runtime)
     redactor = secret_scrub_mod.project_redactor(runtime.layout.project_root, runtime.layout.database_path)
-    server, token = oob_settings(runtime)
     try:
-        oob_mod.record_reach(runs_dir, args.run_id, args.job, args.action)
-        return _perform_channel_action(
-            args,
-            runtime,
-            server=server,
-            token=token,
-            redactor=redactor,
-            print_found=print_found,
-        )
-    except (oob_mod.OobError, org_config_mod.StageTransportInvalid) as error:
-        oob_mod.record_reach(runs_dir, args.run_id, args.job, args.action, refused=True)
+        return _perform_channel_action(args, runtime, address, redactor=redactor, print_found=print_found)
+    except (oob_mod.OobError, org_config_mod.StageTransportInvalid, CredentialsUnavailable) as error:
+        oob_mod.record_reach(address, args.action, refused=True)
         print(str(error), file=sys.stderr)
         return 4
 
@@ -140,14 +133,11 @@ def _unstage(args, runtime, workflow_store):
     try:
         jobs = workflow_store(runtime).ledger(args.run_id).jobs
         for job in jobs:
-            if os.path.isfile(oob_mod.staged_file(runs_dir, args.run_id, job.job_id)):
-                oob_mod.record_reach(runs_dir, args.run_id, job.job_id, args.action)
+            if os.path.isfile(oob_mod.staged_file(oob_mod.ChannelAddress(runs_dir, args.run_id, job.job_id))):
+                oob_mod.record_reach(oob_mod.ChannelAddress(runs_dir, args.run_id, job.job_id), args.action)
         org = org_config_mod.load_org_config(runtime.layout.project_root)
-        remaining = oob_mod.unstage_run(
-            runs_dir,
-            args.run_id,
-            transport=org_config_mod.stage_transport(org, org.get("creds_path")),
-        ).strip()
+        relay = oob_mod.relay_for(org_config_mod.stage_transport(org))
+        remaining = oob_mod.unstage_run(relay, runs_dir, args.run_id).strip()
     except (
         oob_mod.OobError,
         org_config_mod.StageTransportInvalid,
@@ -159,57 +149,42 @@ def _unstage(args, runtime, workflow_store):
     return 4 if remaining else None
 
 
-def _perform_channel_action(args, runtime, *, server, token, redactor, print_found):
-    runs_dir = runtime.layout.runs_dir
+def _perform_channel_action(args, runtime, address, *, redactor, print_found):
+    org = org_config_mod.load_org_config(runtime.layout.project_root)
+    server = org_config_mod.oob_server(org)
     if args.action == OobAction.STAGE:
-        org = org_config_mod.load_org_config(runtime.layout.project_root)
-        print(
-            oob_mod.stage(
-                runs_dir,
-                args.run_id,
-                args.job,
-                file_path=args.file,
-                name=args.served_as,
-                server=server,
-                shared=args.shared,
-                transport=org_config_mod.stage_transport(org, org.get("creds_path")),
-            )
-        )
+        relay = oob_mod.relay_for(org_config_mod.stage_transport(org), zone=server)
+        print(oob_mod.stage(relay, address, args.file, name=args.served_as, shared=args.shared))
         return None
     if args.action == OobAction.BIND:
         channel = oob_mod.bind(
-            runs_dir,
-            args.run_id,
-            args.job,
+            address,
             server=server,
-            token=token,
+            token=org_config_mod.oob_token(org),
             redactor=redactor,
         )
     elif args.action == OobAction.STATUS:
-        channel = oob_mod.read_channel(runs_dir, args.run_id, args.job)
+        channel = oob_mod.read_channel(address)
     elif args.action == OobAction.HOST:
-        print(oob_mod.host(runs_dir, args.run_id, args.job))
+        print(oob_mod.host(address))
         return None
     else:
         found = oob_mod.poll(
-            runs_dir,
-            args.run_id,
-            args.job,
+            address,
             seconds=args.seconds,
             server=server,
-            token=token,
+            token=org_config_mod.oob_token(org),
             redactor=redactor,
         )
-        return print_found(runs_dir, args.run_id, args.job, found)
-    records = os.path.abspath(oob_mod.interactions_file(runs_dir, args.run_id, args.job))
+        return print_found(address, found)
+    records = os.path.abspath(oob_mod.interactions_file(address))
     print(json.dumps({**channel.to_dict(), "records": records}, indent=2))
     return None if channel.usable else 4
 
 
 def run_oob_capture(args, runtime, *, workflow_store):
     """Read connection metadata for the claimed job's observation window."""
-    runs_dir = runtime.layout.runs_dir
-    oob_mod.record_reach(runs_dir, args.run_id, args.job, args.action)
+    address = oob_mod.ChannelAddress(runtime.layout.runs_dir, args.run_id, args.job)
     try:
         job = next(
             (row for row in workflow_store(runtime).ledger(args.run_id).jobs if row.job_id == args.job),
@@ -219,8 +194,8 @@ def run_oob_capture(args, runtime, *, workflow_store):
             raise oob_mod.OobError(f"run {args.run_id!r} has no claimed job {args.job!r}")
         end = kernel_mod.now_iso()
         org = org_config_mod.load_org_config(runtime.layout.project_root)
-        transport = org_config_mod.stage_transport(org, org.get("creds_path"))
-        found = _captured_rows(args.action, transport, since=job.claimed_at, until=end)
+        relay = oob_mod.relay_for(org_config_mod.stage_transport(org))
+        found = _captured_rows(args.action, relay, since=job.claimed_at, until=end)
         for row in found.rows:
             print(json.dumps(row, sort_keys=True))
         print(
@@ -236,31 +211,21 @@ def run_oob_capture(args, runtime, *, workflow_store):
         org_config_mod.StageTransportInvalid,
         workflow_store_mod.WorkflowRunNotFound,
     ) as error:
-        oob_mod.record_reach(runs_dir, args.run_id, args.job, args.action, refused=True)
+        oob_mod.record_reach(address, args.action, refused=True)
         print(str(error), file=sys.stderr)
         return 4
 
 
-def _captured_rows(action, transport, *, since, until):
+def _captured_rows(action, relay, *, since, until):
     if action == OobAction.HASHES:
         return oob_mod.Interactions(
-            oob_mod.ntlm_hashes(
-                transport=transport,
-                logs_dir=transport.get("ntlm_logs", ""),
-                since=since,
-                until=until,
-            ),
+            oob_mod.ntlm_hashes(relay, since=since, until=until),
             0,
         )
-    return oob_mod.listener_connections(
-        transport=transport,
-        unit=transport.get("listener_unit", ""),
-        since=since,
-        until=until,
-    )
+    return oob_mod.listener_connections(relay, since=since, until=until)
 
 
-def print_interactions(runs_dir, run_id, job_id, found):
+def print_interactions(address, found):
     """Print citation fields while keeping full interaction bodies in the run artifact."""
     for row in found.rows:
         print(
@@ -273,7 +238,7 @@ def print_interactions(runs_dir, run_id, job_id, found):
                 }
             )
         )
-    stored = os.path.abspath(oob_mod.interactions_file(runs_dir, run_id, job_id))
+    stored = os.path.abspath(oob_mod.interactions_file(address))
     print(
         f"{len(found.rows)} interaction(s), candidates including unrelated traffic; attribute by "
         f"full-id and peer, never this count; records in {stored}"

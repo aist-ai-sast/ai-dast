@@ -23,7 +23,7 @@ from dastlib.registry.targets import TargetSpec
 from dastlib.run import skill_updates as skill_updates_mod
 from dastlib.workflow import engine as engine_mod, handlers as handlers_mod
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
-from dastlib.workflow.store import WorkflowStore
+from dastlib.workflow.store import HostRefusal, JobConflict, WorkflowStore
 
 from tests.conftest import (
     instance_layout,
@@ -295,8 +295,20 @@ def test_workflow_next_refuses_a_run_without_an_immutable_launch_mode(monkeypatc
 
     captured = capsys.readouterr()
     assert status == 3
-    assert captured.out == ""
+    # The driver reads its answer from stdout, and the operator's issue carries the reason it finds there.
+    assert "has no complete Phase 0 launch authority" in json.loads(captured.out)["refusal"]
     assert "has no complete Phase 0 launch authority" in captured.err
+
+
+@pytest.mark.parametrize(("refusal", "classification"), [
+    (HostRefusal("the host could not end a command"), "infrastructure"),
+    (JobConflict("the job is held"), "engine_defect"),
+])
+def test_a_refusal_says_whether_the_host_or_the_engine_needs_a_person(refusal, classification, capsys):
+    status = registry_mod._workflow_refusal("workflow-next", "run-1", refusal, as_json=True)
+
+    assert status == 4
+    assert json.loads(capsys.readouterr().out)["classification"] == classification
 
 
 def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_learned(monkeypatch, tmp_path):

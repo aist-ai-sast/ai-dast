@@ -10,7 +10,7 @@ import pytest
 from dastlib import model_acceptance
 from dastlib.claude_backend import prepare_connection
 from dastlib.domain.claude_models import ClaudeSettings
-from dastlib.run import repair, runner_host, session_registry, session_sandbox
+from dastlib.run import repair_staging, session_processes, session_registry, session_sandbox
 from dastlib.run.activity_writer import ActivitySource
 from dastlib.secret_scrub import ProjectRedactor
 
@@ -37,7 +37,7 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
     with prepare_connection(org, state_directory=host_path / "model-state", inherited=os.environ,
                             redactor=ProjectRedactor((), ()),
                             acceptance_directory=host_path / "history") as connection:
-        sandbox = repair.prepare(
+        sandbox = repair_staging.prepare(
             ["/usr/bin/python3", "-c", (
                 "import json, os, pathlib, sys\n"
                 "settings = json.loads(pathlib.Path(sys.argv[2]).read_text())\n"
@@ -47,7 +47,8 @@ def test_repair_can_persist_selected_backend_state_without_modifying_run_evidenc
                 "except OSError: pass\n"
                 "else: raise AssertionError('repair modified authoritative evidence')\n"
             ), *connection.arguments],
-            project_root=str(project), runs_dir=str(runs), run_id="test-run", job_id="repair-report",
+            session_sandbox.SessionBoundary(str(project)),
+            runs_dir=str(runs), run_id="test-run", job_id="repair-report",
             session_attempt=1, writable_paths=(str(connection.config_directory),),
         )
         completed = subprocess.run(sandbox.command, env=connection.environment, capture_output=True,
@@ -104,15 +105,28 @@ def test_a_declared_boundary_holds_before_the_directory_it_hides_exists(host_pat
 def test_a_repair_writes_to_its_staging_directory_alone(host_path):
     """Its answer is a candidate the engine has yet to validate, so nothing else may change under it."""
     (host_path / "runs" / "run-1" / "work").mkdir(parents=True)
-    sandbox = repair.prepare(
+    sandbox = repair_staging.prepare(
         ["sh", "-c", f'for d in "{host_path}" "{host_path}/runs/run-1/work" ~ "$DAST_REPAIR_STAGING"; do '
                      'touch "$d/authored" && echo "$d"; done'],
-        project_root=str(host_path), runs_dir=str(host_path / "runs"), run_id="run-1", job_id="repair-1",
-        session_attempt=2)
+        session_sandbox.SessionBoundary(str(host_path)), runs_dir=str(host_path / "runs"), run_id="run-1",
+        job_id="repair-1", session_attempt=2)
 
     completed = subprocess.run(sandbox.command, capture_output=True, text=True, timeout=30, check=False)
 
     assert completed.stdout.splitlines() == [sandbox.staging_dir]
+
+
+@needs_session_sandbox
+def test_a_read_only_root_covers_what_the_host_mounts_below_it(host_path):
+    """A mount keeps its own mode, so making `/` read-only leaves it writable."""
+    mounted = f"/run/user/{os.getuid()}"
+    if not os.path.ismount(mounted) or not os.access(mounted, os.W_OK):
+        pytest.skip(f"this host has no writable {mounted}")
+    root = session_sandbox.ReadOnlyRoot((str(host_path),))
+
+    assert _run(["touch", f"{mounted}/authored", f"{host_path}/authored"],
+                session_sandbox.SessionBoundary(str(host_path)), read_only_root=root).returncode != 0
+    assert (host_path / "authored").exists() and not os.path.exists(f"{mounted}/authored")
 
 
 @needs_session_sandbox
@@ -146,7 +160,7 @@ def test_nothing_a_session_detached_outlives_it(host_path, ends):
     if ends == "command":
         assert session.wait(30) == 0
     else:
-        assert runner_host.stop_owned_process(session, grace_seconds=1, poll_seconds=0.1) is not None
+        assert session_processes.stop_owned_process(session, grace_seconds=1, poll_seconds=0.1) is not None
 
     def quiet():
         before = beat.read_text(encoding="utf-8")
@@ -173,11 +187,11 @@ def test_a_host_operation_that_outlived_its_supervisor_is_found_and_ended(host_p
         job_id="floor-1", attempt=1, agent_type=ActivitySource.HOST_OPERATION.value, process_id=operation,
         process_state=session_registry.ProcessState.RUNNING))
 
-    live = runner_host.live_sessions_for_run(str(host_path), "run-1")
+    live = session_processes.live_sessions_for_run(str(host_path), "run-1")
     assert [row.process_id for row in live] == [operation]
-    runner_host.stop_sessions(live, grace_seconds=1, poll_seconds=0.1)
+    session_processes.stop_sessions(live, grace_seconds=1, poll_seconds=0.1)
 
-    assert runner_host.live_sessions_for_run(str(host_path), "run-1") == ()
+    assert session_processes.live_sessions_for_run(str(host_path), "run-1") == ()
 
 
 @pytest.mark.parametrize("launcher", [None, "exec_unconfined"], ids=["absent", "does-not-confine"])
@@ -209,14 +223,52 @@ def test_a_command_reaches_the_program_as_it_was_given(host_path):
 
 
 @needs_session_sandbox
-def test_a_command_too_long_for_the_launcher_is_refused_and_the_longest_accepted_one_runs(host_path):
-    """The launcher would refuse it with an exit code a job reads as its own command's."""
-    boundary = session_sandbox.SessionBoundary(str(host_path))
-    fitting = ["true", *["it's" * 160] * 99]
+def test_the_longest_accepted_command_runs(host_path):
+    assert _run(["true", *["it's" * 160] * 95], session_sandbox.SessionBoundary(str(host_path))).returncode == 0
 
-    assert _run(fitting, boundary).returncode == 0
-    with pytest.raises(session_sandbox.SandboxUnavailable, match="file"):
-        session_sandbox.build(["true", *["x" * 30_000] * 5], boundary)
+
+@pytest.mark.parametrize("arguments", [["x" * 30_000] * 5, ["'" * 30_000]], ids=["long", "long-once-quoted"])
+def test_a_command_too_long_for_the_launcher_is_refused_before_it(arguments):
+    """The launcher would refuse it with an exit code a job reads as its own command's."""
+    with pytest.raises(session_sandbox.SandboxUnavailable, match="bytes long"):
+        session_sandbox.build(["true", *arguments], session_sandbox.SessionBoundary("/"))
+
+
+@needs_session_sandbox
+def test_a_session_s_tools_put_their_scratch_where_the_host_s_do(host_path, monkeypatch):
+    """A mirrored site in the session's own /tmp is held in memory, and no other process of the run sees it."""
+    monkeypatch.setenv("TMPDIR", str(host_path))
+
+    made = _run(["mktemp"], session_sandbox.SessionBoundary(str(host_path))).stdout.strip()
+
+    assert os.path.dirname(made) == str(host_path) and os.path.exists(made)
+
+
+@needs_session_sandbox
+@pytest.mark.parametrize("read_only", [True, False], ids=["read-only-root", "below-tmp"])
+def test_a_session_that_cannot_use_the_host_s_scratch_directory_uses_its_own(host_path, tmp_path, monkeypatch,
+                                                                              read_only):
+    """A tool would otherwise fail on its first temporary file, whichever of the three names it reads."""
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(name, str(host_path if read_only else tmp_path))
+    root = session_sandbox.ReadOnlyRoot(()) if read_only else None
+
+    assert _run(["sh", "-c", 'for d in "$TMPDIR" "$TMP" "$TEMP"; do touch "$d/scratch" || exit 1; done'],
+                session_sandbox.SessionBoundary(str(host_path)), read_only_root=root).returncode == 0
+
+
+@needs_session_sandbox
+@pytest.mark.parametrize("command", [
+    ["ls", "/var/spool/cron"], ["systemd-run", "--user", "--wait", "--quiet", "true"],
+    # Without --wait the client asks the manager over its own socket rather than the bus.
+    ["systemd-run", "--user", "--quiet", "true"],
+], ids=["cron", "service-manager-bus", "service-manager-socket"])
+def test_no_host_service_runs_a_command_for_a_session(host_path, command, monkeypatch):
+    """Such a command would run outside the boundary, and on after the session ended."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    if shutil.which(command[0]) is None or subprocess.run(command, capture_output=True, timeout=30).returncode:
+        pytest.skip("this host has no such service for the account")
+    assert _run(command, session_sandbox.SessionBoundary(str(host_path))).returncode != 0
 
 
 def test_a_session_whose_work_lies_in_a_temporary_directory_is_refused(tmp_path):

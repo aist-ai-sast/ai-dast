@@ -19,15 +19,12 @@ from dastlib.domain.operation_models import (
 from dastlib.domain.queue_control_models import QueueAction
 from dastlib.domain.workflow_models import JobStatus, WorkflowOperation
 from dastlib.preparation.models import PreparationRequest
-from dastlib.run import runner_host
+from dastlib.run import session_processes, session_sandbox
 from dastlib.workflow.engine_models import Decision, DecisionKind
-from dastlib.workflow.errors import JobConflict, JobInvalid
+from dastlib.workflow.errors import HostRefusal, JobConflict, JobInvalid
 from dastlib.workflow.store_core import _instant
 
 _REQUEST = TypeAdapter(DelegatedOperationRequest)
-
-#: How long an ended experiment is given to leave by itself, and how often it is looked at.
-OPERATION_STOP = {"grace_seconds": 2, "poll_seconds": 0.1}
 
 
 def _existing(job, attempt, request):
@@ -98,6 +95,14 @@ class WorkflowOperationMixin:
                         f"now {now.isoformat()}, and the latest accepted is {latest.isoformat()}. Ask for no more "
                         "than that, or return the result with what needs longer left unsettled"
                     )
+                try:
+                    session_sandbox.refuse_unlaunchable(request.argv)
+                except session_sandbox.SandboxUnavailable as error:
+                    # The turn that corrects this may run no command, so it cannot write the file now.
+                    raise JobInvalid(
+                        f"the host cannot run this operation: {error}. Name a script already saved in the job's "
+                        "directory, or return the result with what needs the command left unsettled"
+                    ) from error
             if request.model_dump(mode="json") != self._redacted(request.model_dump(mode="json")):
                 raise JobInvalid("operation arguments must reference the credential store, not embed secrets")
         if isinstance(request, PreparationRequest):
@@ -180,11 +185,9 @@ class WorkflowOperationMixin:
     def _end_abandoned(self, run_id, operation_id):
         """End a command whose executor is gone. One that stays keeps its job held, and the refusal says why."""
         try:
-            runner_host.stop_sessions(
-                [row for row in runner_host.live_sessions_for_run(self.runs_dir, run_id)
-                 if row.session_id == operation_id], **OPERATION_STOP)
+            session_processes.end_operation(self.runs_dir, run_id, operation_id)
         except (OSError, RuntimeError) as error:
-            raise JobConflict(f"the host could not end the command of a lost executor: {error}") from error
+            raise HostRefusal(f"the host could not end the command of a lost executor: {error}") from error
 
     def recover_operations(self, run_id):
         """Reconcile every issued experiment whose executor is gone.

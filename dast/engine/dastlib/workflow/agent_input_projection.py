@@ -540,7 +540,7 @@ def project_repair(p, job):
     sources = []
     evidence = []
     decision_keys = {str(row.key or "") for row in getattr(job, "repair_decision_keys", ()) if row.key}
-    if "decisions.json" in destinations:
+    if run_folder.DECISIONS_FILE in destinations:
         decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
         verdicts = check_result_models.RecordedCheckResults.from_list(
             p.json(run_folder.check_results_file(p.runs_dir, p.run_id), required=True)
@@ -551,7 +551,7 @@ def project_repair(p, job):
             if row.identity in decision_keys or f"{row.target}|{row.item}" in decision_keys or row.item in decision_keys
         ]
         sources.append({
-            "ref": "decisions.json", "current": decisions,
+            "ref": run_folder.DECISIONS_FILE, "current": decisions,
             "source_verdicts": [row.model_dump(mode="json", exclude_unset=True) for row in exact],
         })
         for verdict in exact:

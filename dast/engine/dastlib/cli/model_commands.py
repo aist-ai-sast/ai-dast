@@ -9,6 +9,7 @@ from pathlib import Path
 
 from dastlib import model_acceptance, model_acceptance_probes
 from dastlib.claude_backend import prepare_connection, selected_backend
+from dastlib.run.session_sandbox import SessionBoundary
 from dastlib.scan_launch import AGENT_EXECUTION_PROMPT, resolve_scan_cli
 from dastlib.secret_scrub import project_redactor
 
@@ -69,7 +70,7 @@ def _run_acceptance(args, runtime, redact):
         os.makedirs(runtime.layout.history_dir, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="dast-model-acceptance-", dir=runtime.layout.history_dir) as temporary:
             record = model_acceptance_probes.run_acceptance(
-                runtime.settings.org, scan_cli=executable, project_root=Path(runtime.layout.project_root),
+                runtime.settings.org, scan_cli=executable, boundary=SessionBoundary.of(runtime.layout),
                 prompt_file=Path(runtime.layout.project_root) / AGENT_EXECUTION_PROMPT,
                 root=Path(temporary), inherited=os.environ, redactor=redact,
             )

@@ -23,6 +23,14 @@ from dastlib.workflow import launch_authority
 logger = logging.getLogger("dast-runner")
 
 
+#: What the operator does about a boundary that could not be drawn; the recorded error says which of the causes it is.
+_BOUNDARY_ACTION = (
+    "Act on the stated reason. Provision the scanning host again when it names firejail, tmux or the host's mounts; "
+    "a command that is too long or a path a session cannot reach is not fixed by that. The run stops rather than "
+    "meeting the same refusal with every job"
+)
+
+
 @dataclass(frozen=True)
 class JobSessionRequest:
     """Host context that stays constant while one workflow claim is executed."""
@@ -62,8 +70,7 @@ class JobSessionServices:
     job_layout: Callable[..., Any]
     correct_in_session: Callable[..., CorrectionResult]
     finalize_settled_repair: Callable[..., None]
-    repair_sandbox_errors: tuple[type[BaseException], ...]
-    session_sandbox_errors: tuple[type[BaseException], ...]
+    sandbox_errors: tuple[type[BaseException], ...]
     invalid_agent_result: type[BaseException]
     result_apply_errors: tuple[type[BaseException], ...]
 
@@ -139,7 +146,7 @@ def _prepare_launch(
     services: JobSessionServices,
     connection: claude_backend.ClaudeConnection,
 ) -> PreparedLaunch | None:
-    session_attempt = prepared.session_attempt or prepared.attempt
+    session_attempt = prepared.opening_attempt
     identity = services.session_identity(request.run_id, prepared.job_id, session_attempt)
     services.register_session(
         os.path.dirname(request.scan_run_dir),
@@ -221,14 +228,13 @@ def _apply_read_boundary(
     services: JobSessionServices,
     connection: claude_backend.ClaudeConnection,
 ) -> list[str]:
-    masked_paths = prepared.session_read_boundary
-    unusable_masks = tuple(path for path in masked_paths if not os.path.isabs(path))
-    if not prepared.boundary_declared or unusable_masks:
-        detail = (
-            "omitted session_read_boundary"
-            if not prepared.boundary_declared
-            else "declared a session read boundary that is not absolute: " + ", ".join(unusable_masks)
-        )
+    boundary, detail = None, "omitted session_read_boundary"
+    if prepared.boundary_declared:
+        try:
+            boundary = SessionBoundary(request.project_root, prepared.session_read_boundary)
+        except ValueError as error:
+            detail = str(error)
+    if boundary is None:
         logger.error(
             "run %s: decision for job %s %s",
             request.run_id,
@@ -250,51 +256,36 @@ def _apply_read_boundary(
         )
         return []
     writable = (str(connection.config_directory),) if connection.config_directory else ()
-    if prepared.is_repair:
-        return _prepare_repair_boundary(request, prepared, command, services, writable)
-    # Every session owns a PID namespace, including scenarios without read masks. A detached
-    # shell/setsid child must not outlive its claim and interfere with the next experiment.
-    return _prepare_session_boundary(request, prepared, command, services, writable, connection)
-
-
-def _prepare_repair_boundary(
-    request: JobSessionRequest,
-    prepared: PreparedJobDecision,
-    command: list[str],
-    services: JobSessionServices,
-    writable_paths: tuple[str, ...],
-) -> list[str]:
+    confine = _confine_repair if prepared.is_repair else _confine_session
     try:
-        sandbox = services.prepare_repair_sandbox(
-            command,
-            project_root=request.project_root,
-            runs_dir=os.path.dirname(request.scan_run_dir),
-            run_id=request.run_id,
-            job_id=prepared.job_id,
-            session_attempt=prepared.session_attempt or prepared.attempt,
-            masked_paths=prepared.session_read_boundary,
-            writable_paths=writable_paths,
-        )
-    except services.repair_sandbox_errors as error:
-        logger.error(
-            "run %s: repair sandbox refused job %s: %s",
-            request.run_id,
-            prepared.job_id,
-            error,
-        )
+        return confine(request, prepared, command, services, boundary, writable, connection)
+    except services.sandbox_errors as error:
+        logger.error("run %s: job %s cannot be confined: %s", request.run_id, prepared.job_id, error)
         services.record_terminal_issue(
             request.project_root,
             request.run_id,
             classification=OperatorClassification.INFRASTRUCTURE,
             impact=OperatorImpact.AUDIT,
-            action="Verify that firejail confines a command on the scanning host before retrying repair",
-            error=f"repair sandbox unavailable: {error}",
+            action=_BOUNDARY_ACTION,
+            error=f"session boundary unavailable: {error}",
             phase=prepared.phase,
             stage=prepared.stage,
             job=prepared.job_id,
             run=request.engine_run,
         )
         return []
+
+
+def _confine_repair(request, prepared, command, services, boundary, writable_paths, _connection) -> list[str]:
+    sandbox = services.prepare_repair_sandbox(
+        command,
+        boundary,
+        runs_dir=os.path.dirname(request.scan_run_dir),
+        run_id=request.run_id,
+        job_id=prepared.job_id,
+        session_attempt=prepared.opening_attempt,
+        writable_paths=writable_paths,
+    )
     logger.info(
         "run %s: repair %s is confined to %s",
         request.run_id,
@@ -304,48 +295,17 @@ def _prepare_repair_boundary(
     return list(sandbox.command)
 
 
-def _prepare_session_boundary(
-    request: JobSessionRequest,
-    prepared: PreparedJobDecision,
-    command: list[str],
-    services: JobSessionServices,
-    writable_paths: tuple[str, ...],
-    connection: claude_backend.ClaudeConnection,
-) -> list[str]:
-    boundary = SessionBoundary(request.project_root, prepared.session_read_boundary)
-    try:
-        services_socket = services.reach_services(
-            services.job_layout(request.project_root, request.scan_run_dir).run_services_dir, request.run_id,
-            boundary, starts=prepared.starts_services, environment=connection.environment,
-        )
-        sandbox = services.build_session_sandbox(
-            command,
-            boundary,
-            used_paths=writable_paths,
-            services_socket=services_socket,
-        )
-    except services.session_sandbox_errors as error:
-        logger.error(
-            "run %s: read boundary unavailable for job %s: %s",
-            request.run_id,
-            prepared.job_id,
-            error,
-        )
-        services.record_terminal_issue(
-            request.project_root,
-            request.run_id,
-            classification=OperatorClassification.INFRASTRUCTURE,
-            impact=OperatorImpact.AUDIT,
-            action="Provision the scanning host again: a session's boundary needs firejail, and preparation "
-            "also needs tmux. This job does not run without them, and the run stops rather than retrying every "
-            "job against the same missing mechanism",
-            error=f"session boundary unavailable: {error}",
-            phase=prepared.phase,
-            stage=prepared.stage,
-            job=prepared.job_id,
-            run=request.engine_run,
-        )
-        return []
+def _confine_session(request, prepared, command, services, boundary, writable_paths, connection) -> list[str]:
+    services_socket = services.reach_services(
+        services.job_layout(request.project_root, request.scan_run_dir).run_services_dir, request.run_id,
+        boundary, starts=prepared.starts_services, environment=connection.environment,
+    )
+    sandbox = services.build_session_sandbox(
+        command,
+        boundary,
+        used_paths=writable_paths,
+        services_socket=services_socket,
+    )
     logger.info(
         "run %s: job %s cannot read %s",
         request.run_id,

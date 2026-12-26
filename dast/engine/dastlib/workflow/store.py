@@ -19,6 +19,7 @@ from dastlib.domain.workflow_models import (
     WorkflowJob as WorkflowJob,
 )
 from dastlib.workflow.errors import (
+    HostRefusal as HostRefusal,
     JobConflict as JobConflict,
     JobInvalid as JobInvalid,
     JobNotFound as JobNotFound,
@@ -26,7 +27,6 @@ from dastlib.workflow.errors import (
     WorkflowRunNotFound as WorkflowRunNotFound,
 )
 from dastlib.workflow.job_validation import (
-    is_safe_job_id as is_safe_job_id,
     validate_new_job as validate_new_job,
 )
 from dastlib.workflow.operations import WorkflowOperationMixin

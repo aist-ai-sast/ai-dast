@@ -63,6 +63,13 @@ UNCOVERED_JOB_STATUSES = (JobStatus.CANCELLED, JobStatus.DELAYED)
 HELD_JOB_STATUSES = (JobStatus.RUNNING, JobStatus.WAITING, JobStatus.PUBLICATION_PENDING)
 REPAIR_SCOPE = "derived-artifacts"
 
+_SAFE_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def is_safe_job_id(value) -> bool:
+    """Whether ``value`` is a stable job id that is also safe as a file or directory name."""
+    return bool(_SAFE_JOB_ID.fullmatch(str(value or "")))
+
 
 class AttemptOutcome(StrEnum):
     """How one handout of a job ended, as `WorkflowJob.attempt_outcome` answers it."""
@@ -580,6 +587,28 @@ class RepairPublication(BaseModel):
     reason: str
 
 
+class CommittedPublication(BaseModel):
+    """What one repair publication changed at its destination."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    destination: str
+    before_sha256: str
+    after_sha256: str
+    diff: str
+    reason: str
+
+
+class RepairCommit(BaseModel):
+    """The host's record that a repair's candidates were published."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: Literal[1]
+    committed_at: str
+    publications: tuple[CommittedPublication, ...]
+
+
 class RepairWork(BaseModel):
     """What a failed mechanical stage asks its repair job to do, as the stage's `failure_work` states it.
 
@@ -742,7 +771,7 @@ class JobSettlement(_JobResult):
     tool_growth: list[ToolEstateAssessment] | None = None
     operator_objective_result: dict[str, Any] | None = None
     repair_publications: list[RepairPublication] | None = None
-    repair_commit: dict[str, Any] | None = None
+    repair_commit: RepairCommit | None = None
     agent_publication: dict[str, Any] | None = None
     publication_intent: dict[str, str] | None = None
 

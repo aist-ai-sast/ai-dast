@@ -24,6 +24,7 @@ import pytest
 from dastlib import claude_backend, host_run_spool as spool, run_folder, scan_launch
 from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.plan_models import TerminalOutcome
+from dastlib.domain.workflow_models import REPAIR_SCOPE
 from dastlib.run import (
     gateway_spool,
     plan_state,
@@ -344,6 +345,26 @@ def _drive(runner, spool_root, project_root, engine, *, popen=None, launched=Non
         engine_run=engine_run or engine,
         **options,
     ), None
+
+
+def test_the_operator_is_told_why_the_engine_would_not_advance_the_run(spool_root, tmp_path):
+    """The run stops here, so an issue naming only an exit code leaves nothing to act on."""
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    issues = []
+
+    def refusing(command, **_kwargs):
+        if command[2] == "workflow-terminal-issue":
+            issues.append((command[command.index("--classification") + 1], command[command.index("--error") + 1]))
+        if command[2] == "workflow-next" and "--operations-only" not in command:
+            return subprocess.CompletedProcess(
+                command, 4,
+                json.dumps({"refusal": "the host could not end process 4242", "classification": "infrastructure"}), "")
+        return _Engine([])(command)
+
+    _drive(runner, spool_root, tmp_path, refusing)
+
+    assert any(kind == "infrastructure" and "could not end process 4242" in error for kind, error in issues)
 
 
 def test_a_run_with_no_agent_work_costs_no_model_session(spool_root, tmp_path):
@@ -780,11 +801,11 @@ def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_roo
     )
     wrapped = []
 
-    def prepare(command, **kwargs):
+    def prepare(command, _boundary, **kwargs):
         wrapped.append((list(command), kwargs))
-        return runner_jobs.repair_mod.RepairSandbox("/staging/repair", ("confined", "--", *command))
+        return runner_jobs.repair_staging_mod.RepairSandbox("/staging/repair", ("confined", "--", *command))
 
-    monkeypatch.setattr(runner_jobs.repair_mod, "prepare", prepare)
+    monkeypatch.setattr(runner_jobs.repair_staging_mod, "prepare", prepare)
     launched = []
 
     status, _ = _drive(runner, spool_root, tmp_path, engine, launched=launched)
@@ -817,9 +838,9 @@ def test_failed_repair_diagnosis_is_finalized_outside_the_sandbox(spool_root, tm
         job_status={job_id: "failed"},
     )
     monkeypatch.setattr(
-        runner_jobs.repair_mod,
+        runner_jobs.repair_staging_mod,
         "prepare",
-        lambda command, **_kwargs: runner_jobs.repair_mod.RepairSandbox(
+        lambda command, _boundary, **_kwargs: runner_jobs.repair_staging_mod.RepairSandbox(
             "/staging/repair", ("confined", "--", *command)),
     )
 
@@ -1111,7 +1132,7 @@ def test_an_adopted_repair_session_cannot_publish_a_result_whose_stdout_pipe_was
         ),
     )
     claim = store.claim(RUN_ID, "runner", job_id=job_id)
-    stage = runner_jobs.repair_mod._secure_staging_dir(str(scan_runs), RUN_ID, job_id, 1, create=True)
+    stage = runner_jobs.repair_staging_mod.secure_staging_dir(str(scan_runs), RUN_ID, job_id, 1, create=True)
     Path(stage, "result.json").write_text(json.dumps({"repair_publications": []}), encoding="utf-8")
     commands = []
 
@@ -1619,12 +1640,12 @@ def test_the_one_shot_session_keeps_only_the_stop_watch(spool_root, tmp_path, mo
 
         def __init__(self, *, target, kwargs=None, args=(), **_ignored):
             self._target, self._args, self._kwargs = target, args, kwargs or {}
-            if target is runner.runner_host_mod.watch_for_stop:
+            if target is runner.session_processes_mod.watch_for_stop:
                 watched["target"] = target
                 watched.update(self._kwargs)
 
         def start(self):
-            if self._target is not runner.runner_host_mod.watch_for_stop:
+            if self._target is not runner.session_processes_mod.watch_for_stop:
                 self._target(*self._args, **self._kwargs)
 
         def join(self, timeout=None):
@@ -1641,7 +1662,7 @@ def test_the_one_shot_session_keeps_only_the_stop_watch(spool_root, tmp_path, mo
         scan_run_dir=str(tmp_path / "dast" / "runtime" / "runs" / RUN_ID),
     )
 
-    assert watched["target"] is runner.runner_host_mod.watch_for_stop
+    assert watched["target"] is runner.session_processes_mod.watch_for_stop
     assert watched["sentinel_path"] == os.path.join(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME)
 
 
@@ -1787,7 +1808,6 @@ def _real_claimed_check(runner, project_root, *, env_rules="read-only"):
 
 def _real_claimed_repair(runner, project_root):
     """The same run, holding a claimed `repair` job — the contract with its own terminal-issue rule."""
-    from dastlib.domain import workflow_models
     from dastlib.domain.workflow_models import WorkflowJob
     from dastlib.workflow import agent_result as real_agent_result
     from dastlib.workflow.store import WorkflowStore
@@ -1805,7 +1825,7 @@ def _real_claimed_repair(runner, project_root):
             required_outputs=["repair:published"],
             agent_contract="repair",
             agent_execution_version=1,
-            repair_scope=workflow_models.REPAIR_SCOPE,
+            repair_scope=REPAIR_SCOPE,
             repair_source="reports/x.json",
             repair_destinations=["reports/x.json"],
         ),
@@ -3417,7 +3437,7 @@ def test_a_repair_handout_this_runner_cannot_apply_is_refused_like_any_other(spo
     # work-order mapping omits it — so setting the contract alone leaves this on the ordinary arm.
     decision = decision.model_copy(
         update={
-            "work_order": decision.work_order.model_copy(update={"repair_scope": runner_jobs.repair_mod.REPAIR_SCOPE}),
+            "work_order": decision.work_order.model_copy(update={"repair_scope": REPAIR_SCOPE}),
             "session_read_boundary": ("./source-target",),
         }
     )
@@ -3425,7 +3445,7 @@ def test_a_repair_handout_this_runner_cannot_apply_is_refused_like_any_other(spo
     engine = _Engine([])
     launched = []
     prepared_sandboxes = []
-    monkeypatch_target = runner_jobs.repair_mod
+    monkeypatch_target = runner_jobs.repair_staging_mod
     original_prepare = monkeypatch_target.prepare
     monkeypatch_target.prepare = lambda *a, **k: prepared_sandboxes.append(k) or original_prepare(*a, **k)
 

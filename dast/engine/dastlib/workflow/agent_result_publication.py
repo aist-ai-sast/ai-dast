@@ -31,6 +31,7 @@ from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     activity_evidence as activity_evidence_mod,
     repair as repair_mod,
+    repair_staging as repair_staging_mod,
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
@@ -527,7 +528,7 @@ def _prepared_repair(context, payload, _additional_scope):
 
 
 def _apply_repair(context, _payload, prepared):
-    result_path, _error_path = repair_mod.submission_paths(
+    result_path, _error_path = repair_staging_mod.submission_paths(
         context.layout.runs_dir,
         context.run_id,
         context.job_id,

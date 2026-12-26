@@ -655,7 +655,7 @@ def _wave_repair(store, run_id, wave, missing):
         wave_barrier_repair=True,
         repair_scope=workflow_models_mod.REPAIR_SCOPE,
         repair_source="check_results.json and decisions.json",
-        repair_destinations=["decisions.json"],
+        repair_destinations=[run_folder.DECISIONS_FILE],
         repair_decision_keys=[dataclasses.asdict(row) for row in missing],
         concurrency_key=f"repair:{run_id}",
         **facts_mod.authority(store.runs_dir, run_id).job_fields(),

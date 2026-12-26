@@ -2740,6 +2740,26 @@ def test_a_run_whose_callback_channel_cannot_be_registered_says_so_at_the_start(
     assert plan_models_mod.PlanRowStatus.CANNOT_PERFORM in degraded.message
 
 
+def test_a_run_whose_callback_token_cannot_be_read_has_no_channel_and_goes_on(tmp_path, monkeypatch):
+    """The plan settles its blind rows on the recorded channel, so the reason has to reach that record."""
+    runtime = _runtime(tmp_path)
+    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
+    monkeypatch.setattr(application.connection_mod, "raise_connection", _raised)
+    declared = application.org_config_mod.load_org_config
+    monkeypatch.setattr(
+        application.org_config_mod, "load_org_config",
+        lambda root: {**declared(root), "oob": {"token_ref": "oob"}, "creds_path": str(tmp_path / "absent.json")})
+
+    ready = application.bootstrap(
+        runtime, application.BootstrapRequest(target="fixed", mode="attended", connection="direct"))
+
+    assert application.oob_mod.run_has_no_channel(runtime.layout.runs_dir, ready.run_id)
+    ledger = workflow_store.WorkflowStore(runtime.layout.runs_dir).ledger(ready.run_id)
+    assert any(event.operation == "stage-degraded" and "credentials store cannot be read" in event.message
+               for event in ledger.events)
+
+
 def test_a_reachable_callback_channel_is_stated_without_publishing_a_run_payload_domain(tmp_path, monkeypatch):
     """The other half. The probe's own domain is not a channel any check uses, so the log names the
     server it reached rather than a host that would read as this run's."""

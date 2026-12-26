@@ -37,7 +37,7 @@ record would be wrong from then on.
 **A scan running on the target.** The question is asked of the host, not of the controller, because
 the controller cannot know. A release restarts the service that launches scans; the run itself
 continues, but the restarted service ends every session in flight and hands its job out again
-([how](../security/trust-boundaries.md#a-scenario-can-declare-what-its-processes-may-not-read)), so
+([how](../security/trust-boundaries.md#every-session-ends-with-its-processes)), so
 the release declines to proceed. If the host cannot be asked at all, that is also a refusal — not an
 assumption that nothing is running.
 
@@ -49,6 +49,11 @@ real thing to want, so it has its own flag:
 deployment/deploy release --config <config> --known-hosts <known-hosts> \
     --bundle-output <bundle> --allow-rollback
 ```
+
+**A session launcher older than the proven one.** Every session runs behind `firejail`, and the base role
+names the oldest version it accepts. Where the host's APT source is pinned to a snapshot without it, move
+`apt_snapshot_date`, reconcile the exact package pins with the new snapshot and run `provision` first: a
+release does not change the host's sources.
 
 ## Checking before and after
 
@@ -85,7 +90,8 @@ from the backup taken before the migration — see
 An engine without the operator-message or operator-stop probe cannot read an acceptance recorded with it, and the release checks
 the acceptance first. On a compatible backend accepted since those probes exist, move the runner checkout back, run
 `dast model-check --acceptance` from it as the runner account, and then release. This is the one `dast` command to
-run before the release: it does not migrate the database.
+run before the release: it does not migrate the database. An engine that predates `firejail` confines its probes
+with `bubblewrap`, which a host first provisioned by a later one does not have: install that package first.
 
 The deployed code revision and an approved target bundle are separate identities. Releasing or
 rolling back the engine retains the runtime catalog, onboarding dialogue, grants and run data.

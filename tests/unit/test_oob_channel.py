@@ -10,6 +10,7 @@ formats; the argv assertion protects the resume and payload-store contract.
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,10 @@ def run(tmp_path):
     return str(runs_dir), "run-oob"
 
 
+def _address(run, job_id=JOB):
+    return oob_mod.ChannelAddress(*run, job_id)
+
+
 def test_the_host_is_the_registered_domain_with_nothing_prepended(run):
     """A per-job label in front costs the HTTPS half of the channel.
 
@@ -91,10 +96,9 @@ def test_the_host_is_the_registered_domain_with_nothing_prepended(run):
     `<correlation>.<zone>` and not `<label>.<correlation>.<zone>`. The channel already belongs to one job, so the
     correlation id identifies it without help.
     """
-    runs_dir, run_id = run
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True))
 
-    host = oob_mod.host(runs_dir, run_id, JOB)
+    host = oob_mod.host(_address(run))
 
     assert host == DOMAIN
     assert host.count(".") == DOMAIN.count(".")
@@ -103,17 +107,16 @@ def test_the_host_is_the_registered_domain_with_nothing_prepended(run):
 def test_two_jobs_never_share_a_file_or_read_each_others_callbacks(run):
     """The reason the channel is per job: Phase 6 runs several at once, and an interaction is delivered
     once. A shared file would let one job's poll truncate away another's arrived callback."""
-    runs_dir, run_id = run
     other = "row-floor-XXE-2"
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
-    oob_mod.bind(runs_dir, run_id, other, popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run, other), popen=_fake_client(registers=True))
 
-    mine = oob_mod.poll(runs_dir, run_id, JOB, seconds=0,
+    mine = oob_mod.poll(_address(run), seconds=0,
                         popen=_fake_client(interactions=(_interaction(f"row-floor-ssrf-1.{DOMAIN}", "http"),)))
-    theirs = oob_mod.poll(runs_dir, run_id, other, seconds=0,
+    theirs = oob_mod.poll(_address(run, other), seconds=0,
                           popen=_fake_client(interactions=(_interaction(f"row-floor-xxe-2.{DOMAIN}"),)))
 
-    assert oob_mod.channel_dir(runs_dir, run_id, JOB) != oob_mod.channel_dir(runs_dir, run_id, other)
+    assert oob_mod.channel_dir(_address(run)) != oob_mod.channel_dir(_address(run, other))
     assert [row["full-id"] for row in mine.rows] == [f"row-floor-ssrf-1.{DOMAIN}"]
     assert [row["full-id"] for row in theirs.rows] == [f"row-floor-xxe-2.{DOMAIN}"]
 
@@ -122,11 +125,10 @@ def test_a_callback_whose_name_carries_an_exfiltration_prefix_is_still_this_jobs
     """`${env:AWS_ACCESS_KEY_ID}.OOB-HOST` is the pattern the reference endorses, so the arriving name
     begins with the exfiltrated value rather than with the job's label. Filtering on the label would
     discard exactly the successful exfil and report `did not call back`."""
-    runs_dir, run_id = run
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True))
     exfil = _interaction(f"akiaiosfodnn7example.row-floor-ssrf-1.{DOMAIN}")
 
-    found = oob_mod.poll(runs_dir, run_id, JOB, seconds=0, popen=_fake_client(interactions=(exfil,)))
+    found = oob_mod.poll(_address(run), seconds=0, popen=_fake_client(interactions=(exfil,)))
 
     assert [row["full-id"] for row in found.rows] == [exfil["full-id"]]
 
@@ -138,15 +140,14 @@ def test_the_client_is_resumed_from_this_jobs_session_file_and_writes_into_it(ru
     The payload-store flags are the other half of the same contract — they are how the domain is read
     back — and every path the client writes has to land inside THIS job's directory.
     """
-    runs_dir, run_id = run
     seen = []
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True, seen=seen))
-    oob_mod.poll(runs_dir, run_id, JOB, seconds=0, popen=_fake_client(seen=seen))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True, seen=seen))
+    oob_mod.poll(_address(run), seconds=0, popen=_fake_client(seen=seen))
 
-    mine = oob_mod.channel_dir(runs_dir, run_id, JOB)
+    mine = oob_mod.channel_dir(_address(run))
     for argv in seen:
         assert argv[0] == "interactsh-client"
-        assert argv[argv.index("-sf") + 1] == oob_mod.session_file(runs_dir, run_id, JOB)
+        assert argv[argv.index("-sf") + 1] == oob_mod.session_file(_address(run))
         assert "-json" in argv and "-payload-store" in argv
         assert argv[argv.index("-o") + 1] == mine + "/client.jsonl"
         assert argv[argv.index("-payload-store-file") + 1] == mine + "/client-payload.txt"
@@ -160,10 +161,9 @@ def test_the_server_and_its_token_both_reach_the_client(run):
     to remove. The server is here for the same reason: left to the client's config file, an absent
     dotfile silently restores the client's public defaults instead of the configured server.
     """
-    runs_dir, run_id = run
     seen = []
 
-    oob_mod.bind(runs_dir, run_id, JOB, server=SERVER, token="s3cr3t-shared",
+    oob_mod.bind(_address(run), server=SERVER, token="s3cr3t-shared",
                  popen=_fake_client(registers=True, seen=seen))
 
     argv = seen[0]
@@ -172,13 +172,12 @@ def test_the_server_and_its_token_both_reach_the_client(run):
 
 
 def test_registration_is_idempotent_so_a_rebuilt_packet_keeps_the_host_its_payloads_carry(run):
-    runs_dir, run_id = run
-    first = oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    first = oob_mod.bind(_address(run), popen=_fake_client(registers=True))
 
     def refuse(*_args, **_kwargs):
         raise AssertionError("a bound job must not register again")
 
-    second = oob_mod.bind(runs_dir, run_id, JOB, popen=refuse)
+    second = oob_mod.bind(_address(run), popen=refuse)
 
     assert (second.domain, second.bound_at) == (first.domain, first.bound_at)
 
@@ -189,34 +188,32 @@ def test_a_second_poll_does_not_re_record_what_the_first_already_stored(run):
     The identity is read off server-set fields only, because the stored copy has been redacted and the
     fresh one has not — a body-inclusive identity would re-append the same interaction every poll.
     """
-    runs_dir, run_id = run
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True))
     arrived = (_interaction(f"row-floor-ssrf-1.{DOMAIN}", "http", "GET /?d=secret-value HTTP/1.1"),)
     redactor = ProjectRedactor((("secret-value", "creds/primary"),), ())
 
-    oob_mod.poll(runs_dir, run_id, JOB, seconds=0, redactor=redactor,
+    oob_mod.poll(_address(run), seconds=0, redactor=redactor,
                  popen=_fake_client(interactions=arrived))
-    oob_mod.poll(runs_dir, run_id, JOB, seconds=0, redactor=redactor,
+    oob_mod.poll(_address(run), seconds=0, redactor=redactor,
                  popen=_fake_client(interactions=arrived))
 
-    stored = Path(oob_mod.interactions_file(runs_dir, run_id, JOB)).read_text().splitlines()
+    stored = Path(oob_mod.interactions_file(_address(run))).read_text().splitlines()
     assert len(stored) == 1
 
 
 def test_the_raw_capture_does_not_survive_the_merge_that_redacts_it(run):
     """A callback body carries whatever the payload exfiltrated. The client writes it before the redactor
     runs, so leaving that file is a second unredacted copy — in a directory the durable backup pushes."""
-    runs_dir, run_id = run
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True))
     leaked = "GET /?d=hunter2-the-secret HTTP/1.1"
 
     oob_mod.poll(
-        runs_dir, run_id, JOB, seconds=0,
+        _address(run), seconds=0,
         redactor=ProjectRedactor((("hunter2-the-secret", "creds/primary"),), ()),
         popen=_fake_client(interactions=(_interaction(f"row-floor-ssrf-1.{DOMAIN}", "http", leaked),)))
 
-    directory = Path(oob_mod.channel_dir(runs_dir, run_id, JOB))
-    assert "hunter2-the-secret" not in Path(oob_mod.interactions_file(runs_dir, run_id, JOB)).read_text()
+    directory = Path(oob_mod.channel_dir(_address(run)))
+    assert "hunter2-the-secret" not in Path(oob_mod.interactions_file(_address(run))).read_text()
     assert sorted(path.name for path in directory.iterdir()) == [
         "channel.json", "interactions.jsonl"]
 
@@ -224,8 +221,7 @@ def test_the_raw_capture_does_not_survive_the_merge_that_redacts_it(run):
 def test_a_line_that_cannot_be_parsed_is_counted_rather_than_dropped(run):
     """This function exists to tell "nothing arrived" from "something arrived"; a silent `continue`
     collapses the second into the first, which a check then reads as evidence about the target."""
-    runs_dir, run_id = run
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True))
 
     # A client killed by the shutdown backstop mid-line is how this arises in practice.
     truncated = _fake_client()
@@ -238,7 +234,7 @@ def test_a_line_that_cannot_be_parsed_is_counted_rather_than_dropped(run):
             handle.write('\n{"protocol": "dns", "full-i')
         return process
 
-    found = oob_mod.poll(runs_dir, run_id, JOB, seconds=0, popen=cut_off)
+    found = oob_mod.poll(_address(run), seconds=0, popen=cut_off)
 
     assert found.rows == ()
     assert found.unreadable == 1
@@ -251,43 +247,41 @@ def test_a_client_that_registered_under_another_zone_is_not_a_working_channel(ru
     would report `bound`, hand every blind check a host nothing can reach, and turn the whole class into
     `safe`. The zone the run asked for is what makes the difference readable.
     """
-    runs_dir, run_id = run
 
     channel = oob_mod.bind(
-        runs_dir, run_id, JOB, server=SERVER, popen=_fake_client(registers_under="oast.fun"))
+        _address(run), server=SERVER, popen=_fake_client(registers_under="oast.fun"))
 
     assert channel.status == "unavailable"
     assert not channel.usable
     with pytest.raises(oob_mod.OobError):
-        oob_mod.host(runs_dir, run_id, JOB)
+        oob_mod.host(_address(run))
 
 
 def test_the_server_the_run_asked_for_is_on_the_client_argv(run):
     """Passed on the argv, not left to a config file: an unversioned dotfile in one account's home is
     absent or unreadable on any other host, and the client then silently uses its own defaults."""
-    runs_dir, run_id = run
     seen = []
 
-    oob_mod.bind(runs_dir, run_id, JOB, server=SERVER, popen=_fake_client(registers=True, seen=seen))
+    oob_mod.bind(_address(run), server=SERVER, popen=_fake_client(registers=True, seen=seen))
 
     assert seen[0][seen[0].index("-server") + 1] == SERVER
 
 
-def test_the_reason_a_registration_failed_is_redacted_before_it_is_stored(run):
+@pytest.mark.parametrize("printed_before", ["", "x" * 270])
+def test_the_reason_a_registration_failed_is_redacted_before_it_is_stored(run, printed_before):
     """`detail` is the one line of the client's own captured output the stored record keeps, and
     `channel.json` reaches the durable backup — so it goes through the write-time scrubber like every
     other captured text. A proxy URL with credentials in it is how this arises."""
-    runs_dir, run_id = run
     redactor = ProjectRedactor((("hunter2-the-secret", "creds/proxy"),), ())
 
     channel = oob_mod.bind(
-        runs_dir, run_id, JOB, server=SERVER, redactor=redactor,
-        popen=_fake_client(log="[FTL] proxy https://u:hunter2-the-secret@proxy.example refused\n"))
+        _address(run), server=SERVER, redactor=redactor,
+        popen=_fake_client(log=f"{printed_before}[FTL] proxy https://u:hunter2-the-secret@proxy.example refused\n"))
 
     assert channel.status == "unavailable"
-    assert "hunter2-the-secret" not in channel.detail
-    assert "hunter2-the-secret" not in Path(
-        oob_mod.channel_file(runs_dir, run_id, JOB)).read_text(encoding="utf-8")
+    assert "hunter2" not in channel.detail, "a secret cut by the length limit is still one"
+    assert "hunter2" not in Path(
+        oob_mod.channel_file(_address(run))).read_text(encoding="utf-8")
 
 
 def test_a_run_whose_probe_could_not_register_does_not_retry_once_per_job(run):
@@ -300,7 +294,7 @@ def test_a_run_whose_probe_could_not_register_does_not_retry_once_per_job(run):
     def refuse(*_args, **_kwargs):
         raise AssertionError("a run whose probe failed must not register per job")
 
-    prepared = oob_mod.callback_for(runs_dir, run_id, JOB, server=SERVER, popen=refuse)
+    prepared = oob_mod.callback_for(_address(run), server=SERVER, popen=refuse)
 
     assert prepared["status"] == "unavailable"
     assert "no route" in prepared["detail"]
@@ -311,51 +305,46 @@ def test_a_poll_whose_client_cannot_start_refuses_rather_than_reporting_nothing_
     """An unavailable `interactsh-client` cannot establish whether a callback arrived. An empty answer
     there reads as "the target did not call back", which is the false `safe` the channel exists to stop.
     """
-    runs_dir, run_id = run
-    oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    oob_mod.bind(_address(run), popen=_fake_client(registers=True))
 
     def absent(*_args, **_kwargs):
         raise OSError(2, "No such file or directory: 'interactsh-client'")
 
     with pytest.raises(oob_mod.OobError, match="could not be started"):
-        oob_mod.poll(runs_dir, run_id, JOB, seconds=0, popen=absent)
+        oob_mod.poll(_address(run), seconds=0, popen=absent)
 
 
 def test_a_channel_that_never_came_up_refuses_instead_of_answering_empty(run):
     """The refusal is the whole point: an empty answer is what a check would read as `safe`."""
-    runs_dir, run_id = run
-    channel = oob_mod.bind(runs_dir, run_id, JOB, popen=_fake_client(log="[FTL] could not register\n"))
+    channel = oob_mod.bind(_address(run), popen=_fake_client(log="[FTL] could not register\n"))
 
     assert not channel.usable
     assert channel.status == "unavailable"
     with pytest.raises(oob_mod.OobError):
-        oob_mod.host(runs_dir, run_id, JOB)
+        oob_mod.host(_address(run))
     with pytest.raises(oob_mod.OobError):
-        oob_mod.poll(runs_dir, run_id, JOB, seconds=0)
+        oob_mod.poll(_address(run), seconds=0)
 
 
 def test_a_job_that_never_registered_is_distinguishable_from_one_whose_channel_failed(run):
-    runs_dir, run_id = run
 
-    channel = oob_mod.read_channel(runs_dir, run_id, JOB)
+    channel = oob_mod.read_channel(_address(run))
 
     assert channel.status == "unbound"
     assert channel.detail
 
 
 def test_the_packet_carries_the_callback_host(run):
-    runs_dir, run_id = run
 
-    prepared = oob_mod.callback_for(runs_dir, run_id, JOB, popen=_fake_client(registers=True))
+    prepared = oob_mod.callback_for(_address(run), popen=_fake_client(registers=True))
 
     assert prepared["status"] == "bound"
     assert prepared["host"] == DOMAIN
 
 
 def test_a_packet_built_without_a_channel_says_so_rather_than_carrying_an_empty_host(run):
-    runs_dir, run_id = run
 
-    prepared = oob_mod.callback_for(runs_dir, run_id, JOB, popen=_fake_client(log="[FTL] no\n"))
+    prepared = oob_mod.callback_for(_address(run), popen=_fake_client(log="[FTL] no\n"))
 
     assert prepared["status"] == "unavailable"
     assert prepared["host"] == ""
@@ -364,7 +353,26 @@ def test_a_packet_built_without_a_channel_says_so_rather_than_carrying_an_empty_
 
 def test_a_job_id_that_could_leave_its_directory_is_refused(run):
     """`row-floor-A/B` used as a path segment would put one job's channel outside its own directory."""
-    runs_dir, run_id = run
 
     with pytest.raises(oob_mod.OobError):
-        oob_mod.channel_dir(runs_dir, run_id, "row-floor-A/B")
+        oob_mod.channel_dir(_address(run, "row-floor-A/B"))
+
+
+def test_a_refusal_is_kept_when_other_commands_of_the_job_reach_the_channel_at_once(run):
+    """A lost refusal lets a `safe` stand on a poll that never answered."""
+    address = _address(run)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(lambda number: oob_mod.record_reach(address, "poll", refused=number == 0), range(64)))
+
+    assert oob_mod.refused(address)
+    assert len(json.loads(Path(oob_mod.reached_file(address)).read_text())["reaches"]) == 64
+
+
+def test_a_damaged_record_of_visits_is_not_read_as_a_job_that_never_needed_its_channel(run):
+    address = _address(run)
+    oob_mod.record_reach(address, "poll", refused=True)
+    record = Path(oob_mod.reached_file(address))
+    record.write_text(record.read_text()[:-20])
+
+    with pytest.raises(oob_mod.OobError, match="cannot be read"):
+        oob_mod.reached(address)

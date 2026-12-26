@@ -605,20 +605,30 @@ def _probe_callback_channel(runtime, store, run_id):
     Idempotent, so the Phase-0 gates a bootstrap re-enters do not re-register it.
     """
     org = org_config_mod.load_org_config(runtime.layout.project_root)
-    oob_settings = (org_config_mod.oob_server(org), org_config_mod.oob_token(org, org.get("creds_path")))
+
+    def probe():
+        try:
+            token = org_config_mod.oob_token(org)
+        except org_config_mod.CredentialsUnavailable as error:
+            # Recorded as the run's channel, so the plan and every job read one answer.
+            return oob_mod.record_unavailable(
+                oob_mod.ChannelAddress(runtime.layout.runs_dir, run_id, oob_mod.PROBE_JOB_ID),
+                f"the server's token cannot be read: {error}")
+        return oob_mod.probe(
+            runtime.layout.runs_dir,
+            run_id,
+            server=org_config_mod.oob_server(org),
+            token=token,
+            redactor=secret_scrub_mod.project_redactor(runtime.layout.project_root, runtime.layout.database_path),
+        )
+
     try:
         channel = run_operator(
             store,
             run_id,
             RunPhase.SPEC,
             "out-of-band callback channel",
-            lambda: oob_mod.probe(
-                runtime.layout.runs_dir,
-                run_id,
-                server=oob_settings[0],
-                token=oob_settings[1],
-                redactor=secret_scrub_mod.project_redactor(runtime.layout.project_root, runtime.layout.database_path),
-            ),
+            probe,
         )
     except Exception as error:  # noqa: BLE001 - recorded below; a diagnostic may not end a run
         _event(

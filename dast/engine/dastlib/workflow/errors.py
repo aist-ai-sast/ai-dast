@@ -25,6 +25,10 @@ class JobRevisionConflict(JobConflict):
         self.current_revision = current_revision
 
 
+class HostRefusal(JobConflict):
+    """The host could not do what the queue needs next, so an operator looks at the host, not at the engine."""
+
+
 class RunIsTerminal(JobConflict):
     """The run has ended, so its queue takes no mutation but releasing a pause.
 

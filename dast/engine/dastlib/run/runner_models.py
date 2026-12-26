@@ -7,8 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 
-from dastlib.domain.workflow_models import JobExecutor, JobStatus, WorkflowJob
-from dastlib.run import repair as repair_mod
+from dastlib.domain.workflow_models import REPAIR_SCOPE, JobExecutor, JobStatus, WorkflowJob
 from dastlib.workflow import agent_contracts as agent_contracts_mod, agent_result as agent_result_mod
 
 
@@ -115,6 +114,11 @@ class PreparedJobDecision(RunnerProtocolModel):
         return "session_read_boundary" in self.model_fields_set
 
     @property
+    def opening_attempt(self) -> int:
+        """The attempt whose handout opened the session this one continues, or this attempt itself."""
+        return self.session_attempt or self.attempt
+
+    @property
     def watches_stop(self) -> bool:
         return agent_contracts_mod.contract_for(self.agent_contract).watches_stop
 
@@ -144,7 +148,7 @@ class PreparedJobDecision(RunnerProtocolModel):
 
     @property
     def is_repair(self) -> bool:
-        return self.work_order.repair_scope == repair_mod.REPAIR_SCOPE
+        return self.work_order.repair_scope == REPAIR_SCOPE
 
     def result_decision(self):
         return agent_result_mod.HeldAgentDecision(

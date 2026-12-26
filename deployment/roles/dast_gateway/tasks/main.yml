@@ -1351,7 +1351,7 @@
   register: dast_gateway_runner_groups
   changed_when: false
 
-# Before the workers run the new engine: a host that confines no session keeps the one it has.
+# Before the workers restart: a host that confines no session fails the release here, not at its next run.
 - name: Verify the boundary every session runs behind
   ansible.builtin.include_tasks: session_boundary.yml
 

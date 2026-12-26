@@ -10,7 +10,7 @@ import time
 
 import pytest
 from dastlib import layout
-from dastlib.run import host_release, prepared_services, repair, session_sandbox
+from dastlib.run import host_release, prepared_services, repair_staging, session_sandbox
 from dastlib.run.prepared_services import ServicesState
 
 from tests.conftest import PHASE_NINE_CLOSER, needs_session_sandbox, write_closing_run
@@ -100,9 +100,10 @@ def test_a_repair_cannot_have_the_runs_services_act_for_it(run):
     it was called to mend around."""
     run.start_service()
     socket = os.path.join(layout.services_sockets_dir(), RUN_ID, "tmux")
-    confined = repair.prepare(
+    confined = repair_staging.prepare(
         ["tmux", "-N", "-S", socket, "new-session", "-d", f"touch {run.workspace}/written"],
-        project_root=run.workspace, runs_dir=run.runs, run_id=RUN_ID, job_id="repair-1", session_attempt=1)
+        session_sandbox.SessionBoundary(run.workspace), runs_dir=run.runs, run_id=RUN_ID, job_id="repair-1",
+        session_attempt=1)
 
     refused = subprocess.run(confined.command, capture_output=True, text=True, timeout=30, check=False)
     time.sleep(0.5)
@@ -123,8 +124,9 @@ def test_a_session_older_than_every_service_does_not_find_one_started_later(run)
     assert (found, "Permission denied" in said) == ("", True)
 
 
-def test_a_service_runs_in_the_shell_its_command_was_written_for(run):
+def test_a_service_runs_in_the_shell_its_command_was_written_for(run, monkeypatch):
     """The account's own shell may read the same line differently, or be none at all."""
+    monkeypatch.setenv("SHELL", "/usr/sbin/nologin")
     run.prepare(f"$t new-session -d 'echo $SHELL > {run.beat}; readlink /proc/$$/exe >> {run.beat}'; sleep 0.5")
 
     with open(run.beat, encoding="utf-8") as handle:
@@ -145,8 +147,7 @@ def test_a_repeated_preparation_finds_the_service_the_first_one_started(run):
 
 
 def test_a_preparation_after_the_server_died_is_given_a_working_one(run):
-    """A child that detached itself outlives a server that is not its namespace's first process, and the run
-    would then be taken to have a server for good."""
+    """A detached child must end with the server, or the run would be taken to have a server for good."""
     run.prepare("$t new-session -d 'setsid --fork sleep 60; sleep 60'; sleep 0.3; $t kill-server; sleep 0.3")
     assert prepared_services.state(run.services, RUN_ID) is ServicesState.ENDED
 

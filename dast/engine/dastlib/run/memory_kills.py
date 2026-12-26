@@ -7,10 +7,6 @@ running beside each other in one service share it, so a rise is a fact about the
 
 from __future__ import annotations
 
-import fcntl
-import os
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,21 +61,11 @@ class KillNews:
     record: KillCount | None = None
 
 
-@contextmanager
-def _marks(path: str) -> Iterator[dict]:
-    """One session's marks, held under its lock and stored on leaving: per agent, the counter's group and up to
-    which kill the agent was told and the trail shows it."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # Locked beside the marks, which are replaced whole: a write that fails leaves the earlier marks standing.
-    with open(f"{path}.lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        marks = kernel.json_if_present(path, {})
-        yield marks
-        kernel.atomic_jdump(path, marks)
-
-
 def _start(marks: dict, agent: str, now: KillCount) -> bool:
-    """Mark `now` as where the agent starts unless it is already watched in this group; whether it did."""
+    """Mark `now` as where the agent starts unless it is already watched in this group; whether it did.
+
+    `marks` holds, per agent, the counter's group and up to which kill the agent was told and the trail shows it.
+    """
     if agent in marks and marks[agent]["group"] == now.group:
         return False
     marks[agent] = {"group": now.group, "told": now.kills, "recorded": now.kills}
@@ -90,7 +76,7 @@ def watch(marks_path: str, agent: str) -> None:
     """Before a call: start this agent's watch, so it answers for no kill that came before its first call."""
     if current() is None:
         return
-    with _marks(marks_path) as marks:
+    with kernel.locked_json(marks_path) as marks:
         if (now := current()) is not None:
             _start(marks, agent, now)
 
@@ -99,7 +85,7 @@ def news(marks_path: str, agent: str, *, writes_row: bool) -> KillNews:
     """After a call: what it has to pass on. The agent is marked as told; the row settles its own mark."""
     if current() is None:
         return KillNews()
-    with _marks(marks_path) as marks:
+    with kernel.locked_json(marks_path) as marks:
         now = current()  # read under the lock, so readings are stored in the order they were taken
         if now is None or _start(marks, agent, now):
             return KillNews()
@@ -112,7 +98,7 @@ def news(marks_path: str, agent: str, *, writes_row: bool) -> KillNews:
 
 def mark_recorded(marks_path: str, agent: str, shown: KillCount) -> None:
     """Once the row is in the trail: no call that ends after this repeats the kills up to `shown`."""
-    with _marks(marks_path) as marks:
+    with kernel.locked_json(marks_path) as marks:
         mark = marks.get(agent)
         if mark and mark["group"] == shown.group:
             mark["recorded"] = max(mark["recorded"], shown.kills)

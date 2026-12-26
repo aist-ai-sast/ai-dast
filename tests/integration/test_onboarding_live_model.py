@@ -23,7 +23,7 @@ from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.executor import PreparationExecutor, operation_directory
 from dastlib.preparation.models import PreparationRequest, PreparationSettings
 from dastlib.registry.target_catalog import build_target_catalog
-from dastlib.run import runner_host
+from dastlib.run import runner_host, session_processes
 from dastlib.scan_launch import job_session_id
 from dastlib.scenarios.registry import launch_requirements_for
 from dastlib.workflow import engine_jobs
@@ -341,7 +341,7 @@ def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat
             progress = [message for message in messages if message.get("progress")]
             if (current.state == OnboardingState.RESEARCHING and progress
                     and progress[0]["progress"]["steps"] and progress[0]["progress"]["completed_at"] is None):
-                sessions = runner_host.live_sessions_for_run(
+                sessions = session_processes.live_sessions_for_run(
                     str(namespace), f"onboarding-{task.id}", prompt_file=prompt,
                 )
                 if sessions:
@@ -353,7 +353,7 @@ def test_live_research_deletion_stops_its_session_and_keeps_progress_in_one_chat
         current = worker.store.get(owner, task.id)
         assert current.state == OnboardingState.RESEARCHING
         _delete_live_task(worker, current, active_thread=thread)
-        assert all(runner_host.AdoptedSession(row.process_id, row.session_id, prompt).poll() is not None
+        assert all(session_processes.AdoptedSession(row.process_id, row.session_id, prompt).poll() is not None
                    for row in sessions), "a research session survived deletion"
     finally:
         worker.stopping.set()
