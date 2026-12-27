@@ -39,6 +39,23 @@ The applicability pass in Phase 4 is only as good as this document, and nothing 
 - **the identities this run will hold**, by role, including the outsider;
 - **the tier and its `rules`.**
 
+Establish how far the surface extends before describing it. What the operator listed is where that search starts. Which sources and tools fit depends on the customer; these outcomes do not:
+
+- **Zones and addresses are followed until a pass finds no new one.** The product's own code, API descriptions, redirects, certificates and DNS name the customer's other systems. Enumerate the names below each zone found this way as you do below a listed one.
+- Step 1 of `checks/subdomain.md` holds the enumeration techniques. Its `dast scope` and `dast job` calls answer only inside a run, so here you supply the zone, the wordlists and a working directory yourself, and drop the names the operator excluded before looking any up. Keep its wildcard control.
+- **Each in-scope server's services are observed over all its TCP ports.** The operator's account of what is open is a claim this observation confirms or corrects.
+- Pace that observation so the service stays unaffected: start slow on a production tier and back off when answers slow down or are refused. A limit the operator gave and `checks/.support/scope.md`'s "Hosting-provider testing policy" both bind it. A port that did not answer is unknown, not closed.
+- Where only a CDN or shared-hosting address is known, ask for the server's own address instead of scanning the provider's. Until it is given, the unobserved ports are a coverage gap.
+- **A service on an unusual port is identified and mapped like any other component**, because a database, a panel or a second application there needs its own checks.
+
+What you may send depends on what the operator has said about the zone or server:
+
+- in scope → the observation above;
+- not answered for, including a server address you found yourself → DNS and public records only. Ask about it, naming what you found and why it looks like the customer's;
+- excluded → record it; look up no names below it and send it nothing.
+
+Every zone, server and service that looks like the customer's ends in the map with its standing: an asset, an exclusion the operator stated, or a question still open. A provider's or third party's system belongs under the intermediaries. An open question or a coverage gap is also a limitation of the proposal, or, in an attended onboarding, is put to the operator again at the Phase 9 hand-off, because otherwise it leaves the scope without anyone deciding so.
+
 A route you have not confirmed goes in as a question, not as a fact. Probing to fill this in is ordinary recon; do it before Phase 4 rather than during it.
 
 ## Phase 4 — derive the worklist from the check corpus, by reading it
@@ -125,4 +142,6 @@ Verify the resulting entry by fetching `/integrations/v2/targets` with the integ
 Before enabling unattended scans, verify that unavailable fixtures make their dependent rows inconclusive and that resource cleanup obeys `CLAUDE.md`'s autonomy envelope, including the Phase 9 cleanup exception on `full` tiers.
 
 ## Phase 9 — hand off
+In an attended onboarding, first put the surface map's open questions and coverage gaps to the operator (Phase 3).
+
 Optionally dry-run a snapshot to confirm resolution, then hand off: the target is ready for `/monthly-dast <name>` (or `/perimeter-pentest` for a network target).
