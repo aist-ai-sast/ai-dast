@@ -13,6 +13,7 @@ from enum import StrEnum
 from dastlib import (
     finding_sidecar,
     kernel as kernel_mod,
+    ledger_view as ledger_view_mod,
     report_tree,
     run_folder,
     secret_scrub as secret_scrub_mod,
@@ -26,11 +27,12 @@ from dastlib.domain import (
     spend_models as spend_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.workflow_models import DerivedQueueName
 from dastlib.findings import (
     aist_validation as aist_validation_mod,
     authored_artifact_store as artifact_store_mod,
     check_publication as check_publication_mod,
-    run_insights as run_insights_mod,
+    report_lookup as report_lookup_mod,
 )
 from dastlib.findings.aist_models import (
     GENERIC_FINDING_FIELDS as GENERIC_FINDING_FIELDS,
@@ -49,7 +51,7 @@ from dastlib.findings.aist_validation import (
 )
 from dastlib.observability import token_usage as token_usage_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.workflow import result_identity as result_identity_mod
+from dastlib.workflow import queue_updates as queue_updates_mod, result_identity as result_identity_mod
 
 REPORT_FILENAME = run_folder.AIST_REPORT_FILENAME
 
@@ -427,14 +429,6 @@ def _validation_code(error):
     return "FINDING_INVALID"
 
 
-def _qualifying_verdicts(results):
-    return [
-        row
-        for row in results.rows
-        if run_insights_mod.qualifies_for_report(row.status, row.check_id, row.hypothesis, row.reasoning, item=row.item)
-    ]
-
-
 def _curated_sources(reports_dir, run_id):
     """Load the existing curated sidecars through their one domain reader."""
     return finding_sidecar.for_run(reports_dir, run_id)
@@ -586,7 +580,22 @@ def _assemble_curated_findings(
     # present and unreadable stops the export by name rather than shipping it as a run that found none.
     results = check_publication_mod.recorded_results(runs_dir, run_id)
     read = result_identity_mod.memoizing_json_reader()
-    for verdict in _qualifying_verdicts(results):
+    jobs = ledger_view_mod.projected_ledger(runs_dir, run_id).jobs
+    with_a_job = {
+        results.identity_of(result_identity_mod.job_result_address(job)) for job in jobs
+        if job.queue_name == DerivedQueueName.REPORT
+    }
+    outdated = with_a_job - queue_updates_mod.current_reports(jobs, results)
+    for verdict in results.rows:
+        told_by = {row.identity for row in report_lookup_mod.told_by(sources, results, verdict)}
+        if verdict.identity not in told_by:
+            if told_by & outdated:
+                # The report that is to tell it was not written with it, and it has none of its own.
+                unwritten = _invalid_curated_verdict(
+                    verdict, "CURATED_REPORT_MISSING", errors=("the report this finding was left to does not hold it",))
+                exclusions.append(unwritten.exclusion)
+                errors.extend(unwritten.errors)
+            continue
         provenance = result_identity_mod.registered_check_source(runs_dir, run_id, verdict.check_id, load_json=read)
         result = _assemble_curated_verdict(
             verdict,

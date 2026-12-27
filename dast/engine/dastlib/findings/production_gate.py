@@ -9,10 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dastlib.domain.analysis_models import PROD_STATUSES, ProdStatusValue
 from dastlib.domain.check_result_models import (
-    IS_PRODUCTION_VALIDATION_SQL,
-    NOT_DERIVED_VERDICT_SQL,
-    RecordedCheckResult,
     VerdictStatus,
+    is_production_validation,
     production_answer,
 )
 
@@ -57,19 +55,7 @@ class ProdValidationAssessment(BaseModel):
     items: list[ProdValidationItem] = Field(default_factory=list)
 
 
-def _verdict_rows(db_connection, run_id, predicate, *values):
-    """A run's indexed verdicts matching `predicate`, as the audit left them."""
-    fields = ("check_id", "item", "target", "status", "reasoning")
-    return [
-        RecordedCheckResult(**dict(zip(fields, row, strict=True)))
-        for row in db_connection.execute(
-            f"SELECT {','.join(fields)} FROM check_results WHERE run_id=? AND {predicate}",  # noqa: S608
-            (run_id, *values),
-        )
-    ]
-
-
-def prod_validation(db_connection, run_id, *, production=None):
+def prod_validation(results, *, production=None):
     """Each confirmed finding's production standing, and which of them the audit's hard gate still counts.
 
     A finding established on a production address already IS a production verdict and is excluded.
@@ -79,9 +65,11 @@ def prod_validation(db_connection, run_id, *, production=None):
     `not-tested`, a row on another address, and several rows at one address each answer nothing, and a
     finding whose production standing the engine will not state is a gap.
     """
-    validations = _verdict_rows(db_connection, run_id, IS_PRODUCTION_VALIDATION_SQL)
+    validations = [row for row in results.rows if is_production_validation(row.check_id)]
     items = []
-    for source in _verdict_rows(db_connection, run_id, f"status=? AND {NOT_DERIVED_VERDICT_SQL}", VerdictStatus.VULN):
+    for source in results.rows:
+        if not source.is_confirmed_finding:
+            continue
         if production and production.holds(source.target):
             # This finding was established on production already; validating it again on the same asset is
             # neither a second environment nor additional evidence, and would collide with source identity.

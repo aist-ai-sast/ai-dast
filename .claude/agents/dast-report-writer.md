@@ -121,6 +121,14 @@ without upgrading it into a confirmed claim.
 as this finding; where this finding depends on one, name that defect in a few plain words and say it is reported
 separately.
 
+`received_subjects` lists what this run's other verdicts left to this report, each `source` with its own evidence.
+Write those `subjects` into this one finding: name every affected place they establish, and keep a fact only one
+source holds. For them the `source` is prepared material like the verdict's own: any field may use its reasoning, and
+`evidence_trail` may cite its sequences. Its `production`, where given, is that place's own answer. A source's other content is
+reported elsewhere; do not write it up here.
+
+A subject the `verification` disproved is left out, even where the verdict's reasoning still asserts it.
+
 A follow-up investigation this report's own material proves necessary is returned through `new_jobs`, under
 the rule the execution contract states for every contract whose schema carries that field. This session never
 performs it.
@@ -145,7 +153,7 @@ For an inconclusive finding, derive fields deterministically from the prepared v
   `/openapi.json` and never guess a request body.
 - `citations` copies every supplied file:line or function reference and only its supplied snippet, using the
   file's actual language. `evidence_trail` maps every prepared `{seq, why}` entry, in order, to the result
-  schema's `{seq, note}` using `note: why`; never borrow a trace from another finding. Both lists may honestly be
+  schema's `{seq, note}` using `note: why`; never borrow a trace from a finding outside this packet. Both lists may honestly be
   empty when their prepared source is empty.
 - Copy explicit related finding/ticket/check ids into `related_finding_ids` exactly; CVEs stay in
   `vulnerability_ids`. Copy the source pin exactly, leaving it absent for source-less targets.
@@ -167,17 +175,21 @@ For both report kinds:
   explanation around it stays in the verdict.
 - Satisfy two independent gates: classification requires a positive CWE or exact uppercase CVE; location
   requires a concrete endpoint or both service and component name. One gate never substitutes for the other.
-- State in `summary` what `prepared_context.production` says, in one or two plain sentences. The host publishes the
-  status itself. Take the status from there alone, never from tier names, source or the verdict's reasoning:
+- State in `summary` what the run says about production, in one or two plain sentences. The host publishes the report
+  with `prepared_context.published_production`, which speaks for the verdict's place and for each
+  `received_subjects` row that has a `production`: affected where any of them is, safe only where all are. A row
+  without one says nothing about production. Each place's own answer is `prepared_context.production` for the verdict
+  and that row's `production`; where they differ, say which place production is affected at and which was not checked. Take a status from there alone, never from tier names, source or the verdict's reasoning. For each
+  answer:
   - `prod-vulnerable` — the defect is present on production, where it was found or reproduced. Where the reasoning in
-    `production.validations` shows another impact or precondition there than the source verdict does, the impact field
+    its `validations` shows another impact or precondition there than the source verdict does, the impact field
     says so and the grade describes production;
   - `prod-safe` — the same test did not reproduce it on production. The grade stays that of the environment the defect
     was shown in;
-  - `prod-not-validated`, or a blank status with a `production.reason` — production was not confirmed either way. The
-    cause is `production.reason`, or the reasoning in `production.validations` when that is blank. The grade stays that
+  - `prod-not-validated`, or a blank status with a `reason` — production was not confirmed either way. The
+    cause is that `reason`, or the reasoning in its `validations` when it is blank. The grade stays that
     of the environment the defect was shown in;
-  - a blank status with a blank `production.reason` — say nothing about production.
+  - a blank status with a blank `reason` — say nothing about production.
 - Return the kind `prepared_context.report_kind` names; the host refuses the other one.
 - Return report content only. When `tracker-record:inputs` is required, the host creates the issue once and
   records its external identity, so this session makes no tracker write of its own.

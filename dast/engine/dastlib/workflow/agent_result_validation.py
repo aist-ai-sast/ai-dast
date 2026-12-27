@@ -48,17 +48,31 @@ def without_runbook_surplus(raw, contract_name):
     return normalized, surplus
 
 
-def without_withheld_fields(raw, contract_name):
-    """Drop disallowed envelope fields and return their names for operator notice."""
+def without_withheld_fields(raw, contract_name, *, accepted=False):
+    """Drop the fields this contract does not accept and return the stated ones for operator notice.
+
+    An `accepted` result being published again keeps its payload: the host has since written its own fields there.
+    """
     known = {name.value for name in workflow_models.AgentContractName}
     if not isinstance(raw, Mapping) or contract_name not in known:
         return raw, ()
     from dastlib.workflow.agent_contracts import contract_for
 
-    withheld = tuple(field for field in contract_for(contract_name).withheld_result_fields() if raw.get(field))
-    if not withheld:
-        return raw, ()
-    return {key: value for key, value in raw.items() if key not in withheld}, withheld
+    contract = contract_for(contract_name)
+    withheld = [field for field in contract.withheld_result_fields() if raw.get(field)]
+    kept = {key: value for key, value in raw.items() if key not in withheld}
+    if "payload" in kept and not accepted:
+        kept["payload"] = _without_names(kept["payload"], contract.withheld_payload_fields, withheld)
+    return kept, tuple(dict.fromkeys(withheld))
+
+
+def _without_names(value, names, stated):
+    """`value` without the named fields wherever they stand, as the schema withholds them; adds the filled ones to
+    `stated`."""
+    if isinstance(value, Mapping):
+        stated.extend(name for name in names if value.get(name))
+        return {key: _without_names(item, names, stated) for key, item in value.items() if key not in names}
+    return [_without_names(item, names, stated) for item in value] if isinstance(value, list) else value
 
 
 def validate_agent_result(decision, raw):

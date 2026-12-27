@@ -648,8 +648,8 @@ class Checks(StrictClosedSpecModel):
     """
 
     #: The ceiling on the checks one run populates in total — floor, exploration, change-driven and
-    #: discovery leads together. The limit outranks the floor: overflow, floor rows included, carries
-    #: to the next run against this target.
+    #: discovery leads together. The limit outranks the floor: overflow, floor rows included, waits
+    #: for a later run, whose plan derives the rows again.
     max_per_run: int | None = Field(default=None, ge=1)
 
 

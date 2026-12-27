@@ -16,6 +16,7 @@ from dastlib.domain import (
     check_result_models,
     finding_models,
     host_scope as host_scope_mod,
+    queue_review_models,
     runbook_artifact_models,
     verify_artifact_models,
     workflow_models,
@@ -418,6 +419,11 @@ class SkillAuditPayload(_ClosedModel):
         return self
 
 
+class QueueReviewPayload(_ClosedModel):
+    questions: list[queue_review_models.QuestionRuling]
+    verdicts: list[queue_review_models.VerdictRuling]
+
+
 class SuccessfulRepairResult(_ClosedModel):
     outcome: Literal[workflow_models.SettlementOutcome.SETTLED]
     outputs: list[str]
@@ -571,6 +577,10 @@ class CloseResult(_AgentExecutionResult):
         if self.outcome == AgentOutcome.COMPLETED and not self.payload.cleanup.complete:
             raise ValueError("a close is `completed` only when every resource has an outcome and none is `failed`")
         return self
+
+
+class QueueReviewResult(_AgentExecutionResult):
+    payload: QueueReviewPayload | EmptyPayload
 
 
 class SkillAuditResult(_AgentExecutionResult):

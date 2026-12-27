@@ -17,7 +17,7 @@ import shlex
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
-from dastlib import kernel as kernel_mod, message_blocks, run_folder
+from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, message_blocks, run_folder
 from dastlib.domain import (
     plan_models as plan_models_mod,
     queue_control_models as queue_control_models_mod,
@@ -626,8 +626,7 @@ def collect(runs_dir, run_id, *, include_economy=True, run_over=None):
             economy=economy(runs_dir, run_id, 0) if include_economy else spend_models_mod.RunEconomy(),
         )
 
-    ledger = workflow_models_mod.JobLedger.model_validate(
-        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {}))
+    ledger = ledger_view_mod.projected_ledger(runs_dir, run_id)
     jobs = {job.job_id: job for job in ledger.jobs}
     run_over = _run_over(runs_dir, run_id) if run_over is None else run_over
     buckets = _session_buckets(

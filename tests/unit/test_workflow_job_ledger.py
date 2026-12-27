@@ -877,7 +877,8 @@ def test_a_retained_lead_naming_work_the_ledger_already_holds_resolves_into_it_w
         ledger.rejected_proposals.append(RejectedProposal(proposal=held, reason="retained before the plan existed"))
         store._write_ledger(run_id, ledger)
 
-    admitted = store.readmit_retained_proposals(run_id)
+    store.readmit_retained_proposals(run_id)
+    admitted = store.admit_waiting_questions(run_id)
 
     ledger = store.ledger(run_id)
     assert admitted == ("lead",)

@@ -69,6 +69,8 @@ class QueueRowStatus(StrEnum):
     HOLD_ACTIVE = "active"
     HOLD_RELEASED = "released"
     PROPOSAL_RETAINED = "admission-rejected"
+    #: A proposed check the run can perform, waiting for the queue review and then for room.
+    QUESTION_WAITING = "question-waiting"
 
 
 #: Commands that name one queue item; the others act on the run as a whole.

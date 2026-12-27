@@ -204,7 +204,7 @@ def control_queue(runtime, run_id, command, *, actor, redactor):
     """CLI and gateway share exactly the same operator mutation and concurrency semantics."""
     store = _store_for_existing_run(runtime, run_id, redactor=redactor)
     receipt = store.control_queue(run_id, command, actor=actor)
-    check_backlog.offer_delayed(runtime.history_db(), store, run_id)
+    check_backlog.offer_carried(runtime.history_db(), store, run_id)
     return receipt
 
 

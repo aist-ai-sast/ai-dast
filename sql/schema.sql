@@ -177,9 +177,8 @@ CREATE TABLE IF NOT EXISTS retracted_findings (
 
 -- Checks a run identified but had no per-run budget to populate — chiefly agent-discovered leads,
 -- which a stateless rotation cannot carry forward because nothing re-materialises them. Kept per
--- target so the next run against that target drains them before its fresh discretionary work.
--- `check_id` is the stable identity a drained lead carries into the plan and then into its verdict,
--- which is how a lead that finally settled is reconciled out of this table.
+-- target; a later run with the same authority takes them into its waiting questions. `check_id`
+-- identifies the row.
 CREATE TABLE IF NOT EXISTS check_backlog (
   target TEXT NOT NULL,
   check_id TEXT NOT NULL,

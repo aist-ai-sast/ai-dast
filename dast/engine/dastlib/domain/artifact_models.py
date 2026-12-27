@@ -103,7 +103,8 @@ class LeadStatus(StrEnum):
 
     Each member is spelled by the vocabulary that owns the same outcome: a lead the host should admit
     as a check is pending like a plan row, a lead settled by measurement carries its verdict, and a
-    pending lead the host could not admit carries what its queue or its plan says of it.
+    pending lead the host could not admit carries what its queue says of it. `DEFERRED_ROTATION` is read from
+    stored artifacts only.
     """
 
     PENDING = PlanRowStatus.PENDING.value
@@ -116,7 +117,7 @@ class LeadStatus(StrEnum):
 
     @classmethod
     def agent_written(cls) -> tuple[LeadStatus, ...]:
-        """The statuses a discovery result may give a lead; the others are the host's to write."""
+        """The statuses a discovery result may give a lead."""
         return (cls.PENDING, cls.SAFE, cls.VULN, cls.INCONCLUSIVE, cls.NOT_TESTED)
 
 

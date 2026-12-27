@@ -79,6 +79,7 @@ def test_the_registry_supplies_exactly_the_callables_the_stages_name(tmp_path):
         # Not stages: the dispatch loop invokes these two itself rather than resolving a handler id.
         engine_mod.REFRESH_ARTIFACT_FACTS,
         engine_mod.RECONCILE_BACKLOG,
+        engine_mod.WITHDRAW_REPORTS,
     }
     assert all(phase in PHASES for phase in {handler.phase for handler in handlers_mod.STAGES})
 

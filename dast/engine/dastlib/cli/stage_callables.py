@@ -44,6 +44,7 @@ from dastlib.workflow import (
     engine as workflow_engine_mod,
     facts as workflow_facts_mod,
     handlers as handlers_mod,
+    report_withdrawal as report_withdrawal_mod,
     store as workflow_store_mod,
 )
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
@@ -101,8 +102,11 @@ class StageCallableBuilder:
 
     def reconcile_backlog(self):
         database = self.runtime.history_db()
-        check_backlog.offer_delayed(database, self.event_store, self.run_id)
-        check_backlog.accept_delayed(database, self.event_store, self.run_id)
+        check_backlog.offer_carried(database, self.event_store, self.run_id)
+        check_backlog.accept_carried(database, self.event_store, self.run_id)
+
+    def withdraw_reports(self):
+        report_withdrawal_mod.withdraw_replaced(self.event_store, self.run_id, layout=self.layout)
 
     def _resolve_scenario(self):
         """This run's scenario, or nothing when its spec names one this engine does not have."""
@@ -163,6 +167,7 @@ class StageCallableBuilder:
         for name, operation in (
             (workflow_engine_mod.REFRESH_ARTIFACT_FACTS, self.refresh_artifact_facts),
             (workflow_engine_mod.RECONCILE_BACKLOG, self.reconcile_backlog),
+            (workflow_engine_mod.WITHDRAW_REPORTS, self.withdraw_reports),
         ):
             if name in wrapped:
                 raise ValueError(f"stage callable {name!r} collides with an engine-owned operation")

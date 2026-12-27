@@ -35,6 +35,19 @@ def reported_finding(stored_findings, reports_dir, program, run_id, item, target
     return finding_sidecar_mod.read(report_tree.finding_sidecar(reports_dir, program, base)) if base else None
 
 
+def told_by(stored_findings, results, verdict):
+    """The verdicts whose reports tell this finding now; none when it states none.
+
+    Its own while that is still stored, also after the finding was left to other reports: it is withdrawn only once
+    theirs are written with it.
+    """
+    if verdict.states_a_finding and finding_sidecar_mod.for_result_identity(
+        stored_findings, item=verdict.item, target=verdict.target, verdict_id=verdict.identity, results=results,
+    ):
+        return (verdict,)
+    return results.reported_in(verdict)
+
+
 def report_href(program, finding):
     """The link a run's page opens a published finding by, blank for None."""
     return f"../../{program}/{finding.base}.html" if finding is not None else ""

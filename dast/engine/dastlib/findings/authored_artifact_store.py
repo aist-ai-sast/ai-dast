@@ -30,6 +30,7 @@ from dastlib.domain import (
     check_result_models as check_result_models_mod,
     finding_models as finding_models_mod,
 )
+from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import lifecycle as lifecycle_mod, plan_persistence as plan_persistence_mod
@@ -117,7 +118,7 @@ def _published_prod_status(runs_dir, run_id, results, source, stated):
         return stated
     if source is None:
         return ""
-    return check_result_models_mod.production_answer(results.rows, source, production).status
+    return check_result_models_mod.reported_production_answer(results, source, production).status
 
 
 def bind_finding_address(runs_dir, run_id, finding):
@@ -241,6 +242,7 @@ def _publish_authored_report(
     finding = model.model_validate(redactor.payload(finding.model_dump(by_alias=True, exclude_unset=True)))
     finding = bind_finding_identity(layout.runs_dir, run_id, finding)
     product_family, output_dir, base_name = _finding_output_components(layout, run_id, finding, load_spec)
+    other_kind = f"{base_name}{'' if suffix else report_tree.INCONCLUSIVE_SUFFIX}"
     base_name = f"{base_name}{suffix}"
     os.makedirs(output_dir, exist_ok=True)
     finding_json_path = report_tree.finding_sidecar(layout.reports_dir, product_family, base_name)
@@ -257,6 +259,8 @@ def _publish_authored_report(
     # The page first: readers and a repeated publication take the sidecar as the report being complete.
     report_tree.write(report_tree.finding_report(layout.reports_dir, product_family, base_name), html)
     report_tree.write(finding_json_path, finding_sidecar_mod.published_text(finding))
+    # A verdict has one report. One written before a ruling changed its status is of the other kind.
+    report_tree.remove_finding(layout.reports_dir, product_family, other_kind)
     redactor.announce(f"{base_name}.json and its report")
     print(announce.format(program=product_family, base=base_name, directory=output_dir))
     return PublishedFinding(finding_json_path, finding)
@@ -435,10 +439,14 @@ def republish_production_status(run_id, check_record, *, layout, **publication):
     results = check_publication_mod.recorded_results(layout.runs_dir, run_id)
     stored = finding_sidecar_mod.for_run(layout.reports_dir, run_id)
     republished = []
-    for source in results.re_tested_by(check_record.check_id, check_record.item):
+    re_tested = results.re_tested_by(check_record.check_id, check_record.item)
+    speaks_for_it = {row.identity: row for source in re_tested for row in (source, *results.reported_in(source))}
+    for source in speaks_for_it.values():
         for report in finding_sidecar_mod.for_result_identity(
             stored, item=source.item, target=source.target, verdict_id=source.identity, results=results,
         ):
+            if report.inconclusive != (source.status == VerdictStatus.INCONCLUSIVE):
+                continue  # written before a ruling changed the verdict; its next report replaces it
             shape = finding_models_mod.InconclusiveFinding if report.inconclusive else finding_models_mod.CuratedFinding
             finding = shape.model_validate(kernel_mod.json_file_or_default(report.path, None))
             if bind_finding_identity(layout.runs_dir, run_id, finding).prod_status != finding.prod_status:
@@ -446,6 +454,32 @@ def republish_production_status(run_id, check_record, *, layout, **publication):
                     store_finding(finding, run_id=run_id, layout=layout, expected_path=report.path, **publication)
                 )
     return tuple(republished)
+
+
+def replaced_reports(run_id, results, up_to_date, *, layout):
+    """The stored reports this run no longer stands behind, to be taken out of the report tree.
+
+    A cleared verdict has none, and one whose finding other reports carry has none once each of those is among
+    `up_to_date`, the verdicts whose reports are written from everything they now carry. Until then its own
+    report is the only one that states the finding. Every reader lists what the tree holds, so a report left there
+    would be shown. The other kind of one verdict's report is removed where its new one is written. Each names its
+    verdict, also where its own payload does not.
+    """
+    replaced_by = {row.identity: {holder.identity for holder in results.reported_in(row)}
+                   for row in results.source_verdicts().rows}
+    replaced_rows = [
+        row for row in results.source_verdicts().rows
+        if (row.status == VerdictStatus.SAFE if not replaced_by[row.identity]
+            else row.identity not in replaced_by[row.identity] and replaced_by[row.identity] <= up_to_date)
+    ]
+    stored = finding_sidecar_mod.for_run(layout.reports_dir, run_id) if replaced_rows else ()
+    replaced = []
+    for row in replaced_rows:
+        replaced.extend(dataclasses.replace(report, source_verdict_id=row.identity)
+                        for report in finding_sidecar_mod.for_result_identity(
+            stored, item=row.item, target=row.target, verdict_id=row.identity, results=results,
+        ))
+    return tuple(replaced)
 
 
 def store_change_analysis(runs_dir, run_id, payload, *, redactor):

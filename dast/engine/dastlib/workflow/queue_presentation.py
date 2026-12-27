@@ -62,11 +62,11 @@ _SPEND_TOKENS = {
     "total": VocabularyEntry(label="Tokens", icon="note",
                              help="Input, output, cache read and cache write over every session, the "
                                   "orchestrator's own turns included."),
-    "accepted": VocabularyEntry(label="Accepted", icon="check", severity="good",
+    "accepted": VocabularyEntry(label="Accepted", icon="check", severity=queue_descriptor.GOOD,
                                 help="Spent by attempts the jobs completed on."),
     "discarded": VocabularyEntry(label="Discarded", icon="x", severity=queue_descriptor.ATTENTION,
                                  help="Spent by attempts that ended without an accepted result."),
-    "running": VocabularyEntry(label="Running", icon="play", severity="info",
+    "running": VocabularyEntry(label="Running", icon="play", severity=queue_descriptor.INFO,
                                help="Spent so far by attempts the jobs still hold."),
     "outside_jobs": VocabularyEntry(label="Outside jobs", icon="note",
                                     help="Spent by sessions that serve no job: the orchestrator's own turns."),
@@ -88,7 +88,7 @@ def _spend_flags(job, spend, *, terminal):
     ]
 
 
-def job_presentation(job, subjects, vocabulary, *, terminal, spend=None):
+def job_presentation(job, subjects, vocabulary, *, terminal, spend=None, sections=()):
     """Classify actual work with its executor, retry policy and recorded outcomes.
 
     `spend` is the token collector's `JobSpend` for this job, or None when it charged none.
@@ -110,7 +110,13 @@ def job_presentation(job, subjects, vocabulary, *, terminal, spend=None):
             Facet.SPEND: _spend_flags(job, spend, terminal=terminal),
         },
         results=[entry for entry in vocabulary.verdict_status if entry.id in outcomes],
+        sections=list(sections),
     )
+
+
+def proposal_presentation(status, sections):
+    """Classify a check that is not a job yet: its collection is its row kind, and its status is one to filter by."""
+    return QueueRowPresentation(facets={Facet.STATUS: [status]}, sections=sections)
 
 
 def _measure(entry, count, facet):
@@ -217,7 +223,8 @@ def build(rows, *, current, terminal, vocabulary, report):
         counts=_counts(rows, vocabulary.status, Facet.STATUS),
         groups=_counts(rows, vocabulary.contract, Facet.CONTRACT),
         spend=_spend(rows, report.run_tokens(), report.sampled_at),
-        phases=[_phase(entry, [row for row in rows if row.phase == entry.id],
+        # A phase sums up its jobs; a check that is not one yet is listed under its kind.
+        phases=[_phase(entry, [row for row in rows if row.phase == entry.id and row.type != QueueRowKind.PROPOSAL],
                        "" if terminal else current, vocabulary, report) for entry in phases],
     ), report)
 

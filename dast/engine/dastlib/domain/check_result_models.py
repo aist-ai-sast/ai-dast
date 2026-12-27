@@ -108,6 +108,21 @@ class ProductionAnswer:
         return len(self.validations) > 1
 
 
+#: How a report covering several findings answers for production: by the finding that says most against it.
+_REPORTED_PRODUCTION_ORDER = (PROD_VULNERABLE, "", PROD_NOT_VALIDATED, PROD_SAFE)
+
+
+def reported_production_answer(results, verdict, production) -> ProductionAnswer:
+    """The production answer the report on `verdict` is published with.
+
+    Each confirmed finding is re-tested at its own place, so a report that states another verdict's finding in that
+    verdict's stead speaks for that place too: affected where any is, and safe only where every one is.
+    """
+    covered = [verdict, *(source for source in results.written_up_in(verdict) if source.is_confirmed_finding)]
+    answers = [production_answer(results.rows, row, production) for row in covered]
+    return min(answers, key=lambda answer: _REPORTED_PRODUCTION_ORDER.index(answer.status))
+
+
 def production_answer(rows, source, production) -> ProductionAnswer:
     """The run's one answer about production for `source`, for every reader that states or publishes it."""
     if not production:
@@ -189,7 +204,6 @@ def not_derived_verdict_sql(alias: str = "") -> str:
 
 NOT_DERIVED_VERDICT_SQL = not_derived_verdict_sql()
 NOT_PRODUCTION_VALIDATION_SQL = f"check_id NOT LIKE '{PRODVAL_PREFIX}%'"
-IS_PRODUCTION_VALIDATION_SQL = f"check_id LIKE '{PRODVAL_PREFIX}%'"
 
 
 class CheckResultOwnershipConflict(ValueError):
@@ -229,6 +243,16 @@ class CededSubject(ArtifactModel):
         default="", description="The `verdict_id` of the recorded verdict that owns it, exactly as the run "
         "recorded it — read it from the overlap this run supplied.",
     )
+    #: The queue review's statement, never the check's: the owner's evidence shows this subject to be wrong.
+    refuted: bool = Field(
+        default=False, description="True when that verdict's evidence shows this subject to be no defect; the "
+        "verdict ceding it is then challenged independently, and that ruling settles it.",
+    )
+    shown_by: Text = Field(
+        default="", description="What shows it: the shared cause and place, or the evidence against the subject.",
+    )
+    #: The queue review job that stated the relation; blank on one the check stated itself.
+    related_by: Text = Field(default="", description="The review that stated this relation.")
 
 
 class RecordedCheckResult(ArtifactModel):
@@ -265,9 +289,39 @@ class RecordedCheckResult(ArtifactModel):
         + ", already owns; an owner recorded with any other status is refused. This verdict's `status` is then "
         "decided by the subjects it does own, and its report leaves these to their owner.",
     )
+    #: The queue review's statement, never the check's: a check settles its status by what it does own.
+    left_to_report: str | None = Field(
+        default=None, description="The defects and leads this verdict still has to report beside its `ceded` "
+        "subjects, in words; empty when those are everything it found. Absent until a review stated it.",
+    )
 
     def matches_record_identity(self, other: RecordedCheckResult) -> bool:
         return bool(self.check_id) and self.target == other.target and self.check_id == other.check_id
+
+    @property
+    def wholly_ceded(self) -> bool:
+        """Whether a review found that the ceded subjects are everything this verdict could report."""
+        return bool(self.ceded) and self.left_to_report is not None and not self.left_to_report.strip()
+
+    @property
+    def is_derived(self) -> bool:
+        """Whether this row was derived from another verdict, by the rule `NOT_DERIVED_VERDICT_SQL` selects by."""
+        return is_derived_check_id(self.check_id) or str(self.item or "").startswith(FIX_COMMIT_PREFIX)
+
+    @property
+    def is_confirmed_finding(self) -> bool:
+        """Whether this is a check's own confirmed finding rather than a result derived from one."""
+        return self.status == VerdictStatus.VULN and not self.is_derived
+
+    @property
+    def states_a_finding(self) -> bool:
+        """Whether this row alone gives a report something to say: a confirmed finding, or an inconclusive one
+        that states what it expected or saw."""
+        return self.is_confirmed_finding or (
+            self.status == VerdictStatus.INCONCLUSIVE
+            and not self.is_derived
+            and bool(self.hypothesis.strip() or self.reasoning.strip())
+        )
 
     @property
     def identity(self) -> str:
@@ -421,7 +475,77 @@ class RecordedCheckResults:
 
     def source_verdicts(self) -> RecordedCheckResults:
         """Only the checks' own verdicts, without the results derived from them."""
-        return RecordedCheckResults([row for row in self.rows if not is_derived_check_id(row.check_id)])
+        return RecordedCheckResults([row for row in self.rows if not row.is_derived])
+
+    def reported_in(self, verdict: RecordedCheckResult) -> tuple[RecordedCheckResult, ...]:
+        """The verdicts whose reports carry this one's finding; none when it states none.
+
+        Itself, unless it is wholly ceded and other reports hold every subject it ceded. Read from the rows as they
+        stand, so a verdict whose owner was cleared is reported again.
+        """
+        if not verdict.states_a_finding:
+            return ()
+        holders = {row.identity: row for _ceded, row in self.held_elsewhere(verdict)} if verdict.wholly_ceded else {}
+        return tuple(holders.values()) or (verdict,)
+
+    def _holders(self, ceded: CededSubject) -> tuple[RecordedCheckResult, ...]:
+        """The verdicts whose reports carry one ceded subject; none when no report does.
+
+        Its owner, or every verdict a wholly ceded owner left its own subjects to. A refuted subject has none:
+        until a ruling settles it, it stays with the verdict that stated it.
+        """
+        owner = self.select(verdict_id=ceded.owner_verdict_id) if ceded.owner_verdict_id else None
+        return self.reported_in(owner) if owner is not None and not ceded.refuted else ()
+
+    def owes_report(self, verdict: RecordedCheckResult) -> bool:
+        """Whether this run owes a report written from this verdict."""
+        return any(row.identity == verdict.identity for row in self.reported_in(verdict))
+
+    def written_up_in(self, verdict: RecordedCheckResult) -> tuple[RecordedCheckResult, ...]:
+        """The other verdicts with no report of their own whose finding this one's report carries, alone or with others.
+
+        One that left it only some subjects and still states a finding itself is not among them.
+        """
+        return tuple(
+            source for source in self.rows if source.identity != verdict.identity
+            and any(holder.identity == verdict.identity for holder in self.reported_in(source))
+        )
+
+    def held_elsewhere(self, verdict: RecordedCheckResult) -> tuple[tuple[CededSubject, RecordedCheckResult], ...]:
+        """The subjects this verdict ceded that another verdict's report carries, each with that verdict.
+
+        A wholly ceded verdict leaves all of them or none. When one has no report to go to, or would go to a report
+        that claims less than this verdict does, the verdict is reported itself, and then it states everything.
+        """
+        held = [(ceded, self._holders(ceded)) for ceded in verdict.ceded]
+        if verdict.wholly_ceded and not all(
+            holders and all(row.is_confirmed_finding or not verdict.is_confirmed_finding for row in holders)
+            for _ceded, holders in held
+        ):
+            return ()
+        return tuple(
+            (ceded, holder) for ceded, holders in held for holder in holders if holder.identity != verdict.identity
+        )
+
+    def received_from(self, verdict: RecordedCheckResult) -> tuple[tuple[RecordedCheckResult, tuple[str, ...]], ...]:
+        """The verdicts that left subjects to this one's report, each with those subjects."""
+        received = []
+        for source in self.rows:
+            if not source.states_a_finding:
+                continue
+            subjects = tuple(
+                ceded.subject for ceded, holder in self.held_elsewhere(source) if holder.identity == verdict.identity
+            )
+            if subjects:
+                received.append((source, subjects))
+        return tuple(received)
+
+    def refuted_by(self, verdict: RecordedCheckResult) -> tuple[RecordedCheckResult, ...]:
+        """The verdicts whose evidence stands against this one's finding; none when it states no finding."""
+        if not verdict.states_a_finding:
+            return ()
+        named = {ceded.owner_verdict_id for ceded in verdict.ceded if ceded.refuted}
+        return tuple(row for row in self.rows if row.status in VERDICT_STATUSES and row.identity in named)
 
     def re_tested_by(self, check_id, item=None) -> tuple[RecordedCheckResult, ...]:
         """The verdicts a production re-test recorded under `check_id` answers for, or only those on `item`."""

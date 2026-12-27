@@ -395,6 +395,15 @@ def record_matches(results, record, source_verdict_id):
     )
 
 
+def recorded_issues(runs_dir, run_id, source_verdict_id, results):
+    """The keys of the external issues this run created for one verdict."""
+    recorded = kernel_mod.json_file_or_default(run_folder.tracker_created_file(runs_dir, run_id), {})
+    return tuple(
+        row["key"] for row in recorded.get("records", [])
+        if row.get("key") and record_matches(results, row, source_verdict_id)
+    )
+
+
 def _publication_source(runs_dir, run_id, finding, source_verdict_id):
     """The confirmed verdict an external issue is published for, and the run's verdicts it was read from.
 

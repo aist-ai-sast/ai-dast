@@ -39,10 +39,12 @@ from dastlib.workflow.agent_input_models import (
     ArtifactReadState,
     AuthProjection,
     CheckOverlap,
+    InFlightCheck,
     PacketVerdict,
     PreparedResources,
     RecoveryActivity,
     RecoveryContext,
+    SettledVerdict,
     UnreadSection,
 )
 
@@ -319,10 +321,9 @@ def _settled_ledger(rows):
     the bulk of that artifact and answers a question discovery did not ask.
     """
     return tuple(
-        {"verdict_id": check_result_models.PublishedCheckResult.model_validate(row).identity,
-         **{key: row.get(key, "") for key in ("target", "item", "status", "check_id")}}
-        for row in (rows if isinstance(rows, list) else ())
-        if isinstance(row, dict)
+        SettledVerdict(
+            verdict_id=row.identity, target=row.target, item=row.item, status=row.status, check_id=row.check_id)
+        for row in check_result_models.RecordedCheckResults.from_list(rows).rows
     )
 
 
@@ -339,20 +340,26 @@ def _in_flight_checks(ledger):
     open-status set that owns the vocabulary, so a new open status cannot silently drop jobs here."""
     parsed = JobLedger.model_validate(ledger if isinstance(ledger, dict) else {})
     return tuple(
-        {"job_id": job.job_id, "status": job.status, "skill": job.skill,
-         "scope": list(job.scope), "objective": str(job.objective)[:200]}
+        InFlightCheck(
+            job_id=job.job_id, status=job.status, skill=job.skill, scope=tuple(job.scope),
+            objective=job.objective[:200])
         for job in parsed.jobs
         if job.purpose == JobPurpose.CHECK and job.status in SESSION_OPEN_JOB_STATUSES
     )
 
 
 def check_overlap(verdicts, ledger, targets, job_id, *, limit=64):
-    """The bounded recorded/open hint for one check's assets."""
+    """The bounded recorded/open hint for one check: the verdicts the queue review named for it, then its assets'."""
+    question = JobLedger.model_validate(ledger if isinstance(ledger, dict) else {}).question_behind(job_id)
+    named = question.review.refs if question is not None and question.review is not None else ()
     hosts = {_asset_host(target) for target in targets}
-    recorded = [row for row in _settled_ledger(verdicts) if _asset_host(row["target"]) in hosts]
-    pending = [row for row in _in_flight_checks(ledger) if row["job_id"] != job_id
-               and any(_asset_host(asset) in hosts for asset in row["scope"])]
+    settled = _settled_ledger(verdicts)
+    related = tuple(row for row in settled if row.verdict_id in named)
+    recorded = [row for row in settled if row not in related and _asset_host(row.target) in hosts]
+    pending = [row for row in _in_flight_checks(ledger) if row.job_id != job_id
+               and any(_asset_host(asset) in hosts for asset in row.scope)]
     return CheckOverlap(
+        related=related,
         recorded=tuple(recorded[-limit:]),
         recorded_total=len(recorded),
         in_flight=tuple(pending[:limit]),

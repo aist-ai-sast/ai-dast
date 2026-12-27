@@ -1831,6 +1831,139 @@
         "title": "Affordance",
         "type": "object"
       },
+      "QueuePage.CardEntry": {
+        "additionalProperties": false,
+        "description": "The facts about one thing. Without a `title` they are about the row itself.",
+        "properties": {
+          "facts": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.CardFact"
+            },
+            "title": "Facts",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "facts"
+        ],
+        "title": "CardEntry",
+        "type": "object"
+      },
+      "QueuePage.CardFact": {
+        "additionalProperties": false,
+        "description": "One labelled fact: a short text, rows it points at, or both.",
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.CardLink"
+            },
+            "title": "Links",
+            "type": "array"
+          },
+          "text": {
+            "default": "",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "title": "CardFact",
+        "type": "object"
+      },
+      "QueuePage.CardGroup": {
+        "additionalProperties": false,
+        "description": "Entries that share a heading, which no other group of the section has; without one they stand directly\nunder the section's title.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.CardEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "heading": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.VocabularyEntry"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "entries"
+        ],
+        "title": "CardGroup",
+        "type": "object"
+      },
+      "QueuePage.CardLink": {
+        "additionalProperties": false,
+        "description": "Another row of this queue, named as a reader sees it; one without a name of its own goes by its id.",
+        "properties": {
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "label"
+        ],
+        "title": "CardLink",
+        "type": "object"
+      },
+      "QueuePage.CardSection": {
+        "additionalProperties": false,
+        "description": "One block of a row's card, laid out as given.",
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.CardGroup"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "groups"
+        ],
+        "title": "CardSection",
+        "type": "object"
+      },
       "QueuePage.DastRunState": {
         "enum": [
           "accepted",
@@ -2408,7 +2541,8 @@
             "$ref": "#/components/schemas/QueuePage.QueueRowPresentation",
             "default": {
               "facets": {},
-              "results": []
+              "results": [],
+              "sections": []
             }
           },
           "revision": {
@@ -2496,6 +2630,14 @@
               "$ref": "#/components/schemas/QueuePage.VocabularyEntry"
             },
             "title": "Results",
+            "type": "array"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.CardSection"
+            },
+            "title": "Sections",
             "type": "array"
           }
         },

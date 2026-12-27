@@ -11,8 +11,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from dastlib import run_folder
 from dastlib.domain.plan_models import PHASES
 from dastlib.domain.queue_control_models import QueueAction
+from dastlib.domain.queue_review_models import QuestionRuling
 from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, ScopePublication, WorkflowJob
 from dastlib.integration_contract import DastRunState
 from dastlib.observability import token_usage
@@ -21,6 +23,7 @@ from dastlib.scenarios.registry import SCENARIOS
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.store.db_schema import apply_schema
 from dastlib.store.history_store import HistoryDatabase, insert_integration_run
+from dastlib.workflow import agent_check_admission
 from dastlib.workflow.store import HostRefusal, JobConflict, JobInvalid, WorkflowStore
 
 from tests.conftest import TEST_SKILL_PROJECT, instance_layout, register_plan_rows, write_check_plan
@@ -101,10 +104,14 @@ def test_batch_child_admission_cannot_bypass_budget_or_lose_overflow(queue):
     store.add_scope_relations_and_jobs(run_id, ScopePublication(jobs=tuple(prepared)))
     store.add_scope_relations_and_jobs(run_id, ScopePublication(jobs=tuple(prepared)))
     ledger = store.ledger(run_id)
+    assert [job.job_id for job in ledger.jobs if job.purpose == "check"] == []
+    assert [row.proposal.job_id for row in ledger.waiting_questions] == ["lead-0", "lead-1"]
+
+    assert store.admit_waiting_questions(run_id) == ("lead-0",)
+
+    ledger = store.ledger(run_id)
     assert [job.job_id for job in ledger.jobs if job.purpose == "check"] == ["lead-0"]
-    assert len(ledger.rejected_proposals) == 1
-    assert ledger.rejected_proposals[0].proposal.job_id == "lead-1"
-    assert "budget" in ledger.rejected_proposals[0].reason
+    assert [row.proposal.job_id for row in ledger.waiting_questions] == ["lead-1"]
     with pytest.raises(JobBudgetExceeded):
         store.add_job(run_id, children[1])
 
@@ -764,24 +771,24 @@ def test_delay_reserves_once_and_recovers_between_reservation_and_admission(
     held = store.claim(run_id, "worker", job_id="research") if running else None
     store.control_queue(run_id, command(store, run_id, "delay", item_id="research"), actor="operator")
     if held is not None:
-        check_backlog.offer_delayed(database, store, run_id)
+        check_backlog.offer_carried(database, store, run_id)
         assert check_backlog.handoffs_for_source(database, run_id) == []
         with (pytest.raises(JobConflict, match="disposition"),
               store.held_claim(run_id, held.job_id, held.claim_token, attempt=held.attempt)):
             pytest.fail("delayed work must lose publication authority before it is transferred")
         assert store.acknowledge_stopped(run_id, held.job_id, held.claim_token)
-    check_backlog.offer_delayed(database, store, run_id)
-    check_backlog.offer_delayed(database, store, run_id)
+    check_backlog.offer_carried(database, store, run_id)
+    check_backlog.offer_carried(database, store, run_id)
     assert len(check_backlog.handoffs_for_source(database, run_id)) == 1
-    assert check_backlog.drain(database, "perimeter") == []  # the ordinary budget planner cannot steal it
+    assert check_backlog.drain(database, "perimeter") == []  # not read as a lead without a work order
     _next_run(store, "already-running", phase=phase)
     _freeze_handoff_authority(store, "already-running", database, started_at="2020-01-01T00:00:00Z",
                               scenario_type=scenario_type)
-    check_backlog.accept_delayed(database, store, "already-running")
+    check_backlog.accept_carried(database, store, "already-running")
     assert store.ledger("already-running").jobs == []
     _next_run(store, "incompatible", phase=phase)
     _freeze_handoff_authority(store, "incompatible", database, owner="another", scenario_type=scenario_type)
-    check_backlog.accept_delayed(database, store, "incompatible")
+    check_backlog.accept_carried(database, store, "incompatible")
     assert store.ledger("incompatible").jobs == []
     _next_run(store, "next", phase=phase)
     _freeze_handoff_authority(store, "next", database, scenario_type=scenario_type)
@@ -792,15 +799,15 @@ def test_delay_reserves_once_and_recovers_between_reservation_and_admission(
 
     monkeypatch.setattr(store, "add_job", interrupted)
     with pytest.raises(OSError, match="reservation"):
-        check_backlog.accept_delayed(database, store, "next")
+        check_backlog.accept_carried(database, store, "next")
     assert check_backlog.handoffs_for_source(database, run_id)[0].state == "reserved"
     _next_run(store, "later", phase=phase)
     _freeze_handoff_authority(store, "later", database, scenario_type=scenario_type)
-    check_backlog.accept_delayed(database, store, "later")
+    check_backlog.accept_carried(database, store, "later")
     assert store.ledger("later").jobs == []
     monkeypatch.setattr(store, "add_job", original)
-    check_backlog.accept_delayed(database, store, "next")
-    check_backlog.accept_delayed(database, store, "next")
+    check_backlog.accept_carried(database, store, "next")
+    check_backlog.accept_carried(database, store, "next")
     jobs = store.ledger("next").jobs
     assert len(jobs) == 1
     assert jobs[0].status == "pending"
@@ -825,23 +832,170 @@ def test_invalid_legacy_handoff_is_correctable_in_the_receiving_queue(queue, tmp
     store.add_job(run_id, check_job(job_id="legacy-missing-skill", objective="Retained legacy lead",
                                     skill="info-disclosure", scope=["qa.example"], inputs=["account"], phase="6"))
     store.control_queue(run_id, command(store, run_id, "delay", item_id="legacy-missing-skill"), actor="operator")
-    check_backlog.offer_delayed(database, store, run_id)
+    check_backlog.offer_carried(database, store, run_id)
     _next_run(store, "receiver")
     _freeze_handoff_authority(store, "receiver", database)
     store.project_root = str(TEST_SKILL_PROJECT)
     scoped = Path(run_folder.scoped_assets_file(store.runs_dir, "receiver"))
     scoped.parent.mkdir(parents=True, exist_ok=True)
     scoped.write_text(json.dumps({"all": ["qa.example"]}))
-    check_backlog.accept_delayed(database, store, "receiver")
+    check_backlog.accept_carried(database, store, "receiver")
     rejected = store.ledger("receiver").rejected_proposals
     assert len(rejected) == 1
     assert not store.ledger("receiver").jobs
     key = rejected[0].proposal.job_id
     store.control_queue("receiver", command(store, "receiver", "edit", item_id=key,
                                              changes={"skill": "auth"}), actor="operator")
-    check_backlog.accept_delayed(database, store, "receiver")
+    check_backlog.accept_carried(database, store, "receiver")
     assert [job.skill for job in store.ledger("receiver").jobs] == ["auth"]
     assert check_backlog.handoffs_for_source(database, run_id)[0].accepted_job == key
+
+
+class _Carrying:
+    """Runs of one target, each able to be asked a question, closed, and followed by the next."""
+
+    def __init__(self, store, tmp_path):
+        self.store = store
+        path = tmp_path / "history.db"
+        with sqlite3.connect(path) as connection:
+            apply_schema(connection, project_root=str(Path(__file__).parents[2]))
+        self.database = HistoryDatabase(str(path), lambda: sqlite3.connect(path))
+
+    def arm(self, name, *, assets=("qa.example",), started_after=1):
+        started = datetime.fromisoformat(self.store.now()) + timedelta(seconds=started_after)
+        _freeze_handoff_authority(self.store, name, self.database, started_at=started.isoformat())
+        scoped = Path(run_folder.scoped_assets_file(self.store.runs_dir, name))
+        scoped.parent.mkdir(parents=True, exist_ok=True)
+        scoped.write_text(json.dumps({"all": list(assets)}))
+
+    def begin(self, name, *, phase="6", **armed):
+        _next_run(self.store, name, phase=phase)
+        self.arm(name, **armed)
+
+    def ask(self, name, objective):
+        job = agent_check_admission.proposed_check(
+            self.store, parent_job_id="", objective=objective, skill="idor", scope=["qa.example"], inputs=["account"])
+        self.store.add_scope_relations_and_jobs(name, ScopePublication(jobs=(job,)))
+        return job.job_id
+
+    def close(self, name):
+        (Path(self.store.runs_dir) / name / "run-state.json").write_text(json.dumps({"phase": "9"}))
+        self.offer(name)
+
+    def offer(self, name):
+        check_backlog.offer_carried(self.database, self.store, name)
+
+    def accept(self, name):
+        check_backlog.accept_carried(self.database, self.store, name)
+
+    def waiting(self, name):
+        return self.store.ledger(name).waiting_questions
+
+
+@pytest.fixture
+def carrying(queue, tmp_path):
+    store, run_id = queue
+    runs = _Carrying(store, tmp_path)
+    runs.arm(run_id)
+    return runs, run_id
+
+
+def test_a_question_the_run_had_no_room_for_waits_in_the_next_run_and_rises_with_each_run(carrying):
+    """It is offered only once the run closes, and joins the next run's waiting questions rather than its work. Each
+    run that leaves it raises it a grade, so newer questions do not keep passing it over."""
+    runs, run_id = carrying
+    first = runs.ask(run_id, "an area nobody examined")
+    runs.store.record_question_reviews(run_id, [QuestionRuling(
+        question=first, title="An unexamined area", decision="new", grounds="coverage",
+        obstacle="no admin account", reason="as observed",
+    )])
+    runs.offer(run_id)
+    assert check_backlog.handoffs_for_source(runs.database, run_id) == []
+    runs.close(run_id)
+
+    runs.begin("next", started_after=5)
+    runs.accept("next")
+    runs.accept("next")
+    assert runs.store.ledger("next").jobs == []
+    (carried,) = runs.waiting("next")
+    assert carried.review.obstacle == "no admin account"  # what the first run learned reaches the next review
+    assert carried.recorded_at == runs.store.ledger(run_id).rejected_proposals[0].recorded_at
+    runs.close("next")
+
+    runs.begin("third", started_after=10)
+    runs.accept("third")
+    (carried,) = runs.waiting("third")
+    defect = runs.ask("third", "a seen defect")
+    runs.store.record_question_reviews("third", [
+        QuestionRuling(question=name, title="As asked", decision="new", grounds=grounds, reason="as observed")
+        for name, grounds in ((defect, "defect"), (carried.proposal.job_id, "coverage"))
+    ])
+    assert [row.proposal.job_id for row in runs.waiting("third")] == [carried.proposal.job_id, defect]
+
+
+@pytest.mark.parametrize("receiver", ["stopped before it could test", "cannot reach the asset"])
+def test_a_run_that_cannot_place_a_carried_question_leaves_it_for_the_next(carrying, receiver):
+    """Taken by such a run, the question would be withheld from every later one and never asked."""
+    runs, run_id = carrying
+    runs.ask(run_id, "an area nobody examined")
+    runs.close(run_id)
+    if receiver == "cannot reach the asset":
+        runs.begin("unable", assets=("other.example",), started_after=5)
+    else:
+        runs.begin("unable", phase="9", started_after=5)
+    runs.accept("unable")
+    assert runs.waiting("unable") == ()
+
+    runs.begin("able", started_after=10)
+    runs.accept("able")
+
+    assert [row.proposal.objective for row in runs.waiting("able")] == ["an area nobody examined"]
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_a_run_that_ends_before_its_plan_leaves_the_questions_it_could_not_judge(carrying, planned):
+    """What a run can perform is known from its plan on. Refused before that, a question was never judged."""
+    runs, run_id = carrying
+    asked = runs.ask(run_id, "an odd answer")
+    with runs.store._ledger_lock(run_id):
+        ledger = runs.store._load_ledger(run_id)
+        (row,) = [row for row in ledger.rejected_proposals if row.proposal.job_id == asked]
+        ledger.rejected_proposals[ledger.rejected_proposals.index(row)] = row.refused("no plan yet")
+        runs.store._write_ledger(run_id, ledger)
+    plan = Path(run_folder.check_plan_file(runs.store.runs_dir, run_id))
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(json.dumps({"floor": [{"id": "F", "status": "done", "asset": "qa.example"}]} if planned else {}))
+    runs.close(run_id)
+
+    runs.begin("next", started_after=5)
+    runs.accept("next")
+
+    assert [row.proposal.objective for row in runs.waiting("next")] == ([] if planned else ["an odd answer"])
+
+
+def test_a_lead_an_earlier_engine_carried_by_name_waits_in_the_next_run_once(carrying):
+    """It keeps its row until a run can perform it, and is not asked again by one whose plan already holds it."""
+    runs, _run_id = carrying
+    connection = runs.database.connect()
+    connection.executemany(
+        "INSERT INTO check_backlog(target, check_id, item, skill, scope, rationale, origin, source_run, created_at, "
+        "repository) VALUES ('probe-estate', ?, 'an odd answer', 'idor', ?, 'follow it up', 'discovery', 'old', "
+        "'2026-01-01T00:00:00Z', '')",
+        [("BKL-able", "qa.example"), ("BKL-unreachable", "other.example"), ("BKL-planned", "qa.example")],
+    )
+    connection.commit()
+    connection.close()
+    runs.begin("next")
+    plan = Path(run_folder.check_plan_file(runs.store.runs_dir, "next"))
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(json.dumps({"explore": [{"id": "BKL-planned", "status": "pending", "asset": "qa.example"}]}))
+
+    runs.accept("next")
+    runs.accept("next")
+
+    assert [row.proposal.job_id for row in runs.waiting("next")] == ["BKL-able"]
+    left = [row.check_id for row in check_backlog.drain(runs.database, "probe-estate")]
+    assert sorted(left) == ["BKL-planned", "BKL-unreachable"]
 
 
 @pytest.fixture
@@ -886,6 +1040,7 @@ def affordances(queue, tmp_path):
         jobs=tuple(row for row in prepared if isinstance(row, WorkflowJob)),
         rejected=tuple(row for row in prepared if not isinstance(row, WorkflowJob)),
     ))
+    store.admit_waiting_questions(run_id)
     hold = store.control_queue(run_id, command(store, run_id, "pause"), actor="operator")
     return store, run_id, hold.item_id
 

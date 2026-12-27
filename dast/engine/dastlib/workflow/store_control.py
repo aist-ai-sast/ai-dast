@@ -24,6 +24,7 @@ from dastlib.domain.queue_control_models import (
     mutations_frozen,
 )
 from dastlib.domain.queue_edit_fields import submittable_fields
+from dastlib.domain.queue_review_models import QuestionReview
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     OPERATOR_EDITABLE_CONTRACTS,
@@ -43,6 +44,7 @@ from dastlib.workflow import (
     queue_updates,
 )
 from dastlib.workflow.errors import (
+    JobBudgetExceeded,
     JobConflict,
     JobFieldInvalid,
     JobInvalid,
@@ -59,6 +61,10 @@ class WorkflowControlMixin:
                 run_id, self._load_ledger(run_id) if ledger is None else ledger, queue_name,
                 report_tracker_required=report_tracker_required, results=results,
             )
+
+    def outdated_queue_jobs(self, run_id, queue_name):
+        """The completed jobs a later relation put out of date — `QueueUpdater.outdated`'s answer."""
+        return self._queue_updater.outdated(run_id, self.ledger(run_id), queue_name)
 
     def queue_settled(self, run_id, queue_name):
         """Whether one derived queue owes this run nothing more — `QueueUpdater.settled`'s answer."""
@@ -233,7 +239,8 @@ class WorkflowControlMixin:
         return job.job_id, self._request_disposition(ledger, job, action=command.action, reason=command.reason)
 
     def _admit_corrected_proposal(self, run_id, ledger, command, rejected):
-        """Turn a retained lead into executable work once an edit answers why it was refused."""
+        """Turn a retained lead into executable work through an operator's edit: a refused one once the edit
+        answers the refusal, a waiting one ahead of its review."""
         if command.action is not QueueAction.EDIT:
             raise JobInvalid("an inadmissible proposal can be edited, but is not executable work")
         candidate = WorkflowJob.model_validate(
@@ -252,32 +259,73 @@ class WorkflowControlMixin:
         if not any(row.job_id == candidate.job_id for row in ledger.jobs):
             ledger.jobs.append(candidate)
             self._record_transition(ledger, WorkflowOperation.ADDED, candidate)
-        ledger.rejected_proposals[ledger.rejected_proposals.index(rejected)] = rejected.model_copy(update={
-            "resolved_at": self.now(), "admitted_job_id": candidate.job_id,
-        })
+        ledger.rejected_proposals[ledger.rejected_proposals.index(rejected)] = rejected.admitted(
+            candidate.job_id, now=self.now())
         return candidate.job_id
 
     def readmit_retained_proposals(self, run_id):
-        """Offer every retained lead to admission again, as written, and return the ids admitted.
+        """Judge every refused lead again, as written, and return the ids that now wait for a place.
 
         A lead proposed before the run built its plan is retained, because what the run can perform is
         not known until then — recon, preparation and change analysis all run before plan-build. Plan-build
-        calls this once it is known, so such a lead becomes work without anyone restating it. A lead
-        retained for any other reason is judged by the same rules and stays retained unless they now
-        admit it. Each admission is written before the next is judged, so the check budget counts it.
+        calls this once it is known, so such a lead joins the waiting questions without anyone restating it.
+        A lead retained for any other reason is judged by the same rules and stays retained unless they now
+        admit it.
         """
-        if not os.path.exists(run_folder.workflow_jobs_file(self.runs_dir, run_id)):
-            return ()
+        def judge(ledger, row):
+            try:
+                self.validate_job_addition(run_id, row.proposal, enforce_budget=False)
+            except (JobInvalid, JobConflict):
+                return None
+            return row.made_admissible()
+
+        return self._update_leads(run_id, lambda ledger: [
+            (row, judge) for row in ledger.rejected_proposals if not row.admissible and not row.resolved_at
+        ])
+
+    def record_question_reviews(self, run_id, rulings):
+        """Keep each waiting question's review; one that needs no check of its own is resolved by it."""
+        by_question = {ruling.question: ruling for ruling in rulings}
+
+        def reviewed(ledger, row):
+            ruling = by_question[row.proposal.job_id]
+            return row.reviewed(QuestionReview.model_validate(ruling.model_dump(exclude={"question"})), now=self.now())
+
+        return self._update_leads(run_id, lambda ledger: [
+            (row, reviewed) for row in ledger.waiting_questions if row.proposal.job_id in by_question
+        ])
+
+    def admit_waiting_questions(self, run_id):
+        """Turn waiting questions into work, in their order, while the run's check budget has room."""
         admitted = []
         with self._ledger_lock(run_id):
             ledger = self._load_ledger(run_id)
-            for rejected in [row for row in ledger.rejected_proposals if not row.resolved_at]:
+            for row in ledger.waiting_questions:
                 try:
-                    admitted.append(self._admit_retained(run_id, ledger, rejected, rejected.proposal))
-                except (JobInvalid, JobConflict):
-                    continue
+                    admitted.append(self._admit_retained(run_id, ledger, row, row.proposal))
+                except JobBudgetExceeded:
+                    break
+                except (JobInvalid, JobConflict) as error:
+                    ledger.rejected_proposals[ledger.rejected_proposals.index(row)] = row.refused(str(error))
+                # Written before the next is judged, so the check budget counts it.
                 self._write_ledger(run_id, ledger)
         return tuple(admitted)
+
+    def _update_leads(self, run_id, changes):
+        """Replace the retained leads `changes` selects, in one ledger revision; the ids it replaced."""
+        if not os.path.exists(run_folder.workflow_jobs_file(self.runs_dir, run_id)):
+            return ()
+        replaced = []
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            for row, change in changes(ledger):
+                updated = change(ledger, row)
+                if updated is not None:
+                    ledger.rejected_proposals[ledger.rejected_proposals.index(row)] = updated
+                    replaced.append(row.proposal.job_id)
+            if replaced:
+                self._write_ledger(run_id, ledger)
+        return tuple(replaced)
 
     def _materialize_planned(self, run_id, ledger, item_id):
         """Add declared-but-unmaterialized work, so an operator can act on it before it is handed out."""

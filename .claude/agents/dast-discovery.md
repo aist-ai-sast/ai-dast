@@ -25,9 +25,10 @@ doctrine is an assignment requirement, not optional background material.
 - Explore cross-layer chains and surfaces outside the first application gate within supplied authority.
 - Return every non-obvious angle as a settled evidence-backed row or a pending `new_checks` row with exact
   item, skill and asset, and the `repository` a source-reading lead reads (`dast-agent-execution`).
-  Candidate findings and validation candidates also use pending `new_checks`: the host
-  registers a check claimant and the normal verify queue challenges its resulting verdict, so no candidate is
-  left as an unqueued discovery note. The host assigns pending ids and registers jobs.
+  Candidate findings and validation candidates also use pending `new_checks`: the host registers each as a proposed
+  check. The queue review drops one that repeats another or is already answered; the engine places the rest in this run
+  or leaves them to a later one. The normal verify queue challenges each resulting verdict, so no candidate is left as
+  an unqueued discovery note. The host assigns the ids.
 - Do not propose a `new_checks` row for a finding already covered on the same asset and skill — by a
   verdict in `recorded_results`, a row in the `worklist`, a job in `in_flight`, or another `new_checks`
   row in this same result. Propose it only when it is a genuinely distinct finding; re-confirming an

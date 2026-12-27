@@ -371,7 +371,7 @@ class WorkflowPersistenceMixin:
             from dastlib.workflow.errors import JobBudgetExceeded
 
             if remaining_capacity(self.runs_dir, ledger.run_id, ledger, project_root=self.project_root) == 0:
-                raise JobBudgetExceeded("run check budget exhausted; lead retained for operator disposition")
+                raise JobBudgetExceeded("run check budget exhausted")
 
     def ledger(self, run_id):
         """Return one durable snapshot; callers cannot mutate the file through the returned model."""

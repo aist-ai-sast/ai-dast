@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import sqlite3
 
 from dastlib import (
@@ -39,7 +40,9 @@ from dastlib.run import (
 )
 from dastlib.workflow import (
     agent_check_admission as agent_check_admission_mod,
+    agent_input_models as input_models_mod,
     engine_jobs as engine_jobs_mod,
+    queue_review as queue_review_mod,
     relation_admission as relation_admission_mod,
 )
 from dastlib.workflow.agent_result_evidence import (
@@ -174,6 +177,7 @@ def _prepare_runbook_publication(context, delta, *, require_postcondition=True):
 def _prepare_account_runbook(context, payload, *, require_all_available):
     try:
         packet = agent_execution_models.AgentExecutionInput.model_validate_json(context.decision.agent_input)
+        assigned = set(input_models_mod.AccountContext.handed(packet, "missing_account_refs") or ())
     except Exception as error:
         raise AgentResultInvalid(f"prepared account input is unavailable: {error}") from error
     identity = packet.identity
@@ -184,7 +188,6 @@ def _prepare_account_runbook(context, payload, *, require_all_available):
         identity.agent_contract,
     ) != (context.run_id, context.job_id, context.job.attempt, AgentContractName.ACCOUNT_PROVISION):
         raise AgentResultInvalid("prepared account input identity differs from the held claim")
-    assigned = set(packet.prepared_context.get("missing_account_refs") or [])
     accounts = payload.runbook.of_kind(runbook_artifact_models.ResourceKind.ACCOUNT)
     assigned_rows = [row for row in accounts if row.resource in assigned]
     unanswered = sorted(assigned - {row.resource for row in assigned_rows})
@@ -368,15 +371,6 @@ def _apply_discovery_result(context, _payload, prepared):
         prepared,
         context.redactor,
     )
-    if prepared.dropped_fields:
-        _announce(
-            context,
-            WorkflowOperation.AGENT_RESULT_NORMALIZED,
-            "dropped discovery fields this contract does not accept: "
-            + ", ".join(prepared.dropped_fields)
-            + " — a lead belongs in new_checks",
-            level=EventLevel.WARN,
-        )
     return AppliedContractResult()
 
 
@@ -430,12 +424,6 @@ def _apply_report_result(context, payload, _prepared):
         context.redactor,
     )
     finding = published.finding
-    if payload.finding.prod_status:
-        _announce(
-            context,
-            WorkflowOperation.AGENT_RESULT_NORMALIZED,
-            "dropped report fields this contract does not accept: prod_status",
-        )
     # After the local report exists and before the job claims `tracker-record:inputs`: the host owns
     # this write so a lost response cannot create the issue twice.
     tracker_mod.publish_report_issue(
@@ -481,9 +469,49 @@ def _apply_close(context, _payload, prepared):
     return AppliedContractResult()
 
 
+def _prepared_queue_review(context, payload, _additional_scope):
+    """The answer as it is to be recorded, or every reason it cannot be, for the same session to correct."""
+    results = check_publication_mod.recorded_results(context.layout.runs_dir, context.run_id)
+    packet = agent_execution_models.AgentExecutionInput.model_validate_json(context.decision.agent_input)
+    found = queue_review_mod.faults(
+        payload, results,
+        questions=[row.question for row in input_models_mod.QueueReviewContext.handed(packet, "questions") or ()],
+        verdicts=[row.verdict_id for row in input_models_mod.QueueReviewContext.handed(packet, "verdicts") or ()],
+        job_id=context.job_id,
+    )
+    if found:
+        raise AgentResultInvalid("; ".join(found))
+    ceded = queue_review_mod.ceded_verdicts(payload, results, job_id=context.job_id)
+    for verdict in ceded:
+        results.replace(verdict)
+    try:
+        for verdict in ceded:
+            check_publication_mod.refuse_unusable_cedes(verdict, results)
+    except ValueError as error:
+        raise AgentResultInvalid(str(error)) from error
+    return ceded
+
+
+def _apply_queue_review(context, payload, ceded):
+    if ceded:
+        check_publication_mod.record_checks(
+            context.layout.runs_dir, context.run_id, ceded, redactor=context.redactor,
+            author=context.job_id, attempt=context.job.attempt,
+        )
+    context.store.record_question_reviews(context.run_id, payload.questions)
+    counts = collections.Counter(row.decision for row in payload.questions)
+    _announce(
+        context, WorkflowOperation.QUEUE_REVIEWED,
+        "queue review: " + ", ".join(f"{counts[name]} {name}" for name in queue_review_mod.QuestionDecision)
+        + f" question(s); {len(ceded)} verdict(s) leave a finding to another (job {context.job_id})",
+    )
+    return AppliedContractResult()
+
+
 def _prepared_skill_audit(context, payload, _additional_scope):
     packet = agent_execution_models.AgentExecutionInput.model_validate_json(context.decision.agent_input)
-    return {**payload.model_dump(mode="json"), "replaces": packet.prepared_context.get("replaces", "")}
+    replaces = input_models_mod.SkillAuditContext.handed(packet, "replaces")
+    return {**payload.model_dump(mode="json"), "replaces": replaces or ""}
 
 
 def _apply_skill_audit(context, payload, prepared):
@@ -601,6 +629,7 @@ VERIFY_APPLICATOR = AgentResultApplicator(_prepared_verify, _apply_verify)
 PRODVAL_APPLICATOR = AgentResultApplicator(_prepared_check, _apply_check)
 REPORT_APPLICATOR = AgentResultApplicator(_prepared_report, _apply_report_result)
 CLOSE_APPLICATOR = AgentResultApplicator(prepared_close, _apply_close)
+QUEUE_REVIEW_APPLICATOR = AgentResultApplicator(_prepared_queue_review, _apply_queue_review)
 SKILL_AUDIT_APPLICATOR = AgentResultApplicator(_prepared_skill_audit, _apply_skill_audit)
 SKILL_REVISION_APPLICATOR = AgentResultApplicator(_prepared_skill_revision, _apply_skill_revision)
 REPAIR_APPLICATOR = AgentResultApplicator(_prepared_repair, _apply_repair)

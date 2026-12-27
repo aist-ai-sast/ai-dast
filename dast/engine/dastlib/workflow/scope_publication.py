@@ -7,6 +7,7 @@ import os
 import uuid
 
 from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain.queue_review_models import QuestionHistory
 from dastlib.domain.workflow_models import (
     EventLevel,
     RejectedProposal,
@@ -14,10 +15,11 @@ from dastlib.domain.workflow_models import (
     WorkflowEvent,
     WorkflowJob,
     WorkflowOperation,
+    is_agent_proposed_check,
 )
 from dastlib.scenarios import base as scenarios_base_mod
 from dastlib.workflow import facts as facts_mod, store_transitions as store_transitions_mod
-from dastlib.workflow.errors import JobBudgetExceeded, JobConflict, JobInvalid
+from dastlib.workflow.errors import JobConflict, JobInvalid
 
 
 class ScopePublisher:
@@ -61,17 +63,21 @@ class ScopePublisher:
             *facts_mod.armed_assets(self.runs_dir, run_id),
             *known_assets,
         )
-        added_jobs, budget_rejections = self._add_jobs(ledger, jobs, granted=granted, admitted=admitted)
-        rejected = (*publication.rejected, *budget_rejections)
+        added_jobs, waiting = self._add_jobs(ledger, jobs, granted=granted, admitted=admitted)
+        rejected = (*publication.rejected, *waiting)
         known_rejections = {row.proposal.job_id for row in ledger.rejected_proposals}
         additions = [row for row in rejected if row.proposal.job_id not in known_rejections]
         for row in additions:
             ledger.rejected_proposals.append(row)
             ledger.events.append(WorkflowEvent(
-                event_id=uuid.uuid4().hex, timestamp=self.now(), level=EventLevel.WARN,
-                operation=WorkflowOperation.ADMISSION_REJECTED,
+                event_id=uuid.uuid4().hex, timestamp=self.now(),
+                level=EventLevel.INFO if row.admissible else EventLevel.WARN,
+                operation=(WorkflowOperation.QUESTION_WAITING if row.admissible
+                           else WorkflowOperation.ADMISSION_REJECTED),
                 job_id=row.proposal.job_id, phase=row.proposal.phase,
-                message=self.short(self.redact(f"lead retained, not admitted: {row.reason}"), 900),
+                message=self.short(self.redact(
+                    f"proposed check: {row.reason}" if row.admissible else f"lead retained, not admitted: {row.reason}"
+                ), 900),
             ))
         if not added_relations and not added_refusals and not added_jobs and not additions:
             return
@@ -121,8 +127,9 @@ class ScopePublisher:
         return added, known_assets
 
     def _add_jobs(self, ledger, jobs, *, granted, admitted):
+        """Add each job, except a check an agent proposed: that one waits for the queue review."""
         added = []
-        rejected = []
+        waiting = []
         for value in jobs:
             candidate = WorkflowJob.model_validate(
                 value.model_dump(by_alias=True, exclude_unset=True) if isinstance(value, WorkflowJob) else value
@@ -134,16 +141,15 @@ class ScopePublisher:
                 if self.declared_state(existing) != self.declared_state(candidate):
                     raise JobConflict(f"job id {candidate.job_id!r} already names different work")
                 continue
-            try:
-                self.validate_job(candidate, ledger)
-            except JobBudgetExceeded as error:
-                rejected.append(RejectedProposal(proposal=candidate, reason=str(error), recorded_at=self.now()))
+            self.validate_job(candidate, ledger, enforce_budget=False)
+            if is_agent_proposed_check(candidate):
+                waiting.append(RejectedProposal.waiting_for_review(candidate, QuestionHistory(recorded_at=self.now())))
                 continue
             candidate.updated_at = self.now()
             ledger.jobs.append(candidate)
             self.record_transition(ledger, WorkflowOperation.ADDED, candidate)
             added.append(candidate)
-        return added, rejected
+        return added, waiting
 
     @staticmethod
     def _validate_scope(candidate, admitted):

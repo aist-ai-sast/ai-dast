@@ -494,6 +494,11 @@ def verify_dir(runs_dir, run_id):
     return artifact_file(runs_dir, run_id, "verify")
 
 
+def verification_file(runs_dir, run_id, job_id):
+    """The ruling one `dast-verify` job recorded."""
+    return os.path.join(verify_dir(runs_dir, run_id), f"{job_id}.json")
+
+
 def skill_audit_dir(runs_dir, run_id):
     """One file per attempt of the review that answered a ruling on a proposed skill body."""
     return artifact_file(runs_dir, run_id, "skill-audit")

@@ -8,6 +8,7 @@ import hashlib
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.verdict_queues import owes_work, related_subjects
 from dastlib.domain.workflow_models import (
     OPEN_JOB_STATUSES,
     UNCOVERED_JOB_STATUSES,
@@ -26,6 +27,31 @@ from dastlib.registry import targets as targets_mod
 from dastlib.scenarios.base import AuditRequirement
 from dastlib.workflow import facts as facts_mod, result_identity
 from dastlib.workflow.errors import JobConflict, JobInvalid
+
+
+def _answered(jobs, queue_name, results):
+    """Each completed job of this queue whose verdict still owes the work, with that verdict and what the work takes
+    from others now. It is up to date when that is what it was raised for."""
+    for job in jobs:
+        if job.queue_name != queue_name or job.status != JobStatus.COMPLETED:
+            continue
+        identity = results.identity_of(result_identity.job_result_address(job))
+        verdict = results.select(verdict_id=identity) if identity else None
+        if verdict is not None and owes_work(queue_name, results, verdict):
+            yield job, verdict, related_subjects(queue_name, results, verdict)
+
+
+def _rests_on(verdict, related):
+    """The verdicts whose rulings decide what the report on `verdict` states, and whether it is owed at all."""
+    return {verdict.identity, *related, *(ceded.owner_verdict_id for ceded in verdict.ceded)}
+
+
+def current_reports(jobs, results):
+    """The verdicts whose reports are written from everything they now carry, by identity."""
+    return frozenset(
+        verdict.identity for job, verdict, related in _answered(jobs, DerivedQueueName.REPORT, results)
+        if related == job.raised_for
+    )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -184,28 +210,46 @@ class QueueUpdater:
     def settled(self, run_id, ledger, queue_name, *, results=None):
         """Whether this queue owes the run nothing: every obligation is materialized and every job settled."""
         results = self._results(run_id, results)
-        return not self.unmaterialized(run_id, ledger, queue_name, results=results) and all(
-            job.status in SETTLED_QUEUE_JOB_STATUSES for job in ledger.jobs if job.queue_name == queue_name
+        return (
+            not self.unmaterialized(run_id, ledger, queue_name, results=results)
+            and all(job.status in SETTLED_QUEUE_JOB_STATUSES for job in ledger.jobs if job.queue_name == queue_name)
+            and not self.outdated(run_id, ledger, queue_name, results=results)
         )
+
+    def outdated(self, run_id, ledger, queue_name, *, results=None):
+        """The completed jobs of this queue raised for other related subjects than their verdict has now, each with
+        the subjects to raise it for. One whose verdict no longer owes the work is left as it is."""
+        results = self._results(run_id, results)
+        unsettled = self._unsettled_before_report(ledger, results) if queue_name == DerivedQueueName.REPORT else set()
+        return tuple(
+            (job, related) for job, verdict, related in _answered(ledger.jobs, queue_name, results)
+            if related != job.raised_for and not unsettled & _rests_on(verdict, related)
+        )
+
+    @staticmethod
+    def _unsettled_before_report(ledger, results):
+        """The verdicts whose verification or production re-test is still open.
+
+        A report is written from both, as phase order gives the normal path; a verdict that verification
+        refutes then owes no report at all.
+        """
+        return {
+            results.identity_of(result_identity.job_result_address(job)) for job in ledger.jobs
+            if job.queue_name in (DerivedQueueName.VERIFY, DerivedQueueName.PRODVAL) and job.handed_out_again
+        }
 
     def planned(self, run_id, ledger, queue_name, *, report_tracker_required=False, results=None):
         """Unmaterialized derived obligations, using the same constructor as explicit admission."""
         results = self._results(run_id, results)
         planned = []
-        # A report is written from its verdict's settled verification and production re-test, as phase order
-        # gives the normal path; a verdict that verification refutes then owes no report at all.
-        unsettled = (
-            {results.identity_of(result_identity.job_result_address(job))
-             for job in ledger.jobs
-             if job.queue_name in (DerivedQueueName.VERIFY, DerivedQueueName.PRODVAL) and job.handed_out_again}
-            if queue_name == DerivedQueueName.REPORT else set()
-        )
+        unsettled = self._unsettled_before_report(ledger, results) if queue_name == DerivedQueueName.REPORT else set()
         for candidate in self.unmaterialized(run_id, ledger, queue_name, results=results):
-            if candidate.verdict_id in unsettled:
+            verdict = results.select(verdict_id=candidate.verdict_id)
+            if unsettled & _rests_on(verdict, related_subjects(queue_name, results, verdict)):
                 continue
             job = self._new_job(run_id, queue_name, candidate.item, (), origin=JobOrigin.ENGINE,
                                 report_tracker_required=report_tracker_required,
-                                target=candidate.target, source_verdict_id=candidate.verdict_id)
+                                target=candidate.target, source_verdict_id=candidate.verdict_id, results=results)
             if job is not None:
                 planned.append(job)
         return tuple(planned)
@@ -287,6 +331,10 @@ class QueueUpdater:
                 raise JobInvalid(str(error)) from error
             if source_verdict_id and (source is None or source.item != value):
                 raise JobInvalid("queue source must name the exact assigned verdict")
+            if queue_name == DerivedQueueName.REPORT and source is not None and not results.owes_report(source):
+                elsewhere = ", ".join(row.item for row in results.reported_in(source))
+                raise JobInvalid(f"{value!r} owes no report: " + (
+                    f"its finding is written up in the report on {elsewhere}" if elsewhere else "it states no finding"))
             identity = source.identity if source is not None else ""
             matching = self._matching_jobs(ledger, queue_name, value, target, identity)
             if any(job.status in OPEN_JOB_STATUSES or job.disposition for job in matching):
@@ -300,6 +348,7 @@ class QueueUpdater:
                 report_tracker_required=report_tracker_required,
                 target=target,
                 source_verdict_id=identity,
+                results=results,
             )
             if job is None:
                 continue
@@ -332,6 +381,7 @@ class QueueUpdater:
         report_tracker_required,
         target,
         source_verdict_id,
+        results,
     ):
         base_id = _queue_job_id(queue_name, source_verdict_id or value, target)
         job_id = base_id if not matching else f"{base_id}-{len(matching) + 1}"
@@ -344,6 +394,7 @@ class QueueUpdater:
         validation_asset = self._validation_asset(run_id, queue_name, target)
         if validation_asset is None:
             return None
+        verdict = results.select(verdict_id=source_verdict_id) if source_verdict_id else None
         return WorkflowJob(
             job_id=job_id,
             agent_contract=agent_contract,
@@ -358,6 +409,7 @@ class QueueUpdater:
             queue_name=queue_name,
             queue_item=value,
             source_verdict_id=source_verdict_id,
+            raised_for=related_subjects(queue_name, results, verdict) if verdict is not None else {},
             scope=[target] if target else [],
             validation_asset=validation_asset,
             concurrency_key=value,

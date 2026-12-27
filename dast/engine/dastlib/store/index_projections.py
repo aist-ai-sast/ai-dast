@@ -6,7 +6,7 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from dastlib import kernel as kernel_mod, prepared_runbook, run_folder
+from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, prepared_runbook, run_folder
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     artifact_models as artifact_models_mod,
@@ -95,9 +95,7 @@ def iter_plan_rows(run_id, plan) -> Iterator[PlanProjectionRow]:
 def iter_queue_items(runs_dir, run_id) -> Iterator[QueueProjectionRow]:
     """A run's OUTSTANDING queue work. The ledger keeps a settled job as a row, so openness is the
     status rather than presence — a projection of every row would carry work already done."""
-    ledger = workflow_models_mod.JobLedger.model_validate(
-        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {}) or {}
-    )
+    ledger = ledger_view_mod.projected_ledger(runs_dir, run_id)
     for job in ledger.jobs:
         if job.queue_name and job.queue_item and job.status in workflow_models_mod.OPEN_JOB_STATUSES:
             yield QueueProjectionRow(run_id=run_id, queue=job.queue_name, item=job.queue_item)

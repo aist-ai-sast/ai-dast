@@ -7,7 +7,9 @@ this module may not resolve for itself are the package docstring's.
 
 from __future__ import annotations
 
-from dastlib import kernel as kernel_mod, run_folder
+import collections
+
+from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, run_folder
 from dastlib.domain import (
     artifact_models as artifact_models_mod,
     check_result_models as check_result_models_mod,
@@ -15,10 +17,9 @@ from dastlib.domain import (
     report_models as report_models_mod,
     workflow_models as workflow_models_mod,
 )
-from dastlib.domain.check_result_models import (
-    VerdictStatus,
-    is_derived_check_id,
-)
+from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.queue_review_models import QuestionDecision, QuestionGrounds
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.run import plan_persistence as plan_persistence_mod
 from dastlib.triage import board as triage_mod
 from dastlib.workflow import result_identity as result_identity_mod
@@ -39,7 +40,7 @@ def floor_check_ids(runs_dir, run_id):
 
     A floor row the per-run budget deferred (`deferred-rotation`), or the scenario put out of scope, is
     NOT part of what this run is accountable for: the limit outranks the floor, so the deferred rows are
-    carried to the next run rather than owed here. Only the planner sets those settled statuses — an
+    left to the next run's own plan rather than owed here. Only the planner sets those settled statuses — an
     agent cannot — so excluding them relaxes the gate for exactly the rows the engine itself deferred.
     """
     plan = plan_persistence_mod.load_built_plan(runs_dir, run_id)
@@ -105,11 +106,29 @@ def agent_raised_verdict_count(runs_dir, run_id):
         )
 
 
+def question_outcomes(runs_dir, run_id):
+    """How the questions a review kept ended, by the grounds that ordered them."""
+    ledger = ledger_view_mod.projected_ledger(runs_dir, run_id)
+    asked = [row for row in ledger.rejected_proposals
+             if row.review is not None and row.review.decision == QuestionDecision.NEW]
+    status_by_job = collections.defaultdict(list)
+    for verdict in check_publication_mod.projected_recorded_results(runs_dir, run_id).source_verdicts().rows:
+        status_by_job[verdict.check_id].append(verdict.status)
+    outcomes = []
+    for grounds in QuestionGrounds:
+        jobs = [row.admitted_job_id for row in asked if row.review.grounds == grounds]
+        if jobs:
+            verdicts = collections.Counter(status for job in jobs if job for status in status_by_job.get(job, ()))
+            outcomes.append(report_models_mod.QuestionOutcomes(
+                grounds=grounds, asked=len(jobs), checked=sum(bool(job) for job in jobs), verdicts=dict(verdicts)))
+    return outcomes
+
+
 def exploration_rows(runs_dir, run_id):
     """The exploration menu this run drew from: its materialised plan's menu rows, none before it built one.
 
-    The plan holds only the entries of the assets the run's tier addresses; its backlog leads are not menu
-    rows.
+    The plan holds only the entries of the assets the run's tier addresses; a stored plan may also hold
+    backlog leads, which are not menu rows.
     """
     plan = plan_persistence_mod.load_built_plan(runs_dir, run_id)
     if plan is None:
@@ -138,24 +157,8 @@ def exploration_metrics(db_connection, run_id, *, runs_dir):
         novel=novel_check_count,
         cve_swept=bool(discovery_cve_research["cves_checked"]),
         cve_research_evidenced=discovery_cve_research["evidenced"],
+        questions=question_outcomes(runs_dir, run_id),
     )
-
-
-def qualifies_for_report(status, check_id, hypothesis, reasoning, item=""):
-    """Whether one recorded row owes a finding report: doctrine's answer for a confirmed finding, and the
-    audit's own INCONCLUSIVE-REPORT gate's answer for an inconclusive one. The row-level half of the filter
-    below, exported so a caller reading `check_results.json` rather than the database asks the same
-    question — the workflow dispatcher mints the report queue from the run folder, and a second predicate
-    there is how the queue comes to hold rows no gate asks for.
-
-    A prod cross-validation and a fix-commit check are excluded: neither is a finding.
-    """
-    identifier = str(check_id or "")
-    if is_derived_check_id(identifier):
-        return False
-    if status == VerdictStatus.VULN:
-        return True
-    return status == VerdictStatus.INCONCLUSIVE and bool(str(hypothesis or "").strip() or str(reasoning or "").strip())
 
 
 def distinct_vulnerability_count(verdicts):

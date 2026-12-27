@@ -15,7 +15,7 @@ from dastlib.workflow import (
     agent_result_publication as result_publication_mod,
 )
 from dastlib.workflow.agent_result_models import AgentResultApplicator
-from dastlib.workflow.agent_result_policy import DISCOVERY_WITHHELD_PAYLOAD_FIELDS
+from dastlib.workflow.agent_result_policy import DISCOVERY_WITHHELD_PAYLOAD_FIELDS, REVIEW_OWNED_VERDICT_FIELDS
 
 
 @dataclass(frozen=True)
@@ -188,6 +188,7 @@ AGENT_CONTRACTS = {
         context_model=input_models.CheckContext,
         result_model=execution_models.CheckResult,
         applicator=result_publication_mod.CHECK_APPLICATOR,
+        withheld_payload_fields=REVIEW_OWNED_VERDICT_FIELDS,
         mandatory=(
             "exact_assignment",
             "prepared_resources",
@@ -225,9 +226,7 @@ AGENT_CONTRACTS = {
             "prepared_resources",
             "skill_catalog",
         ),
-        # A candidate and a validation candidate reach the run as pending `new_checks`, so the normal
-        # check and verify owners consume them. `prepare_discovery` drops these two and announces the
-        # drop, and the agent's schema does not offer what the applicator will not keep.
+        # A discovery session reports a candidate as a proposed check, which joins the run's waiting questions.
         withheld_payload_fields=DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
         optional=("recon", "change", "recorded_results"),
         resolved_fields=(
@@ -268,6 +267,7 @@ AGENT_CONTRACTS = {
         context_model=input_models.ProdvalContext,
         result_model=execution_models.ProdvalResult,
         applicator=result_publication_mod.PRODVAL_APPLICATOR,
+        withheld_payload_fields=REVIEW_OWNED_VERDICT_FIELDS,
         mandatory=("source_verdict_evidence", "validation_asset"),
         resolved_fields=("stand", "target_host", "env_rules", "auth_methods", "account_refs", "capabilities"),
         allow_new_jobs=True,
@@ -337,6 +337,16 @@ AGENT_CONTRACTS = {
         mandatory=("proposed_path", "draft_file", "ruling"),
         optional=("source_verdict",),
         needs_draft=True,
+    ),
+    AgentContractName.QUEUE_REVIEW.value: AgentContract(
+        profile="dast-queue-review",
+        projector=input_projection_mod.project_queue_review,
+        context_model=input_models.QueueReviewContext,
+        result_model=execution_models.QueueReviewResult,
+        applicator=result_publication_mod.QUEUE_REVIEW_APPLICATOR,
+        mandatory=("questions", "verdicts", "earlier_verdicts"),
+        allow_operation=False,
+        allow_host_packages=False,
     ),
     AgentContractName.REPAIR.value: AgentContract(
         allow_operation=False,

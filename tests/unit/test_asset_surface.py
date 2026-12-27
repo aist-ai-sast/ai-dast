@@ -194,7 +194,7 @@ def test_the_budget_defers_the_floor_row_tested_most_recently_so_the_next_run_st
     history = _History(str(tmp_path / "h.db"))
     floor = plan_state._floor_rows(
         plan_state._PlanInputs.of(spec, prod, target_name="estate", history_db=history))
-    plan_state._budget_worklist(floor, [], [], [], target_spec=spec, parameters={}, org_default=None)
+    plan_state._budget_worklist(floor, [], [], target_spec=spec, parameters={}, org_default=None)
     deferred = [row.id for row in floor if row.status == plan_models.PlanRowStatus.DEFERRED_ROTATION]
     assert deferred == ["AUTH-site"]
 

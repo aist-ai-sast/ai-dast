@@ -24,12 +24,12 @@ from dastlib import (
     finding_sidecar,
     host_run_spool as spool,
     kernel as kernel_mod,
+    ledger_view as ledger_view_mod,
     run_folder,
 )
 from dastlib.domain import (
     plan_models as plan_models_mod,
     spend_models as spend_models_mod,
-    workflow_models as workflow_models_mod,
 )
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.observability import logs as logs_mod, token_usage as token_usage_mod
@@ -283,9 +283,7 @@ def read_run_progress(runs_dir, *, steps=()):
         progress.coverage_unit = recorded.unit if recorded.recorded() else ""
         progress.coverage = {stage: getattr(recorded, stage) for stage in COVERAGE_STAGES}
     progress.checks = check_publication_mod.projected_recorded_results(runs_dir, live_run_id).counts_by_status()
-    ledger = workflow_models_mod.JobLedger.model_validate(
-        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, live_run_id), {}) or {}
-    )
+    ledger = ledger_view_mod.projected_ledger(runs_dir, live_run_id)
     progress.workflow_jobs = dict(collections.Counter(job.status for job in ledger.jobs if job.status))
     progress.workflow_transitions = dict(
         collections.Counter(event.operation for event in ledger.events if event.operation)

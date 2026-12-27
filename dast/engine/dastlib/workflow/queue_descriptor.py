@@ -37,6 +37,7 @@ from dastlib.domain.queue_descriptor_models import (
     VocabularyEntry,
 )
 from dastlib.domain.queue_edit_fields import COMMENT, REASON, EditField, editable_fields
+from dastlib.domain.queue_review_models import QuestionGrounds, ReviewOutcome
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     NON_INVESTIGATING_CONTRACTS,
@@ -69,6 +70,8 @@ if set(ACTION_NAMES) != set(QUEUE_ADDRESSES):
         f"{sorted(set(ACTION_NAMES) ^ set(QUEUE_ADDRESSES))}"
     )
 
+INFO = "info"
+GOOD = "good"
 ATTENTION = "attention"
 BAD = "bad"
 
@@ -82,7 +85,7 @@ _JOB_STATUS = {
         help="Queued and unclaimed. The row's wait reason says what it is waiting for.",
     ),
     JobStatus.RUNNING: VocabularyEntry(
-        label="Running", icon="play", severity="info",
+        label="Running", icon="play", severity=INFO,
         help="Handed out to a session that holds its claim.",
     ),
     JobStatus.WAITING: VocabularyEntry(
@@ -94,7 +97,7 @@ _JOB_STATUS = {
         help="Holding its claim while an accepted result is written down.",
     ),
     JobStatus.COMPLETED: VocabularyEntry(
-        label="Completed", icon="check", severity="good",
+        label="Completed", icon="check", severity=GOOD,
         help="Finished, and its result taken by the run.",
     ),
     JobStatus.FAILED: VocabularyEntry(
@@ -124,6 +127,41 @@ _ROW_STATUS = {
         label="Retained lead", icon="bulb", group=OPEN, severity=ATTENTION,
         help="A lead the run would not admit. An edit that answers the refusal admits it.",
     ),
+    QueueRowStatus.QUESTION_WAITING: VocabularyEntry(
+        label="Waiting for a place", icon="hourglass", group=OPEN,
+        help="A proposed check the run can perform. The queue review places it; what does not fit goes to the "
+             "next run.",
+    ),
+}
+
+_REVIEW_OUTCOME = {
+    ReviewOutcome.ADDED: VocabularyEntry(
+        label="Added to this run", icon="play", severity=INFO, help="It became a check of this run.",
+    ),
+    ReviewOutcome.WAITING: _ROW_STATUS[QueueRowStatus.QUESTION_WAITING],
+    ReviewOutcome.REFUSED: _ROW_STATUS[QueueRowStatus.PROPOSAL_RETAINED],
+    ReviewOutcome.NOT_NEEDED: VocabularyEntry(
+        label="No check needed", icon="ban",
+        help="Another proposed check asks the same thing, or a finished check has already answered it.",
+    ),
+    ReviewOutcome.MERGED: VocabularyEntry(
+        label="Findings merged", icon="forward", help="Two checks found the same defect, so it gets one report.",
+    ),
+    ReviewOutcome.SEPARATE: VocabularyEntry(
+        label="Reported separately", icon="note",
+        help="The other verdict no longer reports the defect, so this finding keeps its own report.",
+    ),
+    ReviewOutcome.DISPUTED: VocabularyEntry(
+        label="Finding disputed", icon="x", severity=ATTENTION,
+        help="Another verdict's evidence contradicts this finding; independent verification settles it.",
+    ),
+}
+
+#: What a run had seen behind a question, in a reader's words.
+GROUNDS_LABEL = {
+    QuestionGrounds.DEFECT: "A defect was already seen",
+    QuestionGrounds.LEAD: "There is a specific clue",
+    QuestionGrounds.COVERAGE: "Nobody has looked here yet",
 }
 
 _WAIT = {
@@ -194,7 +232,7 @@ _KIND = {
     ),
     QueueRowKind.PROPOSAL: VocabularyEntry(
         label="Retained lead", icon="bulb",
-        help="A lead an agent raised that the run would not admit as executable work.",
+        help="A check an agent proposed that has no place in this run: it waits for one, or was refused.",
     ),
 }
 
@@ -211,7 +249,7 @@ _RUN_STATE = {
         help="Choosing what this run will cover before it hands anything out.",
     ),
     DastRunState.RUNNING: VocabularyEntry(
-        label="Running", icon="play", severity="info",
+        label="Running", icon="play", severity=INFO,
         help="Handing out work and taking its results.",
     ),
     DastRunState.STOP_REQUESTED: VocabularyEntry(
@@ -268,7 +306,7 @@ _VERDICT_STATUS = {
         help="The check found the defect it was looking for on this asset.",
     ),
     VerdictStatus.SAFE: VocabularyEntry(
-        label="Safe", icon="check", severity="good",
+        label="Safe", icon="check", severity=GOOD,
         help="The check looked and the defect is not there.",
     ),
     VerdictStatus.INCONCLUSIVE: VocabularyEntry(
@@ -334,6 +372,10 @@ _CONTRACT = {
         label="Skill revision", icon="pencil",
         help="Answers an audit's objections in the proposed methodology.",
     ),
+    AgentContractName.QUEUE_REVIEW: VocabularyEntry(
+        label="Queue review", icon="note",
+        help="Decides which proposed checks are new and which results answer each other's findings.",
+    ),
     AgentContractName.REPAIR: VocabularyEntry(
         label="Repair", icon="alert",
         help="Repairs a derived artifact other work depends on.",
@@ -348,7 +390,7 @@ _CONTRACT = {
 #: sets accepted spend against discarded spend without deciding which attempt settled the job.
 _ATTEMPT_OUTCOME = {
     AttemptOutcome.ACCEPTED: VocabularyEntry(
-        label="Accepted", icon="check", severity="good",
+        label="Accepted", icon="check", severity=GOOD,
         help="The job completed on the attempt this session served.",
     ),
     AttemptOutcome.REJECTED: VocabularyEntry(
@@ -361,7 +403,7 @@ _ATTEMPT_OUTCOME = {
         help="The attempt ended without returning a result: stopped, interrupted, timed out or crashed.",
     ),
     AttemptOutcome.RUNNING: VocabularyEntry(
-        label="Running", icon="play", severity="info",
+        label="Running", icon="play", severity=INFO,
         help="The job still holds the attempt this session serves.",
     ),
 }
@@ -468,6 +510,11 @@ def _phase_entries():
         )
         for phase in RunPhase
     ]
+
+
+def review_outcomes() -> dict[ReviewOutcome, VocabularyEntry]:
+    """What became of each subject a queue review decided, in the order its card lists them."""
+    return {ReviewOutcome(entry.id): entry for entry in _entries(ReviewOutcome, _REVIEW_OUTCOME)}
 
 
 def vocabulary() -> QueueVocabulary:

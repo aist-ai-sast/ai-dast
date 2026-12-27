@@ -29,8 +29,6 @@ from dastlib.registry import targets as targets_mod
 from dastlib.reporting import findings as finding_reports_mod
 from dastlib.run import (
     activity_evidence as activity_evidence_mod,
-    check_backlog as check_backlog_mod,
-    plan_persistence as plan_persistence_mod,
 )
 from dastlib.store import history_store as history_store_mod
 from dastlib.workflow import (
@@ -38,15 +36,12 @@ from dastlib.workflow import (
     result_identity as result_identity_mod,
     store as workflow_store_mod,
 )
-from dastlib.workflow.agent_input_models import PacketVerdict
+from dastlib.workflow.agent_input_models import ReportContext, VerifyContext
 from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
     AgentResultRejected,
     PreparedDiscovery,
     PreparedVerification,
-)
-from dastlib.workflow.agent_result_policy import (
-    DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
 )
 
 
@@ -222,73 +217,13 @@ def apply_checks(runs_dir, run_id, job, entries, redactor, *, expected_revisions
     )
 
 
-def _discovery_room(store, layout, spec, run_id, plan):
-    """Discovery shares the population accounting used by every ledger admission."""
-    return check_backlog_mod.remaining_capacity(
-        layout.runs_dir, run_id, store.ledger(run_id), project_root=getattr(layout, "project_root", ""),
-        spec=spec, plan=plan,
-    )
-
-
-def _lead_to_backlog(target_name, lead, run_id, redactor):
-    """A pending discovery lead as a carried backlog row.
-
-    Every stored text field goes through the redactor's whole-payload pass, not a hand-picked subset —
-    the credential-scrubber's own contract forbids a field list, because the next field added is the one
-    the list forgets. The stable `check_id` is derived from the RAW lead so it survives redaction and
-    still matches the verdict that reconciles the lead out on a later run.
-    """
-    safe = redactor.payload(
-        {
-            "item": lead.item,
-            "skill": lead.skill,
-            "scope": lead.scope,
-            "repository": lead.repository,
-            "rationale": lead.reason,
-        }
-    )
-    return check_backlog_mod.BacklogRow(
-        target=target_name,
-        check_id=check_backlog_mod.backlog_check_id(
-            target_name, skill=lead.skill, scope=lead.scope, item=lead.item, repository=lead.repository,
-        ),
-        item=safe["item"],
-        skill=safe["skill"],
-        scope=safe["scope"],
-        repository=safe["repository"],
-        rationale=safe["rationale"],
-        origin=check_backlog_mod.LeadOrigin.DISCOVERY,
-        source_run=run_id,
-        created_at=kernel_mod.now_iso(),
-    )
-
-
-def _discovery_withheld_fields():
-    """Return fields the discovery result contract withholds."""
-    return DISCOVERY_WITHHELD_PAYLOAD_FIELDS
-
-
 def prepare_discovery(store, layout, run_id, job, discovery, redactor, *, additional_scope=()):
     from dastlib.domain.workflow_models import RejectedProposal
 
     payload = discovery.model_dump(by_alias=True, exclude_unset=True)
-    # The schema this agent was given carries no such field, so a result holding one is a deviation the
-    # engine settles without judgement: the row is dropped and the drop is announced, which costs the
-    # result the misplaced row rather than costing the run the attempt.
-    dropped = tuple(field for field in _discovery_withheld_fields() if payload.pop(field, None))
-    runs_dir = layout.runs_dir
-    plan = plan_persistence_mod.load_plan(runs_dir, run_id)
-    target_name = plan.target_name
-    spec = targets_mod.load_target_spec(layout.target_specs_dir, target_name) if target_name else None
-    # `None` means "no cap this call": with no target or no spec the budget cannot be resolved and there
-    # is nowhere to carry a lead to (the backlog is keyed by target), so leads are admitted rather than
-    # marked deferred and then silently dropped. This is an abnormal state — the plan exists by Phase 6.
-    room = _discovery_room(store, layout, spec, run_id, plan) if (spec is not None and target_name) else None
     leads = []
     jobs = []
-    backlog = []
     rejected = []
-    admitted = 0
     # Each lead is kept as the agent authored it, with what the host decided of it written onto it.
     for lead in discovery.new_checks:
         if lead.status != LeadStatus.PENDING:
@@ -308,19 +243,11 @@ def prepare_discovery(store, layout, run_id, job, discovery, redactor, *, additi
             rejected.append(admitted_child)
             leads.append(lead.model_copy(update={"check_id": child.job_id, "status": LeadStatus.ADMISSION_REJECTED}))
             continue
-        child = admitted_child
-        if room is not None and admitted >= room:
-            # Even a carried lead must be technically admissible; an invalid skill stays visible
-            # as a repairable proposal instead of dying in the next run's dispatch.
-            backlog.append(_lead_to_backlog(target_name, lead, run_id, redactor))
-            leads.append(lead.model_copy(update={"status": LeadStatus.DEFERRED_ROTATION}))
-            continue
-        jobs.append(child)
-        leads.append(lead.model_copy(update={"check_id": child.job_id}))
-        admitted += 1
+        jobs.append(admitted_child)
+        leads.append(lead.model_copy(update={"check_id": admitted_child.job_id}))
     payload["new_checks"] = leads
     return PreparedDiscovery(
-        artifact_models.DiscoveryArtifact.model_validate(payload), tuple(jobs), tuple(backlog), dropped, tuple(rejected)
+        artifact_models.DiscoveryArtifact.model_validate(payload), tuple(jobs), tuple(rejected)
     )
 
 
@@ -330,8 +257,7 @@ def apply_discovery(layout, run_id, prepared, redactor):
         prepared.artifact.model_dump(by_alias=True, exclude_unset=True),
         redactor,
     )
-    if prepared.backlog:
-        check_backlog_mod.append(_history_db(layout), prepared.backlog)
+
 
 
 def _source_verdict(runs_dir, run_id, job):
@@ -353,9 +279,11 @@ def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_inpu
         raise AgentResultInvalid("verify needs one exact source verdict")
     packet = agent_execution_models.AgentExecutionInput.model_validate_json(prepared_input)
     try:
-        assigned = PacketVerdict.model_validate(packet.prepared_context.get("candidate"))
-    except ValidationError as error:
+        assigned = VerifyContext.handed(packet, "candidate")
+    except ValueError as error:
         raise AgentResultInvalid("verify needs its immutable prepared source verdict") from error
+    if assigned is None:
+        raise AgentResultInvalid("verify needs its immutable prepared source verdict")
     if assigned.identity != source.identity:
         raise AgentResultRejected("verify source identity changed after the assignment")
     expected_revision = assigned.result_revision
@@ -365,7 +293,7 @@ def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_inpu
     _refuse_inadequate_decision_trace(updated, payload.decision)
     check_publication_mod.validate_check(runs_dir, run_id, updated, redactor=redactor)
     return PreparedVerification(
-        artifact_path=os.path.join(run_folder.verify_dir(runs_dir, run_id), f"{job.job_id}.json"),
+        artifact_path=run_folder.verification_file(runs_dir, run_id, job.job_id),
         artifact=artifact,
         updated_verdict=updated,
         expected_revision=expected_revision,
@@ -454,9 +382,9 @@ def validate_report(layout, run_id, job, payload, redactor, prepared_input):
             prepared_input,
             extra="forbid",
         )
+        expected_kind = ReportContext.handed(packet, "report_kind")
     except Exception as error:
         raise AgentResultInvalid(f"prepared report input is unavailable: {error}") from error
-    expected_kind = packet.prepared_context.get("report_kind")
     if expected_kind not in set(finding_models_mod.ReportKind):
         raise AgentResultInvalid("prepared report input has no valid report_kind")
     if payload.kind != expected_kind:

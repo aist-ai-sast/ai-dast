@@ -15,12 +15,11 @@ from dastlib import (
     run_folder,
 )
 from dastlib.domain import (
-    analysis_models as analysis_models_mod,
     check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
     report_models as report_models_mod,
 )
-from dastlib.domain.check_result_models import NOT_DERIVED_VERDICT_SQL, VerdictStatus
+from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.findings import (
     agent_attribution as agent_attribution_mod,
     audit_operational_commands as operational_commands_mod,
@@ -301,56 +300,24 @@ _print_cve_research_summary = audit_rendering_mod._print_cve_research_summary
 _print_known_issues_warning = audit_rendering_mod._print_known_issues_warning
 
 
-def _decision_traces_for_run(runs_dir, run_id):
-    """Canonical decision traces; damaged publication data is not an empty successful read."""
-    from dastlib.findings import check_publication
-
-    return analysis_models_mod.DecisionTraceSet.from_dict(check_publication.load_decisions(runs_dir, run_id))
-
-
-def _findings_missing_decision(runs_dir, db_connection, run_id):
-    """Return confirmed findings lacking an authored, conclusive, sequence-anchored decision trace."""
-    traces = _decision_traces_for_run(runs_dir, run_id)
-    missing = []
-    for _target_host, item, verdict_id in db_connection.execute(
-        "SELECT target,item,verdict_id FROM check_results WHERE run_id=? AND status=? "
-        f"AND {NOT_DERIVED_VERDICT_SQL}",
-        (run_id, VerdictStatus.VULN),
-    ).fetchall():
-        trace = traces.get(verdict_id)
-        if trace is None or not trace.is_adequate_for_finding():
-            missing.append(item)
-    return missing
-
-
 def row_identity(target, item, check_id=""):
     """Return the exact finding lookup identity."""
     return str(item or "")
 
 
-def _qualifying_inconclusive_items(db_connection, run_id):
-    """Return stable identities for inconclusive rows with hypothesis or reasoning."""
-    items = []
-    for target, item, check_id, hypothesis, reasoning, verdict_id in db_connection.execute(
-        "SELECT target,item,check_id,hypothesis,reasoning,verdict_id "
-        "FROM check_results WHERE run_id=? AND status=?",
-        (run_id, VerdictStatus.INCONCLUSIVE),
-    ).fetchall():
-        # The row-level predicate, not a second SQL filter: the two disagreeing is a gate asking for a
-        # report that nothing queues — the audit then cannot pass and no work exists that would satisfy it.
-        if run_insights_mod.qualifies_for_report(
-            VerdictStatus.INCONCLUSIVE, check_id, hypothesis, reasoning, item=item
-        ):
-            items.append(
-                {
-                    "row_id": row_identity(target, item, check_id or ""),
-                    "target": target,
-                    "item": item,
-                    "check_id": check_id or "",
-                    "verdict_id": verdict_id,
-                }
-            )
-    return items
+def _qualifying_inconclusive_items(results):
+    """Return stable identities for the inconclusive verdicts that owe a report of their own."""
+    return [
+        {
+            "row_id": row_identity(row.target, row.item, row.check_id),
+            "target": row.target,
+            "item": row.item,
+            "check_id": row.check_id,
+            "verdict_id": row.identity,
+        }
+        for row in results.rows
+        if row.status == VerdictStatus.INCONCLUSIVE and results.owes_report(row)
+    ]
 
 
 def _report_candidate_families(db_connection, run_id, *, runs_dir, load_spec, known_families):
@@ -383,7 +350,7 @@ def _inconclusive_missing_reports(db_connection, run_id, *, runs_dir, reports_di
     published = finding_sidecar_mod.for_run(reports_dir, run_id)
     return [
         candidate
-        for candidate in _qualifying_inconclusive_items(db_connection, run_id)
+        for candidate in _qualifying_inconclusive_items(results)
         if not any(
             report_lookup_mod.reported_finding(
                 published, reports_dir, family, run_id, candidate["item"], candidate["target"],
@@ -446,7 +413,7 @@ def cmd_list_inconclusive_candidates(args, *, layout, history_db, load_spec, kno
     db_connection = history_db.connect()
     try:
         items = (
-            _qualifying_inconclusive_items(db_connection, run_id)
+            _qualifying_inconclusive_items(check_publication_mod.recorded_results(layout.runs_dir, run_id))
             if getattr(args, "all", False)
             else _inconclusive_missing_reports(
                 db_connection,
@@ -615,9 +582,12 @@ def _audit_remaining_gates(db_connection, run_id, *, layout, load_spec, known_fa
         1 for row in _recorded_check_rows(db_connection, run_id) if _normalised_status(row[2]) == VerdictStatus.VULN
     )
     prod_validation = production_gate_mod.prod_validation(
-        db_connection, run_id, production=targets_mod.production_surface_for_run(layout.runs_dir, run_id)
+        check_publication_mod.recorded_results(layout.runs_dir, run_id),
+        production=targets_mod.production_surface_for_run(layout.runs_dir, run_id),
     )
-    missing_decision_items = _findings_missing_decision(layout.runs_dir, db_connection, run_id)
+    missing_decision_items = [
+        row.item for row in check_publication_mod.findings_missing_decision(layout.runs_dir, run_id)
+    ]
     missing_inconclusive_reports = _inconclusive_missing_reports(
         db_connection,
         run_id,

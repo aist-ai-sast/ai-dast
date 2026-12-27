@@ -16,12 +16,9 @@ import dataclasses
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
-    analysis_models as analysis_models_mod,
-    check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
     workflow_models as workflow_models_mod,
 )
-from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import (
     AgentContractName,
@@ -39,7 +36,7 @@ from dastlib.domain.workflow_models import (
 )
 from dastlib.findings import check_publication
 from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod, plan_persistence as plan_persistence_mod
+from dastlib.run import plan_persistence as plan_persistence_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
     engine_jobs as engine_jobs_mod,
@@ -49,6 +46,7 @@ from dastlib.workflow import (
     gate_resolution as gate_resolution_mod,
     handlers as handlers_mod,
     operations,
+    queue_review as queue_review_mod,
     queue_updates as queue_updates_mod,
     scenario_steps as scenario_steps_mod,
     stage_execution as stage_execution_mod,
@@ -66,6 +64,7 @@ is_wave_barrier_id = engine_jobs_mod.is_wave_barrier_id
 ANNOUNCE_PHASE = engine_jobs_mod.ANNOUNCE_PHASE
 REFRESH_ARTIFACT_FACTS = engine_jobs_mod.REFRESH_ARTIFACT_FACTS
 RECONCILE_BACKLOG = engine_jobs_mod.RECONCILE_BACKLOG
+WITHDRAW_REPORTS = engine_jobs_mod.WITHDRAW_REPORTS
 StageFailed = engine_jobs_mod.StageFailed
 RunNotDriven = engine_jobs_mod.RunNotDriven
 DecisionTraceNeed = engine_jobs_mod.DecisionTraceNeed
@@ -235,7 +234,7 @@ def _engine_operation(callables, name, *arguments):
 
     Absence is tolerated rather than refused: a caller may drive the loop with a partial callable
     table, as the unit tests do, and these are not stages, so none of them has a postcondition that
-    would be judged against work that did not happen. The composition root always installs both.
+    would be judged against work that did not happen. The composition root always installs them all.
     The refresh is handed the structure this loop selects stages from, rather than refreshing one it
     closed over: the two used to be the same object only because the caller passed a matching pair,
     and a mismatched pair refreshed facts the loop never read while every artifact-gated stage
@@ -454,6 +453,8 @@ def _mint_derived_queue_jobs(store, run_id, phase, facts, *, mode, load_spec, ca
     for queue_phase, queue_name in due:
         if queue_name not in owed:
             continue
+        for job, related in store.outdated_queue_jobs(run_id, queue_name):
+            store.reopen(run_id, job.job_id, raised_for=related)
         candidates = store.planned_queue_jobs(
             run_id, queue_name, report_tracker_required=facts.report_tracker_required,
         )
@@ -508,36 +509,12 @@ def _finding_missing_decisions(store, run_id):
     """Confirmed findings whose authored decision trace has not landed yet.
 
     This is the Phase-6 between-wave guard, deliberately read from run artifacts rather than from chat or
-    a job's claimed result. Phase 8's full audit remains the final authority and applies the same adequacy
-    bar; this earlier guard catches the omission while the producing wave can still repair it.
+    a job's claimed result: it catches the omission while the producing wave can still repair it.
     """
-    with lifecycle_mod.transaction(store.runs_dir, run_id):
-        rows = check_result_models_mod.RecordedCheckResults.from_list(
-            lifecycle_mod.load_json(run_folder.check_results_file(store.runs_dir, run_id), [])
-        )
-        traces = analysis_models_mod.DecisionTraceSet.from_dict(
-            check_publication.load_decisions(store.runs_dir, run_id)
-        )
-    missing = []
-    for row in rows.rows:
-        check_id = str(row.check_id or "")
-        item = str(row.item or "")
-        upper_id = check_id.upper()
-        if row.status != VerdictStatus.VULN:
-            continue
-        if check_result_models_mod.is_derived_check_id(upper_id):
-            continue
-        target = str(row.target or "")
-        trace = traces.get(row.identity)
-        if trace is None or not trace.is_adequate_for_finding():
-            missing.append(
-                DecisionTraceNeed(
-                    key=row.identity,
-                    target=target,
-                    item=item,
-                )
-            )
-    return tuple({row.key: row for row in missing}.values())
+    return tuple(
+        DecisionTraceNeed(key=row.identity, target=row.target, item=row.item)
+        for row in check_publication.findings_missing_decision(store.runs_dir, run_id)
+    )
 
 
 def _claim_decision(store, run_id, job, *, wave=0):
@@ -848,6 +825,7 @@ def _phase_work(
     if gated is not None:
         return gated
     _engine_operation(callables, RECONCILE_BACKLOG)
+    _engine_operation(callables, WITHDRAW_REPORTS)
     jobs = _agent_jobs(store, run_id, phase, closing=closing)
     publication = _publication_decision(store, run_id, phase, jobs)
     if publication is not None:
@@ -865,7 +843,13 @@ def _phase_work(
     )
     if wave is not None:
         return wave
-    return _dispatch_decision(store, run_id, phase, jobs)
+    decision = _dispatch_decision(store, run_id, phase, jobs)
+    if decision is None and not closing and queue_review_mod.advance(store, run_id, phase):
+        return _phase_work(
+            store, run_id, phase, closing=closing, facts=facts, callables=callables, performed=performed, mode=mode,
+            load_spec=load_spec,
+        )
+    return decision
 
 
 def _mint_phase_jobs(store, run_id, phase, facts, *, mode, load_spec, callables, performed):

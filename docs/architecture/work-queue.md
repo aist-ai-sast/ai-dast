@@ -145,6 +145,16 @@ where it can be acted on.
 
 Work that names no verdict — reconnaissance, setup, a pause, a retained lead — carries none.
 
+A row's `presentation.sections` are the blocks its card shows: each has a `title` and `groups`. A group has an
+optional `heading` worded like a vocabulary entry, the `total` of its entries, and `entries`; no two groups of a section
+share a heading. An entry has an `id` unique in its section, an optional `title` and labelled `facts` with a text, links
+to other rows of the queue, or both. A consumer lays them out as given. `workflow/queue_decisions.py` writes them for a
+queue review — every decision of it that was recorded, once it has finished, grouped by what became of its subject — and for a check
+or a retained lead such a review ruled on, whose one section says why it has its place.
+
+A retained lead names the `phase` its check would run in and is either `question-waiting`, for a place in this run, or
+`admission-rejected`, refused. Phase counts are over jobs, so neither is part of them.
+
 A job row also carries `sessions`: its last 20 registered session rows — one per session, and one
 per child agent a session ran — with `session_count` and `cost_usd` over all of them. A session
 resumed keeps its one row, whether it corrects its answer, continues after a delegated experiment,
@@ -299,7 +309,8 @@ and a verdict is never invented from it.
 An edit reaches only unclaimed pending work and never widens the run's authority. Work bound to a
 plan row or a source verdict keeps its assignment and takes an operator note.
 
-An edit that answers why the lead was refused turns it into executable work. It is admitted against
+An edit that answers why a lead was refused turns it into executable work, and so does any edit of a waiting one, ahead
+of its review. It is admitted against
 this run's remaining check budget, which can refuse it. That is what a row calls `admit`: a separate
 affordance with its own outcome, sent as the same edit.
 

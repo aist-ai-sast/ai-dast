@@ -14,7 +14,13 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from dastlib import authored_files, kernel as kernel_mod, run_folder, secret_scrub as secret_scrub_mod
+from dastlib import (
+    authored_files,
+    kernel as kernel_mod,
+    ledger_view as ledger_view_mod,
+    run_folder,
+    secret_scrub as secret_scrub_mod,
+)
 from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.agent_execution_models import SkillAuditPayload, SkillAuditVerdict
 from dastlib.domain.check_result_models import VerdictStatus
@@ -437,8 +443,7 @@ def _run_blocking_reason(layout, run_id):
         return "the run was stopped"
     if not run_state_store_mod.load_run_state(layout.runs_dir, run_id).audit_done:
         return "the run did not complete its audit"
-    ledger = workflow_models_mod.JobLedger.model_validate(
-        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(layout.runs_dir, run_id), {}))
+    ledger = ledger_view_mod.projected_ledger(layout.runs_dir, run_id)
     published = any(
         job.job_id == handlers_mod.PUBLISH_HANDLER_ID and job.status == JobStatus.COMPLETED for job in ledger.jobs
     )

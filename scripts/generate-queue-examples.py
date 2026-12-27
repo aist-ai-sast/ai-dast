@@ -306,6 +306,7 @@ def _add_depth_leads(store, run_id, *, host, skill):
     store.add_scope_relations_and_jobs(
         run_id, ScopePublication(jobs=tuple(store.prepare_proposal(run_id, row) for row in (lead, queued))),
     )
+    store.admit_waiting_questions(run_id)
     refused = _lead(store, objective="Follow the same boundary into a second service",
                     skill="no-such-check", host=host, item="recon-endpoint-19")
     store.add_scope_relations_and_jobs(

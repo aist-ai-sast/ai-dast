@@ -532,8 +532,9 @@ def test_admitting_a_lead_past_the_check_budget_is_its_own_refusal(isolated_dast
     ) for objective in ("Investigate a distinct mechanism", "Investigate a second mechanism")]
     store.add_scope_relations_and_jobs(
         run_id, ScopePublication(jobs=tuple(store.prepare_proposal(run_id, row) for row in leads)))
+    store.admit_waiting_questions(run_id)
     retained = leads[1].job_id
-    assert [row.proposal.job_id for row in store.ledger(run_id).rejected_proposals] == [retained]
+    assert [row.proposal.job_id for row in store.ledger(run_id).waiting_questions] == [retained]
 
     refusal = client.patch(
         f"/integrations/v2/runs/{run_id}/queue/{retained}",

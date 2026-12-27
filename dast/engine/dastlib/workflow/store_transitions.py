@@ -18,6 +18,7 @@ from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     AgentContractName,
     AttemptOutcome,
+    DerivedQueueName,
     JobExecutor,
     JobFailure,
     JobOrigin,
@@ -31,8 +32,13 @@ from dastlib.domain.workflow_models import (
     WorkflowJob,
     WorkflowOperation,
 )
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.run import operator_actions as operator_actions_mod
-from dastlib.workflow import facts as facts_mod, job_refusals as job_refusals_mod
+from dastlib.workflow import (
+    facts as facts_mod,
+    job_refusals as job_refusals_mod,
+    result_identity as result_identity_mod,
+)
 from dastlib.workflow.engine_models import WaitReason
 from dastlib.workflow.errors import (
     JobConflict as JobConflict,
@@ -951,10 +957,11 @@ class WorkflowTransitionsMixin:
             self._log_error(run_id, "abandon_exhausted_retry", error, job_id=job_id)
             raise
 
-    def reopen(self, run_id, job_id, *, expected_revision=None):
+    def reopen(self, run_id, job_id, *, expected_revision=None, raised_for=None):
         """Return completed, now-stale work to pending without taking a live claim.
 
-        The session that answered is asked again: it holds what the answer was made from.
+        The session that answered is asked again: it holds what the answer was made from. `raised_for` replaces
+        what a derived job was raised for.
         """
         try:
             with self._ledger_lock(run_id):
@@ -966,6 +973,8 @@ class WorkflowTransitionsMixin:
                     raise JobConflict(f"job {job_id!r} is not completed, so there is nothing to reopen")
                 job.end_attempt(AttemptOutcome.ACCEPTED)
                 job.status = JobStatus.PENDING
+                if raised_for is not None:
+                    job.raised_for = raised_for
                 job.updated_at = self.now()
                 self._record_transition(ledger, WorkflowOperation.REQUEUED, job)
                 self._write_ledger(run_id, ledger)
@@ -973,6 +982,19 @@ class WorkflowTransitionsMixin:
         except Exception as error:
             self._log_error(run_id, "reopen", error, job_id=job_id)
             raise
+
+    def withdraw_report(self, run_id, verdict_id):
+        """Note that a verdict's report is no longer in the report tree, so it is written again if owed again."""
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            results = check_publication_mod.recorded_results(self.runs_dir, run_id)
+            for job in ledger.jobs:
+                if (
+                    job.queue_name == DerivedQueueName.REPORT and job.status == JobStatus.COMPLETED
+                    and results.identity_of(result_identity_mod.job_result_address(job)) == verdict_id
+                ):
+                    job.raised_for = None
+            self._write_ledger(run_id, ledger)
 
     def recover(self, run_id, *, interrupted_before, job_id=""):
         """Apply each interrupted job's declared restart policy atomically.

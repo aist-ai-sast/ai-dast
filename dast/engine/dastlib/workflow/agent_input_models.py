@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, SerializeAsAny, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SerializeAsAny, TypeAdapter, model_serializer
 
 from dastlib.domain import check_result_models, runbook_artifact_models, target_context_models, workflow_models
 from dastlib.domain.analysis_models import ProdStatus
+from dastlib.domain.queue_review_models import QuestionGrounds
+from dastlib.domain.workflow_models import JobStatus
 
 
 class AgentInputBuildError(ValueError):
@@ -30,6 +32,17 @@ class AgentContextModel(BaseModel):
     #: contract reads. No field carries an alias, in this model or in the rows it nests, so the
     #: packet's keys are the field names and there is no second spelling to configure.
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    @classmethod
+    def handed(cls, packet, name):
+        """The section `name` of the context a job's `packet` was prepared with, in the type declared here.
+
+        The one way back from a packet. The host adds sections of its own beside a contract's, and a packet
+        made before an engine update may lack a newer one, so a section is read by itself and an absent one
+        is None.
+        """
+        declared = TypeAdapter(cls.model_fields[name].annotation | None)
+        return declared.validate_python(packet.prepared_context.get(name))
 
 
 class ArtifactReadState(StrEnum):
@@ -180,16 +193,38 @@ class ChangeContext(SourceResearchContext):
     recon: dict[str, JsonValue]
 
 
+class SettledVerdict(AgentContextModel):
+    """One verdict this run recorded, by its address and status; its reasoning stays in `check_results.json`."""
+
+    verdict_id: str
+    target: str
+    item: str
+    status: str
+    check_id: str
+
+
+class InFlightCheck(AgentContextModel):
+    """One check already open this run, so its question is not proposed or asked again."""
+
+    job_id: str
+    status: JobStatus
+    skill: str
+    scope: tuple[str, ...]
+    objective: str
+
+
 class CheckOverlap(AgentContextModel):
-    """Bounded hints about results already recorded and checks already open on this job's assets.
+    """Bounded hints: the verdicts a queue review named for this check, and what is recorded or open on its assets.
 
     A hint, not a duplicate filter: a shared account, file, skill or label does not make two
     investigations the same question, and an absent hint does not prove absence.
     """
 
-    recorded: tuple[dict[str, JsonValue], ...] = ()
+    #: The verdicts the queue review found closest to this question, on whatever host.
+    related: tuple[SettledVerdict, ...] = ()
+    recorded: tuple[SettledVerdict, ...] = ()
     recorded_total: int = 0
-    in_flight: tuple[dict[str, JsonValue], ...] = ()
+    in_flight: tuple[InFlightCheck, ...] = ()
     in_flight_total: int = 0
     recorded_artifact: str = "check_results.json"
     queue_artifact: str = "work/jobs.json"
@@ -203,7 +238,7 @@ class CheckContext(AgentContextModel):
     recon: dict[str, JsonValue]
     change: dict[str, JsonValue]
     discovery: dict[str, JsonValue]
-    #: What this run already recorded or has open on the same assets.
+    #: What this run already recorded or has open that bears on this check.
     overlap: CheckOverlap = Field(default_factory=CheckOverlap)
 
 
@@ -213,9 +248,9 @@ class DiscoveryContext(SourceResearchContext):
     skill_catalog: tuple[dict[str, JsonValue], ...]
     recon: dict[str, JsonValue]
     change: dict[str, JsonValue]
-    recorded_results: tuple[dict[str, JsonValue], ...]
+    recorded_results: tuple[SettledVerdict, ...]
     #: Open check jobs prevent a lead already in progress from being proposed again.
-    in_flight: tuple[dict[str, JsonValue], ...]
+    in_flight: tuple[InFlightCheck, ...]
 
 
 class VerifyContext(AgentContextModel):
@@ -224,6 +259,8 @@ class VerifyContext(AgentContextModel):
     decision_evidence: DecisionEvidence
     tracker: dict[str, JsonValue]
     discovery_origin: dict[str, JsonValue]
+    #: The run's verdicts whose evidence stands against the candidate, for this ruling to weigh.
+    refuted_by: tuple[VerdictEvidence, ...] = ()
 
 
 class ProdvalContext(AgentContextModel):
@@ -232,15 +269,25 @@ class ProdvalContext(AgentContextModel):
 
 
 class CededToReportedVerdict(AgentContextModel):
-    """A subject the reported verdict examined and left to another verdict, which is reported itself."""
+    """A subject the reported verdict examined and left to another verdict, with the finding that reports it."""
 
     ceded: check_result_models.CededSubject
-    #: The owner's own item, so the report can name the finding that covers this subject.
+    #: The item of the verdict whose report carries this subject, which need not be the owner `ceded` names.
     owner_item: str
 
 
+class ReceivedSubjects(AgentContextModel):
+    """Subjects another verdict examined and left to the reported one, with that verdict's own evidence."""
+
+    subjects: tuple[str, ...]
+    source: VerdictEvidence
+    #: What the run says about production at that verdict's own place; none when it confirmed no finding, or when
+    #: its own report still states one, which the re-test is then about.
+    production: ReportedProduction | None = None
+
+
 class ReportedProduction(AgentContextModel):
-    """What this run says about production for the reported finding; the host publishes `status` itself."""
+    """What this run says about production for one finding."""
 
     status: ProdStatus = ""
     #: Why production is not settled, where no re-test in `validations` says it. Blank beside a blank status
@@ -253,16 +300,22 @@ class ReportedProduction(AgentContextModel):
 
 class ReportContext(AgentContextModel):
     report_kind: str
-    #: The verdict this report is written from, without its `ceded` list: what it cedes that holds is
-    #: `ceded_subjects`.
+    #: The verdict this report is written from, without its relations: those that hold are
+    #: `ceded_subjects` and `received_subjects`.
     verdict: PacketVerdict
     verification: dict[str, JsonValue] | None
     decision_trace: dict[str, JsonValue] | None
     cited_evidence: JsonValue
+    #: What the run says about production for this verdict's own finding, at its own place.
     production: ReportedProduction
+    #: The status the host publishes the report with: over the verdict's own place and that of each finding this
+    #: report states in another verdict's stead.
+    published_production: ProdStatus = ""
     tracker: dict[str, JsonValue]
     #: Subjects another of this run's reports owns, so this one does not write them up again.
     ceded_subjects: tuple[CededToReportedVerdict, ...] = ()
+    #: What this run's other verdicts left to this report, with the material each established.
+    received_subjects: tuple[ReceivedSubjects, ...] = ()
 
 
 class DiscoveryToolGrowth(AgentContextModel):
@@ -276,6 +329,46 @@ class CloseContext(AgentContextModel):
     discovery_tool_growth: DiscoveryToolGrowth
     current_findings: tuple[PacketVerdict, ...]
     skill_proposals: tuple[dict[str, JsonValue], ...]
+
+
+class EarlierReview(AgentContextModel):
+    """What an earlier run's review saw behind a question, for this one to confirm or replace."""
+
+    grounds: QuestionGrounds
+    obstacle: str
+    reason: str
+
+
+class ReviewQuestion(AgentContextModel):
+    """One proposed check, as the review judges it."""
+
+    question: str
+    proposed_by: str
+    skill: str
+    scope: tuple[str, ...]
+    objective: str
+    inputs: tuple[str, ...]
+    #: Set on a question carried from an earlier run.
+    earlier_review: EarlierReview | None = None
+
+
+class ReviewVerdict(AgentContextModel):
+    """One recorded verdict in short; the session opens the whole with `dast verdict`."""
+
+    verdict_id: str
+    check_id: str
+    target: str
+    status: check_result_models.VerdictStatus
+    item: str
+    summary: str
+
+
+class QueueReviewContext(AgentContextModel):
+    """The questions and verdicts one review covers, and the verdicts earlier reviews already did."""
+
+    questions: tuple[ReviewQuestion, ...]
+    verdicts: tuple[ReviewVerdict, ...]
+    earlier_verdicts: tuple[ReviewVerdict, ...]
 
 
 class SkillAuditContext(AgentContextModel):

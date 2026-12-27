@@ -215,9 +215,15 @@ def _build_verdict_entries(
         )
         reported = None
         if status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE):
+            # A finding another verdict's report carries is linked to that report.
+            recorded = canonical_verdicts.select(verdict_id=verdict_id) if verdict_id else None
+            told_by = next(iter(
+                report_lookup_mod.told_by(published_findings, canonical_verdicts, recorded)
+                if recorded is not None else ()), None)
             reported = report_lookup_mod.reported_finding(
-                published_findings, reports_dir, product_family, run_id, item, target_name, verdict_id=verdict_id,
-                results=canonical_verdicts,
+                published_findings, reports_dir, product_family, run_id,
+                told_by.item if told_by is not None else item, told_by.target if told_by is not None else target_name,
+                verdict_id=told_by.identity if told_by is not None else verdict_id, results=canonical_verdicts,
             )
         decision = decision_traces.get(verdict_id)
         verdicts.append(
@@ -476,6 +482,15 @@ def _finding_report_links(run_id, *, targets_dir, reports_dir, load_spec):
     return finding_links
 
 
+def _separately_reported(verdicts, results, stored_findings):
+    """The page's verdicts less those whose finding only another verdict's report tells."""
+    elsewhere = {
+        row.identity for row in results.rows
+        if row.states_a_finding and row not in report_lookup_mod.told_by(stored_findings, results, row)
+    }
+    return [verdict for verdict in verdicts if verdict.verdict_id not in elsewhere]
+
+
 def _finding_status_links(verdicts):
     return [
         report_models_mod.FindingLink(
@@ -534,8 +549,12 @@ def build_run_data(db_connection, run_id, *, settings, load_spec):
     finding_links = _finding_report_links(
         run_id, targets_dir=layout.target_specs_dir, reports_dir=reports_dir, load_spec=load_spec
     )
-    findings = _finding_status_links(verdicts)
-    distinct_findings = run_insights_mod.distinct_vulnerability_count(verdicts)
+    separate = _separately_reported(
+        verdicts, check_publication.projected_recorded_results(runs_dir, run_id),
+        finding_sidecar_mod.for_run(reports_dir, run_id),
+    )
+    findings = _finding_status_links(separate)
+    distinct_findings = run_insights_mod.distinct_vulnerability_count(separate)
     target_context = target_context_models_mod.TargetRuntimeContext.model_validate(
         kernel_mod.jload(run_folder.target_context_file(runs_dir, run_id), {})
     )
@@ -561,8 +580,7 @@ def build_run_data(db_connection, run_id, *, settings, load_spec):
         # Dumped here and only here: the page's payload is JSON, and the panel is a declared model
         # everywhere above it.
         prod_validation=production_gate_mod.prod_validation(
-            db_connection,
-            run_id,
+            check_publication.projected_recorded_results(runs_dir, run_id),
             production=targets_mod.production_surface_for_run(runs_dir, run_id),
         ).model_dump(mode="json"),
         agents=agent_attribution_mod.agent_summary([activity.model_dump(mode="json") for activity in activities]),

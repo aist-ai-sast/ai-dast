@@ -21,7 +21,6 @@ from dastlib.domain.workflow_models import (
     RejectedProposal,
     WorkflowJob,
 )
-from dastlib.run import check_backlog as check_backlog_mod
 
 
 class AgentResultInvalid(ValueError):
@@ -53,8 +52,6 @@ class HeldAgentDecision(BaseModel):
 class PreparedDiscovery:
     artifact: artifact_models.DiscoveryArtifact
     jobs: tuple[WorkflowJob, ...]
-    backlog: tuple[check_backlog_mod.BacklogRow, ...] = ()
-    dropped_fields: tuple[str, ...] = ()
     rejected: tuple[RejectedProposal, ...] = ()
 
 

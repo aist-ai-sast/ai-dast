@@ -901,10 +901,10 @@ def test_attended_workflow_add_job_keeps_its_public_identity_and_executable_cont
 
 
 @pytest.mark.integration
-def test_a_lead_proposed_before_plan_build_becomes_work_once_the_plan_is_built(isolated_dast):
+def test_a_lead_proposed_before_plan_build_joins_the_waiting_questions_once_the_plan_is_built(isolated_dast):
     """Recon, preparation and change analysis propose check work before the run knows what it can
     perform. Such a lead is retained with that reason rather than admitted unjudged, and `plan-build`
-    — the step that learns it — offers it again, so it becomes work without anyone restating it."""
+    — the step that learns it — offers it again, so it joins the waiting questions without anyone restating it."""
     from dastlib.domain.workflow_models import RejectedProposal
     from dastlib.workflow import agent_check_admission, application
 
@@ -930,8 +930,7 @@ def test_a_lead_proposed_before_plan_build_becomes_work_once_the_plan_is_built(i
     isolated_dast.run("plan-build", RUN)
 
     ledger = store.ledger(RUN)
-    assert [job.job_id for job in ledger.jobs if job.job_id == lead.job_id] == [lead.job_id]
-    assert [row.admitted_job_id for row in ledger.rejected_proposals] == [lead.job_id]
+    assert [row.proposal.job_id for row in ledger.waiting_questions] == [lead.job_id]
 
 
 @pytest.mark.integration

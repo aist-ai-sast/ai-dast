@@ -3,9 +3,8 @@
 The budget caps the checks one run populates in total — floor, exploration, change-driven work and
 discovery leads counted together — so the limit outranks the floor: a run whose floor alone exceeds
 the limit completes that floor across several runs, oldest floor work first. Overflow a stateless
-rotation cannot carry — chiefly agent-discovered leads, which nothing re-materialises — is kept in the
-`check_backlog` table, keyed by target, and drained by the next run against that target before its
-fresh discretionary work.
+rotation cannot carry — the checks agents proposed, which nothing re-materialises — is kept in the
+`check_backlog` table and joins the waiting questions of the next run with the same authority.
 
 This module is the sole writer of `check_backlog` (`store.history_store.TABLE_OWNERS`). Every value
 it stores is supplied already redacted by the caller, because the leads it holds are agent-authored
@@ -14,7 +13,7 @@ text that reaches the durable backup like any other stored finding text.
 
 import hashlib
 import json
-from dataclasses import astuple, dataclass, fields
+from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import StrEnum
 
@@ -22,6 +21,7 @@ from dastlib import kernel, org_config, run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.domain.check_result_models import VERDICT_STATUSES
 from dastlib.domain.queue_control_models import HandoffState, QueueHandoff
+from dastlib.domain.queue_review_models import QuestionHistory
 from dastlib.domain.workflow_models import (
     LIFECYCLE_FIELDS,
     AgentContractName,
@@ -36,16 +36,16 @@ from dastlib.run import plan_persistence as plan_persistence_mod
 
 
 class LeadOrigin(StrEnum):
-    """Where a carried backlog lead came from, stored as the row's `origin`."""
+    """Why one run left work to a later compatible run, stored as the row's `origin`."""
 
-    BACKLOG = "backlog"
-    DISCOVERY = "discovery"
-    #: Work an operator delayed in one run, offered whole to a later compatible run.
     OPERATOR_DELAY = "operator-delay"
+    #: A proposed check the run had no room for: a later run reviews it among its own questions.
+    QUESTION = "question"
+
 
 #: The plan sections whose rows count against the per-run budget: the floor and the discretionary work
 #: (exploration, change-driven), but NOT regression, which paces itself through its own cooldown. Named
-#: once here so the two gates that enforce the budget — plan-build's trim and discovery's room — count
+#: once here so the two gates that enforce the budget — plan-build's trim and the admission of proposed checks — count
 #: the same categories against it.
 BUDGET_SECTIONS = (
     plan_models_mod.PlanSection.FLOOR, plan_models_mod.PlanSection.EXPLORE, plan_models_mod.PlanSection.CHANGE_DRIVEN,
@@ -91,7 +91,7 @@ def resolve_budget(target_spec, parameters, *, org_default):
 
 
 def remaining_capacity(runs_dir, run_id, ledger, *, project_root="", spec=None, plan=None):
-    """The single population count for discovery, child proposals and deferred-work admission."""
+    """The single count of the room left for checks beyond the plan."""
     from dastlib.registry.targets import TargetSpec
 
     if spec is None:
@@ -110,20 +110,10 @@ def remaining_capacity(runs_dir, run_id, ledger, *, project_root="", spec=None, 
     return max(budget - populated, 0)
 
 
-def backlog_check_id(target, *, skill, scope, item, repository=""):
-    """A deterministic id for a carried lead, so the same lead spilled twice is one row and a drained
-    lead's later verdict reconciles against it by id. The repository enters the id only when named, so a
-    lead about one repository is a different lead from the same question about another, and a lead naming
-    none is addressed by its target, skill, scope and item alone."""
-    address = f"{target}|{skill}|{scope}|{item}" + (f"|{repository}" if repository else "")
-    digest = hashlib.sha1(address.encode()).hexdigest()[:12]
-    return f"BKL-{digest}"
-
-
 @dataclass(frozen=True)
 class BacklogRow:
-    """One carried lead. `check_id` is its stable identity across runs — the id it takes into a plan
-    and then into its verdict, which is how :func:`drain` reconciles a settled lead out."""
+    """One lead an earlier engine carried without its work order. This engine only
+    reads the shape: `_leads_without_work_order` makes each an offer like any other."""
 
     target: str
     check_id: str
@@ -131,10 +121,10 @@ class BacklogRow:
     skill: str = ""
     scope: str = ""
     rationale: str = ""
-    origin: str = LeadOrigin.BACKLOG
+    origin: str = ""
     source_run: str = ""
     created_at: str = ""
-    #: The declared source repository a lead that reads source is about, carried into its plan row.
+    #: The declared source repository a lead that reads source is about.
     repository: str = ""
 
 
@@ -156,8 +146,8 @@ def _has_backlog_table(conn):
 
 
 def drain(history_db, target):
-    """Reconcile this target's backlog against settled verdicts, then return the leads still owed,
-    oldest first — the set the plan folds into its discretionary work.
+    """Reconcile this target's leads without a work order against settled verdicts, then return those still
+    owed and taken up by no run, oldest first.
 
     A backlog row is removed only when a check with its exact id reached a real verdict for this
     target: a lead that was merely deferred again keeps its row, because deferral does not test it.
@@ -178,33 +168,13 @@ def drain(history_db, target):
         conn.commit()
         rows = conn.execute(
             f"SELECT {', '.join(_BACKLOG_ROW_COLUMNS)} "  # noqa: S608 - column names are this module's constant
-            "FROM check_backlog WHERE target=? AND work_order_json='' ORDER BY created_at, check_id",
+            "FROM check_backlog WHERE target=? AND work_order_json='' AND accepted_job='' "
+            "ORDER BY created_at, check_id",
             (target,),
         ).fetchall()
     finally:
         conn.close()
     return [BacklogRow(**dict(zip(_BACKLOG_ROW_COLUMNS, row, strict=True))) for row in rows]
-
-
-def append(history_db, rows):
-    """Persist carried leads. The earliest sighting of each (target, check_id) is kept, so the
-    oldest-first drain order is stable and a lead re-identified on a later run does not jump the queue.
-    Returns how many distinct leads were offered (already-present ones are left untouched)."""
-    rows = [row for row in rows if row.check_id and row.target]
-    if not rows:
-        return 0
-    conn = history_db.connect()
-    try:
-        conn.executemany(
-            f"INSERT INTO check_backlog({', '.join(_BACKLOG_ROW_COLUMNS)}) "  # noqa: S608 - this module's columns
-            f"VALUES ({', '.join('?' for _ in _BACKLOG_ROW_COLUMNS)}) "
-            "ON CONFLICT(target, check_id) DO NOTHING",
-            [astuple(row) for row in rows],
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return len(rows)
 
 
 def handoff_id(run_id, job_id):
@@ -251,26 +221,54 @@ def _compatibility(runs_dir, run_id, history_db):
     return target, json.dumps(identity, sort_keys=True, separators=(",", ":"))
 
 
-def offer_delayed(history_db, store, run_id):
-    """Rebuild durable backlog offers from source tombstones; repeated recovery cannot duplicate them."""
+def _carriable(store, run_id):
+    """`(job, reason, origin, question)` for everything this run leaves to a later one.
+
+    What an operator delayed is offered at once. A waiting question is offered when the run closes, because
+    until then this run may still place it. A run that closes without a plan never learnt which proposed checks
+    it could perform, so it leaves all of them.
+    """
+    ledger = store.ledger(run_id)
+    for job in ledger.jobs:
+        if job.status == JobStatus.DELAYED:
+            yield job, job.disposition_reason, LeadOrigin.OPERATOR_DELAY, None
+    if store.strict_state(run_id).phase != plan_models_mod.PHASES[-1]:
+        return
+    planned = plan_persistence_mod.load_built_plan(store.runs_dir, run_id) is not None
+    unplanned = (row for row in ledger.rejected_proposals
+                 if not row.resolved_at and is_agent_proposed_check(row.proposal))
+    for row in ledger.waiting_questions if planned else unplanned:
+        reason = row.review.reason if row.review is not None else row.reason
+        yield row.proposal, reason, LeadOrigin.QUESTION, _left_to_the_next_run(row)
+
+
+def _left_to_the_next_run(row):
+    """A waiting question's history as the next run receives it."""
+    # The verdicts a review names are this run's own and mean nothing to another run.
+    review = row.review.model_copy(update={"refs": []}) if row.review is not None else None
+    return QuestionHistory(review=review, recorded_at=row.recorded_at, carried=row.carried + 1)
+
+
+def offer_carried(history_db, store, run_id):
+    """Rebuild durable backlog offers from the run's own ledger; repeated recovery cannot duplicate them."""
     identity = _compatibility(store.runs_dir, run_id, history_db)
     if identity is None:
         return
     target, compatibility = identity
-    ledger = store.ledger(run_id)
-    for job in ledger.jobs:
-        if job.status != JobStatus.DELAYED:
-            continue
+    for job, reason, origin, question in _carriable(store, run_id):
         payload = job.model_dump(mode="json", exclude=set(LIFECYCLE_FIELDS))
         key = handoff_id(run_id, job.job_id)
         conn = history_db.connect()
         try:
             conn.execute(
                 "INSERT INTO check_backlog(target, check_id, item, skill, scope, rationale, origin, "
-                "source_run, created_at, work_order_json, compatibility_json) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "source_run, created_at, work_order_json, compatibility_json, question_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(target, check_id) DO NOTHING",
-                (target, key, job.objective, job.skill, json.dumps(job.scope), job.disposition_reason,
-                 LeadOrigin.OPERATOR_DELAY, run_id, job.updated_at, json.dumps(payload), compatibility),
+                (target, key, job.objective, job.skill, json.dumps(job.scope), reason,
+                 origin, run_id, store.now() if question is not None else job.updated_at,
+                 json.dumps(payload), compatibility,
+                 question.model_dump_json() if question is not None else ""),
             )
             conn.commit()
         finally:
@@ -286,9 +284,11 @@ class _Offer:
     work_order: WorkflowJob
     accepted_job: str
     offered_at: str
+    #: None for work an operator delayed.
+    question: QuestionHistory | None
 
 
-def accept_delayed(history_db, store, run_id):
+def accept_carried(history_db, store, run_id):
     """Take up every offer this run may take, reserving each before the ledger is touched.
 
     The reservation commits first, so a crash leaves the offer addressed to this same run, which
@@ -306,6 +306,8 @@ def accept_delayed(history_db, store, run_id):
         for offer in _offers_for(conn, target=target, compatibility=compatibility, run_id=run_id):
             if _offer_is_ready(offer, started=started, store=store, run_id=run_id):
                 _take_up(conn, store, run_id, offer, target=target)
+        for offer in _leads_without_work_order(history_db, store, run_id, target):
+            _take_up(conn, store, run_id, offer, target=target)
     finally:
         conn.close()
 
@@ -331,14 +333,16 @@ def _receiving_run_started_at(store, run_id, conn):
 def _offers_for(conn, *, target, compatibility, run_id):
     """Every unclaimed offer this run's exact authority matches, oldest first."""
     rows = conn.execute(
-        "SELECT check_id, source_run, work_order_json, accepted_job, created_at FROM check_backlog "
+        "SELECT check_id, source_run, work_order_json, accepted_job, created_at, question_json "
+        "FROM check_backlog "
         "WHERE target=? AND compatibility_json=? AND source_run!=? AND work_order_json!='' "
         "AND (reserved_run='' OR reserved_run=?) ORDER BY created_at, check_id",
         (target, compatibility, run_id, run_id),
     ).fetchall()
     return [
-        _Offer(key, source_run, WorkflowJob.model_validate_json(raw), accepted_job or "", offered_at)
-        for key, source_run, raw, accepted_job, offered_at in rows
+        _Offer(key, source_run, WorkflowJob.model_validate_json(raw), accepted_job or "", offered_at,
+               QuestionHistory.model_validate_json(question) if question else None)
+        for key, source_run, raw, accepted_job, offered_at, question in rows
     ]
 
 
@@ -352,11 +356,39 @@ def _offer_is_ready(offer, *, started, store, run_id):
         return False
     if offered.tzinfo is None or started <= offered:
         return False
-    phase = store.strict_state(run_id).phase
-    if phase not in plan_models_mod.PHASES or offer.work_order.phase not in plan_models_mod.PHASES:
+    return _can_place(store, run_id, offer.work_order.phase)
+
+
+def _can_place(store, run_id, phase):
+    """Whether the run can still judge and hand out work of `phase`: it has reached it and is not closing.
+
+    A run stopped early goes straight to its last phase, where taking work up would only keep it from others.
+    """
+    current, phases = store.strict_state(run_id).phase, plan_models_mod.PHASES
+    if current not in phases or phase not in phases or phases.index(current) < phases.index(phase):
         return False
-    # Work owed by a phase this run has already left would never be handed out.
-    return plan_models_mod.PHASES.index(phase) >= plan_models_mod.PHASES.index(offer.work_order.phase)
+    return current != phases[-1] or phase == phases[-1]
+
+
+def _leads_without_work_order(history_db, store, run_id, target):
+    """The leads an earlier engine carried by name, as the offers this one makes.
+
+    One the run's plan already holds, as the earlier engine planned it, is left out: its verdict settles the row.
+    """
+    from dastlib.workflow import engine_jobs
+
+    if not _can_place(store, run_id, engine_jobs.AGENT_CHECK_PHASE):
+        return
+    planned = {row.id for row in plan_persistence_mod.load_plan(store.runs_dir, run_id).explore}
+    for lead in drain(history_db, target):
+        if lead.check_id in planned:
+            continue
+        work_order = engine_jobs.agent_check_job(
+            parent_job_id="", objective=lead.rationale or lead.item, skill=lead.skill,
+            scope=[lead.scope] if lead.scope else [], inputs=[lead.item], repository=lead.repository,
+        )
+        yield _Offer(lead.check_id, lead.source_run, work_order, "", lead.created_at,
+                     QuestionHistory(recorded_at=lead.created_at, carried=1))
 
 
 def _take_up(conn, store, run_id, offer, *, target):
@@ -370,6 +402,9 @@ def _take_up(conn, store, run_id, offer, *, target):
 
     candidate = _carried_job(offer)
     existing = next((job for job in ledger.jobs if job.job_id == offer.key), None)
+    if existing is None and offer.question is not None:
+        _take_up_question(conn, store, run_id, candidate, offer, target=target)
+        return
     if existing is not None:
         if (existing.deferred_from_run, existing.deferred_from_job) != (offer.source_run, offer.work_order.job_id):
             raise JobConflict("handoff identity belongs to different source work")
@@ -404,24 +439,43 @@ def _take_up_derived(conn, ledger, run_id, offer, *, target):
         _mark_accepted(conn, target=target, key=offer.key, run_id=run_id, job_id=obligation.job_id)
 
 
+def _take_up_question(conn, store, run_id, candidate, offer, *, target):
+    """A carried question joins this run's own waiting ones; one it cannot perform stays for a later run."""
+    from dastlib.domain.workflow_models import RejectedProposal
+    from dastlib.workflow.errors import JobConflict, JobInvalid
+
+    try:
+        judged = store.validate_job_addition(run_id, candidate, enforce_budget=False)
+    except (JobConflict, JobInvalid) as error:
+        _record_refused(conn, offer, error, target=target)
+        return
+    if _reserve(conn, target=target, key=offer.key, run_id=run_id):
+        store.add_scope_relations_and_jobs(run_id, ScopePublication(rejected=(
+            RejectedProposal.waiting_for_review(judged, offer.question),
+        )))
+        _mark_accepted(conn, target=target, key=offer.key, run_id=run_id, job_id=candidate.job_id)
+
+
 def _validate_addition(conn, store, run_id, candidate, offer, *, target):
-    """Revalidate carried work against this run. Returns the candidate and what to retain instead of
-    adding it, or None when there is no room this run and the offer stays for the next one.
+    """Revalidate work an operator delayed against this run. Returns the candidate and what to retain instead of
+    adding it, or None when this run has no room and the offer stays for the next.
     """
     from dastlib.domain.workflow_models import RejectedProposal
     from dastlib.workflow.errors import JobBudgetExceeded, JobConflict, JobInvalid
-
     try:
         return store.validate_job_addition(run_id, candidate), None
     except (JobConflict, JobInvalid) as error:
-        _record_blocked(
-            conn, target=target, key=offer.key,
-            reason=f"current run refused deferred work ({type(error).__name__}); "
-                   "revalidate its skill, scope and budget",
-        )
+        _record_refused(conn, offer, error, target=target)
         if isinstance(error, JobBudgetExceeded):
             return None
         return candidate, RejectedProposal(proposal=candidate, reason=str(error), recorded_at=store.now())
+
+
+def _record_refused(conn, offer, error, *, target):
+    _record_blocked(
+        conn, target=target, key=offer.key,
+        reason=f"current run refused deferred work ({type(error).__name__}); revalidate its skill, scope and budget",
+    )
 
 
 def _add_reserved_job(conn, store, run_id, candidate, offer, *, target):
@@ -544,8 +598,8 @@ def apply_budget(*, budget, already_populated, ordered_pending):
     worklist. `already_populated` is how many checks this run has already put in play (rows it resumed
     as done, leads it already handed out), so the room left is `budget - already_populated`, never
     negative. `ordered_pending` must already be in priority order (floor first, oldest floor work
-    leading, then this run's drift, owed backlog and rotation); everything past the room is returned as
-    the deferred set for the caller to settle as `deferred-rotation` and carry to the next run.
+    leading, then this run's drift and rotation); everything past the room is returned as
+    the deferred set for the caller to settle as `deferred-rotation`; the next run's plan derives them again.
     """
     if not budget or int(budget) <= 0:
         return list(ordered_pending), []

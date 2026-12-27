@@ -10,6 +10,7 @@ from dastlib.domain import analysis_models as analysis_models_mod
 from dastlib.findings import (
     agent_ingest as agent_ingest_mod,
     audit_runtime as audit_runtime_mod,
+    check_publication as check_publication_mod,
     decision_backfill as decision_backfill_mod,
     transcript_reader as transcript_reader_mod,
 )
@@ -1192,11 +1193,9 @@ def _vuln_check(item, *, check_id="", target="twostand"):
 
 def _gate_missing(isolated_dast, run_id):
     runtime = isolated_dast.load_runtime()
-    connection = runtime.open_connection()
-    try:
-        return audit_runtime_mod._findings_missing_decision(runtime.layout.runs_dir, connection, run_id)
-    finally:
-        connection.close()
+    return [
+        row.item for row in check_publication_mod.findings_missing_decision(runtime.layout.runs_dir, run_id)
+    ]
 
 
 def test_decision_gate_rejects_synthesized_stub_for_confirmed_vuln(isolated_dast):

@@ -28,6 +28,7 @@ from dastlib.domain.domain_base import (
 from dastlib.domain.operation_models import OwnedOperation
 from dastlib.domain.plan_models import GateDegradation, SurfaceCoverage
 from dastlib.domain.queue_control_models import HoldKind, QueueHold, QueueReceipt, QueueState, RunAnnotation
+from dastlib.domain.queue_review_models import QuestionDecision, QuestionGrounds, QuestionHistory
 from dastlib.domain.target_context_models import EnvRules
 
 
@@ -208,6 +209,7 @@ class AgentContractName(StrEnum):
     CLOSE = "close"
     SKILL_AUDIT = "skill-audit"
     SKILL_REVISION = "skill-revision"
+    QUEUE_REVIEW = "queue-review"
     REPAIR = "repair"
     RESEARCH = "research"
 
@@ -251,14 +253,15 @@ STATEFUL_CONTRACTS = frozenset(
     )
 )
 
-#: Contracts whose subject is the run's own proposed text: they read the repository and return a judgement
-#: or a body, reaching no target at all. A lost attempt has nothing to reconcile, so they answer the
+#: Contracts whose subject is what the run itself wrote: they read it and return a judgement or a body,
+#: reaching no target at all. A lost attempt has nothing to reconcile, so they answer the
 #: predicate below before the env rules do, which otherwise read "anything but `read-only` may have
 #: written something".
 READING_CONTRACTS = frozenset(
     (
         AgentContractName.SKILL_AUDIT,
         AgentContractName.SKILL_REVISION,
+        AgentContractName.QUEUE_REVIEW,
     )
 )
 
@@ -272,6 +275,7 @@ NON_INVESTIGATING_CONTRACTS = frozenset(
         AgentContractName.REPAIR,
         AgentContractName.SKILL_AUDIT,
         AgentContractName.SKILL_REVISION,
+        AgentContractName.QUEUE_REVIEW,
     )
 )
 
@@ -414,6 +418,7 @@ LIFECYCLE_FIELDS = (
     "failed_attempts",
     "futile_attempts",
     "ended_attempts",
+    "raised_for",
     "not_before",
     "publication_failures",
     "operations",
@@ -476,6 +481,9 @@ class WorkflowOperation(StrEnum):
     FINDING_STORED = "finding-stored"
     SKILL_AUDIT_RECORDED = "skill-audit-recorded"
     SKILL_REVISION_RECORDED = "skill-revision-recorded"
+    #: A proposed check joined the questions the next queue review reads.
+    QUESTION_WAITING = "question-waiting"
+    QUEUE_REVIEWED = "queue-reviewed"
     #: An operator tombstone: the job settled without coverage. `store_control._DISPOSITIONS` pairs each
     #: with the `JobStatus` the job is left in.
     CANCELLED = "cancelled"
@@ -1025,11 +1033,12 @@ class WorkflowJob(ArtifactModel):
 
     @property
     def awaits_retry(self) -> bool:
-        """Failed required work its restart policy hands back to the dispatcher.
+        """Failed work its restart policy hands back to the dispatcher.
 
-        Work that is not required is not retried: the run does not depend on it.
+        Whether the run depends on the work is `required`'s to say, and it decides nothing here: work the run
+        can finish without is still worth its ordinary retries.
         """
-        return self.status == JobStatus.FAILED and self.required and self.retry.on_restart == RestartPolicy.REQUEUE
+        return self.status == JobStatus.FAILED and self.retry.on_restart == RestartPolicy.REQUEUE
 
     def end_attempt(self, outcome: AttemptOutcome) -> None:
         """Record how the current handout ended. A handout ends once, so the first record stands."""
@@ -1125,6 +1134,10 @@ class WorkflowJob(ArtifactModel):
     #: How each handout that is no longer the job's current state ended, written only by the store transition
     #: that ended it. Read through `attempt_outcome`. A ledger written before these were recorded has none.
     ended_attempts: Rows[EndedAttempt] = []
+    #: `verdict_queues.related_subjects` when this derived job was last raised: added, or reopened for others.
+    #: It is reopened only when they differ from these, however it was settled, so each change raises it once.
+    #: None once its report was withdrawn: whatever the verdict owes then has to be written.
+    raised_for: dict[str, list[str]] | None = {}
     #: Phase-6 dispatch wave assigned atomically with the first claim. Zero means not handed out yet.
     #: It is lifecycle bookkeeping, not an instruction the agent may choose or change.
     wave: Count = 0
@@ -1211,15 +1224,65 @@ class JobRefusal(ArtifactModel):
     detail: Text = ""
 
 
-class RejectedProposal(ArtifactModel):
-    """A retained lead that failed admission; not executable work or expanded authority."""
+AWAITS_PLACE = "waits for a place among this run's checks"
+
+
+class RejectedProposal(QuestionHistory):
+    """A retained lead; not executable work or expanded authority until it is admitted.
+
+    Its state changes only through the methods here, so the flag, the reason and the review never disagree.
+    """
 
     proposal: WorkflowJob
     reason: Text
-    recorded_at: Text = ""
+    #: Whether the run could perform it: it then waits for its place in the queue, and otherwise for a correction.
+    admissible: Flag = False
     resolved_at: Text = ""
     admitted_job_id: Identifier[Text] = ""
     raw_proposal: Any = None
+
+    @classmethod
+    def waiting_for_review(cls, proposal, history: QuestionHistory) -> RejectedProposal:
+        """A check the run could perform, waiting for the queue review."""
+        return cls(proposal=proposal, reason=AWAITS_PLACE, admissible=True, review=history.review,
+                   recorded_at=history.recorded_at, carried=history.carried)
+
+    @property
+    def is_waiting(self) -> bool:
+        return self.admissible and not self.resolved_at
+
+    def made_admissible(self) -> RejectedProposal:
+        """This refused lead once the run can perform it."""
+        return self.model_copy(update={"admissible": True, "reason": AWAITS_PLACE})
+
+    def refused(self, reason) -> RejectedProposal:
+        """This lead once the run turned out unable to perform it."""
+        return self.model_copy(update={"admissible": False, "reason": reason})
+
+    def reviewed(self, review, *, now) -> RejectedProposal:
+        """This question with its review: resolved by it, or waiting for a place."""
+        settled = review.decision != QuestionDecision.NEW
+        return self.model_copy(update={
+            "review": review, "reason": review.reason if settled else AWAITS_PLACE,
+            "resolved_at": now if settled else "",
+        })
+
+    def admitted(self, job_id, *, now) -> RejectedProposal:
+        """This lead resolved into the job that carries it out."""
+        return self.model_copy(update={"resolved_at": now, "admitted_job_id": job_id})
+
+    @property
+    def admission_order(self) -> tuple[bool, int, str]:
+        """Its place among the waiting questions: what can be settled now, then the review's grounds, then age.
+
+        One no review answered counts as a grade below the weakest grounds. Each run that left a question to a
+        later one raises it by a grade, so newer questions of stronger grounds do not keep passing it over. One with
+        an obstacle still stands after every question without one.
+        """
+        blocked, grade = (
+            self.review.admission_order if self.review is not None else (False, len(QuestionGrounds))
+        )
+        return blocked, max(grade - self.carried, 0), self.recorded_at
 
 
 class JobLedger(ArtifactModel):
@@ -1237,6 +1300,18 @@ class JobLedger(ArtifactModel):
     holds: Rows[QueueHold] = []
     operator_requests: Rows[QueueReceipt] = []
     annotations: Rows[RunAnnotation] = []
+
+    @property
+    def waiting_questions(self) -> tuple[RejectedProposal, ...]:
+        """The proposed checks waiting for a place, in the order they are to be admitted."""
+        return tuple(sorted(
+            (row for row in self.rejected_proposals if row.is_waiting),
+            key=lambda row: row.admission_order,
+        ))
+
+    def question_behind(self, job_id) -> RejectedProposal | None:
+        """The proposed check this job was admitted from; none for work nobody had to place."""
+        return next((row for row in self.rejected_proposals if job_id and row.admitted_job_id == job_id), None)
 
     @property
     def standing_operator_pauses(self) -> tuple[QueueHold, ...]:

@@ -9,10 +9,11 @@ import sqlite3
 import types
 
 import pytest
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import finding_sidecar, kernel as kernel_mod, run_folder
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.plan_models import PHASES, PlanRow, RunPhase, RunState
+from dastlib.domain.queue_review_models import QuestionRuling
 from dastlib.domain.workflow_models import (
     REPAIR_SCOPE,
     FailureCause,
@@ -38,7 +39,6 @@ from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import (
     agent_input_context as agent_input_context_mod,
     agent_input_projection as agent_input_projection_mod,
-    agent_result_evidence as agent_result_evidence_mod,
     application as application_mod,
     engine as engine_mod,
     engine_jobs as engine_jobs_mod,
@@ -49,6 +49,8 @@ from dastlib.workflow import (
     scenario_steps as scenario_steps_mod,
 )
 from dastlib.workflow.engine_models import DecisionTraceNeed, WaitReason
+from dastlib.workflow.errors import JobInvalid
+from dastlib.workflow.report_withdrawal import withdraw_replaced
 from dastlib.workflow.stage_facts import SkillGrowthOutcome, StageFacts
 from dastlib.workflow.store import WorkflowRunInvalid
 from pydantic import ValidationError
@@ -2927,6 +2929,140 @@ def _answer_the_re_tests(store, run_id):
             store.complete(run_id, job.job_id, claim.claim_token, {"outcome": "settled"})
 
 
+def test_a_finding_refuted_after_its_verification_is_challenged_again_once(tmp_path):
+    """A refutation recorded late is evidence the finished ruling never weighed, so the same job rules again
+    before the finding is written up. It is raised once for that refutation, however it is then settled."""
+    runs_dir, run_id = _runs(tmp_path)
+    _write_state(runs_dir, run_id, phase="8", audit_done=True)
+    _write_plan(runs_dir, run_id, {"floor": []})
+    results = runs_dir / run_id / "check_results.json"
+    finding = {"item": "open console", "status": "vuln", "target": "h", "check_id": "CONSOLE"}
+    results.write_text(json.dumps([finding]), encoding="utf-8")
+    store = _store(runs_dir)
+
+    def verify_job():
+        engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+        (job,) = [job for job in store.ledger(run_id).jobs if job.queue_name == "verify"]
+        return job
+
+    verify_job()
+    _answer_the_challenges(store, run_id)
+    assert verify_job().status == "completed"
+    for queue in ("prodval", "report"):
+        engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+        (settled,) = [job for job in store.ledger(run_id).jobs if job.queue_name == queue]
+        _settle_without_output(store, run_id, store.claim(run_id, "runner", job_id=settled.job_id))
+    report = settled
+
+    refuting = {"item": "console is a decoy", "status": "safe", "target": "h", "check_id": "DECOY"}
+    refuted = {**finding, "ceded": [{"subject": "the console accepts a login", "refuted": True,
+                                     "owner_verdict_id": result_identity(refuting)}]}
+    results.write_text(json.dumps([refuted, refuting]), encoding="utf-8")
+    assert not store.queue_settled(run_id, "verify")
+    assert verify_job().status == "pending"
+    assert store._job(store.ledger(run_id), report.job_id).status == "completed"  # waits for the ruling
+
+    _answer_the_challenges(store, run_id)
+    assert verify_job().status == "completed"
+    assert store.queue_settled(run_id, "verify")
+    assert store._job(store.ledger(run_id), report.job_id).status == "pending"
+
+
+def test_a_report_written_before_another_finding_was_left_to_it_is_written_again_once(tmp_path):
+    """The run stops delivering the ceded finding's own report, so the one that carries it must hold its material:
+    otherwise a finding related late reaches nobody."""
+    runs_dir, run_id = _runs(tmp_path)
+    _write_state(runs_dir, run_id, phase="8", audit_done=True)
+    _write_plan(runs_dir, run_id, {"floor": []})
+    results = runs_dir / run_id / "check_results.json"
+    left = {"item": "console on the alias", "status": "inconclusive", "target": "h", "check_id": "ALIAS",
+            "reasoning": "the alias answered with a console"}
+    keeper = {**left, "item": "console on the origin", "check_id": "ORIGIN"}
+    results.write_text(json.dumps([left, keeper]), encoding="utf-8")
+    store = _store(runs_dir)
+
+    def reports():
+        engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+        return {job.queue_item: job for job in store.ledger(run_id).jobs if job.queue_name == "report"}
+
+    def write_up():
+        for job in reports().values():
+            if job.status == "pending":
+                claim = store.claim(run_id, "runner", job_id=job.job_id)
+                _settle_without_output(store, run_id, claim)
+
+    write_up()
+    results.write_text(json.dumps([
+        {**left, "left_to_report": "", "ceded": [
+            {"subject": "the open console", "owner_verdict_id": result_identity(keeper), "shown_by": "one console"}]},
+        keeper,
+    ]), encoding="utf-8")
+
+    assert {item: job.status for item, job in reports().items()} == {
+        "console on the alias": "completed", "console on the origin": "pending"}
+
+    write_up()
+    assert {job.status for job in reports().values()} == {"completed"}
+
+    # Its report is withdrawn once the keeper's holds it, and is owed anew when the keeper is cleared.
+    store.withdraw_report(run_id, result_identity(left))
+    assert {job.status for job in reports().values()} == {"completed"}
+    ceded = json.loads(results.read_text(encoding="utf-8"))[0]
+    results.write_text(json.dumps([ceded, {**keeper, "status": "safe"}]), encoding="utf-8")
+    assert {item: job.status for item, job in reports().items()} == {
+        "console on the alias": "pending", "console on the origin": "completed"}
+
+
+def test_a_report_is_written_again_when_a_finding_left_to_it_is_no_longer_confirmed(tmp_path):
+    """The report presents that finding's place as affected, and nothing else would correct it."""
+    runs_dir, run_id = _runs(tmp_path)
+    _write_state(runs_dir, run_id, phase="8", audit_done=True)
+    _write_plan(runs_dir, run_id, {"floor": []})
+    results = runs_dir / run_id / "check_results.json"
+    keeper = {"item": "origin", "status": "inconclusive", "target": "h", "check_id": "ORIGIN", "reasoning": "seen"}
+    left = {**keeper, "item": "alias", "check_id": "ALIAS", "status": "vuln",
+            "ceded": [{"subject": "the open console", "owner_verdict_id": result_identity(keeper)}]}
+    results.write_text(json.dumps([left, keeper]), encoding="utf-8")
+    store = _store(runs_dir)
+
+    def keeper_report():
+        engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+        return next((job for job in store.ledger(run_id).jobs
+                     if job.queue_name == "report" and job.queue_item == "origin"), None)
+
+    assert keeper_report() is None  # waits for the challenge of the finding left to it
+    _answer_the_challenges(store, run_id)
+    _answer_the_re_tests(store, run_id)
+    _settle_without_output(store, run_id, store.claim(run_id, "runner", job_id=keeper_report().job_id))
+    assert keeper_report().status == "completed"
+
+    rows = json.loads(results.read_text(encoding="utf-8"))
+    results.write_text(json.dumps([{**rows[0], "status": "inconclusive"}, *rows[1:]]), encoding="utf-8")
+
+    assert keeper_report().status == "pending"
+
+
+def test_a_report_is_not_asked_for_a_finding_another_report_carries(tmp_path):
+    runs_dir, run_id = _runs(tmp_path)
+    _write_state(runs_dir, run_id, phase="8", audit_done=True)
+    keeper = {"item": "origin", "status": "inconclusive", "target": "h", "check_id": "ORIGIN", "reasoning": "seen"}
+    left = {**keeper, "item": "alias", "check_id": "ALIAS", "left_to_report": "",
+            "ceded": [{"subject": "the open console", "owner_verdict_id": result_identity(keeper)}]}
+    (runs_dir / run_id / "check_results.json").write_text(json.dumps([left, keeper]), encoding="utf-8")
+
+    with pytest.raises(JobInvalid, match="written up in the report on origin"):
+        _store(runs_dir).update_queues(run_id, {"report": {"add": ["alias"]}})
+
+
+def _settle_without_output(store, run_id, claim):
+    """Settle a derived job whose stored result another test covers."""
+    with store._ledger_lock(run_id):
+        ledger = store._load_ledger(run_id)
+        store._job(ledger, claim.job_id).required_outputs = []
+        store._write_ledger(run_id, ledger)
+    store.complete(run_id, claim.job_id, claim.claim_token, {"outcome": "settled"})
+
+
 def _answer_the_challenges(store, run_id):
     """Answer every open verify job with the artifact its applicator writes, before findings are written up."""
     from dastlib.domain.verify_artifact_models import VerificationArtifact
@@ -5729,8 +5865,8 @@ def test_a_run_wide_verdict_file_reaches_a_job_as_the_answer_to_its_own_question
     ]
 
     settled = agent_input_context_mod._settled_ledger(rows)
-    assert [row["item"] for row in settled] == ["login", "orders", "export"]
-    assert all("reasoning" not in row for row in settled)
+    assert [row.item for row in settled] == ["login", "orders", "export"]
+    assert all("reasoning" not in row.model_dump() for row in settled)
 
     findings = agent_input_context_mod._findings_only(rows)
     assert [row.item for row in findings] == ["orders", "export"]
@@ -6192,6 +6328,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
             agent_contract="skill-revision",
             inputs=[".claude/commands/checks/authn.md"],
         ),
+        "queue-review": WorkflowJob(job_id="queue-review", agent_contract="queue-review"),
         "repair": WorkflowJob(
             job_id="repair",
             agent_contract="repair",
@@ -6622,21 +6759,19 @@ def test_a_settle_mints_the_child_jobs_its_result_publishes(tmp_path):
 
     layout, store, claim, decision, result_file = _research_job_minting_a_check(tmp_path)
     _sealed_launch(layout, decision.run_id)
-    before = {row.job_id for row in store.ledger(decision.run_id).jobs}
 
     status = registry_mod._run_workflow_apply(_apply_args(decision.run_id, claim, result_file), _apply_runtime(layout))
 
     assert status == 0
-    minted = [row for row in store.ledger(decision.run_id).jobs if row.job_id not in before]
+    minted = [row.proposal for row in store.ledger(decision.run_id).waiting_questions]
     assert [row.agent_contract for row in minted] == ["check"], (
         "the child check the result published did not reach the ledger"
     )
     assert minted[0].origin == "agent"
 
 
-def test_an_admitted_discovery_lead_becomes_the_next_runnable_check(tmp_path):
-    """A discovery result is valuable only if its admitted lead crosses the real result/store/dispatcher
-    boundary and reaches a check agent with the exact obligation needed to settle it."""
+def _a_discovery_lead_up_for_review(tmp_path):
+    """A Phase 6 run whose discovery published one lead through the real result boundary, with its review handed out."""
     from dastlib.workflow import agent_result as agent_result_mod
 
     runs_dir, run_id = _runs(tmp_path)
@@ -6696,7 +6831,26 @@ def test_an_admitted_discovery_lead_becomes_the_next_runnable_check(tmp_path):
     }
 
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=raw_result) == "completed"
-    child = next(row for row in store.ledger(run_id).jobs if row.parent_job_id == parent.job_id)
+    (question,) = store.ledger(run_id).waiting_questions
+    child = question.proposal
+    # The phase's own discovery pass is still owed, and a review waits until the phase has no work left.
+    own_pass = _advance(store, run_id, _Stages(runs_dir, run_id), mode="attended")
+    assert own_pass.work_order.agent_contract == "discovery"
+    store.complete(run_id, own_pass.job_id, own_pass.claim_token, {"outcome": "settled"})
+    review = _advance(store, run_id, _Stages(runs_dir, run_id), mode="attended")
+    assert review.work_order.agent_contract == "queue-review"
+    return runs_dir, run_id, store, parent, child, review
+
+
+def test_an_admitted_discovery_lead_becomes_the_next_runnable_check(tmp_path):
+    """A discovery result is valuable only if its admitted lead crosses the real result/store/dispatcher
+    boundary and reaches a check agent with the exact obligation needed to settle it."""
+    runs_dir, run_id, store, parent, child, review = _a_discovery_lead_up_for_review(tmp_path)
+    store.record_question_reviews(run_id, [QuestionRuling(
+        question=child.job_id, title="Another tenant's id", decision="new", grounds="lead",
+        reason="the response exposed another tenant id",
+    )])
+    store.complete(run_id, review.job_id, review.claim_token, {"outcome": "settled"})
     handed = _advance(store, run_id, _Stages(runs_dir, run_id), mode="attended")
 
     assert handed.kind == "RUN_AGENT"
@@ -6707,6 +6861,22 @@ def test_an_admitted_discovery_lead_becomes_the_next_runnable_check(tmp_path):
     assert handed.work_order.agent_contract == "check"
     assert handed.work_order.agent_execution_version == 1
     assert handed.work_order.required_outputs == ["verdicts:inputs"]
+
+
+def test_a_lead_whose_review_keeps_failing_is_checked_all_the_same(tmp_path):
+    """One lost session costs the review a retry, not the review; when every retry is lost, the lead still runs."""
+    runs_dir, run_id, store, _parent, child, review = _a_discovery_lead_up_for_review(tmp_path)
+
+    handouts = 0
+    handed = review
+    while handed.job_id == review.job_id:
+        handouts += 1
+        assert handouts <= RetryPolicy().max_attempts, "the review was handed out past its bound"
+        store.fail(run_id, handed.job_id, handed.claim_token, {"outcome": "failed", "detail": "the session was lost"})
+        handed = _advance(store, run_id, _Stages(runs_dir, run_id), mode="attended")
+
+    assert handouts == RetryPolicy().max_attempts
+    assert (handed.kind, handed.job_id) == ("RUN_AGENT", child.job_id)
 
 
 def test_a_settle_refuses_to_mint_work_against_a_launch_edited_after_admission(tmp_path):
@@ -7068,7 +7238,8 @@ def test_every_contracts_agent_schema_omits_exactly_what_that_contract_refuses()
             # The sibling proves the walk reaches the payload model at all: without it, a schema that
             # declared no payload properties whatsoever would satisfy the assertion above.
             sibling = {"report": "finding", "close": "check_id", "skill-revision": "addressed",
-                       "skill-audit": "defects"}.get(name, "new_checks")
+                       "skill-audit": "defects", "check": "evidence_seqs",
+                       "prodval": "evidence_seqs"}.get(name, "new_checks")
             assert sibling in everywhere, (
                 f"{name}'s payload model is absent from the schema, so withholding proves nothing"
             )
@@ -7291,6 +7462,52 @@ def test_an_inconclusive_report_job_publishes_its_lead_and_announces_it(tmp_path
              if event.operation == "finding-stored"]
     assert lines and "inconclusive finding stored" in lines[-1], \
         f"the operator was not told a lead was raised: {lines!r}"
+
+
+@pytest.mark.parametrize("raised_for_it", [True, False])
+def test_a_written_report_replaces_the_ones_the_run_no_longer_stands_behind(tmp_path, monkeypatch, raised_for_it):
+    """Its own of the other kind, from before a ruling, and that of a finding left to it. Every reader lists what the
+    report tree holds. A report not yet written from the finding left to it replaces only its own."""
+    from dastlib.domain.finding_models import CuratedFinding, InconclusiveFinding
+    from dastlib.workflow import agent_result_evidence as result_evidence_mod
+
+    item, left_item = "Possible cross-tenant object read", "Object read on the alias"
+    agent_result_mod, layout, store, claim, decision = _report_strategy_fixture(
+        tmp_path, monkeypatch, item, kind="inconclusive")
+    keeper = {"target": "https://qa.example.test", "item": item, "check_id": "KEEP", "status": "inconclusive",
+              "reasoning": "the lookup precedes the tenant check"}
+    left = {**keeper, "item": left_item, "check_id": "LEFT", "left_to_report": "",
+            "ceded": [{"subject": "the lookup", "owner_verdict_id": result_identity(keeper)}]}
+    pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).write_text(json.dumps([keeper, left]))
+    with store._ledger_lock(decision.run_id):
+        ledger = store._load_ledger(decision.run_id)
+        job = store._job(ledger, claim.job_id)
+        job.queue_name, job.source_verdict_id = "report", result_identity(keeper)
+        job.raised_for = {result_identity(left): ["inconclusive", "whole", "the lookup"]} if raised_for_it else {}
+        store._write_ledger(decision.run_id, ledger)
+    lead = _inconclusive_report_result(decision, claim, item)
+    curated = _curated_report_result(decision, claim, item)["payload"]["finding"]
+    for finding in (
+        CuratedFinding.model_validate({**curated, "asset": keeper["target"]}),
+        InconclusiveFinding.model_validate(
+            {**lead["payload"]["finding"], "source_item": left_item, "title": left_item}),
+    ):
+        result_evidence_mod.artifact_store_mod.store_finding(
+            finding, run_id=decision.run_id, redactor=ProjectRedactor((), ()),
+            **result_evidence_mod._finding_publication(layout))
+
+    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=lead) == "completed"
+    withdraw_replaced(store, decision.run_id, layout=layout)
+
+    stored = finding_sidecar.for_run(layout.reports_dir, decision.run_id)
+    assert [(row.source_item, row.inconclusive) for row in sorted(stored, key=lambda row: row.source_item)] == (
+        [(item, True)] if raised_for_it else [(left_item, True), (item, True)])
+    assert len(list(pathlib.Path(layout.reports_dir).rglob("*.html"))) == len(stored)
+
+    pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).write_text(
+        json.dumps([{**keeper, "status": "safe"}, {**left, "status": "safe"}]))
+    withdraw_replaced(store, decision.run_id, layout=layout)
+    assert finding_sidecar.for_run(layout.reports_dir, decision.run_id) == [], "a cleared finding is still shown"
 
 
 def test_report_strategy_refuses_a_schema_valid_kind_for_the_wrong_source_status(tmp_path):
@@ -7575,9 +7792,10 @@ def test_an_attended_answer_naming_an_unrecorded_owner_goes_back_to_its_session(
     assert status and held.status == "running"
 
 
-def test_a_re_test_job_that_settles_after_the_report_updates_the_published_finding(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reported_by", ["its own report", "the report it was left to"])
+def test_a_re_test_job_that_settles_after_the_report_updates_the_published_finding(tmp_path, monkeypatch, reported_by):
     """A re-test that spent its attempts releases the report, and a person may hand it out again afterwards.
-    Its answer has to reach the report the client reads, not only the recorded verdicts."""
+    Its answer has to reach the report the client reads, whichever verdict that is written from."""
     from types import SimpleNamespace
 
     from dastlib.domain.finding_models import CuratedFinding
@@ -7598,7 +7816,17 @@ def test_a_re_test_job_that_settles_after_the_report_updates_the_published_findi
         result_evidence_mod.finding_reports_mod, "render_finding",
         lambda _connection, _run_id, finding, _output, **_kwargs: f"<html>{finding.summary}</html>",
     )
-    finding = _curated_report_result(decision, claim, "delegated object")["payload"]["finding"]
+    reported = "delegated object"
+    path = pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id))
+    (source,) = json.loads(path.read_text(encoding="utf-8"))
+    rows = [{**source, "status": "vuln"}]
+    if reported_by != "its own report":
+        reported = "the same object elsewhere"
+        keeper = {"target": "qa-source", "item": reported, "check_id": "KEEP", "status": "vuln", "reasoning": "seen"}
+        rows = [{**rows[0], "left_to_report": "", "ceded": [
+            {"subject": "the lookup", "owner_verdict_id": result_identity(keeper)}]}, keeper]
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    finding = _curated_report_result(decision, claim, reported)["payload"]["finding"]
     result_evidence_mod.artifact_store_mod.store_finding(
         CuratedFinding.model_validate({**finding, "asset": "qa-source"}), run_id=decision.run_id,
         redactor=ProjectRedactor((), ()), **result_evidence_mod._finding_publication(layout),
@@ -7891,8 +8119,9 @@ def test_proposals_each_naming_several_inputs_do_not_reject_the_parent_result(tm
 
     jobs = store.ledger(decision.run_id).jobs
     assert next(job for job in jobs if job.job_id == claim.job_id).status == "completed"
-    children = [job for job in jobs if job.parent_job_id == claim.job_id]
+    children = [row.proposal for row in store.ledger(decision.run_id).waiting_questions]
     assert len(children) == 2
+    assert {job.parent_job_id for job in children} == {claim.job_id}
     assert {tuple(job.inputs) for job in children} == {source_files, two_accounts}
     assert all(job.status == "pending" for job in children)
 
@@ -8565,48 +8794,23 @@ def test_repair_records_a_missing_host_tool_without_requesting_or_misclassifying
     assert json.loads(growth.read_text(encoding="utf-8"))["tools"][0]["outcome"] == "not-attempted-on-tier"
 
 
-def test_discovery_drops_a_withheld_candidate_field_and_names_the_drop(tmp_path):
-    """A lead travels as a pending `new_checks` row, and the discovery schema offers no field for it
-    anywhere else. A result that carries one anyway is settled without judgement: the field is dropped,
-    the drop is named so the run announces it, and the job is not failed.
+def test_a_result_field_its_contract_withholds_is_dropped_wherever_it_stands_and_named():
+    """A session is not offered such a field, so stating one costs the result that field and nothing else: kept, a
+    check could cancel its own report in the queue review's name; refused, the research beside it would be lost."""
+    from dastlib.workflow.agent_result_validation import without_withheld_fields
 
-    Refusing cost one run three attempts on this exact field, because the schema the agent was handed
-    still offered it — the schema and the acceptance rule now come from the same contract.
-    """
-    from types import SimpleNamespace
+    discovery = {"payload": {"versions": [{"component": "edge"}], "candidate_findings": [{"item": "bypass"}]}}
+    check = {"payload": {"verdicts": [{"status": "vuln", "left_to_report": "", "ceded": [
+        {"subject": "console", "owner_verdict_id": "V", "refuted": True}]}]}}
 
-    from dastlib.domain import artifact_models
-
-    discovery = artifact_models.DiscoveryArtifact.model_validate(
-        {
-            "versions": [{"component": "edge", "version": "1.2.3"}],
-            "candidate_findings": [
-                {
-                    "item": "possible authorization bypass",
-                    "status": "pending",
-                    "detail": "needs independent challenge",
-                }
-            ],
-        }
-    )
-
-    prepared = agent_result_evidence_mod.prepare_discovery(
-        object(),
-        SimpleNamespace(runs_dir=str(tmp_path / "runs"), target_specs_dir=""),
-        "run-1",
-        WorkflowJob(job_id="discovery", phase="6"),
-        discovery,
-        lambda text: text,
-    )
-
-    assert prepared.dropped_fields == ("candidate_findings",), (
-        "the drop was not named, so the run would swallow the field in silence"
-    )
-    stored = prepared.artifact.model_dump(by_alias=True, exclude_unset=True)
-    assert "candidate_findings" not in stored
-    assert stored["versions"] == [{"component": "edge", "version": "1.2.3"}], (
-        "dropping the withheld field cost the result the research it did carry"
-    )
+    assert without_withheld_fields(discovery, "discovery") == (
+        {"payload": {"versions": [{"component": "edge"}]}}, ("candidate_findings",))
+    assert without_withheld_fields(check, "check") == (
+        {"payload": {"verdicts": [{"status": "vuln", "ceded": [{"subject": "console", "owner_verdict_id": "V"}]}]}},
+        ("refuted",))
+    # An accepted answer published again holds what the host wrote into those fields itself.
+    drafted = {"payload": {"path": "skill.md", "content": "the drafted body"}}
+    assert without_withheld_fields(drafted, "skill-revision", accepted=True) == (drafted, ())
 
 
 _FAILED_REMOVAL = {
@@ -8639,7 +8843,7 @@ def test_a_close_result_lands_both_phase_nine_artifacts_whichever_way_it_settles
         "close",
         job_id=engine_jobs_mod.SKILL_GROWTH_JOB,
         phase="9",
-        prepared_context={"discovery_tool_growth": {"tool_growth": []}},
+        prepared_context={"discovery_tool_growth": {"discovery": {}, "tool_growth": []}},
         job_fields={"required_outputs": ["artifacts/cleanup.json", "artifacts/skill-growth.json"]},
     )
     run_id, runs_dir = decision.run_id, layout.runs_dir
@@ -9067,8 +9271,8 @@ def test_in_flight_checks_lists_open_check_jobs_only(tmp_path):
         }
     )
 
-    assert {r["skill"] for r in out} == {"xss", "idor"}
-    assert all(len(r["objective"]) <= 200 for r in out)
+    assert {row.skill for row in out} == {"xss", "idor"}
+    assert all(len(row.objective) <= 200 for row in out)
 
 
 def test_a_discovery_packet_carries_the_in_flight_check_jobs(tmp_path):

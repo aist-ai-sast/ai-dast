@@ -7,7 +7,7 @@ import hashlib
 import json
 from enum import StrEnum
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, run_folder
 from dastlib.domain import (
     check_result_models,
     workflow_models as workflow_models_mod,
@@ -256,9 +256,7 @@ def expected_result_check_ids(runs_dir, run_id, job, *, results=None):
 
 def missing_published_results(runs_dir, run_id):
     """Completed check obligations whose owned result disappeared from the canonical registry."""
-    ledger = workflow_models_mod.JobLedger.model_validate(
-        kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), {})
-    )
+    ledger = ledger_view_mod.projected_ledger(runs_dir, run_id)
     results = _recorded_results(runs_dir, run_id)
     missing = []
     for job in ledger.jobs:

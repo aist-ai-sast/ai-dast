@@ -4,6 +4,7 @@ import json
 from dastlib.domain.production_surface import ProductionSurface
 from dastlib.findings import (
     agent_attribution as agent_attribution_mod,
+    check_publication as check_publication_mod,
     production_gate as production_gate_mod,
     run_insights as run_insights_mod,
 )
@@ -169,16 +170,10 @@ def test_prod_validation_counts_each_answer_its_rows_settle(isolated_dast):
             },
         ],
     )
-    isolated_dast.run("reindex")
-    runtime = isolated_dast.load_runtime()
-    connection = runtime.open_connection()
-    try:
-        # The run tested the `api` asset on qa; production carries it at its own address.
-        prod_validation = production_gate_mod.prod_validation(
-            connection, run_id,
-            production=ProductionSurface(addresses={"api": "prod.api.example"}, tested={"api": "qa.api.example"}))
-    finally:
-        connection.close()
+    # The run tested the `api` asset on qa; production carries it at its own address.
+    prod_validation = production_gate_mod.prod_validation(
+        check_publication_mod.recorded_results(isolated_dast.load_runtime().layout.runs_dir, run_id),
+        production=ProductionSurface(addresses={"api": "prod.api.example"}, tested={"api": "qa.api.example"}))
 
     assert prod_validation.findings == 3
     assert prod_validation.counts == {

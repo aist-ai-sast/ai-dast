@@ -19,7 +19,8 @@ affected asset remains reportable location data.
 After all report jobs settle, Phase 8 runs `dast export-findings <run_id> --format generic-aist` once.
 The exporter selects a `vuln` verdict unless its `check_id` starts with `PRODVAL-` or `FIX-COMMIT`; it also
 selects an `inconclusive` verdict under that same exclusion when either `hypothesis` or `reasoning` is
-nonblank. `safe`, `not-tested`, and unreasoned inconclusive rows are not findings. Each selected verdict
+nonblank. A verdict that owes no report of its own, because other verdicts' reports carry everything it states
+(`phase-8.md`), is not selected. `safe`, `not-tested`, and unreasoned inconclusive rows are not findings. Each selected verdict
 must carry one nonblank, registered `check_id` and join exactly one curated sidecar by exact `source_item`
 and `asset`. The exporter validates the existing report model and writes
 `generic-aist-report.json`.

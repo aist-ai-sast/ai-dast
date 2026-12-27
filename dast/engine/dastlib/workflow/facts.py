@@ -14,11 +14,9 @@ from dastlib.domain import (
 )
 from dastlib.domain.agent_execution_models import AgentEngagementBoundary
 from dastlib.domain.artifact_models import TrackerSyncStatus
-from dastlib.domain.check_result_models import VerdictStatus, is_derived_check_id
 from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import DerivedQueueName, LaunchMode, ScopeRelations
-from dastlib.findings import run_insights as run_insights_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
@@ -339,29 +337,6 @@ def engagement_assets(runs_dir, run_id):
     return armed_assets(runs_dir, run_id)
 
 
-def queue_candidates(queue_name, rows, *, production=None):
-    """Return distinct assigned verdicts owing the named derived queue."""
-    if queue_name == DerivedQueueName.PRODVAL:
-        return verdict_queues_mod.prodval_candidates(rows, production=production)
-    candidates = []
-    seen = set()
-    for row in rows.rows:
-        # Never promote a damaged raw verdict with no check identity.
-        if not str(row.check_id or "").strip():
-            continue
-        if queue_name == DerivedQueueName.REPORT:
-            owes = run_insights_mod.qualifies_for_report(
-                row.status, row.check_id, row.hypothesis, row.reasoning, item=row.item
-            )
-        else:
-            owes = row.status == VerdictStatus.VULN and not is_derived_check_id(row.check_id)
-        candidate = verdict_queues_mod.VerdictCandidate(row.item, row.target, row.identity)
-        if owes and row.item and candidate not in seen:
-            seen.add(candidate)
-            candidates.append(candidate)
-    return tuple(candidates)
-
-
 def queue_candidates_for_run(runs_dir, run_id, queue_name, rows):
     """Resolve queue candidates against the run's immutable production surface.
 
@@ -373,4 +348,4 @@ def queue_candidates_for_run(runs_dir, run_id, queue_name, rows):
     production = None
     if queue_name == DerivedQueueName.PRODVAL:
         production = targets_mod.projected_production_surface(runs_dir, run_id)
-    return queue_candidates(queue_name, rows, production=production)
+    return verdict_queues_mod.queue_candidates(queue_name, rows, production=production)

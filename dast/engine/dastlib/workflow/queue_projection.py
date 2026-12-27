@@ -41,7 +41,14 @@ from dastlib.findings import check_publication
 from dastlib.observability import token_usage
 from dastlib.registry import targets
 from dastlib.run import session_registry
-from dastlib.workflow import facts, queue_descriptor, queue_presentation, queue_subjects, skill_arguments
+from dastlib.workflow import (
+    facts,
+    queue_decisions,
+    queue_descriptor,
+    queue_presentation,
+    queue_subjects,
+    skill_arguments,
+)
 from dastlib.workflow.engine_models import WaitReason
 from dastlib.workflow.errors import JobInvalid
 from dastlib.workflow.store_core import job_is_due
@@ -204,10 +211,16 @@ class WorkflowQueueProjectionMixin:
         subjects = queue_subjects.SubjectResolver(self.runs_dir, run_id, results=results)
         # The token collector's published sample: the one source of every token figure on the page.
         report = token_usage.read(self.runs_dir, run_id)
+        work_subjects = {job.job_id: subjects.for_job(job) for job in (*ledger.jobs, *planned)}
+        decisions = queue_decisions.ReviewDecisions(ledger, results, {
+            **{row.proposal.job_id: row.proposal.objective for row in ledger.rejected_proposals if not row.resolved_at},
+            **{job.job_id: job.objective for job in (*ledger.jobs, *planned)},
+        }, work_subjects)
         entries = [
-            *self._job_rows(run_id, ledger, planned, subjects=subjects, terminal=frozen, report=report),
+            *self._job_rows(run_id, ledger, planned, work_subjects=work_subjects, decisions=decisions,
+                            terminal=frozen, report=report),
             *self._hold_rows(run_id, ledger),
-            *self._proposal_rows(run_id, ledger, item_id),
+            *self._proposal_rows(run_id, ledger, item_id, decisions),
         ]
         vocabulary = queue_descriptor.vocabulary()
         history = collections.defaultdict(list)
@@ -255,7 +268,7 @@ class WorkflowQueueProjectionMixin:
         )
 
 
-    def _job_rows(self, run_id, ledger, planned, *, subjects, terminal, report):
+    def _job_rows(self, run_id, ledger, planned, *, work_subjects, decisions, terminal, report):
         execution = session_registry.execution_by_job(self.runs_dir, run_id)
         measured = report.session_usage()
         jobs_by_id = {job.job_id: job for job in (*ledger.jobs, *planned)}
@@ -268,7 +281,6 @@ class WorkflowQueueProjectionMixin:
         for job in (*ledger.jobs, *planned):
             row = job.model_dump(mode="json", include=set(self._PUBLIC_JOB_FIELDS))
             allowed = self._allowed_actions(job)
-            work_subjects = subjects.for_job(job)
             row.update(
                 item_id=job.job_id,
                 type=QueueRowKind.PLANNED if job in planned else QueueRowKind.JOB,
@@ -280,9 +292,11 @@ class WorkflowQueueProjectionMixin:
                 actions=queue_descriptor.job_affordances(run_id, job, allowed),
                 wait_reason=self._wait_reason(ledger, job, now=now, blocked=blocked,
                                               running=running, capacity=capacity),
-                work_subjects=work_subjects,
+                work_subjects=work_subjects[job.job_id],
                 presentation=queue_presentation.job_presentation(
-                    job, work_subjects, vocabulary, terminal=terminal, spend=report.by_job.get(job.job_id),
+                    job, work_subjects[job.job_id], vocabulary, terminal=terminal,
+                    spend=report.by_job.get(job.job_id),
+                    sections=decisions.for_job(job),
                 ),
                 **_spend(job, execution.get(job.job_id, []), run_over=terminal, report=report,
                          measured=measured).fields(),
@@ -351,13 +365,17 @@ class WorkflowQueueProjectionMixin:
             }))
         return rows
 
-    def _proposal_rows(self, run_id, ledger, item_id):
+    def _proposal_rows(self, run_id, ledger, item_id, decisions):
         """Retained leads. The authored bytes travel only when the operator asked for that one lead."""
         return [
             QueueRow.model_validate({
                 "item_id": row.proposal.job_id,
                 "type": QueueRowKind.PROPOSAL,
-                "status": QueueRowStatus.PROPOSAL_RETAINED,
+                "status": (status := QueueRowStatus.QUESTION_WAITING if row.is_waiting
+                           else QueueRowStatus.PROPOSAL_RETAINED),
+                "phase": row.proposal.phase,
+                "parent_job_id": row.proposal.parent_job_id,
+                "presentation": queue_presentation.proposal_presentation(status, decisions.for_question(row)),
                 "reason": row.reason,
                 "objective": row.proposal.objective,
                 "skill": row.proposal.skill,

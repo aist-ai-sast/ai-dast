@@ -9,6 +9,7 @@ from dastlib.domain import agent_execution_models
 from dastlib.domain.agent_execution_models import ToolOutcome, is_package_name
 from dastlib.run import activity_evidence as activity_evidence_mod, host_toolchain as host_toolchain_mod
 from dastlib.workflow.agent_input_context import is_unread
+from dastlib.workflow.agent_input_models import CloseContext
 from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
     PreparedToolGrowth,
@@ -22,18 +23,17 @@ def close_tool_estate(layout, decision):
             decision.agent_input,
             extra="forbid",
         )
+        supplied = CloseContext.handed(packet, "discovery_tool_growth")
     except Exception as error:
         raise AgentResultInvalid(f"prepared close input is unavailable: {error}") from error
-    supplied = packet.prepared_context.get("discovery_tool_growth")
-    artifacts = supplied.get("tool_growth") if isinstance(supplied, dict) else []
-    if not isinstance(artifacts, list) or not artifacts:
+    if supplied is None or not supplied.tool_growth:
         return ()
     try:
         return host_toolchain_mod.assess_tool_growth(
             layout.project_root,
             [
                 agent_execution_models.AgentToolGrowthArtifact.model_validate(artifact)
-                for artifact in artifacts
+                for artifact in supplied.tool_growth
                 if not is_unread(artifact)
             ],
         )

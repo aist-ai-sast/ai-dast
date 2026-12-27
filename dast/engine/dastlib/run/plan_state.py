@@ -681,36 +681,17 @@ def _assets_of(inputs, workspace_dir):
         inputs.target_spec, workspace_dir=workspace_dir, findings=findings)
 
 
-def _backlog_plan_row(backlog_row, default_asset):
-    """A drained backlog lead as an explore-section plan row, carrying its stable id so its verdict
-    reconciles the lead out of the backlog on a later run."""
-    return plan_models_mod.PlanRow(
-        id=backlog_row.check_id,
-        check_id=backlog_row.check_id,
-        item=backlog_row.item,
-        skill=backlog_row.skill,
-        scope=backlog_row.scope,
-        repository=backlog_row.repository,
-        rationale=backlog_row.rationale,
-        status=PlanRowStatus.PENDING,
-        source_run=backlog_row.source_run,
-        origin=plan_models_mod.PlanRowOrigin.BACKLOG,
-        target=backlog_row.scope or default_asset,
-    )
-
-
 def _budget_worklist(
-    floor_rows, explore_rows, change_driven_rows, backlog_rows, *, target_spec, parameters, org_default
+    floor_rows, explore_rows, change_driven_rows, *, target_spec, parameters, org_default
 ):
     """Defer the checks this run has no budget to populate, so the run's total honours the limit.
 
     The limit caps the whole worklist, floor included, so it outranks the floor. Priority when the
     budget cannot hold everything: floor first and, within it, the least-recently-tested rows so floor
     work rotates and nothing starves; then this run's change-driven work (drift re-derivation may not
-    reproduce); then owed backlog leads (durable — a deferred one keeps its backlog row); then fresh
-    exploration (rotation re-materialises it next run). Rows past the room are settled
+    reproduce); then fresh exploration (rotation re-materialises it next run). Rows past the room are settled
     `deferred-rotation` in place — nothing launches them, the audit does not hold the run to them, and
-    the next run against this target picks them up first.
+    the next run's plan derives them again, the least recently tested floor rows first.
     """
     budget = check_backlog_mod.resolve_budget(target_spec, parameters, org_default=org_default)
 
@@ -724,7 +705,7 @@ def _budget_worklist(
         if row.status == PlanRowStatus.DONE
     )
     floor_pending = sorted(pending(floor_rows), key=lambda row: (row.last_tested or "", row.id))
-    ordered = floor_pending + pending(change_driven_rows) + list(backlog_rows) + pending(explore_rows)
+    ordered = floor_pending + pending(change_driven_rows) + pending(explore_rows)
     _kept, deferred = check_backlog_mod.apply_budget(
         budget=budget, already_populated=already_populated, ordered_pending=ordered
     )
@@ -794,9 +775,6 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
         tracker_status = artifact_models_mod.TrackerSyncStatus.DISABLED.value
     regression_rows.extend(tracker_rows)
     change_driven_rows, change_analysis = _change_driven_rows(inputs, runs_dir, run_id)
-    # Owed leads carried from earlier runs against this target lead the explore section; then the
-    # per-run budget defers whatever discretionary work will not fit above the floor.
-    backlog_rows = [_backlog_plan_row(row, default_asset) for row in check_backlog_mod.drain(history_db, target_name)]
     org_default = org_config_mod.check_budget_default(
         org_config_mod.load_org_config(getattr(layout, "project_root", ""))
     )
@@ -805,7 +783,7 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
     unperformable = _settle_rows_this_run_cannot_perform(
         runs_dir,
         run_id,
-        (floor_rows, explore_rows, regression_rows, change_driven_rows, backlog_rows),
+        (floor_rows, explore_rows, regression_rows, change_driven_rows),
         check_skill_path=check_skill_path,
         plan_values=bound_values,
     )
@@ -813,12 +791,10 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
         floor_rows,
         explore_rows,
         change_driven_rows,
-        backlog_rows,
         target_spec=target_spec,
         parameters=run_folder.run_parameters(runs_dir, run_id),
         org_default=org_default,
     )
-    explore_rows = backlog_rows + explore_rows
 
     plan = plan_builder_mod.build_check_plan(
         run_id=run_id,

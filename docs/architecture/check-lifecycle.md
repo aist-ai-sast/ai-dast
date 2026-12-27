@@ -82,6 +82,33 @@ reads — `"repository": "<repository>"`, spelled as the target declares it. A q
 repositories is two checks. The new check reads that repository's checkout, and a finding it produces
 is filed under that repository in the report delivered to the integrator.
 
+### How proposed checks reach the queue
+
+A check a session proposes in its result does not run at once; one added with `workflow-add-job` does, within the check
+limit. The proposed check waits, and when a phase from 6 up to, but not including, the closing one has no work left, one
+*queue review* session reads the questions and verdicts no earlier review has read. It contacts no target. It answers three things:
+
+- which questions repeat another one or are already settled by a recorded verdict; those get no check of their own;
+- what is known about each remaining question: whether the defect itself was seen, something pointed to it, or nothing
+  did, and what would stop the check in this run;
+- which single finding of one verdict another verdict states better or refutes. The first is then written up once; the
+  second goes to independent verification, which settles it.
+
+The engine places the questions from those facts, not from an opinion of their value: what can be settled now comes
+first, then a seen defect, then a lead, then untouched coverage. The run's check limit decides how many are admitted.
+What does not fit joins the waiting questions of the next run with the same authority that can perform it, a grade higher
+for each run that left it, and is reviewed there with that run's own. When a review fails, its new questions are
+admitted in the order they arrived; a carried one is placed by its earlier review, if it had one, and by how many runs
+left it; and every finding keeps its own report. A run that ends before it had a plan leaves every proposed check to
+the next run.
+
+A relation can be recorded, or fall away, after the work it concerns was done. The verification or report it bears on is
+then done again, once for each such change, if it is still owed. A report the run no longer stands behind is taken out
+of the report tree: that of a finding a ruling cleared, that of a finding left to other reports, once those are written
+with it, and the earlier one of a verdict whose report changed between confirmed and inconclusive. Every confirmed
+finding keeps its own production re-test, whichever report carries it. A report's production status is the worst of the
+places whose findings it states: its own, and those it states in another verdict's stead.
+
 ### Which new checks are admitted
 
 One rule applies to every route by which an agent adds check work — a finished check's follow-up, a

@@ -150,6 +150,16 @@ class MenuCoverage(ReportModel):
     untouched: list[str] = Field(default_factory=list)
 
 
+class QuestionOutcomes(ReportModel):
+    """How the proposed checks of one kind of grounds ended, against which the queue's order is judged."""
+
+    grounds: str
+    asked: int
+    checked: int
+    #: Verdicts of those checks by status.
+    verdicts: dict[str, int] = Field(default_factory=dict)
+
+
 class ExplorationMetrics(ReportModel):
     """How much of its floor and menu a run worked, and what it raised beyond them."""
 
@@ -161,6 +171,7 @@ class ExplorationMetrics(ReportModel):
     cve_swept: bool
     #: The audit's stricter bar: a sweep that pinned a version, or a reasoned n/a for a component-less target.
     cve_research_evidenced: bool
+    questions: list[QuestionOutcomes] = Field(default_factory=list)
 
 
 class RunReportData(ReportModel):

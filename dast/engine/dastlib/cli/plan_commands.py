@@ -57,13 +57,14 @@ def _run_plan_build(args, runtime):
     )
     if status:
         return status
-    # Leads proposed before this run knew what it can perform were retained for that reason alone; now
-    # that the plan has bound it, each is judged again. A run built by hand has no ledger to offer from.
+    # Leads proposed before this run knew what it can perform were refused for that reason alone; now
+    # that the plan has bound it, each is judged again and waits for a place. A run built by hand has no
+    # ledger to offer from.
     store = application_mod._store_for_existing_run(
         runtime, args.run_id, redactor=application_mod.host_redactor(runtime),
     )
     for job_id in store.readmit_retained_proposals(args.run_id):
-        print(f"plan-build: admitted retained lead {job_id}")
+        print(f"plan-build: retained lead {job_id} now waits for a place")
     return None
 
 

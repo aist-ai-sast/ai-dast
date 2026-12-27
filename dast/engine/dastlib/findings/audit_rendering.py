@@ -20,6 +20,9 @@ def _print_exploration_summary(metrics):
                 f"  explore not yet tested ({len(metrics.explore.untouched)}): "
                 f"{', '.join(metrics.explore.untouched[:30])}"
             )
+        for row in metrics.questions:
+            ended = " · ".join(f"{count} {status}" for status, count in sorted(row.verdicts.items())) or "no verdict"
+            print(f"  proposed checks, {row.grounds}: {row.checked}/{row.asked} ran · {ended}")
         if metrics.explore.done == 0 and metrics.novel == 0:
             print("  ⚠ run stayed at the floor — work the explore menu, run the CVE sweep, chase novel chains.")
 

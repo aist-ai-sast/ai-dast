@@ -185,9 +185,10 @@ event on the run's ledger and does not undo it:
   an immediate dispatch loop.
 - the run does not finish clean: required work that ended failed makes the run itself fail.
 
-A limit is enforced by the step that reaches it, for every job, required or not. A job the run does
-not require is not retried once it fails, and one whose policy makes failure terminal is not handed
-out again; either one that a failure brings to a limit is handed to a person like any other.
+A limit is enforced by the step that reaches it, for every job, required or not. The retry policy alone
+decides whether failed work is handed out again: a job the run does not require gets the same retries,
+and at its limit the run goes on without it. A job whose policy makes failure terminal is not handed out
+again. Either one that a failure brings to a limit is handed to a person like any other.
 
 ## Where the data lives
 

@@ -89,7 +89,7 @@ Before anything is published, the run is held against its own record. Each of th
 - a required check with no verdict
 - a verdict whose evidence does not appear in the command log
 - a confirmed finding with no step-by-step trace of how it was reached
-- an inconclusive lead with reasoning behind it but no written report
+- an inconclusive lead that owes a written report and has none
 - no evidenced search for newly published vulnerabilities against the deployed build
 - a target specification that changed after the run began
 
@@ -119,14 +119,13 @@ report delivered to the integrator does not carry it.
 A defect should be written up once. When a verdict [left part of what it
 examined](check-lifecycle.md#why-the-same-thing-is-not-tested-twice--and-not-wrongly-skipped) to
 another verdict of the run, the session writing its report is told which parts another report owns,
-and is directed to refer to that finding instead of writing them up again. A part is passed on only
-when its owning verdict qualifies for a report at the moment this report's input is built. If the
-owner does not — downgraded since, for instance — that part stays with the report of the verdict that
-examined it.
+and is directed to refer to that finding instead of writing them up again. A part is passed on to the
+report that carries its owning verdict's finding: the owner's own, or, when the owner's findings were
+all left to others, theirs. When no report carries it — the owner was downgraded since, for instance —
+or when the owner refutes the part, it stays with the verdict that examined it.
 
-That fallback holds only when the examining verdict is reported itself, and it may not be: its own
-status is decided by the parts it kept, not the ones it left. When neither verdict is reported, no
-report covers the part that was left.
+That verdict may not be reported itself: a check that leaves a part to another verdict sets its own
+status by the parts it kept. When neither is reported, no report covers the part.
 
 Severity is assessed from the perspective of the programme receiving it. A finding that reads
 dramatically but cannot be exploited to any real effect is worth less than an unglamorous

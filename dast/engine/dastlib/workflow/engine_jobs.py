@@ -62,8 +62,11 @@ ANNOUNCE_PHASE = "announce_phase"
 #: Take the artifact-backed facts again, because their artifact owners may have run earlier in this
 #: same dispatch. Performed on each visit to a phase, before that phase's stages are selected.
 REFRESH_ARTIFACT_FACTS = "refresh_artifact_facts"
-#: Offer and accept the delayed check backlog, on each visit to a phase, before its work is handed out.
+#: Offer what this run leaves to a later one and take up what earlier runs left, on each visit to a phase, before
+#: its work is handed out.
 RECONCILE_BACKLOG = "reconcile_backlog"
+#: Take the reports the run no longer stands behind out of the report tree.
+WITHDRAW_REPORTS = "withdraw_reports"
 
 
 StageFailed = engine_models_mod.StageFailed

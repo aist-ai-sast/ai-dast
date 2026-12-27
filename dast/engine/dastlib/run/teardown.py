@@ -11,14 +11,13 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from dastlib import kernel as kernel_mod, prepared_runbook, run_folder
+from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, prepared_runbook, run_folder
 from dastlib.domain import artifact_models as artifact_models_mod
 from dastlib.domain.agent_execution_models import SkillGrowthArtifact
 from dastlib.domain.artifact_models import CleanupDisposition
 from dastlib.domain.execution_state import OperationState
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.resource_vocabulary import ResourceKind
-from dastlib.domain.workflow_models import JobLedger
 from dastlib.run import (
     activity_evidence as activity_evidence_mod,
     artifact_facts as artifact_facts_mod,
@@ -292,9 +291,7 @@ def verify_cleanup(runs_dir, run_id, env_rules, *, job_id, attempt, raw=None) ->
     artifact, unreadable = _parsed(artifact_models_mod.CleanupArtifact, raw)
     recorded = {row.resource: row for row in artifact.resources} if artifact is not None else {}
     evidence = activity_evidence_mod.citable(runs_dir, run_id)
-    ledger = JobLedger.model_validate(kernel_mod.json_file_or_default(
-        run_folder.workflow_jobs_file(runs_dir, run_id), {},
-    ))
+    ledger = ledger_view_mod.projected_ledger(runs_dir, run_id)
     delegated = {
         operation.evidence_seq: operation.attempt
         for job in ledger.jobs if job.job_id == job_id

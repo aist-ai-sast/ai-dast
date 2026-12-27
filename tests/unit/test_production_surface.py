@@ -63,6 +63,7 @@ def test_a_finding_on_a_component_production_does_not_carry_owes_no_production_v
     from dastlib.domain import check_result_models, verdict_queues
     from dastlib.domain.analysis_models import PROD_NOT_VALIDATED
     from dastlib.domain.check_result_models import RecordedCheckResults
+    from dastlib.domain.workflow_models import DerivedQueueName
 
     surface = ProductionSurface(
         addresses={"site": "https://example.com"},
@@ -76,7 +77,7 @@ def test_a_finding_on_a_component_production_does_not_carry_owes_no_production_v
         {"check_id": "XSS-site", "item": "search", "target": "https://stage2.example.com/q", "status": "vuln"},
         {"check_id": "SIG-hooks", "item": "replay", "target": "https://hooks.stage2.example.net/cb", "status": "vuln"},
     ])
-    owed = verdict_queues.prodval_candidates(rows, production=surface)
+    owed = verdict_queues.queue_candidates(DerivedQueueName.PRODVAL, rows, production=surface)
     assert [candidate.item for candidate in owed] == ["search"]
     source = rows.rows[1]
     answer = check_result_models.production_answer(rows.rows, source, surface)

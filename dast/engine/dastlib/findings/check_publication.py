@@ -63,21 +63,37 @@ class CheckPublication:
     finding_key: str
 
 
-def _refuse_unrecorded_owners(check_record, recorded_results):
-    """A ceded subject names its owner by another verdict this run recorded with a verdict status, as the
-    `ceded` field states. An owner that is `not-tested` claims nothing, so the subject would be left to no one.
+def refuse_unusable_cedes(check_record, recorded_results):
+    """Every subject is ceded to another verdict this run recorded, and a wholly ceded one never leads back here.
+
+    A `not-tested` owner claims nothing, so its subject would be left to no one. Two verdicts wholly ceded to
+    each other would leave their finding with no report.
     """
-    owners = check_result_models_mod.VERDICT_STATUSES
+    statuses = check_result_models_mod.VERDICT_STATUSES
     refused = []
-    for row in check_record.ceded:
-        owner = recorded_results.select(verdict_id=row.owner_verdict_id) if row.owner_verdict_id else None
-        if owner is None or row.owner_verdict_id == check_record.identity or owner.status not in owners:
-            refused.append(row.owner_verdict_id)
+    for verdict_id in (row.owner_verdict_id for row in check_record.ceded):
+        other = recorded_results.select(verdict_id=verdict_id) if verdict_id else None
+        if other is None or verdict_id == check_record.identity or other.status not in statuses:
+            refused.append(verdict_id)
     if refused:
         raise ValueError(
-            "a ceded subject names an owner this run has not recorded as another verdict with status "
-            + ", ".join(owners) + ": " + ", ".join(refused)
+            "`ceded` names an owner this run has not recorded as another verdict with status "
+            + ", ".join(statuses) + ": " + ", ".join(refused)
         )
+    pending = [row.owner_verdict_id for row in check_record.ceded] if check_record.wholly_ceded else []
+    reached = set()
+    while pending:
+        verdict_id = pending.pop()
+        if verdict_id == check_record.identity:
+            raise ValueError(
+                f"nothing would be left to report on verdict {check_record.identity}: every subject of it goes to "
+                f"{', '.join(dict.fromkeys(row.owner_verdict_id for row in check_record.ceded))}, which in turn "
+                "leaves everything to it. State what remains of one of them, or name the relation in one direction"
+            )
+        other = recorded_results.select(verdict_id=verdict_id) if verdict_id not in reached else None
+        reached.add(verdict_id)
+        if other is not None and other.wholly_ceded:
+            pending.extend(row.owner_verdict_id for row in other.ceded)
 
 
 def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, load_json):
@@ -139,7 +155,7 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
         raise ValueError(f"check_id {check_id!r} does not name check work")
     if mismatch == result_identity_mod.RegisteredCheckMismatch.TARGET:
         raise ValueError(f"target does not match registered work {check_id!r}")
-    _refuse_unrecorded_owners(check_record, recorded_results)
+    refuse_unusable_cedes(check_record, recorded_results)
     same_item_elsewhere = tuple(
         row for row in recorded_results.rows if row.item == check_record.item and row.target != check_record.target
     )
@@ -354,6 +370,21 @@ def load_decisions(runs_dir, run_id):
         results = lifecycle_mod.load_json(run_folder.check_results_file(runs_dir, run_id), [])
         _require_result_array(results)
         return decision_view(results, _stored_decisions(runs_dir, run_id, results))
+
+
+def findings_missing_decision(runs_dir, run_id):
+    """The confirmed findings of a run with no authored decision trace that explains them.
+
+    The one answer the between-wave guard and the audit both hold a run to.
+    """
+    with lifecycle_mod.transaction(runs_dir, run_id):
+        results = recorded_results(runs_dir, run_id)
+        traces = analysis_models_mod.DecisionTraceSet.from_dict(load_decisions(runs_dir, run_id))
+    return tuple(
+        row for row in results.rows
+        if row.is_confirmed_finding
+        and ((trace := traces.get(row.identity)) is None or not trace.is_adequate_for_finding())
+    )
 
 
 def _store_decisions_projection(runs_dir, run_id, results):

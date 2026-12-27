@@ -81,6 +81,13 @@ def finding_sidecar(reports_dir, program, base_name):
     return tree_file(reports_dir, program, f"{base_name}.json")
 
 
+def remove_finding(reports_dir, program, base_name):
+    """Take one finding's report and its payload out of the tree; the payload first, which readers go by."""
+    for path in (finding_sidecar(reports_dir, program, base_name), finding_report(reports_dir, program, base_name)):
+        if os.path.exists(path):
+            os.remove(path)
+
+
 def report_slug(label):
     """`label` as the filesystem-safe word a report name carries: lower-case, dash-separated and bounded.
 

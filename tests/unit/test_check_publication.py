@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 from dastlib.domain import check_result_models as check_result_models_mod
 from dastlib.domain.agent_execution_models import ReconResult
-from dastlib.domain.workflow_models import WorkflowJob
-from dastlib.findings import check_publication, run_insights
+from dastlib.domain.verdict_queues import queue_candidates
+from dastlib.domain.workflow_models import DerivedQueueName, WorkflowJob
+from dastlib.findings import check_publication, production_gate, run_insights
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow.result_identity import finding_key, missing_published_results, registered_check_sources
 from pydantic import ValidationError
@@ -262,3 +263,215 @@ def test_a_verdict_cedes_only_to_another_verdict_the_run_recorded(tmp_path, owne
     with pytest.raises(ValueError, match="has not recorded"):
         _publish(runs_dir, run_id, {**verdict, "ceded": [{"subject": "a generator", "owner_verdict_id": owner_id}]},
                  expected_revision=revision)
+
+
+def _wholly_ceded(owner, *, refuted=False):
+    """What the queue review records on a verdict whose one finding another verdict answers."""
+    return {"left_to_report": "", "ceded": [
+        {"subject": "the open console", "owner_verdict_id": owner, "refuted": refuted, "shown_by": "one console"},
+    ]}
+
+
+def _two_related_verdicts(tmp_path, *, first, second, refuted=False):
+    """A run whose first verdict is wholly ceded to its second; answers the run and the identity of each."""
+    runs_dir, run_id = _run(tmp_path)
+    register_plan_rows(Path(runs_dir) / run_id, "ALIAS", "FLOOR")
+    earlier = _verdict(
+        check_id="FLOOR", item="admin console on the alias", status=first,
+        reasoning="the alias answered with the console",
+    )
+    _publish(runs_dir, run_id, earlier, expected_revision=0)
+    later = _publish(runs_dir, run_id, _verdict(
+        check_id="ALIAS", item="admin console on the origin", status=second,
+        reasoning="the origin answers with the same console from the same release",
+    ), expected_revision=0)[0].record
+    _publish(runs_dir, run_id, {**earlier, **_wholly_ceded(later.identity, refuted=refuted)}, expected_revision=1)
+    return runs_dir, run_id, result_identity(earlier), later.identity
+
+
+def _owed(runs_dir, run_id, queue):
+    results = check_publication.recorded_results(runs_dir, run_id)
+    return {row.verdict_id for row in queue_candidates(queue, results)}
+
+
+@pytest.mark.parametrize("status", ["vuln", "inconclusive"])
+def test_a_finding_wholly_ceded_to_another_verdict_is_written_up_once_with_both_verdicts_material(tmp_path, status):
+    """Two verdicts on one defect are one report. It carries the material of both, and production is asked about
+    each confirmed one at its own place."""
+    from dastlib.workflow import (
+        agent_input_context as agent_input_context_mod,
+        agent_input_projection as agent_input_projection_mod,
+    )
+
+    runs_dir, run_id, earlier, later = _two_related_verdicts(tmp_path, first=status, second=status)
+
+    assert _owed(runs_dir, run_id, DerivedQueueName.REPORT) == {later}
+    assert _owed(runs_dir, run_id, DerivedQueueName.PRODVAL) == ({earlier, later} if status == "vuln" else set())
+    results = check_publication.recorded_results(runs_dir, run_id)
+    assert production_gate.prod_validation(results).findings == (2 if status == "vuln" else 0)
+    if status == "inconclusive":
+        projection = agent_input_context_mod._Projection(
+            runs_dir=runs_dir, run_id=run_id, project_root=str(tmp_path), reports_dir="", boundary=(),
+            target_spec=None,
+        )
+        job = WorkflowJob(job_id="report", agent_contract="report", queue_name="report",
+                          queue_item="admin console on the origin", scope=["qa.example"])
+        packet = agent_input_projection_mod.project_report(projection, job).context
+        assert [(row.subjects, row.source.verdict.reasoning) for row in packet.received_subjects] == [
+            (("the open console",), "the alias answered with the console"),
+        ]
+
+
+@pytest.mark.parametrize(("first", "second"), [("inconclusive", "safe"), ("vuln", "safe"), ("vuln", "inconclusive")])
+def test_a_finding_keeps_its_own_report_when_the_verdict_it_was_ceded_to_claims_less(tmp_path, first, second):
+    """An owner that was cleared, or that confirms less than the finding ceded to it, reports it no better:
+    dropping the first report would lose the finding or show a confirmed one as unconfirmed."""
+    runs_dir, run_id, earlier, _later = _two_related_verdicts(tmp_path, first=first, second=second)
+
+    assert earlier in _owed(runs_dir, run_id, DerivedQueueName.REPORT)
+
+
+def test_a_finding_left_along_a_chain_is_reported_by_each_verdict_at_its_end():
+    """The one in the middle has no report either, so the material goes on to those that took its subjects."""
+    from dastlib.domain.check_result_models import RecordedCheckResults
+
+    ends = [_verdict(check_id=name, item=name, status="vuln") for name in ("END-1", "END-2")]
+    middle = _verdict(check_id="MIDDLE", item="MIDDLE", status="vuln", left_to_report="", ceded=[
+        {"subject": row["item"], "owner_verdict_id": result_identity(row)} for row in ends])
+    first = _verdict(check_id="FIRST", item="FIRST", status="vuln", **_wholly_ceded(result_identity(middle)))
+    results = RecordedCheckResults.from_list([first, middle, *ends])
+
+    assert [row.check_id for row in results.reported_in(results.rows[0])] == ["END-1", "END-2"]
+    for end in results.rows[2:]:
+        assert [row.check_id for row in results.written_up_in(end)] == ["FIRST", "MIDDLE"]
+
+
+def test_a_verification_is_handed_the_verdict_that_refutes_its_finding(tmp_path):
+    from dastlib.workflow import (
+        agent_input_context as agent_input_context_mod,
+        agent_input_projection as agent_input_projection_mod,
+    )
+
+    runs_dir, run_id, earlier, later = _two_related_verdicts(
+        tmp_path, first="inconclusive", second="safe", refuted=True)
+    projection = agent_input_context_mod._Projection(
+        runs_dir=runs_dir, run_id=run_id, project_root=str(tmp_path), reports_dir="", boundary=(), target_spec=None)
+    job = WorkflowJob(job_id="verify", agent_contract="verify", queue_name="verify", source_verdict_id=earlier,
+                      queue_item="admin console on the alias", scope=["qa.example"])
+
+    packet = agent_input_projection_mod.project_verify(projection, job).context
+
+    assert earlier in _owed(runs_dir, run_id, DerivedQueueName.VERIFY)
+    assert [row.verdict.reasoning for row in packet.refuted_by] == [
+        "the origin answers with the same console from the same release"]
+    assert later not in _owed(runs_dir, run_id, DerivedQueueName.VERIFY)
+
+
+def test_two_verdicts_cannot_be_wholly_ceded_to_each_other(tmp_path):
+    """Each would leave the report to the other, and the finding would get none."""
+    runs_dir, run_id, earlier, _later = _two_related_verdicts(tmp_path, first="inconclusive", second="inconclusive")
+
+    with pytest.raises(ValueError, match="nothing would be left to report"):
+        _publish(runs_dir, run_id, _verdict(
+            check_id="ALIAS", item="admin console on the origin", status="inconclusive", **_wholly_ceded(earlier),
+        ), expected_revision=1)
+
+
+def test_an_unconfirmed_finding_is_challenged_once_another_verdict_refutes_it(tmp_path):
+    """An inconclusive finding is not verified by itself. One that another verdict's evidence contradicts is, so
+    that a ruling settles it instead of the report stating both."""
+    runs_dir, run_id, earlier, _later = _two_related_verdicts(
+        tmp_path / "refuted", first="inconclusive", second="safe", refuted=True)
+    unrelated_dir, unrelated_run, _first, _second = _two_related_verdicts(
+        tmp_path / "ceded", first="inconclusive", second="inconclusive")
+
+    assert _owed(runs_dir, run_id, DerivedQueueName.VERIFY) == {earlier}
+    assert _owed(unrelated_dir, unrelated_run, DerivedQueueName.VERIFY) == set()
+
+
+def test_a_verdict_that_ceded_only_part_of_what_it_found_still_owes_a_report_on_the_rest(tmp_path):
+    """One verdict can state several findings. Leaving one of them to another verdict must not lose the others."""
+    runs_dir, run_id, earlier, later = _two_related_verdicts(tmp_path, first="vuln", second="vuln")
+    _publish(runs_dir, run_id, _verdict(
+        check_id="FLOOR", item="admin console on the alias", status="vuln",
+        ceded=[{"subject": "the open console", "owner_verdict_id": later}],
+    ), expected_revision=2)
+
+    assert _owed(runs_dir, run_id, DerivedQueueName.REPORT) == {earlier, later}
+
+
+def test_a_finding_written_up_in_another_report_is_neither_exported_nor_missed(tmp_path):
+    """The integrator would receive one defect twice, or be told that a finding could not be packaged."""
+    from dastlib import aist_export
+
+    runs_dir, run_id, _left, _keeper = _two_related_verdicts(tmp_path, first="inconclusive", second="inconclusive")
+
+    envelope, _errors = aist_export.assemble_curated_envelope(
+        run_id, runs_dir=runs_dir, reports_dir=str(tmp_path / "reports"), redactor=ProjectRedactor((), ()))
+
+    # No report was written in this run, so every verdict that owes one is named as missing it.
+    assert [row["finding_ref"] for row in envelope["dast_run_metadata"]["excluded_findings"]] == ["ALIAS"]
+
+
+def test_a_finding_left_to_a_report_that_was_not_written_with_it_is_named_as_missing(tmp_path):
+    """The run ended before the other report was written again. Without a report of its own the finding would leave
+    the delivery unannounced."""
+    from dastlib import aist_export, run_folder
+    from dastlib.domain.workflow_models import JobLedger
+
+    runs_dir, run_id, _left, keeper = _two_related_verdicts(tmp_path, first="inconclusive", second="inconclusive")
+    job = WorkflowJob(job_id="report", agent_contract="report", queue_name="report", status="completed",
+                      queue_item="admin console on the origin", source_verdict_id=keeper)
+    Path(run_folder.workflow_jobs_file(runs_dir, run_id)).write_text(
+        JobLedger(run_id=run_id, jobs=[job]).model_dump_json(), encoding="utf-8")
+
+    envelope, _errors = aist_export.assemble_curated_envelope(
+        run_id, runs_dir=runs_dir, reports_dir=str(tmp_path / "reports"), redactor=ProjectRedactor((), ()))
+
+    assert {row["finding_ref"] for row in envelope["dast_run_metadata"]["excluded_findings"]} == {"ALIAS", "FLOOR"}
+
+
+@pytest.mark.parametrize("first_owner", ["inconclusive", "refuting"])
+def test_a_wholly_ceded_verdict_that_is_reported_itself_states_what_it_ceded(first_owner):
+    """Its writer would otherwise be asked for a report and told that every subject is written up elsewhere."""
+    from dastlib.domain.check_result_models import RecordedCheckResults
+
+    refuting = first_owner == "refuting"
+    owners = [_verdict(check_id="ONE", item="one", status="vuln" if refuting else "inconclusive"),
+              _verdict(check_id="TWO", item="two", status="vuln")]
+    verdict = _verdict(check_id="FLOOR", item="floor", status="vuln", left_to_report="", ceded=[
+        {"subject": f"left to {row['item']}", "owner_verdict_id": result_identity(row),
+         "refuted": refuting and row is owners[0]} for row in owners])
+    results = RecordedCheckResults.from_list([verdict, *owners])
+
+    assert results.owes_report(results.rows[0])
+    assert results.held_elsewhere(results.rows[0]) == ()
+    assert [results.received_from(row) for row in results.rows[1:]] == [(), ()]
+
+
+@pytest.mark.parametrize(("own", "received", "remains", "published"), [
+    ("safe", "vuln", "", "prod-vulnerable"), ("vuln", "safe", "", "prod-vulnerable"),
+    ("safe", "not-tested", "", "prod-not-validated"), ("safe", "safe", "", "prod-safe"), ("safe", None, "", ""),
+    # The other verdict left one subject here and reports another finding of its own, which its re-test is about.
+    ("safe", "vuln", "the other defect", "prod-safe"),
+])
+def test_a_report_on_two_places_calls_production_safe_only_when_both_are(own, received, remains, published):
+    from dastlib.domain.check_result_models import RecordedCheckResults, reported_production_answer
+    from dastlib.domain.production_surface import ProductionSurface
+
+    keeper = _verdict(check_id="ORIGIN", item="console", target="https://a.qa.example", status="vuln")
+    left = _verdict(check_id="ALIAS", item="console", target="https://b.qa.example", status="vuln",
+                    **{**_wholly_ceded(result_identity(keeper)), "left_to_report": remains})
+    re_tests = [
+        _verdict(check_id=f"PRODVAL-{check}", item="console", target=f"https://{name}.example", status=status)
+        for check, name, status in (("ORIGIN", "a", own), ("ALIAS", "b", received)) if status
+    ]
+    results = RecordedCheckResults.from_list([keeper, left, *re_tests])
+    production = ProductionSurface(
+        addresses={"a": "https://a.example", "b": "https://b.example"},
+        tested={"a": "https://a.qa.example", "b": "https://b.qa.example"},
+    )
+
+    answer = reported_production_answer(results, results.select(verdict_id=result_identity(keeper)), production)
+
+    assert answer.status == published

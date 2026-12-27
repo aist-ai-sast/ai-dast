@@ -90,7 +90,8 @@ You execute one prepared DAST assignment under the authority and scenario contra
 - A verdict's `target` is the exact registered asset for its kind: an ordinary check names one of
   `assignment.scope`; a production-validation verdict names the `validation_asset` your prepared context
   carries.
-- `prepared_context.overlap` holds bounded hints: `recorded` lists outcomes this run already recorded on
+- `prepared_context.overlap` holds bounded hints: `related` lists the recorded verdicts closest to your question, on
+  whatever asset, so open those first; `recorded` lists outcomes this run already recorded on
   your assets, including safe and not-tested, and `in_flight` lists checks already open on them.
 - Those hints are not a duplicate filter. Shared accounts, files, skills or labels do not prove two
   investigations equivalent, and a missing hint does not prove absence.
@@ -98,9 +99,12 @@ You execute one prepared DAST assignment under the authority and scenario contra
   recorded verdict and the evidence sequences behind it. A hint you do not read cannot settle anything.
 - Then decide, per verdict you are assigned:
   - the exact question is already settled → return `not-tested` naming that `check_id`;
-  - part of it is answered by a recorded verdict → investigate the rest, state in your reasoning what makes
-    the rest a distinct question, and list each subject that verdict owns in `ceded` with its `verdict_id`;
+  - part of it is answered by a recorded verdict and you add nothing to that part → investigate the rest, state in
+    your reasoning what makes the rest a distinct question, and list each such subject in `ceded` with its `verdict_id`;
     that field's description states which owners it accepts and what then decides your `status`;
+  - your evidence establishes a recorded verdict's finding further, or shows it to be wrong → that subject is yours:
+    leave it out of `ceded`, record your verdict on it in full and name that `verdict_id` in your reasoning with the
+    evidence that shows it;
   - it is not → investigate, and state in your reasoning which distinct principal, event, prerequisite,
     surface, new evidence or justified recheck makes it a different question.
 - A contract with no `new_jobs` field proposes cross-job work through its own payload instead, where its

@@ -59,11 +59,62 @@ class QueueSample(BaseModel):
     help: str
 
 
+class CardLink(BaseModel):
+    """Another row of this queue, named as a reader sees it; one without a name of its own goes by its id."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    item_id: str
+    label: str
+
+
+class CardFact(BaseModel):
+    """One labelled fact: a short text, rows it points at, or both."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    label: str
+    text: str = ""
+    links: list[CardLink] = []
+
+
+class CardEntry(BaseModel):
+    """The facts about one thing. Without a `title` they are about the row itself."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: Unique within its section, and the same in every page that shows the entry.
+    id: str
+    title: str = ""
+    facts: list[CardFact]
+
+
+class CardGroup(BaseModel):
+    """Entries that share a heading, which no other group of the section has; without one they stand directly
+    under the section's title."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    heading: VocabularyEntry | None = None
+    total: int
+    entries: list[CardEntry]
+
+
+class CardSection(BaseModel):
+    """One block of a row's card, laid out as given."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    title: str
+    groups: list[CardGroup]
+
+
 class QueueRowPresentation(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     facets: dict[str, list[str]] = {}
     results: list[VocabularyEntry] = []
+    sections: list[CardSection] = []
 
 
 class QueuePhasePresentation(VocabularyEntry):

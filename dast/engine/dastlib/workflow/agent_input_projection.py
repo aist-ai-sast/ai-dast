@@ -20,14 +20,16 @@ from dastlib.domain import (
     resolved_target_models,
     runbook_artifact_models,
 )
-from dastlib.findings import check_publication, run_insights as run_insights_mod
+from dastlib.domain.analysis_models import DecisionTraceSet
+from dastlib.domain.workflow_models import JobLedger
+from dastlib.findings import check_publication
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     repair as repair_mod,
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
-from dastlib.workflow import skill_arguments
+from dastlib.workflow import queue_review, skill_arguments
 from dastlib.workflow.agent_input_context import (
     _assert_readable,
     _auth_projection,
@@ -65,16 +67,21 @@ from dastlib.workflow.agent_input_models import (
     CloseContext,
     DecisionEvidence,
     DiscoveryContext,
+    EarlierReview,
     EnvironmentContext,
     PacketVerdict,
     PreparedResources,
     ProdvalContext,
     ProjectionData,
+    QueueReviewContext,
+    ReceivedSubjects,
     ReconContext,
     RepairContext,
     ReportContext,
     ReportedProduction,
     ResearchContext,
+    ReviewQuestion,
+    ReviewVerdict,
     RunbookInstructions,
     SkillAuditContext,
     SkillRevisionContext,
@@ -332,6 +339,22 @@ class _Candidate:
         return PacketVerdict.of(self.verdict, without=without)
 
 
+#: What a verdict says about other verdicts. A report packet states the relations that hold instead.
+_RELATIONS = {"ceded", "left_to_report"}
+
+
+def _quoted(p, verdict, *, without=()):
+    """A verdict quoted beside the job's own, with those of its cited rows that resolve."""
+    return VerdictEvidence(
+        verdict=PacketVerdict.of(verdict, without=without), evidence=_evidence_for(p, verdict, required=False))
+
+
+def _recorded_results(p):
+    return check_result_models.RecordedCheckResults.from_list(
+        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
+    )
+
+
 def _candidate_context(p, job):
     verdict = _select_result(p.json(run_folder.check_results_file(p.runs_dir, p.run_id), required=True), job)
     decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
@@ -354,6 +377,9 @@ def project_verify(p, job):
                 p.json(run_folder.discovery_file(p.runs_dir, p.run_id)),
                 terms=(job.queue_item, *job.scope),
             ),
+            refuted_by=tuple(
+                _quoted(p, row, without=_RELATIONS) for row in _recorded_results(p).refuted_by(candidate.verdict)
+            ),
         )
     )
 
@@ -369,10 +395,13 @@ def project_prodval(p, job):
     )
 
 
-def _verification_for(p, job):
+def _verification_for(p, job, *, required):
+    """The ruling on the reported verdict; an unconfirmed finding has one only when another verdict refuted it."""
     from dastlib.domain.verify_artifact_models import VerificationArtifact
 
     verify_dir = run_folder.verify_dir(p.runs_dir, p.run_id)
+    if not required and not os.path.isdir(verify_dir):
+        return None
     _assert_readable(verify_dir, p.boundary)
     try:
         names = sorted(name for name in os.listdir(verify_dir) if name.endswith(".json"))
@@ -390,6 +419,8 @@ def _verification_for(p, job):
             )
         ):
             matches.append(payload)
+    if not matches and not required:
+        return None
     if len(matches) != 1:
         raise AgentInputBuildError(f"report needs one exact verification artifact, got {len(matches)}")
     return matches[0]
@@ -404,64 +435,53 @@ def project_report(p, job):
     }.get(status)
     if report_kind is None:
         raise AgentInputBuildError(f"report source verdict has unsupported status: {status!r}")
+    results = _recorded_results(p)
+    in_their_stead = {row.identity for row in results.written_up_in(candidate.verdict)}
     return ProjectionData(
         ReportContext(
             report_kind=report_kind,
-            verdict=candidate.packet(without={"ceded"}),
-            verification=(
-                _verification_for(p, job) if report_kind == finding_models_mod.ReportKind.CURATED else None
-            ),
+            verdict=candidate.packet(without=_RELATIONS),
+            verification=_verification_for(p, job, required=report_kind == finding_models_mod.ReportKind.CURATED),
             decision_trace=candidate.decision,
             cited_evidence=candidate.evidence,
-            production=_reported_production(p, candidate.verdict),
+            production=_production(p, candidate.verdict),
+            published_production=check_result_models.reported_production_answer(
+                results, candidate.verdict, _production_surface(p)).status,
             tracker=_tracker_projection(
                 p.json(run_folder.known_issues_file(p.runs_dir, p.run_id)),
                 terms=(job.queue_item, *job.scope),
             ),
-            ceded_subjects=_reported_owners(p, candidate.verdict.ceded),
+            ceded_subjects=tuple(
+                CededToReportedVerdict(ceded=ceded, owner_item=owner.item)
+                for ceded, owner in results.held_elsewhere(candidate.verdict)
+            ),
+            received_subjects=tuple(
+                ReceivedSubjects(
+                    subjects=subjects, source=_quoted(p, source, without=_RELATIONS),
+                    production=_production(p, source)
+                    if source.is_confirmed_finding and source.identity in in_their_stead else None,
+                )
+                for source, subjects in results.received_from(candidate.verdict)
+            ),
         )
     )
 
 
-def _reported_production(p, verdict):
-    """The run's production answer for the reported verdict, with the re-test it rests on."""
+def _production_surface(p):
     try:
-        surface = targets_mod.production_surface_for_run(p.runs_dir, p.run_id)
+        return targets_mod.production_surface_for_run(p.runs_dir, p.run_id)
     except targets_mod.ArmedSpecUnreadable as error:
         raise AgentInputBuildError(str(error)) from error
-    answer = check_result_models.production_answer(_recorded_results(p).rows, verdict, surface)
+
+
+def _production(p, verdict):
+    """The run's production answer for one finding, with the re-test it rests on."""
+    answer = check_result_models.production_answer(_recorded_results(p).rows, verdict, _production_surface(p))
     return ReportedProduction(
         status=answer.status,
         reason=answer.reason,
-        validations=tuple(
-            VerdictEvidence(verdict=PacketVerdict.of(row), evidence=_evidence_for(p, row, required=False))
-            for row in answer.validations
-        ),
+        validations=tuple(_quoted(p, row) for row in answer.validations),
     )
-
-
-def _recorded_results(p):
-    return check_result_models.RecordedCheckResults.from_list(
-        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
-    )
-
-
-def _reported_owners(p, ceded_subjects):
-    """The subjects a verdict ceded whose owner is itself reported.
-
-    Decided here, when the report is written, by the rule that decides which verdicts are reported: an
-    owner downgraded after the cede is no longer reported, and the subject then stays with the verdict
-    that examined it rather than leaving the run with no report of it at all.
-    """
-    rows = _recorded_results(p)
-    owned = []
-    for ceded in ceded_subjects:
-        owner = rows.select(verdict_id=ceded.owner_verdict_id) if ceded.owner_verdict_id else None
-        if owner is not None and run_insights_mod.qualifies_for_report(
-            owner.status, owner.check_id, owner.hypothesis, owner.reasoning, item=owner.item
-        ):
-            owned.append(CededToReportedVerdict(ceded=ceded, owner_item=owner.item))
-    return tuple(owned)
 
 
 def project_close(p, job):
@@ -513,6 +533,35 @@ def _last_skill_ruling(p, proposed_path):
     # The packet is JSON an agent reads, so the ruling leaves its model here and nowhere earlier:
     # every reader inside the engine asks the model, and only the serialization edge takes a dict.
     return answered[-1].model_dump(mode="json") if answered else {}
+
+
+def project_queue_review(p, job):
+    """The review's inputs as short rows; the session opens a full verdict with `dast verdict`."""
+    ledger = JobLedger.model_validate(p.json(run_folder.workflow_jobs_file(p.runs_dir, p.run_id), required=True))
+    decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
+    given = set(job.inputs)
+    traces = DecisionTraceSet.from_dict(decisions)
+    rows = [
+        ReviewVerdict(
+            verdict_id=row.identity, check_id=row.check_id, target=row.target, status=row.status, item=row.item,
+            summary=trace.summary if (trace := traces.get(row.identity)) is not None else "",
+        )
+        for row in queue_review.reviewable(_recorded_results(p))
+    ]
+    return ProjectionData(QueueReviewContext(
+        questions=tuple(
+            ReviewQuestion(
+                question=row.proposal.job_id, proposed_by=row.proposal.parent_job_id, skill=row.proposal.skill,
+                scope=tuple(row.proposal.scope), objective=row.proposal.objective, inputs=tuple(row.proposal.inputs),
+                earlier_review=EarlierReview(
+                    grounds=row.review.grounds, obstacle=row.review.obstacle, reason=row.review.reason,
+                ) if row.review is not None else None,
+            )
+            for row in ledger.waiting_questions if row.proposal.job_id in given
+        ),
+        verdicts=tuple(row for row in rows if row.verdict_id in given),
+        earlier_verdicts=tuple(row for row in rows if row.verdict_id not in given),
+    ))
 
 
 def project_skill_audit(p, job):

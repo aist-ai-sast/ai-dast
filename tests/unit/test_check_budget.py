@@ -5,8 +5,8 @@ floor, the audit's accountable-floor computation, and the durable backlog's drai
 against real inputs, not stand-ins for them.
 """
 
+import dataclasses
 import json
-import shutil
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,10 +18,9 @@ from dastlib.run import check_backlog as check_backlog_mod, plan_state as plan_s
 from dastlib.store import db_schema as db_schema_mod, history_store as history_store_mod
 from dastlib.workflow import (
     agent_result_evidence as agent_result_evidence_mod,
-    skill_arguments as skill_arguments_mod,
 )
 
-from tests.conftest import TEST_CHECKS, TEST_SKILL_PROJECT, instance_layout
+from tests.conftest import instance_layout
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,6 +35,19 @@ def _full_schema_db(tmp_path):
     db_schema_mod.apply_schema(connection, project_root=str(REPO_ROOT))
     connection.close()
     return history_store_mod.HistoryDatabase(str(path), lambda: sqlite3.connect(str(path)))
+
+
+def _carried_by_an_earlier_engine(history, rows):
+    """Rows as the engine wrote them before it carried a proposed check's whole work order."""
+    connection = history.connect()
+    for row in rows:
+        values = dataclasses.asdict(row)
+        connection.execute(
+            f"INSERT INTO check_backlog({', '.join(values)}) VALUES ({', '.join('?' for _ in values)})",
+            tuple(values.values()),
+        )
+    connection.commit()
+    connection.close()
 
 
 # ---- budget resolution ------------------------------------------------------
@@ -94,7 +106,7 @@ def test_budget_worklist_defers_floor_overflow_oldest_floor_first():
     explore = [_row("XPL-a", origin="exploration"), _row("XPL-b", origin="exploration")]
     spec = targets_mod.TargetSpec.from_mapping({"checks": {"max_per_run": 3}})
 
-    plan_state_mod._budget_worklist(floor, explore, [], [], target_spec=spec, parameters={}, org_default=None)
+    plan_state_mod._budget_worklist(floor, explore, [], target_spec=spec, parameters={}, org_default=None)
 
     kept = {row.id for row in floor if row.status == "pending"}
     deferred_floor = {row.id for row in floor if row.status == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION}
@@ -155,7 +167,7 @@ def test_backlog_drain_carries_unsettled_leads_and_reconciles_settled_ones(tmp_p
         source_run="r1",
         created_at="2026-09-02T00:00:00Z",
     )
-    check_backlog_mod.append(history, [carried, settled])
+    _carried_by_an_earlier_engine(history, [carried, settled])
 
     # The settled lead reached a real verdict under its own id in a later run.
     connection = history.connect()
@@ -183,7 +195,7 @@ def test_backlog_carries_a_lead_that_came_back_not_tested(tmp_path):
     lead = check_backlog_mod.BacklogRow(
         target="t", check_id="BKL-untested", item="lead", created_at="2026-09-01T00:00:00Z"
     )
-    check_backlog_mod.append(history, [lead])
+    _carried_by_an_earlier_engine(history, [lead])
     connection = history.connect()
     connection.execute(
         "INSERT INTO check_results(run_id, target, item, status, check_id, verdict_id) VALUES (?,?,?,?,?,?)",
@@ -194,20 +206,6 @@ def test_backlog_carries_a_lead_that_came_back_not_tested(tmp_path):
 
     remaining = check_backlog_mod.drain(history, "t")
     assert [row.check_id for row in remaining] == ["BKL-untested"]
-
-
-def test_backlog_append_keeps_the_earliest_sighting_of_a_lead(tmp_path):
-    history = _full_schema_db(tmp_path)
-    first = check_backlog_mod.BacklogRow(target="t", check_id="BKL-x", item="lead", created_at="2026-09-01T00:00:00Z")
-    later = check_backlog_mod.BacklogRow(
-        target="t", check_id="BKL-x", item="lead re-seen", created_at="2026-09-09T00:00:00Z"
-    )
-    check_backlog_mod.append(history, [first])
-    check_backlog_mod.append(history, [later])
-
-    remaining = check_backlog_mod.drain(history, "t")
-    assert len(remaining) == 1
-    assert remaining[0].created_at == "2026-09-01T00:00:00Z"
 
 
 def test_drain_on_a_store_without_the_table_is_an_empty_backlog(tmp_path):
@@ -224,9 +222,8 @@ def test_drain_on_a_store_without_the_table_is_an_empty_backlog(tmp_path):
 # ---- Gate 2: discovery leads counted against the same budget -----------------
 
 
-def test_discovery_room_counts_the_floor_against_the_budget(tmp_path):
-    # Budget 5. The plan already runs three floor rows and one explore row (4 populated), and one
-    # discovery check job was already handed out, so exactly nought room remains for new leads.
+def test_the_room_for_proposed_checks_counts_the_floor_and_what_was_already_admitted(tmp_path):
+    # The plan runs three floor rows and one explore row, and one proposed check was already handed out.
     plan = plan_models_mod.CheckPlan.model_validate(
         {
             "floor": [{"id": f"F-{i}", "status": "pending"} for i in range(3)],
@@ -237,22 +234,14 @@ def test_discovery_room_counts_the_floor_against_the_budget(tmp_path):
             "change_driven": [],
         }
     )
-    spec = targets_mod.TargetSpec.from_mapping({"checks": {"max_per_run": 5}})
-    layout = instance_layout(tmp_path)
-    store = SimpleNamespace(
-        ledger=lambda _run_id: SimpleNamespace(
-            jobs=[
-                SimpleNamespace(origin="agent", purpose="check", plan_rows=[]),
-            ]
-        )
-    )
-    room = agent_result_evidence_mod._discovery_room(store, layout, spec, "run-1", plan)
-    # 5 budget - (3 floor + 1 explore populated) - 1 handed-out lead = 0.
-    assert room == 0
+    ledger = SimpleNamespace(jobs=[SimpleNamespace(origin="agent", purpose="check", plan_rows=[])])
 
-    # Widen the budget to 8 and three slots open up.
-    spec_wide = targets_mod.TargetSpec.from_mapping({"checks": {"max_per_run": 8}})
-    assert agent_result_evidence_mod._discovery_room(store, layout, spec_wide, "run-1", plan) == 3
+    def room(limit):
+        spec = targets_mod.TargetSpec.from_mapping({"checks": {"max_per_run": limit}})
+        return check_backlog_mod.remaining_capacity(str(tmp_path), "run-1", ledger, spec=spec, plan=plan)
+
+    assert room(5) == 0
+    assert room(8) == 3
 
 
 class _MarkingRedactor:
@@ -287,87 +276,6 @@ def _network_spec_dir(tmp_path, *, max_per_run):
         f"checks: {{max_per_run: {max_per_run}}}\n"
     )
     return specs_dir
-
-
-def test_discovery_leads_beyond_budget_spill_to_the_backlog_redacted(tmp_path):
-    from dastlib.domain import artifact_models
-    from dastlib.domain.workflow_models import WorkflowJob
-    from dastlib.secret_scrub import ProjectRedactor
-    from dastlib.workflow.store import WorkflowStore
-
-    history = _full_schema_db(tmp_path)
-    run_id = "2026-09-05_external_deep_perimeter"
-    plan_dir = tmp_path / "runs" / run_id / "plan"
-    plan_dir.mkdir(parents=True)
-    # Budget two, two pending floor rows already running -> zero room for new leads.
-    (plan_dir / "check-plan.json").write_text(
-        json.dumps(
-            {
-                "target_name": "probe-estate",
-                "floor": [{"id": "F-1", "status": "pending"}, {"id": "F-2", "status": "pending"}],
-                "explore": [],
-                "change_driven": [],
-            }
-        )
-    )
-    layout = instance_layout(tmp_path, target_specs_dir=_network_spec_dir(tmp_path, max_per_run=2))
-    skills = tmp_path / ".claude/commands/checks"
-    skills.mkdir(parents=True)
-    for name in ("ssrf", "idor"):
-        shutil.copyfile(TEST_CHECKS / f"{name}.md", skills / f"{name}.md")
-    store = WorkflowStore(layout.runs_dir, project_root=str(tmp_path), redactor=ProjectRedactor((), ()))
-    store.ensure_ledger(run_id)
-    parent = WorkflowJob(job_id="phase-6-discovery", phase="6", agent_contract="discovery", agent_execution_version=1)
-    store.add_job(run_id, parent)
-    discovery = artifact_models.DiscoveryArtifact.model_validate(
-        {
-            "new_checks": [
-                {
-                    "item": "lead one",
-                    "skill": "ssrf",
-                    "scope": "api.example.com",
-                    "reason": "token in response",
-                    "status": "pending",
-                },
-                {
-                    "item": "lead two",
-                    "skill": "idor",
-                    "scope": "api.example.com",
-                    "repository": "shared",
-                    "reason": "object ref",
-                    "status": "pending",
-                },
-            ]
-        }
-    )
-    redactor = _MarkingRedactor()
-
-    prepared = agent_result_evidence_mod.prepare_discovery(
-        store, layout, run_id, parent, discovery, redactor, additional_scope=("api.example.com",),
-    )
-
-    # Nothing launched this run — the budget was already spent by the floor.
-    assert prepared.jobs == ()
-    assert len(prepared.backlog) == 2
-    # A lead that reads one repository of several is carried with it, under an id of its own: drained
-    # without it, the next run could bind no checkout and would settle the row it owes.
-    carried = next(row for row in prepared.backlog if row.skill.endswith("idor"))
-    assert carried.repository.endswith("shared")
-    assert carried.check_id == check_backlog_mod.backlog_check_id(
-        "probe-estate", skill="idor", scope="api.example.com", item="lead two", repository="shared",
-    ) != check_backlog_mod.backlog_check_id("probe-estate", skill="idor", scope="api.example.com", item="lead two")
-    # The lead's free text was routed through the redactor before it reached durable storage.
-    assert {row.item for row in prepared.backlog} == {"[R]lead one", "[R]lead two"}
-    # The discovery artifact records the leads as deferred, not as launched checks.
-    assert all(
-        row["status"] == plan_models_mod.PlanRowStatus.DEFERRED_ROTATION
-        for row in prepared.artifact.model_dump(by_alias=True, exclude_unset=True)["new_checks"]
-    )
-
-    # Applying the result persists the carried leads to the backlog.
-    agent_result_evidence_mod.apply_discovery(layout, run_id, prepared, redactor)
-    remaining = check_backlog_mod.drain(history, "probe-estate")
-    assert {row.item for row in remaining} == {"[R]lead one", "[R]lead two"}
 
 
 def test_an_admitted_discovery_lead_is_minted_reading_the_repository_it_names(tmp_path):
@@ -418,53 +326,3 @@ def test_an_admitted_discovery_lead_is_minted_reading_the_repository_it_names(tm
     ]
     assert [row.proposal.inputs for row in prepared.rejected] == [["the same branch, repository unnamed"]]
     assert "more than one repository (compute, shared)" in prepared.rejected[0].reason
-
-
-def test_cmd_plan_build_drains_owed_leads_into_the_explore_section(tmp_path):
-    history = _full_schema_db(tmp_path)
-    target = "probe-estate"
-    owed = check_backlog_mod.BacklogRow(
-        target=target,
-        check_id="BKL-owed",
-        item="carried lead",
-        skill="ssrf",
-        scope="api.example.com",
-        source_run="r0",
-        created_at="2026-09-01T00:00:00Z",
-        # A lead about one repository of several: the plan row the next run drains it into has to name it,
-        # or on such a target the row reads source from no checkout and is settled cannot-perform.
-        repository="shared",
-    )
-    check_backlog_mod.append(history, [owed])
-
-    runs_dir = tmp_path / "runs"
-    run_id = "2026-09-05_external_deep_perimeter"
-    (runs_dir / run_id / "snapshot").mkdir(parents=True)
-    (runs_dir / run_id / "snapshot" / "baseline.json").write_text(
-        json.dumps({"run_id": run_id, "target": target, "run_date": "2026-09-05"})
-    )
-    layout = instance_layout(tmp_path, runs_dir=runs_dir, project_root=TEST_SKILL_PROJECT)
-    spec = targets_mod.TargetSpec.from_mapping(
-        {
-            "name": target,
-            "scenario_type": "network",
-            "network_checks": [{"skill": "network-services"}],
-        }
-    )
-    args = SimpleNamespace(run_id=run_id, target=target, top=8, assets_file="")
-    plan_state_mod.cmd_plan_build(
-        args,
-        layout=layout,
-        load_spec=lambda _name: spec,
-        # The production resolver over the public check inputs: `ssrf` and `network-services` are
-        # checks, so their rows stay performable and the drained lead reaches the explore section. A
-        # resolver that found neither would settle both rows `cannot-perform` instead.
-        history_db=history,
-        check_skill_path=lambda skill: skill_arguments_mod.check_skill_path(str(TEST_SKILL_PROJECT), skill),
-    )
-
-    plan = json.loads((runs_dir / run_id / "plan" / "check-plan.json").read_text())
-    explore_ids = [row["id"] for row in plan["explore"]]
-    # The owed lead is drained in and leads the explore section (it carries its stable id for reconcile).
-    assert explore_ids and explore_ids[0] == "BKL-owed"
-    assert plan["explore"][0]["repository"] == "shared"

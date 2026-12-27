@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 class AgentResultApplicationServices:
     project_redactor: Callable[[str, str], Any]
     normalize_runbook: Callable[[Any, str], tuple[Any, tuple[str, ...]]]
-    normalize_withheld: Callable[[Any, str], tuple[Any, tuple[str, ...]]]
+    normalize_withheld: Callable[..., tuple[Any, tuple[str, ...]]]
     validate_result: Callable[[HeldAgentDecision, Any], Any]
     read_job: Callable[[Any, str, str], Any]
     prepare_tool_growth: Callable[[Any, HeldAgentDecision, Any, Any], Any]
@@ -128,7 +128,8 @@ class AgentResultApplication:
 
     def _validated_result(self, decision, raw_result):
         normalized, ignored_runbook_fields = self.services.normalize_runbook(raw_result, decision.agent_contract)
-        normalized, withheld_fields = self.services.normalize_withheld(normalized, decision.agent_contract)
+        normalized, withheld_fields = self.services.normalize_withheld(
+            normalized, decision.agent_contract, accepted=self.replayed)
         draft_fault = ""
         if not self.replayed:  # an accepted result already holds them as they were when it was accepted
             normalized, draft_fault = self._with_host_fields(decision, normalized)
