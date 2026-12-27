@@ -13,7 +13,7 @@ from dastlib.domain import (
     finding_models as finding_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
-from dastlib.findings import check_publication, run_insights as run_insights_mod
+from dastlib.findings import agent_attribution as agent_attribution_mod, check_publication
 from dastlib.run import lifecycle as lifecycle_mod
 
 
@@ -50,7 +50,8 @@ def _backfill_seqs_for_verdict(evidence_seqs, asset, item, check_id, agent_index
     flagged = [str(seq) for seq in check_result_models.cited_evidence_seqs(evidence_seqs)]
     if flagged:
         return flagged[:6]
-    return [str(seq) for seq in run_insights_mod.verdict_evidence_seqs(asset, item, check_id or None, agent_index)][:5]
+    probes = agent_attribution_mod.verdict_evidence_seqs(asset, item, check_id or None, agent_index)
+    return [str(seq) for seq in probes][:5]
 
 
 def _plain(markdown):
@@ -92,7 +93,6 @@ def _authored_trace_from_finding(finding):
         flow=flow,
         conclusion=conclusion,
         origin=analysis_models_mod.ORIGIN_AUTHORED,
-        prod_status=finding.prod_status.strip(),
     )
 
 
@@ -143,14 +143,14 @@ def _authored_traces_from_reasoning(runs_dir, history_db, run_id, traces, assets
     Deliberately NOT part of the automatic report path — otherwise every vuln's reasoning would
     auto-satisfy the gate and the mandatory-authored-trace enforcement would be toothless."""
     seq_meta = _activity_seq_meta(runs_dir, run_id)
-    agent_index = run_insights_mod.agent_index(runs_dir, run_id)
+    agent_index = agent_attribution_mod.agent_index(runs_dir, run_id)
     connection = history_db.connect()
     upgraded = 0
     for target, item, check_id, reasoning, evidence_seqs, key in connection.execute(
         "SELECT target,item,check_id,reasoning,evidence_seqs,verdict_id FROM check_results "
-        "WHERE run_id=? AND status='vuln' "
+        "WHERE run_id=? AND status=? "
         f"AND {check_result_models.NOT_DERIVED_VERDICT_SQL}",
-        (run_id,),
+        (run_id, check_result_models.VerdictStatus.VULN),
     ).fetchall():
         existing = traces.get(key)
         if existing and existing.is_adequate_for_finding():
@@ -220,13 +220,13 @@ def backfill_decisions(
     results = check_publication.recorded_results(runs_dir, run_id)
     authored = _authored_traces_from_reports(reports_dir, run_id, traces, results)
     seq_meta = _activity_seq_meta(runs_dir, run_id)
-    agent_index = run_insights_mod.agent_index(runs_dir, run_id)
+    agent_index = agent_attribution_mod.agent_index(runs_dir, run_id)
     connection = history_db.connect()
     verdict_rows = connection.execute(
         "SELECT target,item,status,check_id,reasoning,evidence_seqs,verdict_id FROM check_results WHERE run_id=?",
         (run_id,),
     ).fetchall()
-    assets = run_insights_mod.verdict_assets(
+    assets = agent_attribution_mod.verdict_assets(
         [(row[0], row[3]) for row in verdict_rows], target_spec=target_spec, workspace_dir=workspace_dir
     )
     if from_reasoning:

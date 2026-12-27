@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, SerializeAsAny, model_serializer
 
 from dastlib.domain import check_result_models, runbook_artifact_models, target_context_models, workflow_models
+from dastlib.domain.analysis_models import ProdStatus
 
 
 class AgentInputBuildError(ValueError):
@@ -238,6 +239,18 @@ class CededToReportedVerdict(AgentContextModel):
     owner_item: str
 
 
+class ReportedProduction(AgentContextModel):
+    """What this run says about production for the reported finding; the host publishes `status` itself."""
+
+    status: ProdStatus = ""
+    #: Why production is not settled, where no re-test in `validations` says it. Blank beside a blank status
+    #: when the run has no production to speak of.
+    reason: str = ""
+    #: The production re-test with those of its cited activity rows that could be read; several re-tests settle
+    #: nothing, so `status` is blank.
+    validations: tuple[VerdictEvidence, ...] = ()
+
+
 class ReportContext(AgentContextModel):
     report_kind: str
     #: The verdict this report is written from, without its `ceded` list: what it cedes that holds is
@@ -246,6 +259,7 @@ class ReportContext(AgentContextModel):
     verification: dict[str, JsonValue] | None
     decision_trace: dict[str, JsonValue] | None
     cited_evidence: JsonValue
+    production: ReportedProduction
     tracker: dict[str, JsonValue]
     #: Subjects another of this run's reports owns, so this one does not write them up again.
     ceded_subjects: tuple[CededToReportedVerdict, ...] = ()

@@ -73,10 +73,7 @@ function Step({s, n}) {
 }
 
 const SCOL = {vuln:"var(--vuln)", UNVERIFIED:"var(--unv)", safe:"var(--safe)", "not-tested":"var(--nt)", inconclusive:"var(--inc)"};
-const STATUS_WORDS = {"":1, vuln:1, safe:1, inconclusive:1, unverified:1, "not-tested":1};
 const isRealSeq = s => s!=null && /^\d+$/.test(String(s));
-// A conclusion that is just the bare status word ("→ vuln") carries no information — suppress it.
-const degenerate = c => STATUS_WORDS[(c||"").trim().toLowerCase()] === 1;
 // Provenance: was this trace hand-authored (real reasoning) or auto-derived by backfill?
 function Provenance({d}) {
   if (d.origin === "synthesized")
@@ -85,19 +82,14 @@ function Provenance({d}) {
     return html`<span className="chip authored" title="hand-authored by the recording agent at verdict time">authored</span>`;
   return "";
 }
-// The vocabulary arrives with the payload rather than being spelled here, so this page cannot label a
-// value the engine never publishes. Which two answers carry a signal IS this page's own — it decides how
-// they are drawn, not what they mean — so it is spelled once for every place that draws one.
+// Which two answers carry a signal is this page's own choice of drawing; every other one is drawn neutral.
 const PRODSIGNAL = {"prod-vulnerable":{chip:"pv",col:"var(--vuln)"},"prod-safe":{chip:"ps",col:"var(--safe)"}};
 const prodChip = p => (PRODSIGNAL[p]||{}).chip || "pn";
 const prodColour = p => (PRODSIGNAL[p]||{}).col || "var(--nt)";
 const prodAnswers = () => [...(D.prod_statuses||[]), "pending"];
-function ProdBadge({d}) {
-  const p = (d.prod_status||"").trim(); if(!p) return "";
-  const known = (D.prod_statuses||[]).indexOf(p) !== -1;
-  return html`<span className=${"chip prod "+prodChip(p)}
-    title=${known?"cross-environment prod verdict":"outside the production vocabulary — this states no production verdict"}
-    >${known?p.toUpperCase():"«"+p+"»"}</span>`;
+function ProdBadge({p}) {
+  if(!p) return "";
+  return html`<span className=${"chip prod "+prodChip(p)} title="cross-environment prod verdict">${p.toUpperCase()}</span>`;
 }
 // SARIF threadFlow: the decisive, ordered seq→why chain (deep-links into the Command log). Each step
 // carries the inference (why) + the decisive observation. Falls back to reasoning + links when no
@@ -112,7 +104,7 @@ function ThreadFlow({v}) {
         : html`<span className="seqref none" title="source-review / no single activity seq">#${s.seq||"—"}</span>`}
       <span className=why>${s.why}</span>
       ${s.observed?html`<span className=observed>${s.observed}</span>`:""}</li>`)}</ol>
-    ${(d.conclusion && !degenerate(d.conclusion))?html`<p className=concl><b>→ ${d.conclusion}</b></p>`:""}
+    ${d.conclusion?html`<p className=concl><b>→ ${d.conclusion}</b></p>`:""}
     ${d.ruled_out?html`<div className=ruled><b>Why not a false positive:</b> ${d.ruled_out}</div>`:""}</div>`;
   return html`<div className=kv><b>Reasoning</b><${Reasoning} t=${v.reasoning}/>
     <p className=sub style=${{marginTop:".3rem"}}>${v.report_href?html`Proof & copy-paste steps → <a className=rowact href=${v.report_href}>open finding report <${Icon} n=arrow s=12/></a> · `:""}<a href="#" onClick=${e=>{e.preventDefault();goSeq(null);}}>every command → Command log</a></p></div>`;
@@ -125,7 +117,7 @@ function DecisionCard({v}) {
   return html`<div className=vcard style=${{borderLeftColor:col}}>
     <div className=vhead onClick=${()=>setOpen(!open)}>
       <${Icon} n=${open?"chevd":"chevr"} s=14/><${Pill} s=${v.status}/>
-      <${ProdBadge} d=${d}/>
+      <${ProdBadge} p=${v.prod_status}/>
       <span className=t>${v.item}</span>
       <span className=muted style=${{fontSize:"12px"}}>${v.target}${v.agent_label?html` · <${Icon} n=bot s=13/> ${v.agent_label}`:""}</span>
       ${v.report_href && html`<a className=rowact href=${v.report_href} onClick=${e=>e.stopPropagation()} style=${{fontSize:"12px",fontWeight:700}}>report <${Icon} n=arrow s=12/></a>`}

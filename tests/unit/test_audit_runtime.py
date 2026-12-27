@@ -1273,7 +1273,6 @@ def test_backfill_derives_authored_trace_from_curated_report(isolated_dast):
                 "severity": {"label": "Medium", "score": 6.5, "cvss_vector": ""},
                 "summary": "The image-proxy endpoint fetches attacker URLs with no egress filter.",
                 "impact": ["**Credential theft.** An attacker reaches `169.254.169.254` and steals IAM creds."],
-                "prod_status": "prod-vulnerable",
                 "steps": [
                     {
                         "action": "**Send** `POST /proxy/**/a` with url=http://169.254.169.254/latest/meta-data/",
@@ -1297,7 +1296,6 @@ def test_backfill_derives_authored_trace_from_curated_report(isolated_dast):
     trace = traces.get(_result_identity("SSRF via image proxy"))
     assert trace is not None
     assert trace.origin == "authored"
-    assert trace.prod_status == "prod-vulnerable"
     assert trace.flow[0].seq == 7
     assert trace.flow[0].observed == "200 with IAM role JSON"
     assert trace.flow[0].why == "Send POST /proxy/**/a with url=http://169.254.169.254/latest/meta-data/"

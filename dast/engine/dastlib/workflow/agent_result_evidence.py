@@ -110,7 +110,7 @@ def validate_check_payload(runs_dir, run_id, job, results):
         fault = activity_evidence_mod.fault(cited, available)
         if fault and verdict.status in check_result_models.VERDICT_STATUSES:
             raise AgentResultInvalid(
-                f"verdict {verdict.check_id!r} is {verdict.status!r}, so its `evidence_seqs` must cite the "
+                f"verdict {verdict.check_id!r} is '{verdict.status}', so its `evidence_seqs` must cite the "
                 f"activity sequences that back it, and it {fault}"
             )
         _refuse_inadequate_decision_trace(verdict, entry.decision)
@@ -393,49 +393,47 @@ def _history_db(layout):
     return history_store_mod.HistoryDatabase(layout.database_path, lambda: sqlite3.connect(layout.database_path))
 
 
+def _finding_publication(layout):
+    """What publishing a finding needs beyond the finding and its run."""
+    return {
+        "layout": layout,
+        "history_db": _history_db(layout),
+        "load_spec": lambda name: targets_mod.load_target_spec(layout.target_specs_dir, name),
+        "render_finding": lambda c, rid, value, out: finding_reports_mod.render_finding(
+            c, rid, value, out, layout=layout
+        ),
+        "render_inconclusive_finding": lambda c, rid, value, out: finding_reports_mod.render_inconclusive_finding(
+            c, rid, value, out, layout=layout
+        ),
+    }
+
+
+def refresh_production_status(layout, run_id, check_record, redactor):
+    """Bring a report published before this production re-test up to its answer."""
+    return artifact_store_mod.republish_production_status(
+        run_id, check_record, redactor=redactor, **_finding_publication(layout)
+    )
+
+
 def apply_report(layout, run_id, job, payload, redactor):
     """Store one authored report and return what was published, with the engine-owned fields settled.
 
     The caller publishes the tracker issue and the operator's line from the returned object rather than
     from the payload: a field the engine settles — the production verdict, the triage key — would otherwise
     be announced and filed with the author's value while the sidecar and the export carry the engine's.
-    The object is the store's own, so the run's verdicts are measured once and what they imply is said once.
     """
-    finding = payload.finding.model_copy(update={"source_verdict_id": job.source_verdict_id})
+    # The contract withholds `prod_status`: the run answers it, so a session's own claim is not a stated one.
+    finding = payload.finding.model_copy(update={"source_verdict_id": job.source_verdict_id, "prod_status": ""})
     if finding.source_item != job.queue_item:
         raise AgentResultInvalid("report finding does not name the exact source item")
     if payload.tracker_record is not None:
         raise AgentResultInvalid("tracker publication belongs to the host, not the report session")
 
-    def load_spec(name):
-        return targets_mod.load_target_spec(layout.target_specs_dir, name)
-
-    if payload.kind == finding_models_mod.ReportKind.CURATED:
-        published = artifact_store_mod.store_curated_finding(
-            finding,
-            run_id=run_id,
-            layout=layout,
-            history_db=_history_db(layout),
-            load_spec=load_spec,
-            render_finding=lambda c, rid, value, out: finding_reports_mod.render_finding(
-                c, rid, value, out, layout=layout
-            ),
-            redactor=redactor,
-        )
-    else:
-        published = artifact_store_mod.store_inconclusive_finding(
-            finding,
-            run_id=run_id,
-            layout=layout,
-            history_db=_history_db(layout),
-            load_spec=load_spec,
-            render_inconclusive_finding=lambda c, rid, value, out: finding_reports_mod.render_inconclusive_finding(
-                c, rid, value, out, layout=layout
-            ),
-            # No board callables: a run's board is rebuilt at publication, not between agent results,
-            # so the duplicate-overlap note has no row to attach to while the run is still working.
-            redactor=redactor,
-        )
+    # No board: a run's board is rebuilt at publication, not between agent results, so the duplicate-overlap
+    # note has no row to attach to while the run is still working.
+    published = artifact_store_mod.store_finding(
+        finding, run_id=run_id, redactor=redactor, **_finding_publication(layout)
+    )
     finding = published.finding
     if payload.decision is not None:
         check_publication_mod.store_decision_trace(

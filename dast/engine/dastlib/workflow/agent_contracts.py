@@ -280,13 +280,14 @@ AGENT_CONTRACTS = {
         applicator=result_publication_mod.REPORT_APPLICATOR,
         allow_new_jobs=True,
         allow_operation=False,
-        withheld_payload_fields=("tracker_record",),
+        withheld_payload_fields=("tracker_record", "prod_status"),
         mandatory=(
             "report_kind",
             "verdict",
             "verification",
             "decision_trace",
             "cited_evidence",
+            "production",
         ),
         optional=("tracker",),
         resolved_fields=(

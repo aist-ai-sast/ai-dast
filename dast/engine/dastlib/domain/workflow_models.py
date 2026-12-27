@@ -473,7 +473,6 @@ class WorkflowOperation(StrEnum):
     VERDICT_RECORDED = "verdict-recorded"
     VERDICT_UPDATED = "verdict-updated"
     VERIFICATION_RECORDED = "verification-recorded"
-    FINDING_DISPUTED = "finding-disputed"
     FINDING_STORED = "finding-stored"
     SKILL_AUDIT_RECORDED = "skill-audit-recorded"
     SKILL_REVISION_RECORDED = "skill-revision-recorded"

@@ -123,7 +123,6 @@ from dastlib.cli.workflow_lifecycle_commands import (
     run_workflow_terminal_issue,
 )
 from dastlib.cli.workflow_next import WorkflowNextServices, run_workflow_next
-from dastlib.domain import finding_models as finding_models_mod
 from dastlib.domain.workflow_models import EventLevel, LaunchMode, OperatorClassification, WorkflowOperation
 from dastlib.findings import authored_artifact_store as artifact_store_mod
 from dastlib.reporting.command_display import EngineSubcommand
@@ -540,34 +539,22 @@ def _primary_finding_publisher(runtime, redactor):
     """Host-authorized publication through the same owners as the normal finding commands."""
 
     def publish(run_id, finding, expected_path):
-        if isinstance(finding, finding_models_mod.InconclusiveFinding):
-            published = artifact_store_mod.store_inconclusive_finding(
-                finding,
-                run_id=run_id,
-                layout=runtime.layout,
-                history_db=runtime.history_db(),
-                load_spec=runtime.load_spec,
-                render_inconclusive_finding=_render_inconclusive_finding(runtime),
-                refresh_board=_triage_refresh(runtime),
-                export_board=_triage_export(runtime),
-                write_board=_triage_board_write(runtime),
-                redactor=redactor,
-                expected_path=expected_path,
-            )
-        else:
-            published = artifact_store_mod.store_curated_finding(
-                finding,
-                run_id=run_id,
-                layout=runtime.layout,
-                history_db=runtime.history_db(),
-                load_spec=runtime.load_spec,
-                render_finding=_render_finding(runtime),
-                redactor=redactor,
-                expected_path=expected_path,
-            )
-        # A repair publishes a report whose first publication never completed, so this is the one route
-        # where a contested production verdict has had no chance to be said before now.
-        artifact_store_mod.say_disputes(published)
+        published = artifact_store_mod.store_finding(
+            finding,
+            run_id=run_id,
+            layout=runtime.layout,
+            history_db=runtime.history_db(),
+            load_spec=runtime.load_spec,
+            render_finding=_render_finding(runtime),
+            render_inconclusive_finding=_render_inconclusive_finding(runtime),
+            board={
+                "refresh_board": _triage_refresh(runtime),
+                "export_board": _triage_export(runtime),
+                "write_board": _triage_board_write(runtime),
+            },
+            redactor=redactor,
+            expected_path=expected_path,
+        )
         return published.path
 
     return publish

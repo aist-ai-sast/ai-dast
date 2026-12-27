@@ -91,8 +91,9 @@ The declaration does not say these, because they are the engine's own:
 - `unique_id_from_tool` and `vuln_id_from_tool` are the stable occurrence identity minted from the exact
   verdict item and asset.
 - `dynamic_finding` is always `true`.
-- `tags` are `dast`, plus `inconclusive` for an inconclusive finding, plus a valid `prod_status` when
-  present — which is the only way a production verdict travels.
+- `tags` are `dast`, plus `inconclusive` for an inconclusive finding, plus `prod_status` when it is not
+  blank. The engine sets it from the run's recorded production verdict. The tag is the only structured form that
+  verdict travels in.
 - `references` carries the author's own entries only; the engine's report host is internal and is not linked.
 - The verdict supplies the mandatory `check_id`; it is not duplicated in the primary finding. The curated
   finding does carry `source_item` and `asset`, because those exact values are the join key to the verdict.

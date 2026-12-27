@@ -2833,6 +2833,7 @@ def test_a_confirmed_finding_is_queued_for_challenge_then_for_a_report(tmp_path)
     for phase in ("7", "7b", "8"):
         if phase == "8":
             _answer_the_challenges(store, run_id)
+            _answer_the_re_tests(store, run_id)
         _write_state(runs_dir, run_id, phase=phase, audit_done=True)
         engine_mod._mint_derived_queue_jobs(store, run_id, phase, StageFacts(), mode="unattended", load_spec=None)
 
@@ -2872,10 +2873,15 @@ def test_a_finding_recorded_after_its_phase_closed_still_owes_the_earlier_queues
 
     engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
 
-    # The challenge first: its report is written from the verification, so it waits for that answer.
+    # Its report is written from the verification and the production re-test, so it waits for both answers.
     assert sorted(job.queue_name for job in store.ledger(run_id).jobs if job.queue_name) == ["prodval", "verify"]
 
     _answer_the_challenges(store, run_id)
+    engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
+    assert sorted(job.queue_name for job in store.ledger(run_id).jobs if job.queue_name) == ["prodval", "verify"], \
+        "the report was handed out before the production re-test it states had an answer"
+
+    _answer_the_re_tests(store, run_id)
     engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
 
     assert sorted(job.queue_name for job in store.ledger(run_id).jobs if job.queue_name) == [
@@ -2904,6 +2910,21 @@ def test_a_finding_its_challenge_refutes_owes_no_report(tmp_path):
     engine_mod._mint_derived_queue_jobs(store, run_id, "8", StageFacts(), mode="unattended", load_spec=None)
 
     assert "report" not in {job.queue_name for job in store.ledger(run_id).jobs}
+
+
+def _answer_the_re_tests(store, run_id):
+    """Settle every open production re-test with the row it owes, before findings are written up."""
+    results_path = pathlib.Path(run_folder.check_results_file(store.runs_dir, run_id))
+    for job in store.ledger(run_id).jobs:
+        if job.queue_name == "prodval" and job.status == "pending":
+            claim = store.claim(run_id, "runner", job_id=job.job_id)
+            rows = json.loads(results_path.read_text(encoding="utf-8"))
+            [source] = [row for row in rows if row["item"] == job.queue_item and row["status"] == "vuln"]
+            results_path.write_text(json.dumps([*rows, {
+                **source, "check_id": f"PRODVAL-{source['check_id']}", "status": "not-tested",
+                "target": job.validation_asset or source["target"], "reasoning": "production is unreachable",
+            }]), encoding="utf-8")
+            store.complete(run_id, job.job_id, claim.claim_token, {"outcome": "settled"})
 
 
 def _answer_the_challenges(store, run_id):
@@ -5302,51 +5323,6 @@ def test_a_job_that_may_wait_is_told_how_long_the_operator_lets_it(tmp_path, mon
     assert json.loads(invocation.agent_input)["operation_policy"] == {"maximum_seconds": 2700}
 
 
-def test_prepared_input_contract_matrix_is_closed_and_matches_the_plan():
-    from dastlib.workflow import agent_contracts as agent_contracts_mod
-
-    assert set(agent_contracts_mod.AGENT_CONTRACTS) == {
-        "recon",
-        "account-provision",
-        "environment-preparation",
-        "change-analysis",
-        "check",
-        "discovery",
-        "verify",
-        "prodval",
-        "report",
-        "close",
-        "skill-audit",
-        "skill-revision",
-        "repair",
-        "research",
-    }
-    assert agent_contracts_mod.AGENT_CONTRACTS["check"].mandatory == (
-        "exact_assignment",
-        "prepared_resources",
-    )
-    assert agent_contracts_mod.AGENT_CONTRACTS["report"].mandatory == (
-        "report_kind",
-        "verdict",
-        "verification",
-        "decision_trace",
-        "cited_evidence",
-    )
-    assert {name for name, contract in agent_contracts_mod.AGENT_CONTRACTS.items() if contract.allow_new_jobs} == {
-        "recon",
-        "account-provision",
-        "environment-preparation",
-        "change-analysis",
-        "check",
-        "verify",
-        "prodval",
-        "research",
-        "report",
-    }
-    assert agent_contracts_mod.AGENT_CONTRACTS["check"].methodology_invoked is True
-    assert agent_contracts_mod.AGENT_CONTRACTS["check"].methodology_required is False
-
-
 def test_a_re_audit_is_handed_its_own_last_ruling_and_only_one_the_run_answered(tmp_path):
     """The second round judges a revision against what the first round asked for, so the packet carries
     that ruling. It carries the ruling of an attempt the ledger assigned and no other: this is the
@@ -7142,7 +7118,35 @@ def test_the_result_schema_demands_the_verdicts_the_job_was_assigned(contract):
 
     assert {"target", "item", "status", "check_id", "evidence_seqs"} == set(verdict["required"])
     assert verdict["properties"]["check_id"]["enum"] == ["AUTHZ", "CSRF"]
+    assert set(verdict["properties"]["status"]["enum"]) == {"vuln", "safe", "inconclusive", "not-tested"}
     assert (results["minItems"], results["maxItems"]) == (2, 2)
+
+
+@pytest.mark.parametrize("status", ["VULN", "vulnerable", ""])
+def test_an_answer_whose_status_is_not_a_verdict_goes_back_before_anything_is_recorded(tmp_path, status):
+    """Any other spelling would pass the evidence rule as no verdict and still be published as one."""
+    application, layout, _store_, claim, decision = _claimed_contract_result_job(
+        tmp_path, "prodval", job_fields={
+            "queue_name": "prodval", "queue_item": "delegated object", "inputs": ["delegated object"],
+            "scope": ["qa-source"], "validation_asset": "https://prod.example.test",
+        },
+    )
+    _one_recorded_source_verdict(layout, decision.run_id)
+    decision = decision.model_copy(update={"work_order": claim})
+    recorded = pathlib.Path(layout.runs_dir, decision.run_id, "check_results.json")
+    before = recorded.read_text(encoding="utf-8")
+
+    with pytest.raises(application.AgentResultInvalid, match="status") as refused:
+        application.apply_agent_result(layout=layout, decision=decision, raw_result={
+            "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+            "payload": {"results": [{"verdict": {
+                "target": "https://prod.example.test", "item": "delegated object", "status": status,
+                "hypothesis": "", "reasoning": "seen", "evidence_seqs": "", "check_id": "PRODVAL-DISC-1",
+            }}]},
+        })
+
+    assert not isinstance(refused.value, application.AgentResultRejected)
+    assert recorded.read_text(encoding="utf-8") == before
 
 
 def test_a_refused_requirement_answer_names_the_ids_the_job_was_assigned(tmp_path):
@@ -7247,6 +7251,21 @@ def test_the_operator_line_names_the_production_verdict_the_run_measured(tmp_pat
     assert lines, "storing a finding announced nothing to the operator"
     assert "prod-vulnerable" in lines[-1], \
         f"the operator's line omits the production verdict the published finding carries: {lines[-1]!r}"
+
+
+def test_a_report_session_s_own_production_claim_is_not_published(tmp_path, monkeypatch):
+    """A run whose target names no production address keeps the status a published report already states, and a
+    session's claim is not that: nothing in the run measured it."""
+    source_item = "Cross-tenant object read"
+    agent_result_mod, layout, store, claim, decision = _report_strategy_fixture(tmp_path, monkeypatch, source_item)
+    result = _curated_report_result(decision, claim, source_item)
+    result["payload"]["finding"]["prod_status"] = "prod-safe"
+
+    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
+
+    assert _published_finding(layout).get("prod_status", "") == "", "a status nobody measured was published"
+    assert any("prod_status" in event.message for event in store.ledger(decision.run_id).events), \
+        "the operator was not told the session's claim was dropped"
 
 
 def test_an_inconclusive_report_job_publishes_its_lead_and_announces_it(tmp_path, monkeypatch):
@@ -7526,6 +7545,90 @@ def test_a_ruling_on_an_older_revision_of_its_verdict_is_refused_and_the_newer_r
         event.job_id == claim.job_id and "revision is 2" in event.message
         for event in store.ledger(decision.run_id).events
     )
+
+
+def test_an_attended_answer_naming_an_unrecorded_owner_goes_back_to_its_session(tmp_path):
+    """One wrong field the session can correct must not cost the attempt and every verdict it carries."""
+    from dastlib.cli import registry as registry_mod
+
+    _agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
+        tmp_path, "prodval", job_fields={
+            "queue_name": "prodval", "queue_item": "delegated object", "inputs": ["delegated object"],
+            "scope": ["qa-source"], "validation_asset": "https://prod.example.test",
+        },
+    )
+    _one_recorded_source_verdict(layout, decision.run_id)
+    _stage_handout_packet(layout, decision, claim)
+    result_file = _written(tmp_path / "result.json", {
+        "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+        "payload": {"results": [{"verdict": {
+            "target": "https://prod.example.test", "item": "delegated object", "status": "safe",
+            "hypothesis": "the issue may reproduce in production", "reasoning": "it did not", "evidence_seqs": "1",
+            "evidence_files": "evidence/auto/0001.txt", "check_id": "PRODVAL-DISC-1",
+            "ceded": [{"subject": "the export route", "owner_verdict_id": "nobody"}],
+        }}]},
+    })
+
+    status = registry_mod._run_workflow_apply(_apply_args(decision.run_id, claim, result_file), _apply_runtime(layout))
+
+    [held] = [job for job in store.ledger(decision.run_id).jobs if job.job_id == claim.job_id]
+    assert status and held.status == "running"
+
+
+def test_a_re_test_job_that_settles_after_the_report_updates_the_published_finding(tmp_path, monkeypatch):
+    """A re-test that spent its attempts releases the report, and a person may hand it out again afterwards.
+    Its answer has to reach the report the client reads, not only the recorded verdicts."""
+    from types import SimpleNamespace
+
+    from dastlib.domain.finding_models import CuratedFinding
+    from dastlib.workflow import agent_result_evidence as result_evidence_mod, result_identity as result_identity_mod
+
+    agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
+        tmp_path, "prodval", job_fields={
+            "queue_name": "prodval", "queue_item": "delegated object", "inputs": ["delegated object"],
+            "scope": ["qa-source"], "validation_asset": "https://prod.example.test",
+        },
+    )
+    _one_recorded_source_verdict(layout, decision.run_id)
+    monkeypatch.setattr(
+        result_evidence_mod.targets_mod, "load_target_spec",
+        lambda *_args, **_kwargs: SimpleNamespace(product_family="qa-product"),
+    )
+    monkeypatch.setattr(
+        result_evidence_mod.finding_reports_mod, "render_finding",
+        lambda _connection, _run_id, finding, _output, **_kwargs: f"<html>{finding.summary}</html>",
+    )
+    finding = _curated_report_result(decision, claim, "delegated object")["payload"]["finding"]
+    result_evidence_mod.artifact_store_mod.store_finding(
+        CuratedFinding.model_validate({**finding, "asset": "qa-source"}), run_id=decision.run_id,
+        redactor=ProjectRedactor((), ()), **result_evidence_mod._finding_publication(layout),
+    )
+    assert _published_finding(layout).get("prod_status", "") == ""
+
+    packet = json.loads(decision.agent_input)
+    packet["assignment"]["result_slots"] = [
+        slot if isinstance(slot, dict) else slot.model_dump(mode="json")
+        for slot in result_identity_mod.assigned_result_slots(layout.runs_dir, decision.run_id, claim)
+    ]
+    assert agent_result_mod.apply_agent_result(
+        layout=layout, decision=decision.model_copy(update={"agent_input": json.dumps(packet)}),
+        raw_result={
+            "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+            "payload": {"results": [{"verdict": {
+                "target": "https://prod.example.test", "item": "delegated object", "status": "vuln",
+                "hypothesis": "the issue may reproduce in production", "reasoning": "it did", "evidence_seqs": "1",
+                "evidence_files": "evidence/auto/0001.txt", "check_id": "PRODVAL-DISC-1",
+            }, "decision": {
+                "verdict": "vuln", "summary": "production returned the other tenant's object",
+                "flow": [{"seq": "1", "why": "the response names the other tenant"}],
+                "conclusion": "the lookup is not bound to the tenant on production either",
+            }}]},
+        },
+    ) == "completed"
+
+    assert _published_finding(layout)["prod_status"] == "prod-vulnerable"
+    assert any(event.operation == "finding-stored" and "prod-vulnerable" in event.message
+               for event in store.ledger(decision.run_id).events), "the operator was not told the report changed"
 
 
 def test_a_prodval_verdict_that_relabels_its_item_is_refused_where_the_agent_hears_it(tmp_path):

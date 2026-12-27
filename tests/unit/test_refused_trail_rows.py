@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from dastlib import run_folder
-from dastlib.findings import audit_runtime, run_insights, transcript_reader
+from dastlib.findings import agent_attribution, audit_runtime, run_insights, transcript_reader
 from dastlib.message_blocks import ToolName
 from dastlib.reporting import findings as reporting_findings
 from dastlib.store import db_schema, indexing
@@ -41,7 +41,7 @@ def test_the_index_keeps_which_rows_never_ran_and_the_audit_cites_only_those_tha
     assert connection.execute("SELECT seq, source FROM activity ORDER BY seq").fetchall() == [
         (1, ""), (2, "refused-before-execution"), (3, "")]
     assert audit_runtime._logged_sequence_numbers(connection, RUN_ID) == {1, 3}
-    assert run_insights.agent_index(runs_dir, RUN_ID).agent_probes == {"a1": [1, 3]}
+    assert agent_attribution.agent_index(runs_dir, RUN_ID).agent_probes == {"a1": [1, 3]}
 
 
 def test_the_run_report_lists_only_the_commands_that_ran_and_says_which_failed(tmp_path):

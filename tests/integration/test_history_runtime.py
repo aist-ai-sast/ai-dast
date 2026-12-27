@@ -71,11 +71,11 @@ def _add_lead(isolated_dast, run_id, *, job_id=LEAD_JOB, scope=(QA,)):
 
 
 def _record(isolated_dast, run_id, *, check_id, item, status, target=QA, hypothesis="", reasoning="",
-            evidence_seqs=""):
+            evidence_seqs="", evidence_files=""):
     isolated_dast.run(
         "check", "--run-id", run_id, "--target", target, "--item", item, "--status", status,
         "--check-id", check_id, "--hypothesis", hypothesis, "--reasoning", reasoning,
-        "--evidence-seqs", evidence_seqs)
+        "--evidence-seqs", evidence_seqs, "--evidence-files", evidence_files)
 
 
 def _recorded_run(isolated_dast, run_id=RUN_ID):
@@ -282,9 +282,9 @@ def test_verdict_carries_prod_for_planned_and_agent_authored_findings(isolated_d
     """Phase 7b links both planned and agent-authored findings through their registered check ids."""
     _recorded_run(isolated_dast)
     _record(isolated_dast, RUN_ID, check_id=f"PRODVAL-{LEAD_JOB}", item="forged role header reaches admin",
-            status="safe", target=PROD, evidence_seqs="7,8")
+            status="safe", target=PROD, evidence_seqs="7,8", evidence_files="evidence/role.txt")
     _record(isolated_dast, RUN_ID, check_id="PRODVAL-AUTHZ", item="invoice readable across tenants",
-            status="vuln", target=PROD, evidence_seqs="9")
+            status="vuln", target=PROD, evidence_seqs="9", evidence_files="evidence/invoice.txt")
 
     for_planned = json.loads(isolated_dast.run(
         "verdict", RUN_ID, "--item", "invoice readable across tenants", "--target", QA).stdout)

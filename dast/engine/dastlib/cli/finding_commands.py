@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from dastlib.domain.analysis_models import ORIGIN_AUTHORED, ORIGINS, PROD_STATUSES
+from dastlib.domain.analysis_models import ORIGIN_AUTHORED, ORIGINS
 from dastlib.domain.check_result_models import PRODVAL_PREFIX, VerdictStatus
 from dastlib.domain.plan_models import CHECK_STATUSES
 from dastlib.findings import mutation_runtime as mutation_runtime_mod
@@ -38,13 +38,13 @@ def configure_check(parser):
 
 
 def run_check(args, runtime):
-    layout = runtime.layout
     return mutation_runtime_mod.cmd_check(
         args,
-        runs_dir=layout.runs_dir,
-        history_dir=layout.history_dir,
-        project_root=layout.project_root,
-        database_path=layout.database_path,
+        layout=runtime.layout,
+        history_db=runtime.history_db(),
+        load_spec=runtime.load_spec,
+        render_finding=render_finding(runtime),
+        render_inconclusive_finding=render_inconclusive_finding(runtime),
     )
 
 
@@ -146,12 +146,6 @@ def configure_set_decision(parser):
         "and not in --flow becomes a step of its own, carrying the measurement without a sentence",
     )
     parser.add_argument("--ruled-out", dest="ruled_out", default="", help="why this is not a false positive")
-    parser.add_argument(
-        "--prod-status",
-        dest="prod_status",
-        default="",
-        help=" | ".join(PROD_STATUSES),
-    )
     parser.add_argument("--origin", default=ORIGIN_AUTHORED, choices=ORIGINS)
 
 

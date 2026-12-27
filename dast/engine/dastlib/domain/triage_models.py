@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
-from dastlib.domain.analysis_models import PROD_STATUSES
+from dastlib.domain.analysis_models import DecisionTrace, ProdStatus
 
 
 class SeedStatus(StrEnum):
@@ -68,6 +67,38 @@ class TriageDecision(TriageModel):
         )
 
 
+class TriageWhiteboxContext(TriageModel):
+    """Where and on what the shown run reached its verdict."""
+
+    severity: str = ""
+    program: str = ""
+    target: str = ""
+    tier: str = ""
+    host: str = ""
+    stand: str = ""
+    build: str = ""
+    run_id: str = ""
+    date: str = ""
+    verdict: str = ""
+
+
+class TriageWhitebox(TriageModel):
+    """How one run decided the finding: every field is that run's, but the severity, which is the board row's."""
+
+    context: TriageWhiteboxContext
+    decision: DecisionTrace | None = None
+    hypothesis: str = ""
+    reasoning: str = ""
+    item: str = ""
+    #: The production status that run's published finding carries.
+    prod_status: ProdStatus = ""
+    run_report: str = ""
+
+    @field_serializer("decision")
+    def _serialize_decision(self, decision):
+        return decision.shown() if decision is not None else None
+
+
 class TriageFinding(TriageModel):
     fid: str
     title: str
@@ -76,7 +107,7 @@ class TriageFinding(TriageModel):
     report: str
     runs: list[str] = Field(default_factory=list)
     verdict: str = ""
-    wb: dict[str, Any] | None = None
+    wb: TriageWhitebox | None = None
     status: str = SeedStatus.NOT_REVIEWED
     jira: str = ""
     dup_of: str = ""
@@ -104,9 +135,6 @@ class TriageRun(TriageModel):
 
 
 class TriageBoardPayload(TriageModel):
-    #: The production vocabulary, delivered to the page the way its triage statuses already are, so the
-    #: board cannot draw a pill for a value this engine never publishes.
-    prod_statuses: list[str] = Field(default_factory=lambda: list(PROD_STATUSES))
     statuses: list[TriageStatus] = Field(default_factory=list)
     findings: list[TriageFinding] = Field(default_factory=list)
     runs: list[TriageRun] = Field(default_factory=list)

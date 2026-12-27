@@ -33,6 +33,8 @@ class ActivityEntry(ReportModel):
 class VerdictEntry(ReportModel):
     target: str
     item: str
+    #: The verdict's assigned identity; blank for one recorded before identities existed.
+    verdict_id: str = ""
     status: str
     hypothesis: str
     reasoning: str
@@ -41,11 +43,13 @@ class VerdictEntry(ReportModel):
     agent: str = ""
     agent_label: str = ""
     report_href: str = ""
+    #: The production status this verdict's published finding carries.
+    prod_status: analysis_models_mod.ProdStatus = ""
     decision: analysis_models_mod.DecisionTrace | None = None
 
     @field_serializer("decision")
     def _serialize_decision(self, decision):
-        return decision.model_dump(by_alias=True, exclude_unset=True) if decision is not None else None
+        return decision.shown() if decision is not None else None
 
 
 class FindingDisplayStatus(StrEnum):
@@ -160,8 +164,7 @@ class ExplorationMetrics(ReportModel):
 
 
 class RunReportData(ReportModel):
-    #: The production vocabulary, delivered with the payload so the page cannot hold a value the engine
-    #: never publishes — the same reason the triage board receives it.
+    #: The production statuses, in the order the page's cross-validation summary counts them.
     prod_statuses: list[str] = Field(default_factory=lambda: list(analysis_models_mod.PROD_STATUSES))
     run_id: str
     type: str

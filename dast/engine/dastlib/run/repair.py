@@ -483,8 +483,7 @@ def _prepare_primary_publications(
         # owner's own binding, because that owner binds again on the way to disk. Measuring the staged
         # candidate instead makes this ledger's hash and diff describe a file nobody wrote.
         try:
-            # The disputes belong to the publication below, which binds again and reports them itself.
-            finding = artifact_store_mod.bind_finding_identity(store.runs_dir, run_id, finding).finding
+            finding = artifact_store_mod.bind_finding_identity(store.runs_dir, run_id, finding)
         except targets_mod.ArmedSpecUnreadable as unreadable:
             raise RepairPublicationError(
                 f"this run's production standing cannot be read: {unreadable}") from unreadable

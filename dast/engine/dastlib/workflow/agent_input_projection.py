@@ -21,6 +21,7 @@ from dastlib.domain import (
     runbook_artifact_models,
 )
 from dastlib.findings import check_publication, run_insights as run_insights_mod
+from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     repair as repair_mod,
     skill_updates as skill_updates_mod,
@@ -72,6 +73,7 @@ from dastlib.workflow.agent_input_models import (
     ReconContext,
     RepairContext,
     ReportContext,
+    ReportedProduction,
     ResearchContext,
     RunbookInstructions,
     SkillAuditContext,
@@ -377,9 +379,7 @@ def _verification_for(p, job):
     except OSError as error:
         raise AgentInputBuildError(f"verification directory is unreadable: {error}") from error
     matches = []
-    results = check_result_models.RecordedCheckResults.from_list(
-        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
-    )
+    results = _recorded_results(p)
     for name in names:
         payload = p.json(os.path.join(verify_dir, name))
         if (
@@ -413,12 +413,36 @@ def project_report(p, job):
             ),
             decision_trace=candidate.decision,
             cited_evidence=candidate.evidence,
+            production=_reported_production(p, candidate.verdict),
             tracker=_tracker_projection(
                 p.json(run_folder.known_issues_file(p.runs_dir, p.run_id)),
                 terms=(job.queue_item, *job.scope),
             ),
             ceded_subjects=_reported_owners(p, candidate.verdict.ceded),
         )
+    )
+
+
+def _reported_production(p, verdict):
+    """The run's production answer for the reported verdict, with the re-test it rests on."""
+    try:
+        surface = targets_mod.production_surface_for_run(p.runs_dir, p.run_id)
+    except targets_mod.ArmedSpecUnreadable as error:
+        raise AgentInputBuildError(str(error)) from error
+    answer = check_result_models.production_answer(_recorded_results(p).rows, verdict, surface)
+    return ReportedProduction(
+        status=answer.status,
+        reason=answer.reason,
+        validations=tuple(
+            VerdictEvidence(verdict=PacketVerdict.of(row), evidence=_evidence_for(p, row, required=False))
+            for row in answer.validations
+        ),
+    )
+
+
+def _recorded_results(p):
+    return check_result_models.RecordedCheckResults.from_list(
+        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
     )
 
 
@@ -429,9 +453,7 @@ def _reported_owners(p, ceded_subjects):
     owner downgraded after the cede is no longer reported, and the subject then stays with the verdict
     that examined it rather than leaving the run with no report of it at all.
     """
-    rows = check_result_models.RecordedCheckResults.from_list(
-        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
-    )
+    rows = _recorded_results(p)
     owned = []
     for ceded in ceded_subjects:
         owner = rows.select(verdict_id=ceded.owner_verdict_id) if ceded.owner_verdict_id else None

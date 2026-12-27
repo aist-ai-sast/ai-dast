@@ -196,7 +196,7 @@ function renderDetail(){
   if(T.edit) wireEdit(f,d);
 }
 function whiteboxHTML(wb){
-  const c=wb.context||{}, rr=wb.run_report||'', vb=VBC[c.verdict]||['',(ST[c.verdict]||{}).color||'#8a94a6'];
+  const prodStatus=wb.prod_status||'', c=wb.context||{}, rr=wb.run_report||'', vb=VBC[c.verdict]||['',(ST[c.verdict]||{}).color||'#8a94a6'];
   const kv=(k,v)=> v?`<div class="kv"><span class="k">${esc(k)}</span><span>${esc(v)}</span></div>`:'';
   const head=`<div style="display:flex;gap:24px;flex-wrap:wrap">
     <div style="flex:1;min-width:230px">
@@ -207,31 +207,23 @@ function whiteboxHTML(wb){
       ${kv('Environment',[c.tier,c.stand].filter((x,i,a)=>x&&a.indexOf(x)===i).join(' · '))}${kv('Host',c.host)}${kv('Build',c.build)}${kv('Run',c.run_id)}${kv('Date',c.date)}
     </div></div>`;
   const dec=wb.decision; let trace;
-  const STATUS_WORDS={'':1,vuln:1,safe:1,inconclusive:1,unverified:1,'not-tested':1};
   const isRealSeq=s=>s!=null&&/^\d+$/.test(String(s));
-  const degenerate=x=>STATUS_WORDS[(x||'').trim().toLowerCase()]===1;
-  // The vocabulary arrives with the payload, like the triage statuses above it, so this page cannot
-  // hold a value the engine never publishes. Which two answers carry a signal is this page's own, not
-  // the engine's: it decides how they are drawn, and the run report draws the same two in its own
-  // palette. Every other published value is drawn in the caution colour.
-  const PRODKNOWN=p=>(T.prod_statuses||[]).indexOf(p)!==-1;
+  // Which two answers carry a signal is this page's own: it decides how they are drawn. The run report
+  // draws the same two in its own palette, and every other status is drawn in the caution colour.
   const PRODSIGNAL={'prod-vulnerable':'#c1121f','prod-safe':'#1f9d55'};
-  const PRODCOLOUR=p=>PRODSIGNAL[p]||(PRODKNOWN(p)?'#8a6d00':'');
+  const prodColour=PRODSIGNAL[prodStatus]||'#8a6d00';
+  const prod=prodStatus?`<span title="cross-environment prod verdict" style="font-size:10px;font-weight:800;padding:1px 7px;border-radius:11px;margin-left:.4rem;color:${prodColour};border:1px solid ${prodColour}">${esc(prodStatus.toUpperCase())}</span>`:'';
   if(dec&&(dec.flow||[]).length){
     const prov=dec.origin==='synthesized'
       ?`<span title="auto-derived from the recording agent's probes — no hand-authored reasoning" style="font-size:10px;font-weight:800;background:#f0f1f4;color:#6b7480;border:1px dashed #b9c0c9;padding:1px 7px;border-radius:11px;margin-left:.4rem">auto-derived</span>`
       :dec.origin==='authored'?`<span title="hand-authored by the recording agent" style="font-size:10px;font-weight:800;background:#e7edfd;color:#2540b8;padding:1px 7px;border-radius:11px;margin-left:.4rem">authored</span>`:'';
-    // A stored value outside the vocabulary states no production verdict. Drawn marked and dashed, in
-    // the neutral colour, so it is not read as a fourth answer beside the three the program acts on.
-    const prodKnown=PRODKNOWN(dec.prod_status), prodColour=PRODCOLOUR(dec.prod_status);
-    const prod=dec.prod_status?`<span title="${prodKnown?'cross-environment prod verdict':'outside the production vocabulary \u2014 this states no production verdict'}" style="font-size:10px;font-weight:800;padding:1px 7px;border-radius:11px;margin-left:.4rem;color:${prodColour||'#6b7480'};border:1px ${prodKnown?'solid':'dashed'} ${prodColour||'#b9c0c9'}">${prodKnown?esc(dec.prod_status.toUpperCase()):'\u00ab'+esc(dec.prod_status)+'\u00bb'}</span>`:'';
     trace=`<h3 style="margin:16px 0 6px;font-size:14px">How &amp; why this was decided ${prov}${prod}</h3>
       ${dec.summary?`<p style="margin:.2rem 0;color:#28323f"><b style="color:${vb[1]}">${vb[0]||(c.verdict||'').toUpperCase()}</b> &mdash; ${esc(dec.summary)}</p>`:''}
       <ol style="padding-left:1.4rem;margin:.4rem 0">${dec.flow.map(s=>`<li style="margin:.45rem 0;line-height:1.5">${isRealSeq(s.seq)?`<a href="${esc(rr)}#seq-${s.seq}" target="_blank" title="open this command in the run report's Command log" style="font-family:ui-monospace,monospace;font-weight:700;background:#eef3fb;color:#0b3d66;padding:0 6px;border-radius:4px;text-decoration:none;margin-right:.4rem">#${s.seq}</a>`:`<span title="source-review / no single activity seq" style="font-family:ui-monospace,monospace;font-weight:700;background:#f0f1f4;color:#8a94a6;padding:0 6px;border-radius:4px;margin-right:.4rem">#${esc(String(s.seq||'—'))}</span>`}${esc(s.why)}${s.observed?`<span style="display:block;font-family:ui-monospace,monospace;font-size:11.5px;color:#4a5563;background:#f5f7fa;border:1px solid var(--line);border-radius:5px;padding:2px 7px;margin-top:.25rem">${esc(s.observed)}</span>`:''}</li>`).join('')}</ol>
-      ${(dec.conclusion&&!degenerate(dec.conclusion))?`<p style="margin:.6rem 0;font-weight:600">&rarr; ${esc(dec.conclusion)}</p>`:''}
+      ${dec.conclusion?`<p style="margin:.6rem 0;font-weight:600">&rarr; ${esc(dec.conclusion)}</p>`:''}
       ${dec.ruled_out?`<div style="margin:.5rem 0;background:#f0fbf4;border:1px solid #bfe6cd;border-radius:7px;padding:.45rem .7rem;font-size:13px"><b style="color:#1f9d55">Why not a false positive:</b> ${esc(dec.ruled_out)}</div>`:''}`;
   } else {
-    trace=`<h3 style="margin:16px 0 6px;font-size:14px">Reasoning</h3>
+    trace=`<h3 style="margin:16px 0 6px;font-size:14px">Reasoning ${prod}</h3>
       ${wb.hypothesis?`<p style="margin:.2rem 0"><span style="color:var(--mut)">Tested: </span>${esc(wb.hypothesis)}</p>`:''}
       <p style="margin:.2rem 0;color:#28323f">${esc(wb.reasoning||'No structured decision trace was captured for this finding — open the run report Command log for the full evidence.')}</p>
       <p style="font-size:12px;color:var(--mut);margin-top:.4rem">No step-by-step decision trace captured (older run, or set-decision not yet run for this check).</p>`;

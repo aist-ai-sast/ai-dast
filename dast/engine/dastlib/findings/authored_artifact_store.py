@@ -107,63 +107,17 @@ def _source_verdict(results, finding):
     )
 
 
-def _trace_prod_status(source):
-    """The production answer this verdict's own decision trace states, in the vocabulary, or nothing.
-
-    The trace keeps an unrecognised value verbatim so nobody's cross-validation is erased, and this is
-    the seam where that value would reach a published finding — so only a value the vocabulary holds
-    crosses it.
-    """
-    decision = source.decision
-    return analysis_models_mod.stated_prod_status(decision.prod_status if decision else "")
-
-
-def _settled_prod_status(runs_dir, run_id, results, source, authored):
-    """The production verdict this run is entitled to publish for one finding, and what disputes it.
-
-    Asked of the one rule `dast verdict` answers a report writer with, so a disagreement between the
-    report's body and the exported tag is reported rather than invented here. An author who stated an
-    answer keeps it: they are the one party who may have cross-validated production by hand, and the
-    engine fills this field rather than overruling it. The verdict's own decision trace is read as that
-    same statement when the finding leaves the field blank, because the board already draws the trace's
-    answer and the two name one fact. A disagreement is returned rather than said, because who hears it
-    differs: an operator at a command, the run's own event stream for an agent's result.
+def _published_prod_status(runs_dir, run_id, results, source, stated):
+    """The production status a report is published with: the run's own answer, blank when no recorded verdict
+    is behind the report. A run that names no production address measures nothing, so a report keeps the
+    status it already states.
     """
     production = targets_mod.production_surface_for_run(runs_dir, run_id)
-    speaking = check_result_models_mod.production_status_rows(results.rows, source, production)
-    measured = check_result_models_mod.measured_prod_status(speaking, source, production)
-    traced = _trace_prod_status(source)
-    disputes = []
-    if authored and traced and authored != traced:
-        disputes.append(
-            f"{source.item!r} is written up as production {authored!r} while its own decision "
-            f"trace states {traced!r} — the report's own value is published."
-        )
-    authored = authored or traced
-    if check_result_models_mod.production_rows_contradict(speaking):
-        # Reachable only from a stored artifact this engine did not write: `record_check` replaces by
-        # `(target, check_id)`, so no command of its own puts two rows at one address. Said rather than
-        # left blank, because such a finding would otherwise publish byte-identical to one nobody ever
-        # cross-validated.
-        settled = (
-            f"the report's own {authored!r} is published as it stands"
-            if authored
-            else "the finding is published with no production verdict"
-        )
-        disputes.append(
-            f"{len(speaking)} production rows name {source.item!r} "
-            f"({', '.join(sorted(str(row.status) for row in speaking))}) — this run measures no production "
-            f"verdict from them, so {settled}, until one of the rows is retracted."
-        )
-    elif authored and measured and authored != measured:
-        disputes.append(
-            f"{source.item!r} states production {authored!r} while this run's verdict on the "
-            f"production asset measured {measured!r} — the authored value is published, so check which "
-            "one the evidence supports."
-        )
-    return authored or measured, tuple(disputes)
-
-
+    if not production:
+        return stated
+    if source is None:
+        return ""
+    return check_result_models_mod.production_answer(results.rows, source, production).status
 
 
 def bind_finding_address(runs_dir, run_id, finding):
@@ -173,8 +127,7 @@ def bind_finding_address(runs_dir, run_id, finding):
     `report_tree.sidecar_base_name` carries the identity in the name and repair rebuilds that name
     from what is stored. Resolving it afterwards leaves the file and its own record naming two things.
 
-    The address alone, and so it announces nothing: naming a file is also a lookup, and a scan over
-    candidates it then rejects would narrate a publication nobody is performing.
+    The address alone, so a lookup needs no production standing.
     """
     return _addressed(check_publication_mod.recorded_results(runs_dir, run_id), finding)
 
@@ -200,31 +153,13 @@ def _addressed(results, finding):
     })
 
 
-class BoundFinding(NamedTuple):
-    """A finding as it will be published, and what this run's own evidence disputes about it.
-
-    Two, because the dispute belongs to whoever is publishing: it names the value being written and the
-    verdict that argues with it, and it is the only notice an operator gets that the two differ.
-    """
-
-    finding: object
-    disputes: tuple
-
-
 def bind_finding_identity(runs_dir, run_id, finding):
-    """The report's address, and the production standing it is published with.
-
-    What a publication binds: a finding that states no production standing of its own takes the one
-    this run measured, and a standing the run's own evidence argues against is carried back as a
-    dispute for the publishing caller to say.
-    """
+    """The report's address and the production status it is published with."""
     results = check_publication_mod.recorded_results(runs_dir, run_id)
     addressed = _addressed(results, finding)
-    if not addressed.source_verdict_id:
-        return BoundFinding(addressed, ())
     source = _source_verdict(results, addressed)
-    settled, disputes = _settled_prod_status(runs_dir, run_id, results, source, finding.prod_status)
-    return BoundFinding(addressed.model_copy(update={"prod_status": settled}), disputes)
+    answered = _published_prod_status(runs_dir, run_id, results, source, addressed.prod_status)
+    return addressed if answered == addressed.prod_status else addressed.model_copy(update={"prod_status": answered})
 
 
 def staged_findings(runs_dir, run_id):
@@ -274,31 +209,14 @@ def staged_findings(runs_dir, run_id):
 
 
 class PublishedFinding(NamedTuple):
-    """What a store owner published: where the sidecar went, the object it holds, and what disputes it.
+    """What a store owner published: where the sidecar went and the object it holds.
 
     The object, because a caller that announces the finding elsewhere — the tracker issue, the
-    operator's line — announces the published object rather than the one it handed in. The disputes,
-    because they are about the value that was just written and only the caller knows who hears them.
+    operator's line — announces the published object rather than the one it handed in.
     """
 
     path: str
     finding: object
-    disputes: tuple = ()
-
-
-def say_disputes(published):
-    """Say, on an operator's own channel, what this run's verdicts dispute about what was published.
-
-    Beside the type that carries them, so every publication that reaches a terminal says them: written
-    in the command module, the host-authorized repair publication could not reach it without importing
-    the CLI surface the module split exists to keep out, and so said nothing — on the one route that is
-    taken precisely because the first publication never happened.
-
-    The agent's route announces the same tuple into the run's event stream instead, because who hears it
-    is what differs between the two.
-    """
-    for dispute in published.disputes:
-        print(f"  warning: {dispute}")
 
 
 def _publish_authored_report(
@@ -319,13 +237,9 @@ def _publish_authored_report(
 
     One body for both report kinds, which differ in four values and in nothing else: the model that
     validates the payload, the suffix on the base name, the renderer, and the line the operator reads.
-    Written twice, the two drifted in the one place a reader needs them not to — both raised the SAME
-    refusal for a destination the owner resolved elsewhere, so the message could not say which half of
-    the publication path produced it.
     """
     finding = model.model_validate(redactor.payload(finding.model_dump(by_alias=True, exclude_unset=True)))
-    bound = bind_finding_identity(layout.runs_dir, run_id, finding)
-    finding, disputes = bound.finding, bound.disputes
+    finding = bind_finding_identity(layout.runs_dir, run_id, finding)
     product_family, output_dir, base_name = _finding_output_components(layout, run_id, finding, load_spec)
     base_name = f"{base_name}{suffix}"
     os.makedirs(output_dir, exist_ok=True)
@@ -333,18 +247,19 @@ def _publish_authored_report(
     if expected_path and os.path.realpath(finding_json_path) != os.path.realpath(expected_path):
         raise ValueError(
             f"primary finding owner resolved {product_family}/{base_name}.json, "
-            "which is not the repair destination it was authorized for"
+            "which is not the destination this publication was asked for"
         )
     db_connection = history_db.connect()
     try:
         html = render(db_connection, run_id, finding, output_dir)
     finally:
         db_connection.close()
-    report_tree.write(finding_json_path, finding_sidecar_mod.published_text(finding))
+    # The page first: readers and a repeated publication take the sidecar as the report being complete.
     report_tree.write(report_tree.finding_report(layout.reports_dir, product_family, base_name), html)
+    report_tree.write(finding_json_path, finding_sidecar_mod.published_text(finding))
     redactor.announce(f"{base_name}.json and its report")
     print(announce.format(program=product_family, base=base_name, directory=output_dir))
-    return PublishedFinding(finding_json_path, finding, disputes)
+    return PublishedFinding(finding_json_path, finding)
 
 
 def store_curated_finding(
@@ -497,6 +412,40 @@ def store_inconclusive_finding(
         write_board=write_board,
     )
     return published
+
+
+def store_finding(finding, *, render_finding, render_inconclusive_finding, board=None, **publication):
+    """Publish one validated finding through the owner of its kind.
+
+    `board` holds the callables `store_inconclusive_finding` attaches its duplicate-overlap note through.
+    """
+    if isinstance(finding, finding_models_mod.InconclusiveFinding):
+        return store_inconclusive_finding(
+            finding, render_inconclusive_finding=render_inconclusive_finding, **(board or {}), **publication
+        )
+    return store_curated_finding(finding, render_finding=render_finding, **publication)
+
+
+def republish_production_status(run_id, check_record, *, layout, **publication):
+    """Publish again each report whose production status the re-test `check_record` changed.
+
+    The published finding is what the board and the export read, so a re-test recorded after the report reaches
+    them only through its publication. Returns what was published.
+    """
+    results = check_publication_mod.recorded_results(layout.runs_dir, run_id)
+    stored = finding_sidecar_mod.for_run(layout.reports_dir, run_id)
+    republished = []
+    for source in results.re_tested_by(check_record.check_id, check_record.item):
+        for report in finding_sidecar_mod.for_result_identity(
+            stored, item=source.item, target=source.target, verdict_id=source.identity, results=results,
+        ):
+            shape = finding_models_mod.InconclusiveFinding if report.inconclusive else finding_models_mod.CuratedFinding
+            finding = shape.model_validate(kernel_mod.json_file_or_default(report.path, None))
+            if bind_finding_identity(layout.runs_dir, run_id, finding).prod_status != finding.prod_status:
+                republished.append(
+                    store_finding(finding, run_id=run_id, layout=layout, expected_path=report.path, **publication)
+                )
+    return tuple(republished)
 
 
 def store_change_analysis(runs_dir, run_id, payload, *, redactor):

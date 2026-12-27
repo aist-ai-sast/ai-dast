@@ -7,6 +7,7 @@ import dataclasses
 import json
 import uuid
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -15,6 +16,7 @@ from dastlib.domain.analysis_models import (
     PROD_SAFE,
     PROD_VULNERABLE,
     DecisionTrace,
+    ProdStatus,
 )
 from dastlib.domain.domain_base import ArtifactModel, Rows, Text, comma_values
 
@@ -58,19 +60,16 @@ def prod_status_by_verdict(status) -> str:
 def production_answer_address(source_check_id, item, production_address):
     """The `(check_id, item, target)` a production cross-validation of one check is recorded at.
 
-    Three readers ask it — `dast verdict`, the audit's PROD-VALIDATION gate and a prodval job's
-    required outputs — each holding the rows in a different shape, so the address is stated here and
-    they cannot disagree about which row answers.
+    Stated once, so the row a prodval job owes is the row `production_answer` reads.
     """
     return (production_validation_id(source_check_id), str(item or ""), str(production_address or ""))
 
 
 def production_status_rows(rows, source, production):
-    """The rows that answer for production about one finding: its cross-validations, then the source itself.
+    """The rows that answer for production about one finding: its cross-validations, or the source itself
+    when it has none and was found on production.
 
-    One rule for every consumer. `dast verdict` tells a report writer the answer and the store publishes it,
-    so a second reading of "which row speaks for production" lets the body and the tag disagree. A
-    cross-validation is recorded at the production counterpart of the finding's own asset.
+    A cross-validation is recorded at the production counterpart of the finding's own asset.
     """
     if not production:
         return ()
@@ -83,39 +82,50 @@ def production_status_rows(rows, source, production):
     return (source,) if production.holds(source.target) else ()
 
 
-def measured_prod_status(speaking, source, production) -> str:
-    """What this run measures about production for one finding, given `production_status_rows`' selection.
+NOT_RE_TESTED = "the finding was not re-tested on production"
+UNSETTLED_ON_PRODUCTION = "the finding was examined on production itself, and its own verdict did not settle it"
+UNREADABLE_RE_TEST = "the production re-test is recorded without a verdict that stands"
+CONTRADICTORY_RE_TESTS = "several production re-tests are recorded for the finding, so none of them answers"
 
-    The rows' answer when they settle one. Otherwise a finding production has nothing to re-test on is
-    prod-not-validated, for the reason `ProductionSurface.unvalidated_reason` states, and any other finding
-    states nothing yet.
+
+@dataclasses.dataclass(frozen=True)
+class ProductionAnswer:
+    """What a run says about production for one finding: the status, and what it rests on.
+
+    A blank status is a finding whose production standing is not settled. `reason` then says why, and is blank
+    itself only when the run declares no production tier.
     """
-    status = prod_status_of_rows(speaking)
-    if status or not production or not production.unvalidated_reason(source.target):
-        return status
-    return PROD_NOT_VALIDATED
+
+    status: ProdStatus = ""
+    #: Why production is not settled, where no re-test in `validations` says it.
+    reason: str = ""
+    #: The cross-validation rows recorded for the finding, or none when it was found on production itself.
+    validations: tuple = ()
+
+    @property
+    def contradictory(self) -> bool:
+        """Whether several rows answer at the finding's one address, which settles nothing."""
+        return len(self.validations) > 1
 
 
-def production_rows_contradict(speaking) -> bool:
-    """Whether a selection from `production_status_rows` settles nothing because several rows answer.
-
-    Asked by name so the two consumers of this rule cannot spell it differently: the store wrote
-    `len(speaking) > 1` while `dast verdict` filtered the source row out first and counted the rest,
-    which reads as though the two could disagree about what contradicts. They cannot — a cross-validation
-    is addressed under `production_validation_id`, which prepends unconditionally, so the source row is
-    never among the validations — but one rule spelled twice is one rule that can drift.
-    """
-    return len(speaking) > 1
-
-
-def prod_status_of_rows(speaking) -> str:
-    """What a selection from `production_status_rows` settles about production, or nothing.
-
-    Several cross-validations naming one finding settle nothing: which of them holds is a question for
-    whoever reads this, and each caller refuses or says so in its own way. Takes the selection rather
-    than making it again, so a caller that also needs the rows evaluates the rule once.
-    """
-    return prod_status_by_verdict(speaking[0].status) if len(speaking) == 1 else ""
+def production_answer(rows, source, production) -> ProductionAnswer:
+    """The run's one answer about production for `source`, for every reader that states or publishes it."""
+    if not production:
+        return ProductionAnswer()
+    speaking = production_status_rows(rows, source, production)
+    if not speaking:
+        nothing_there = production.unvalidated_reason(source.target)
+        return ProductionAnswer(
+            status=PROD_NOT_VALIDATED if nothing_there else "", reason=nothing_there or NOT_RE_TESTED
+        )
+    if len(speaking) > 1:
+        return ProductionAnswer(reason=CONTRADICTORY_RE_TESTS, validations=speaking)
+    status = prod_status_by_verdict(speaking[0].status)
+    if speaking[0] is source:
+        return ProductionAnswer(
+            status=status, reason=UNSETTLED_ON_PRODUCTION if status == PROD_NOT_VALIDATED else ""
+        )
+    return ProductionAnswer(status=status, reason="" if status else UNREADABLE_RE_TEST, validations=speaking)
 
 
 #: Prefixes the engine gives a verdict derived from another verdict, so its id names its source.
@@ -281,7 +291,8 @@ class AuthoredCheckResult(RecordedCheckResult):
 
     target: Text = _stated("target")
     item: Text = _stated("item")
-    status: Text = _stated("status")
+    #: Members rather than the enum, so the result schema states the values inline.
+    status: Literal[*VERDICT_STATUSES, *NON_VERDICT_STATUSES] = _stated("status")
     check_id: Text = _stated("check_id")
     evidence_seqs: Text = _stated("evidence_seqs")
 
@@ -325,12 +336,7 @@ class PublishedCheckResult(RecordedCheckResult):
 
     @property
     def decision(self) -> DecisionTrace | None:
-        """The white-box trace this result was published with, or nothing where it carries none.
-
-        Here rather than reached for through `publication`, which is optional and whose own `decision`
-        is optional: a reader spelling both arms itself reads a restructured field as "states nothing",
-        and a finding then stops inheriting the cross-validation its trace recorded.
-        """
+        """The white-box trace this result was published with, or None where it carries none."""
         return self.publication.decision if self.publication is not None else None
 
     def verdict(self) -> RecordedCheckResult:
@@ -416,6 +422,13 @@ class RecordedCheckResults:
     def source_verdicts(self) -> RecordedCheckResults:
         """Only the checks' own verdicts, without the results derived from them."""
         return RecordedCheckResults([row for row in self.rows if not is_derived_check_id(row.check_id)])
+
+    def re_tested_by(self, check_id, item=None) -> tuple[RecordedCheckResult, ...]:
+        """The verdicts a production re-test recorded under `check_id` answers for, or only those on `item`."""
+        return tuple(
+            row for row in self.rows
+            if production_validation_id(row.check_id) == check_id and item in (None, row.item)
+        )
 
     def identity_of(self, address: ResultAddress) -> str:
         """The one result this address names, or ``""`` when it names none or several.

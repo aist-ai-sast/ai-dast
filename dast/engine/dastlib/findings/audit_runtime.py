@@ -8,7 +8,12 @@ import sys
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from dastlib import aist_export as aist_export_mod, kernel as kernel_mod, run_folder
+from dastlib import (
+    aist_export as aist_export_mod,
+    finding_sidecar as finding_sidecar_mod,
+    kernel as kernel_mod,
+    run_folder,
+)
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     check_result_models as check_result_models_mod,
@@ -17,10 +22,13 @@ from dastlib.domain import (
 )
 from dastlib.domain.check_result_models import NOT_DERIVED_VERDICT_SQL, VerdictStatus
 from dastlib.findings import (
+    agent_attribution as agent_attribution_mod,
     audit_operational_commands as operational_commands_mod,
     audit_query_commands as query_commands_mod,
     audit_rendering as audit_rendering_mod,
     check_publication as check_publication_mod,
+    production_gate as production_gate_mod,
+    report_lookup as report_lookup_mod,
     run_insights as run_insights_mod,
     transcript_reconciliation as transcript_reconciliation_mod,
 )
@@ -97,7 +105,7 @@ class DowngradedRow(NamedTuple):
 
 
 #: Declared where the panel is produced; named here because this module's own models carry it.
-ProdValidationAssessment = run_insights_mod.ProdValidationAssessment
+ProdValidationAssessment = production_gate_mod.ProdValidationAssessment
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,7 +275,7 @@ def _unplaced_verdicts(db_connection, run_id, target_name, target_spec, requirem
         )
         if _normalised_status(row[3]) in VERDICT_STATUSES
     ]
-    assets = run_insights_mod.verdict_assets(
+    assets = agent_attribution_mod.verdict_assets(
         [(row[2], row[0]) for row in rows], target_spec=target_spec, workspace_dir=workspace_dir
     )
     unplaced = [row for row in rows if ((row[2] or ""), (row[0] or "")) not in assets]
@@ -305,9 +313,9 @@ def _findings_missing_decision(runs_dir, db_connection, run_id):
     traces = _decision_traces_for_run(runs_dir, run_id)
     missing = []
     for _target_host, item, verdict_id in db_connection.execute(
-        "SELECT target,item,verdict_id FROM check_results WHERE run_id=? AND status='vuln' "
+        "SELECT target,item,verdict_id FROM check_results WHERE run_id=? AND status=? "
         f"AND {NOT_DERIVED_VERDICT_SQL}",
-        (run_id,),
+        (run_id, VerdictStatus.VULN),
     ).fetchall():
         trace = traces.get(verdict_id)
         if trace is None or not trace.is_adequate_for_finding():
@@ -325,12 +333,14 @@ def _qualifying_inconclusive_items(db_connection, run_id):
     items = []
     for target, item, check_id, hypothesis, reasoning, verdict_id in db_connection.execute(
         "SELECT target,item,check_id,hypothesis,reasoning,verdict_id "
-        "FROM check_results WHERE run_id=? AND status='inconclusive'",
-        (run_id,),
+        "FROM check_results WHERE run_id=? AND status=?",
+        (run_id, VerdictStatus.INCONCLUSIVE),
     ).fetchall():
         # The row-level predicate, not a second SQL filter: the two disagreeing is a gate asking for a
         # report that nothing queues — the audit then cannot pass and no work exists that would satisfy it.
-        if run_insights_mod.qualifies_for_report("inconclusive", check_id, hypothesis, reasoning, item=item):
+        if run_insights_mod.qualifies_for_report(
+            VerdictStatus.INCONCLUSIVE, check_id, hypothesis, reasoning, item=item
+        ):
             items.append(
                 {
                     "row_id": row_identity(target, item, check_id or ""),
@@ -370,12 +380,13 @@ def _inconclusive_missing_reports(db_connection, run_id, *, runs_dir, reports_di
     )
     # Refusing: the audit attests to this answer, and a torn verdicts file must not read as "all rendered".
     results = check_publication_mod.recorded_results(runs_dir, run_id)
+    published = finding_sidecar_mod.for_run(reports_dir, run_id)
     return [
         candidate
         for candidate in _qualifying_inconclusive_items(db_connection, run_id)
         if not any(
-            run_insights_mod.finding_report_href(
-                reports_dir, family, run_id, candidate["item"], candidate["target"],
+            report_lookup_mod.reported_finding(
+                published, reports_dir, family, run_id, candidate["item"], candidate["target"],
                 verdict_id=candidate["verdict_id"], results=results,
             )
             for family in families
@@ -603,7 +614,7 @@ def _audit_remaining_gates(db_connection, run_id, *, layout, load_spec, known_fa
     vuln_verdict_count = sum(
         1 for row in _recorded_check_rows(db_connection, run_id) if _normalised_status(row[2]) == VerdictStatus.VULN
     )
-    prod_validation = run_insights_mod.prod_validation(
+    prod_validation = production_gate_mod.prod_validation(
         db_connection, run_id, production=targets_mod.production_surface_for_run(layout.runs_dir, run_id)
     )
     missing_decision_items = _findings_missing_decision(layout.runs_dir, db_connection, run_id)
@@ -657,17 +668,17 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
         workspace_dir=layout.operator_workspace_dir,
         target_spec=target_spec,
     )
-    raw_agent_index = run_insights_mod.agent_index(runs_dir, run_id)
+    raw_agent_index = agent_attribution_mod.agent_index(runs_dir, run_id)
     # Asked once for the whole run, because the scenario answers a batch: the same call `_unplaced_verdicts`
     # makes, so the gate that credits a verdict's asset and the gate that refuses a verdict naming none cannot
     # disagree about which asset a row is on.
-    verdict_assets = run_insights_mod.verdict_assets(
+    verdict_assets = agent_attribution_mod.verdict_assets(
         [(row[0], row[5]) for row in recorded_rows],
         target_spec=target_spec,
         workspace_dir=layout.operator_workspace_dir,
     )
     def attributed_sequences_of(target, item, check_id):
-        return run_insights_mod.verdict_evidence_seqs(
+        return agent_attribution_mod.verdict_evidence_seqs(
             verdict_assets.get(((target or ""), (check_id or "")), ""), item, None, raw_agent_index)
 
     downgraded_rows = _downgrade_unbacked_verdicts(

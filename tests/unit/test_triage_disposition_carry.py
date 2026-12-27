@@ -188,16 +188,14 @@ def test_a_severity_the_writer_did_not_grade_is_not_ranked_as_one(tmp_path: Path
 def test_a_run_artifact_is_never_offered_as_a_findings_report_link(tmp_path: Path):
     """A verdict's report link never points at a coverage report or an evidence dump.
 
-    `finding_report_href` picks the link, and it used to carry four of the board's seven "not a finding"
-    tests as its own copy — so a `coverage-report` or `verdict-evidence` file whose title happened to share
-    three tokens with the verdict could be offered as that verdict's report. A triager following it lands on
-    a run artifact instead of the finding's evidence. Both now ask `triage.ignored_report`, which is the one
-    statement of that policy.
+    `report_lookup` picks the link and asks `triage.ignored_report`, the one statement of what is not a finding.
+    Without it a `coverage-report` or `verdict-evidence` file sharing three title words with the verdict could be
+    offered as its report, and a triager would land on a run artifact instead of the finding's evidence.
 
-    Reached because the naming convention `finding_report_href` tries first finds nothing here: no
+    Reached because the naming convention `report_lookup` tries first finds nothing here: no
     `<run_id>_<slug>.html` exists, which is the state of any report tree holding hand-named reports.
     """
-    from dastlib.findings import run_insights
+    from dastlib.findings import report_lookup
 
     program = "camstack"
     (tmp_path / program).mkdir()
@@ -206,7 +204,8 @@ def test_a_run_artifact_is_never_offered_as_a_findings_report_link(tmp_path: Pat
                  "camstack_verdict-evidence_ssrf-in-the-report-proxy.html"):
         (tmp_path / program / name).write_text(f"<html><h1>{item}</h1></html>", encoding="utf-8")
 
-    link = run_insights.finding_report_href(str(tmp_path), program, "2026-08-03_local_deep_camstack", item)
+    link = report_lookup.report_href(program, report_lookup.reported_finding(
+        [], str(tmp_path), program, "2026-08-03_local_deep_camstack", item))
 
     assert link == "", f"a run artifact was offered as this verdict's report: {link!r}"
 
@@ -279,7 +278,7 @@ def test_a_verdict_still_gets_its_report_link_when_one_exists(tmp_path: Path):
     Asserting only that an artifact is refused passes for a function that refuses everything, after which
     every verdict on the board loses its link with nothing failing.
     """
-    from dastlib.findings import run_insights
+    from dastlib.findings import report_lookup
 
     program = "camstack"
     (tmp_path / program).mkdir()
@@ -290,7 +289,8 @@ def test_a_verdict_still_gets_its_report_link_when_one_exists(tmp_path: Path):
     finding = tmp_path / program / "camstack_high_cvss8.1_ssrf-in-the-report-proxy.html"
     finding.write_text(f"<html><h1>{item}</h1></html>", encoding="utf-8")
 
-    link = run_insights.finding_report_href(str(tmp_path), program, "2026-08-03_local_deep_camstack", item)
+    link = report_lookup.report_href(program, report_lookup.reported_finding(
+        [], str(tmp_path), program, "2026-08-03_local_deep_camstack", item))
 
     assert link == f"../../{program}/{finding.name}", f"the verdict's own report was not linked: {link!r}"
 
@@ -333,9 +333,10 @@ def test_a_hand_named_report_is_linked_by_the_verdict_it_names_not_by_shared_wor
         encoding="utf-8",
     )
 
-    from dastlib.findings import run_insights
+    from dastlib.findings import report_lookup
 
-    link = run_insights.finding_report_href(str(tmp_path), program, "2026-08-03_local_deep_camstack", item)
+    link = report_lookup.report_href(program, report_lookup.reported_finding(
+        [], str(tmp_path), program, "2026-08-03_local_deep_camstack", item))
 
     assert link == f"../../{program}/{authored.name}", (
         f"the link came from title overlap rather than from the sidecar's source_item: {link!r}"

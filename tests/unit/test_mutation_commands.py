@@ -1,7 +1,9 @@
 import json
+import pathlib
 from argparse import Namespace
 
 import pytest
+from dastlib import run_folder
 from dastlib.findings import audit_runtime as audit_runtime_mod
 
 from tests.conftest import register_plan_rows, write_check_plan
@@ -195,8 +197,8 @@ def test_cmd_set_decision_and_analysis_write_expected_json(isolated_dast):
 
     assert set(decisions) == {"prodstand|Broken auth chain"}
     trace = decisions["prodstand|Broken auth chain"]
-    # The whole key set, not three of its keys: `cmd_set_decision` names `prod_status` and `ruled_out` on every
-    # call, so a trace that keeps them blank puts `"prod_status": ""` into every `decisions.json` this engine
+    # The whole key set, not three of its keys: `cmd_set_decision` names `ruled_out` on every call, so a
+    # trace that keeps it blank puts `"ruled_out": ""` into every `decisions.json` this engine
     # records — and asserting individual keys cannot see a key that should not be there.
     assert set(trace) == {"verdict", "summary", "flow", "conclusion", "origin"}
     assert trace["verdict"] == "vuln"
@@ -330,25 +332,27 @@ def test_prodval_accepts_only_the_armed_controlled_write_production_asset(isolat
         encoding="utf-8",
     )
 
-    def record(asset):
+    def record(asset, *, check_id="PRODVAL-AUTHZ", status="safe"):
         return isolated_dast.load_command("check")(Namespace(
             run_id=run_id,
             target=asset,
             item=item,
-            status="safe",
+            status=status,
             hypothesis="",
-            reasoning="production rejected the forged header",
+            reasoning="the forged header was tried",
             evidence_seqs="",
-            evidence_files="",
-            check_id="PRODVAL-AUTHZ",
+            evidence_files="evidence/re-test.txt",
+            check_id=check_id,
         ))
 
+    def recorded():
+        return [(row["check_id"], row["target"]) for row in isolated_dast.read_json(run_dir / "check_results.json")]
+
+    assert record("https://qa.example.test", check_id="AUTHZ", status="vuln") is None
     assert record("https://qa.example.test") == 3
-    assert not (run_dir / "check_results.json").exists()
+    assert recorded() == [("AUTHZ", "https://qa.example.test")]
     assert record("https://prod.example.test") is None
-    assert isolated_dast.read_json(run_dir / "check_results.json")[0]["target"] == (
-        "https://prod.example.test"
-    )
+    assert recorded() == [("AUTHZ", "https://qa.example.test"), ("PRODVAL-AUTHZ", "https://prod.example.test")]
 
 
 def test_prodval_rejects_rechecking_a_source_verdict_already_on_production(isolated_dast):
@@ -541,7 +545,7 @@ def test_every_agent_written_artifact_this_layer_writes_is_redacted_before_it_la
     isolated_dast.load_command("set-decision")(Namespace(
         run_id=run_id, target="prodstand", item="Header trust", verdict="safe",
         summary=f"logged in with {SECRET}", conclusion=f"rejected {SECRET}",
-        flow=f"1:sent {SECRET}", observed=f"1=echoed {SECRET}", origin="", prod_status="",
+        flow=f"1:sent {SECRET}", observed=f"1=echoed {SECRET}", origin="",
         ruled_out=f"not {SECRET}",
     ))
     traces = _json_body(isolated_dast.history_dir / "runs" / run_id / "decisions.json")
@@ -778,7 +782,7 @@ def _store_curated(isolated_dast, run_id, name, *, asset="https://live.example",
         next(isolated_dast.reports_dir.glob(f"*/{run_id}_*.json")).read_text(encoding="utf-8"))
 
 
-def test_only_a_verdict_on_the_production_asset_publishes_a_production_answer_nobody_authored(isolated_dast):
+def test_only_a_verdict_on_the_production_asset_publishes_a_production_answer(isolated_dast):
     """Which VERDICT speaks for production, not which run — the rule `dast verdict` answers a writer with.
 
     A verdict recorded somewhere else says nothing about production, and deriving from it would assert
@@ -786,12 +790,6 @@ def test_only_a_verdict_on_the_production_asset_publishes_a_production_answer_no
     from it rather than leaving each report to phrase the same fact differently.
     """
     isolated_dast.run("init")
-
-    _run_with_stand(isolated_dast, "test-stand-run", tier="test", env_rules="full",
-                    asset="https://qa.example")
-    on_test = _store_curated(isolated_dast, "test-stand-run", "on-test", asset="https://qa.example",
-                             prod_status="prod-not-validated")
-    assert on_test["prod_status"] == "prod-not-validated", "a test stand lost its author's own verdict"
 
     _run_with_stand(isolated_dast, "test-silent-run", tier="test", env_rules="full",
                     asset="https://qa.example")
@@ -817,12 +815,6 @@ def test_only_a_verdict_on_the_production_asset_publishes_a_production_answer_no
     assert unsettled["prod_status"] == "prod-not-validated", \
         "an unsettled verdict on production was published as a settled production claim"
 
-    # The author is the one party who may have cross-validated production by hand.
-    _run_with_stand(isolated_dast, "prod-authored-run", tier="prod", env_rules="controlled-write")
-    authored = _store_curated(isolated_dast, "prod-authored-run", "authored", prod_status="prod-safe")
-    assert authored["prod_status"] == "prod-safe", \
-        "the engine overruled a production verdict its author stated"
-
     # The field exists to become a tag the program reads, so the export is where the answer lands or is lost.
     isolated_dast.run("export-findings", "prod-stand-run", "--format", "generic-aist")
     envelope = isolated_dast.read_json(
@@ -843,18 +835,18 @@ def _cross_validated(isolated_dast, run_id, *, status):
     register_plan_rows(run_dir, "XTENANT", "PRODVAL-XTENANT", item="Cross-tenant read")
     isolated_dast.run(
         "check", "--run-id", run_id, "--target", "https://live.example", "--item", "Cross-tenant read",
-        "--check-id", "PRODVAL-XTENANT", "--status", status,
+        "--check-id", "PRODVAL-XTENANT", "--status", status, "--evidence-files", "evidence/re-test.txt",
         "--reasoning", "the same request on production was refused",
     )
     return run_dir
 
 
-def test_a_cross_validation_on_production_answers_for_a_finding_found_on_a_test_stand(isolated_dast, capsys):
+def test_a_cross_validation_on_production_answers_for_a_finding_found_on_a_test_stand(isolated_dast):
     """The mandatory prod verdict: the finding is found on test and re-tested on the production asset.
 
     That re-test is the row that speaks for production — the source verdict was never on production and
-    says nothing about it. An author who contradicts the run's own measurement keeps their answer, and
-    the operator is told, rather than the finding carrying a tag its decision trace argues against.
+    says nothing about it. What the report's author wrote about production does not outrank it: a writer
+    who never saw the re-test would otherwise tag a finding that reproduced there as not validated.
     """
     isolated_dast.run("init")
 
@@ -868,15 +860,183 @@ def test_a_cross_validation_on_production_answers_for_a_finding_found_on_a_test_
     assert live["prod_status"] == "prod-vulnerable", \
         "a test-stand finding that reproduced on production was not published as production-vulnerable"
 
-    _cross_validated(isolated_dast, "prodval-contested-run", status="safe")
-    capsys.readouterr()
+    _cross_validated(isolated_dast, "prodval-contested-run", status="vuln")
     contested = _store_curated(isolated_dast, "prodval-contested-run", "prodval-contested",
-                               asset="https://qa.example", prod_status="prod-vulnerable")
+                               asset="https://qa.example", prod_status="prod-not-validated")
     assert contested["prod_status"] == "prod-vulnerable", \
-        "the engine overruled a production verdict its author stated"
-    announced = capsys.readouterr().out
-    assert "prod-safe" in announced and "prod-vulnerable" in announced, \
-        f"the author and the run disagreed about production and nothing said so: {announced!r}"
+        "the author's guess about production was published over the run's own re-test"
+
+
+def _report_context(isolated_dast, run_dir, *, asset="https://qa.example"):
+    """What a report session is handed for the run's finding, built by the contract's own projector."""
+    from dastlib.domain.verify_artifact_models import VerificationArtifact
+    from dastlib.domain.workflow_models import WorkflowJob
+    from dastlib.workflow import agent_input_context, agent_input_projection
+
+    verify_dir = pathlib.Path(run_folder.verify_dir(str(run_dir.parent), run_dir.name))
+    verify_dir.mkdir(parents=True, exist_ok=True)
+    (verify_dir / "verify.json").write_text(VerificationArtifact(
+        item="Cross-tenant read", target=asset, verdict="CONFIRMED",
+        decisive_evidence="the independent request reproduced it",
+    ).model_dump_json(), encoding="utf-8")
+    projection = agent_input_context._Projection(
+        runs_dir=str(run_dir.parent), run_id=run_dir.name, project_root=str(isolated_dast.root), reports_dir="",
+        boundary=(), target_spec=None,
+    )
+    return agent_input_projection.project_report(projection, WorkflowJob(
+        job_id="report", agent_contract="report", queue_name="report", queue_item="Cross-tenant read",
+        scope=[asset],
+    )).context
+
+
+def test_a_report_writer_is_handed_the_production_answer_the_report_is_published_with(isolated_dast):
+    """The writer describes production from its packet, so a packet without the re-test yields a report
+    whose text says production was never checked beside a tag saying it is vulnerable."""
+    isolated_dast.run("init")
+    run_dir = _cross_validated(isolated_dast, "packet-run", status="vuln")
+
+    production = _report_context(isolated_dast, run_dir).production
+    stored = _store_curated(isolated_dast, "packet-run", "packet", asset="https://qa.example")
+
+    assert production.status == stored["prod_status"] == "prod-vulnerable"
+    assert [row.verdict.reasoning for row in production.validations] == [
+        "the same request on production was refused"]
+
+
+def test_a_re_test_citing_a_command_the_run_never_logged_does_not_cost_the_finding_its_report(isolated_dast):
+    """The re-test is quoted beside the finding; the report is written from the finding's own evidence."""
+    isolated_dast.run("init")
+    run_dir = _run_with_stand(isolated_dast, "typo-run", tier="test", env_rules="full", asset="https://qa.example")
+    register_plan_rows(run_dir, "XTENANT", "PRODVAL-XTENANT", item="Cross-tenant read")
+    isolated_dast.run(
+        "check", "--run-id", "typo-run", "--target", "https://live.example", "--item", "Cross-tenant read",
+        "--check-id", "PRODVAL-XTENANT", "--status", "not-tested", "--evidence-seqs", "9999",
+        "--reasoning", "no production account",
+    )
+
+    [re_test] = _report_context(isolated_dast, run_dir).production.validations
+
+    assert re_test.verdict.reasoning == "no production account" and re_test.evidence == ()
+
+
+def test_a_finding_left_open_on_production_itself_tells_its_writer_why(isolated_dast):
+    """No re-test exists to give the cause, so without one stated the writer has to invent it."""
+    from dastlib.domain.check_result_models import UNSETTLED_ON_PRODUCTION
+
+    isolated_dast.run("init")
+    run_dir = _run_with_stand(
+        isolated_dast, "open-on-prod-run", tier="prod", env_rules="controlled-write", status="inconclusive")
+
+    production = _report_context(isolated_dast, run_dir, asset="https://live.example").production
+
+    assert (production.status, production.reason) == ("prod-not-validated", UNSETTLED_ON_PRODUCTION)
+
+
+def test_a_production_re_test_recorded_after_the_report_reaches_the_published_finding(isolated_dast):
+    """The board and the export read the published finding, so a hand-made re-test that changed only the
+    recorded rows would leave the client the old answer."""
+    isolated_dast.run("init")
+    run_dir = _run_with_stand(isolated_dast, "late-run", tier="test", env_rules="full", asset="https://qa.example")
+    before = _store_curated(isolated_dast, "late-run", "late", asset="https://qa.example")
+    assert before.get("prod_status", "") == ""
+
+    register_plan_rows(run_dir, "XTENANT", "PRODVAL-XTENANT", item="Cross-tenant read")
+    isolated_dast.run(
+        "check", "--run-id", "late-run", "--target", "https://live.example", "--item", "Cross-tenant read",
+        "--check-id", "PRODVAL-XTENANT", "--status", "vuln", "--reasoning", "reproduced on production",
+        "--evidence-files", "evidence/re-test.txt",
+    )
+
+    [sidecar] = isolated_dast.reports_dir.glob("*/late-run_*.json")
+    after = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert after["prod_status"] == "prod-vulnerable"
+    assert {**after, "prod_status": ""} == {**before, "prod_status": ""}, "publishing again changed the report itself"
+
+
+@pytest.mark.parametrize("item", ["Cross tenant read", ""])
+def test_a_re_test_naming_no_recorded_finding_keeps_the_answer_already_recorded(isolated_dast, capsys, item):
+    """A row is replaced by its check id and address, so a misspelt item would take the place of the real
+    re-test and then answer for no finding."""
+    isolated_dast.run("init")
+    run_dir = _cross_validated(isolated_dast, "misspelt-run", status="vuln")
+    before = isolated_dast.read_json(run_dir / "check_results.json")
+    capsys.readouterr()
+
+    refused = isolated_dast.load_command("check")(Namespace(
+        run_id="misspelt-run", target="https://live.example", item=item,
+        check_id="PRODVAL-XTENANT", status="safe", hypothesis="", reasoning="refused", evidence_seqs="",
+        evidence_files="evidence/re-test.txt",
+    ))
+
+    assert refused == 3 and "Cross-tenant read" in capsys.readouterr().err
+    assert isolated_dast.read_json(run_dir / "check_results.json") == before
+
+
+def test_a_re_test_without_evidence_does_not_change_the_published_status(isolated_dast, capsys):
+    """The published status reaches the client before an audit could withdraw it, and findings may be delivered
+    after a failed one."""
+    isolated_dast.run("init")
+    run_dir = _run_with_stand(isolated_dast, "unproven-run", tier="test", env_rules="full", asset="https://qa.example")
+    _store_curated(isolated_dast, "unproven-run", "unproven", asset="https://qa.example")
+    register_plan_rows(run_dir, "XTENANT", "PRODVAL-XTENANT", item="Cross-tenant read")
+    capsys.readouterr()
+
+    refused = isolated_dast.load_command("check")(Namespace(
+        run_id="unproven-run", target="https://live.example", item="Cross-tenant read",
+        check_id="PRODVAL-XTENANT", status="vuln", hypothesis="", reasoning="seen in a browser",
+        evidence_seqs="9999", evidence_files="",
+    ))
+
+    assert refused == 3 and "9999" in capsys.readouterr().err
+    [sidecar] = isolated_dast.reports_dir.glob("*/unproven-run_*.json")
+    assert json.loads(sidecar.read_text(encoding="utf-8")).get("prod_status", "") == ""
+
+
+def test_a_re_test_of_a_component_production_does_not_run_is_refused_rather_than_ignored(isolated_dast, capsys):
+    """No reader looks for a re-test where production has no address, so recording it would lose a person's
+    confirmation without a word."""
+    isolated_dast.run("init")
+    isolated_dast.add_target("prodstand", PROD_STAND_SPEC.replace(
+        'test: {rules: full, addresses: {backend: "https://qa.example"}}',
+        'test: {rules: full, addresses: {backend: "https://qa.example", hooks: "https://hooks.qa.example"}}',
+    ) + """\
+  - id: hooks
+    required_checks:
+      - {id: HOOKS, skill: idor, scope: "hook reads"}
+""")
+    run_dir = isolated_dast.arm("no-counterpart-run", "prodstand", tier="test", env_rules="full")
+    isolated_dast.run(
+        "check", "--run-id", "no-counterpart-run", "--target", "https://hooks.qa.example", "--item", "Hook read",
+        "--check-id", "HOOKS", "--status", "vuln", "--reasoning", "read another tenant's hook",
+    )
+    capsys.readouterr()
+
+    refused = isolated_dast.load_command("check")(Namespace(
+        run_id="no-counterpart-run", target="https://hooks.live.example", item="Hook read",
+        check_id="PRODVAL-HOOKS", status="vuln", hypothesis="", reasoning="reproduced", evidence_seqs="",
+        evidence_files="",
+    ))
+
+    assert refused == 3 and "address" in capsys.readouterr().err
+    assert [row["check_id"] for row in isolated_dast.read_json(run_dir / "check_results.json")] == ["HOOKS"]
+
+
+def test_republishing_a_report_keeps_its_status_when_the_run_names_no_production(isolated_dast):
+    """A run whose target declares no production address measures nothing about production, so publishing
+    its report again must not erase the status a client already has."""
+    isolated_dast.run("init")
+    isolated_dast.add_target("prodstand", PROD_STAND_SPEC.replace(
+        '  prod: {rules: controlled-write, addresses: {backend: "https://live.example"}}\n', ""))
+    isolated_dast.arm("no-prod-run", "prodstand", tier="test", env_rules="full")
+    isolated_dast.run(
+        "check", "--run-id", "no-prod-run", "--target", "https://qa.example", "--item", "Cross-tenant read",
+        "--check-id", "XTENANT", "--status", "vuln", "--reasoning", "a tenant read another tenant's record",
+    )
+
+    stored = _store_curated(isolated_dast, "no-prod-run", "kept", asset="https://qa.example",
+                            prod_status="prod-vulnerable")
+
+    assert stored["prod_status"] == "prod-vulnerable"
 
 
 def test_an_inconclusive_report_carries_the_run_s_own_production_answer(isolated_dast):
@@ -934,31 +1094,6 @@ def test_dast_verdict_still_answers_a_run_whose_production_standing_cannot_be_re
         f"the omitted field was not explained by the artifact behind it: {streams.err!r}"
 
 
-def test_a_report_that_contradicts_its_own_decision_trace_about_production_says_so(isolated_dast, capsys):
-    """One fact, two places an author can write it — the board draws the trace, the export tags the finding.
-
-    The report's own value is what is published, and the operator is told the two disagree. Settling it
-    silently either way would leave a board pill and an exported tag stating opposite things about
-    production with nothing on the run saying which was measured.
-    """
-    isolated_dast.run("init")
-    run_id = "trace-contest-run"
-    _run_with_stand(isolated_dast, run_id, tier="prod", env_rules="controlled-write")
-    isolated_dast.load_command("set-decision")(
-        Namespace(
-            run_id=run_id, item="Cross-tenant read", target="https://live.example", verdict="vuln",
-            summary="s", conclusion="c", flow="12:proof", prod_status="prod-safe",
-        )
-    )
-
-    capsys.readouterr()
-    published = _store_curated(isolated_dast, run_id, "contested-trace", prod_status="prod-vulnerable")
-    announced = capsys.readouterr().out
-
-    assert published["prod_status"] == "prod-vulnerable", "the report lost its own production verdict"
-    assert "decision trace states 'prod-safe'" in announced, \
-        f"the report and its trace disagreed about production and nothing said so: {announced!r}"
-
 
 def test_an_unsettleable_inconclusive_report_is_refused_like_a_confirmed_one(isolated_dast, capsys):
     """Both write boundaries answer a run whose production standing cannot be read the same way.
@@ -1010,76 +1145,3 @@ def test_a_torn_armed_spec_refuses_the_finding_instead_of_publishing_no_producti
         f"the refusal named neither the question it could not answer nor the artifact: {refusal!r}"
     assert not list(isolated_dast.reports_dir.glob("*/torn-spec-run_*.json")), \
         "a finding was published although its production standing could not be settled"
-
-
-def test_set_decision_refuses_a_production_verdict_written_as_a_sentence(isolated_dast, capsys):
-    """`--prod-status` is a closed vocabulary, and the triage board draws what it holds as a pill.
-
-    A sentence is refused at the CLI, where its author can fix it, while spacing and case are settled
-    rather than refused — the author's spelling is not their answer.
-    """
-    isolated_dast.run("init")
-    run_id = "decision-prod-run"
-    (isolated_dast.history_dir / "runs" / run_id).mkdir(parents=True, exist_ok=True)
-
-    def record(prod_status):
-        capsys.readouterr()
-        return isolated_dast.load_command("set-decision")(
-            Namespace(
-                run_id=run_id, item="Cross-tenant read", target="prodstand", verdict="vuln",
-                summary="s", conclusion="c", flow="12:proof", prod_status=prod_status,
-            )
-        ), capsys.readouterr()
-
-    status, output = record("not-applicable - this scenario declares no production tier")
-    assert status == 4, "a sentence was recorded where a production verdict belongs"
-    assert "prod-vulnerable, prod-safe, prod-not-validated" in output.err, output.err
-    assert not (isolated_dast.history_dir / "runs" / run_id / "decisions.json").exists(), \
-        "the refused trace was written anyway"
-
-    # Spacing and case are the author's, not the vocabulary's, so they are normalised rather than refused.
-    status, _ = record("  Prod-Not-Validated  ")
-    assert status is None or status == 0, "a vocabulary value was refused over its spacing or case"
-    trace = isolated_dast.read_json(
-        isolated_dast.history_dir / "runs" / run_id / "decisions.json")["prodstand|Cross-tenant read"]
-    assert trace["prod_status"] == "prod-not-validated"
-
-
-def test_a_trace_written_by_any_producer_keeps_a_verdict_the_vocabulary_cannot_read(isolated_dast):
-    """The trace funnel settles spacing and case, and rewrites nothing the vocabulary cannot read.
-
-    Blanking an unreadable value would erase the one case that matters — an author who cross-validated
-    production and said so in a sentence — and no rule can tell such a sentence from `prod-vulnerable=no`,
-    which means the opposite. An agent job's typed result reaches disk through here, not through the CLI.
-    """
-    from dastlib import secret_scrub as secret_scrub_mod
-    from dastlib.findings import check_publication as check_publication_mod
-
-    isolated_dast.run("init")
-    run_id = "funnel-run"
-    (isolated_dast.history_dir / "runs" / run_id).mkdir(parents=True, exist_ok=True)
-    layout = isolated_dast.load_runtime().layout
-    redactor = secret_scrub_mod.project_redactor(layout.project_root, layout.database_path)
-
-    def write(item, prod_status):
-        check_publication_mod.store_decision_trace(
-            str(isolated_dast.history_dir / "runs"), run_id,
-            target="qa.example", item=item,
-            trace={"verdict": "vuln", "summary": "measured", "conclusion": "settled",
-                   "flow": [{"seq": 1, "why": "measured"}], "prod_status": prod_status},
-            redactor=redactor,
-        )
-        stored = isolated_dast.read_json(
-            isolated_dast.history_dir / "runs" / run_id / "decisions.json")
-        return stored[f"qa.example|{item}"]
-
-    assert write("spacing", "  Prod-Safe  ")["prod_status"] == "prod-safe", \
-        "the one place every writer passes did not settle spacing and case"
-
-    measured = "prod-vulnerable — reproduced by hand against the production host"
-    assert write("measured", measured)["prod_status"] == measured, \
-        "an author's cross-validation was erased because the vocabulary could not read it"
-
-    denial = "prod-vulnerable=no; the tested tier IS production"
-    assert write("denial", denial)["prod_status"] == denial, \
-        "a denial was rewritten into the verdict it denies"

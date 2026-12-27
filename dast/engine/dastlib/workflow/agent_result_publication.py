@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from dastlib import (
     prepared_runbook,
     run_folder,
@@ -47,6 +49,7 @@ from dastlib.workflow.agent_result_evidence import (
     apply_verification,
     prepare_discovery,
     prepare_verification,
+    refresh_production_status,
     reserved_revisions,
     store_redacted_json,
     validate_check_payload,
@@ -294,6 +297,8 @@ def _prepared_check(context, payload, _additional_scope):
             )
         except check_result_models.CheckResultOwnershipConflict as error:
             raise AgentResultRejected(str(error)) from error
+        except ValueError as error:
+            raise AgentResultInvalid(str(error)) from error
     return reserved_revisions(context.decision.agent_input, payload.results)
 
 
@@ -317,7 +322,28 @@ def _apply_check(context, payload, prepared):
             f"(check {record.check_id}, job {context.job_id})"
             + (f"; superseded statuses: {', '.join(row.status for row in superseded)}" if superseded else ""),
         )
+        if validates_production(context.job):
+            _refresh_reports(context, record)
     return AppliedContractResult()
+
+
+def _refresh_reports(context, record):
+    """Say which published reports took the re-test's answer. The verdict is already recorded, so a report that
+    cannot be updated is announced rather than failing the job that settled it."""
+    try:
+        republished = refresh_production_status(context.layout, context.run_id, record, context.redactor)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        _announce(
+            context, WorkflowOperation.FINDING_STORED,
+            f"the report of {record.item} was not updated to its production re-test: {error}", level=EventLevel.WARN,
+        )
+        return
+    for finding in (row.finding for row in republished):
+        _announce(
+            context, WorkflowOperation.FINDING_STORED,
+            f"report updated to its production re-test: {finding.prod_status or 'no production status'} — "
+            f"{finding.target} — {finding.source_item}; its text was written before the re-test",
+        )
 
 
 
@@ -404,18 +430,19 @@ def _apply_report_result(context, payload, _prepared):
         context.redactor,
     )
     finding = published.finding
-    # Into the run's own stream, where an unattended run keeps it: what the engine measured and the
-    # author wrote disagree here, and the operator reads this run's record rather than a job's stdout.
-    for dispute in published.disputes:
-        _announce(context, WorkflowOperation.FINDING_DISPUTED, dispute, level=EventLevel.WARN)
+    if payload.finding.prod_status:
+        _announce(
+            context,
+            WorkflowOperation.AGENT_RESULT_NORMALIZED,
+            "dropped report fields this contract does not accept: prod_status",
+        )
     # After the local report exists and before the job claims `tracker-record:inputs`: the host owns
     # this write so a lost response cannot create the issue twice.
     tracker_mod.publish_report_issue(
         context.layout, context.run_id, context.job, finding.model_dump(mode="json", exclude_unset=True),
     )
-    # The finding says which of its fields carries the grade, so the line is assembled without asking the
-    # kind again. Production applicability is named too, because whether production is affected is what
-    # the operator reads a finding line for, and only the two shapes differ on where that sits.
+    # The finding says which of its fields carries the grade. The production status is named because whether
+    # production is affected is what the operator reads this line for.
     parts = [
         part
         for part in (

@@ -16,8 +16,7 @@ from dastlib.domain.domain_base import (
 )
 
 #: What a run says about production — the one thing the program reads a cross-validated finding for.
-#: One declaration for both stages that hold it: the trace that records it, and the finding the exporter
-#: publishes it from.
+#: `check_result_models.production_answer` measures it, and the published finding carries it.
 ProdStatusValue = Literal["prod-vulnerable", "prod-safe", "prod-not-validated"]
 PROD_STATUSES = get_args(ProdStatusValue)
 #: The same three values under the names the rest of the engine spells them by, unpacked from the
@@ -28,17 +27,6 @@ PROD_VULNERABLE, PROD_SAFE, PROD_NOT_VALIDATED = PROD_STATUSES
 def as_prod_status(value: Any) -> Any:
     """Read a production verdict, normalising spacing and case but inventing nothing."""
     return vocabulary_value(value, PROD_STATUSES, str.lower)
-
-
-def stated_prod_status(value: Any) -> str:
-    """The production status a value states, or `""` when it states none.
-
-    The membership question for every seam that must not publish an unrecognised value. It is asked
-    here rather than at each of them, because `as_prod_status` keeps whatever it was given so an
-    author's words survive in the trace. What a caller does about a blank answer stays its own.
-    """
-    stated = as_prod_status(value)
-    return stated if stated in PROD_STATUSES else ""
 
 
 ProdStatus = Annotated[ProdStatusValue | Literal[""], BeforeValidator(as_prod_status)]
@@ -98,18 +86,20 @@ class DecisionTrace(ArtifactModel):
     flow: Rows[DecisionFlowStep] = []
     conclusion: Text = ""
     #: The four above are written whenever the caller named them, empty or not: a `conclusion` present and empty
-    #: is a trace the audit reads as inadequate, which is the finding. These three say nothing when blank.
+    #: is a trace the audit reads as inadequate, which is the finding. These two say nothing when blank.
     origin: OmitWhenBlank[Text] = ""
-    #: Read tolerantly, settled on write: `check_publication` normalises each writer's value and keeps one
-    #: the vocabulary cannot read exactly as written, so no stored trace — including one embedded in a
-    #: verdict's publication history — becomes unreadable to the audit, the export, or the reindex that
-    #: rebuilds the history from the run folders.
-    prod_status: OmitWhenBlank[Text] = ""
     ruled_out: OmitWhenBlank[Text] = ""
 
     def conclusion_is_degenerate(self):
         """True when the conclusion carries no information beyond the status word (e.g. '→ vuln')."""
         return self.conclusion.strip().lower() in _STATUS_WORDS
+
+    def shown(self):
+        """The trace as a page shows it: a conclusion that only repeats the status word is left out."""
+        payload = self.model_dump(by_alias=True, exclude_unset=True)
+        if self.conclusion_is_degenerate():
+            payload.pop("conclusion", None)
+        return payload
 
     def inadequacy_reasons(self):
         """Why this trace does not EXPLAIN a confirmed-vuln finding, one sentence per unmet condition.

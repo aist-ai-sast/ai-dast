@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -11,13 +12,20 @@ from dataclasses import dataclass
 from markupsafe import Markup
 
 from dastlib import (
+    finding_sidecar as finding_sidecar_mod,
     kernel as kernel_mod,
     report_tree,
     templating as templating_mod,
 )
 from dastlib.domain import triage_models as triage_models_mod
-from dastlib.domain.check_result_models import NOT_DERIVED_VERDICT_SQL, VerdictStatus, is_derived_check_id
+from dastlib.domain.check_result_models import (
+    NOT_DERIVED_VERDICT_SQL,
+    ResultAddress,
+    VerdictStatus,
+    is_derived_check_id,
+)
 from dastlib.domain.triage_models import SeedStatus
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.triage import report_scanner as report_scanner_mod, status_store as status_store_mod
 
@@ -339,21 +347,22 @@ def _whitebox_context(severity, program, verdict, run_id, run_data):
     target_context = run_data.get("target_ctx") or {}
     environment = target_context.get("environment") or {}
     aws_context = target_context.get("aws") or {}
-    return {
-        "severity": severity,
-        "program": program,
-        "target": verdict.get("target") or target_context.get("name") or "",
-        "tier": environment.get("tier", ""),
-        "host": environment.get("host", ""),
-        "stand": run_data.get("stand", ""),
-        "build": aws_context.get("version", "") or (target_context.get("source_pin") or {}).get("commit", ""),
-        "run_id": run_id,
-        "date": run_data.get("date", ""),
-        "verdict": verdict.get("status", ""),
-    }
+    return triage_models_mod.TriageWhiteboxContext(
+        severity=severity or "",
+        program=program,
+        target=verdict.get("target") or target_context.get("name") or "",
+        tier=environment.get("tier") or "",
+        host=environment.get("host") or "",
+        stand=run_data.get("stand") or "",
+        build=aws_context.get("version") or (target_context.get("source_pin") or {}).get("commit") or "",
+        run_id=run_id,
+        date=run_data.get("date") or "",
+        verdict=verdict.get("status") or "",
+    )
 
 
-def triage_whitebox(program, title, sev, runs, *, runs_dir, reports_dir, load_spec):
+def triage_whitebox(program, title, sev, runs, *, runs_dir, reports_dir, load_spec, report_of):
+    """How the run that speaks for this row decided it. `report_of` answers a run's published report of a verdict."""
     wanted_tokens = set(norm_title(title).split())
     best_match = None
     for run_id in sorted(runs, reverse=True):
@@ -370,12 +379,14 @@ def triage_whitebox(program, title, sev, runs, *, runs_dir, reports_dir, load_sp
     if not best_match:
         return None
     _, run_id, verdict, run_data = best_match
-    return dict(
+    published = report_of(run_id, verdict)
+    return triage_models_mod.TriageWhitebox(
         context=_whitebox_context(sev, program, verdict, run_id, run_data),
         decision=verdict.get("decision"),
-        hypothesis=verdict.get("hypothesis", ""),
-        reasoning=verdict.get("reasoning", ""),
-        item=verdict.get("item", ""),
+        hypothesis=verdict.get("hypothesis") or "",
+        reasoning=verdict.get("reasoning") or "",
+        item=verdict.get("item") or "",
+        prod_status=published.prod_status if published is not None else "",
         run_report="_runs/" + run_id + "/index.html",
     )
 
@@ -385,11 +396,30 @@ def triage_rows(c, *, runs_dir, reports_dir, load_spec, program=None, status=Non
     if not c.execute("SELECT COUNT(*) FROM triage_findings").fetchone()[0]:
         triage_refresh(c, runs_dir=runs_dir, reports_dir=reports_dir, load_spec=load_spec)
     finding_rows = []
+
+    @functools.cache
+    def published_by(run_id):
+        recorded = check_publication_mod.projected_recorded_results(runs_dir, run_id)
+        return finding_sidecar_mod.for_run(reports_dir, run_id), recorded
+
+    def report_of(run_id, verdict):
+        findings, recorded = published_by(run_id)
+        address = ResultAddress(
+            verdict_id=verdict.get("verdict_id") or "", item=verdict.get("item") or "",
+            target=verdict.get("target") or "",
+        )
+        # A run reported before its page carried verdict identities is resolved by its recorded verdicts.
+        named = finding_sidecar_mod.for_result_identity(
+            findings, item=address.item, target=address.target, results=recorded,
+            verdict_id=recorded.identity_of(address) or address.verdict_id,
+        )
+        return named[0] if len(named) == 1 else None
+
     rows = c.execute(
-        "SELECT finding_uid,program,severity,title,report_path,runs,verdict,prod,updated_at "
+        "SELECT finding_uid,program,severity,title,report_path,runs,verdict,updated_at "
         "FROM triage_findings ORDER BY program,title"
     )
-    for finding_uid, finding_program, severity, title, report_path, run_ids_json, verdict, _prod, _updated in rows:
+    for finding_uid, finding_program, severity, title, report_path, run_ids_json, verdict, _updated in rows:
         if program and finding_program != program:
             continue
         triage_decision_row = c.execute(
@@ -417,6 +447,7 @@ def triage_rows(c, *, runs_dir, reports_dir, load_spec, program=None, status=Non
                     runs_dir=runs_dir,
                     reports_dir=reports_dir,
                     load_spec=load_spec,
+                    report_of=report_of,
                 ),
                 status=decision.status,
                 jira=decision.jira,

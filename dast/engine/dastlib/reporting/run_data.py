@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import os
 
-from dastlib import kernel as kernel_mod, layout as layout_mod, report_tree, run_folder
+from dastlib import (
+    finding_sidecar as finding_sidecar_mod,
+    kernel as kernel_mod,
+    layout as layout_mod,
+    report_tree,
+    run_folder,
+)
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     report_models as report_models_mod,
@@ -16,7 +22,13 @@ from dastlib.domain.check_result_models import (
     VerdictStatus,
     cited_evidence_seqs,
 )
-from dastlib.findings import check_publication, run_insights as run_insights_mod
+from dastlib.findings import (
+    agent_attribution as agent_attribution_mod,
+    check_publication,
+    production_gate as production_gate_mod,
+    report_lookup as report_lookup_mod,
+    run_insights as run_insights_mod,
+)
 from dastlib.registry import targets as targets_mod
 from dastlib.reporting import evidence as evidence_mod, hub_projection as hub_projection_mod
 from dastlib.reporting.command_display import describe_step
@@ -93,8 +105,8 @@ _ACTIVITY_PREVIEW_BYTES = 6000
 
 
 def _build_activity_entries(runs_dir, run_id, activity_rows):
-    agent_index = run_insights_mod.agent_index(runs_dir, run_id)
-    agent_labels = run_insights_mod.agent_labels(agent_index)
+    agent_index = agent_attribution_mod.agent_index(runs_dir, run_id)
+    agent_labels = agent_attribution_mod.agent_labels(agent_index)
 
     def agent_label(agent_id):
         return agent_labels.get(agent_id, "") if agent_id else ""
@@ -140,7 +152,7 @@ def _verdict_steps(asset, item, check_id, evidence_seqs, agent_index, activities
         return steps
     return [
         activities_by_seq[str(seq)]
-        for seq in run_insights_mod.verdict_evidence_seqs(asset, item, check_id, agent_index)
+        for seq in agent_attribution_mod.verdict_evidence_seqs(asset, item, check_id, agent_index)
         if str(seq) in activities_by_seq
     ]
 
@@ -167,6 +179,7 @@ def _build_verdict_entries(
     ).fetchall()
     verdicts = []
     canonical_verdicts = check_publication.projected_recorded_results(runs_dir, run_id)
+    published_findings = finding_sidecar_mod.for_run(reports_dir, run_id)
     status_counts = {}
     # Asked once for the whole run, from the run's own scenario, so a verdict's steps cite the probes the
     # audit credited rather than a second opinion formed here.
@@ -180,7 +193,7 @@ def _build_verdict_entries(
         target_names=(program_name,),
         default="misc",
     )
-    assets = run_insights_mod.verdict_assets(
+    assets = agent_attribution_mod.verdict_assets(
         [(row[0], row[6]) for row in verdict_rows],
         target_spec=load_spec(program_name) if program_name else None,
         workspace_dir=workspace_dir,
@@ -197,13 +210,13 @@ def _build_verdict_entries(
         )
         # The recorder, not the prober: `steps` may come from the asset path, whose seqs belong to whoever
         # visited the asset rather than to whoever recorded the verdict.
-        verdict_agent = run_insights_mod.verdict_recording_agent(item, check_id, agent_index) or (
+        verdict_agent = agent_attribution_mod.verdict_recording_agent(item, check_id, agent_index) or (
             steps[0].agent if steps else ""
         )
-        report_href = ""
+        reported = None
         if status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE):
-            report_href = run_insights_mod.finding_report_href(
-                reports_dir, product_family, run_id, item, target_name, verdict_id=verdict_id,
+            reported = report_lookup_mod.reported_finding(
+                published_findings, reports_dir, product_family, run_id, item, target_name, verdict_id=verdict_id,
                 results=canonical_verdicts,
             )
         decision = decision_traces.get(verdict_id)
@@ -211,6 +224,7 @@ def _build_verdict_entries(
             report_models_mod.VerdictEntry(
                 target=target_name,
                 item=item,
+                verdict_id=verdict_id or "",
                 status=status,
                 hypothesis=hypothesis or "",
                 reasoning=reasoning or "",
@@ -218,7 +232,8 @@ def _build_verdict_entries(
                 steps=steps,
                 agent=verdict_agent,
                 agent_label=agent_label(verdict_agent),
-                report_href=report_href,
+                report_href=report_lookup_mod.report_href(product_family, reported),
+                prod_status=reported.prod_status if reported is not None else "",
                 decision=decision,
             )
         )
@@ -545,12 +560,12 @@ def build_run_data(db_connection, run_id, *, settings, load_spec):
         exploration=run_insights_mod.exploration_metrics(db_connection, run_id, runs_dir=runs_dir),
         # Dumped here and only here: the page's payload is JSON, and the panel is a declared model
         # everywhere above it.
-        prod_validation=run_insights_mod.prod_validation(
+        prod_validation=production_gate_mod.prod_validation(
             db_connection,
             run_id,
             production=targets_mod.production_surface_for_run(runs_dir, run_id),
         ).model_dump(mode="json"),
-        agents=run_insights_mod.agent_summary([activity.model_dump(mode="json") for activity in activities]),
+        agents=agent_attribution_mod.agent_summary([activity.model_dump(mode="json") for activity in activities]),
         changed=changed,
         regression=regression,
         verdicts=verdicts,

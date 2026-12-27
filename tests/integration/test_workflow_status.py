@@ -691,6 +691,7 @@ def _settled_result(isolated_dast, run_id, decision):
                 "check", "--run-id", run_id, "--target", scope[0] if len(scope) == 1 else HOST, "--item", item,
                 "--check-id", f"PRODVAL-{source['check_id']}", "--status", "safe",
                 "--reasoning", "the production stand does not reproduce it",
+                "--evidence-files", "evidence/production.txt",
             )
     if "findings:inputs" in required:
         for item in inputs:

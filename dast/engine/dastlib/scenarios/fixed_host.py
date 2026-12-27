@@ -169,7 +169,7 @@ def accepts_related_asset(spec, *, asset, discovered=()):
 def finding_assets(spec, *, workspace_dir, findings):
     """Name no asset for any verdict, so each is backed by its own recording agent's probes.
 
-    `run_insights.verdict_assets` credits a verdict naming an asset with any probe of that asset, by any
+    `agent_attribution.verdict_assets` credits a verdict naming an asset with any probe of that asset, by any
     agent. A fixed-host run's agents all probe the same few hosts, so that would let one agent's traffic
     back another's unprobed verdict. Where a prior finding is re-tested is answered by the spec's
     `asset_of`, not here.

@@ -224,8 +224,12 @@ def _select_result(rows, job):
     return selected
 
 
-def _evidence_for(projection, verdict):
-    """The activity rows and captured content a recorded verdict cites."""
+def _evidence_for(projection, verdict, *, required=True):
+    """The activity rows and captured content a recorded verdict cites.
+
+    `required` is the evidence the packet's work stands on, which refuses the packet when any of it is absent.
+    Without it a verdict quoted beside that work brings the rows that resolve.
+    """
     wanted = set(check_result_models.cited_evidence_seqs(verdict.evidence_seqs))
     activity_path = run_folder.activity_log_file(projection.runs_dir, projection.run_id)
     _assert_readable(activity_path, projection.boundary)
@@ -239,12 +243,12 @@ def _evidence_for(projection, verdict):
                     content_path = os.path.join(
                         run_folder.run_dir(projection.runs_dir, projection.run_id), evidence_ref
                     )
-                    content = projection.text(content_path, required=True)
+                    content = projection.text(content_path, required=required)
                 rows.append({"activity": row, "content": content})
     except OSError as error:
-        if wanted:
+        if wanted and required:
             raise AgentInputBuildError(f"cited activity is unreadable: {error}") from error
-    if wanted != {int(row["activity"]["seq"]) for row in rows}:
+    if required and wanted != {int(row["activity"]["seq"]) for row in rows}:
         raise AgentInputBuildError("one or more exact cited activity sequences are absent")
     return rows
 

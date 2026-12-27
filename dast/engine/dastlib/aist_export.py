@@ -187,8 +187,7 @@ def curated_finding_to_generic(finding, verdict):
 
     What each authored field becomes in the envelope is declared on the field itself, so this adds only what the
     engine owns: the verdict's identity and the production verdict, which travels as a tag rather than as an
-    envelope field and is published only in its own vocabulary — a verdict written as a sentence says nothing
-    about production at all.
+    envelope field.
     """
     payload = aist_envelope_mod.project(finding)
     # The three keys the envelope requires are present even when blank, so a blank one is refused by
@@ -202,7 +201,7 @@ def curated_finding_to_generic(finding, verdict):
             "item": verdict.item,
             "target": verdict.target,
             "check_id": verdict.check_id,
-            "prod_status": analysis_models_mod.stated_prod_status(finding.prod_status) or None,
+            "prod_status": finding.prod_status or None,
         }
     )
     return GenericFinding.model_validate({key: value for key, value in payload.items() if value is not None})
@@ -709,7 +708,8 @@ def report_format():
             "prod_status": list(analysis_models_mod.PROD_STATUSES),
         },
         "vocabulary_notes": {
-            "prod_status": "Published as a tag rather than as an envelope field.",
+            "prod_status": "Published as a tag rather than as an envelope field. The engine sets it from the run's "
+            "recorded production verdict; a stated one is kept only by a run that names no production address.",
         },
         "fields": aist_envelope_mod.contract(
             {

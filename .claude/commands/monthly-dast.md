@@ -94,7 +94,13 @@ it is still ahead of you. Act only on what the driver returns:
 - Reach for an interactive command only where you are recording something outside the driver loop
   rather than answering a handed-out job — `dast set-finding` and `dast set-inconclusive-finding` for a
   finding authored outside any job, `dast set-decision` for that finding's decision trace, which the
-  audit requires of every confirmed vuln, and `dast retract-finding` to withdraw a settled one.
+  audit requires of every confirmed vuln, and `dast retract-finding` to withdraw a settled one. A production
+  re-test made by hand is `dast check --check-id PRODVAL-<check-id> --target <production address> --item <the
+  finding's item> --status vuln|safe|inconclusive|not-tested --reasoning <what was seen>
+  --evidence-seqs <the activity numbers that show it>`, or `--evidence-files <captured responses, run-relative>`
+  for a test made outside the logged session. Only `not-tested` needs neither; the command refuses another
+  status without them. The finding's production status comes from this verdict, and a `prod_status` written into
+  the finding does not replace it.
   Everything a handed-out job owes belongs in its typed result instead, and reaches disk through
   `workflow-apply` — `.claude/commands/monthly-dast-phases/phase-6.md` states that for every job and
   `phase-8.md` for the report job, which is why neither `set-` command belongs on a handed-out one.

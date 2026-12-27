@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from dastlib import kernel, run_folder
+from dastlib import kernel, org_config, run_folder
 from dastlib.cli import registry as cli_registry_mod
 from dastlib.domain.workflow_models import AgentContractName, JobStatus, WorkflowJob
 from dastlib.org_config import RelayTransport
@@ -277,10 +277,10 @@ def test_ntlm_read_includes_late_capture_without_exporting_hashes(monkeypatch, t
                       updated_at="2026-09-01T11:00:00Z")
     monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime: _store([job]))
     monkeypatch.setattr(kernel, "now_iso", lambda: "2026-09-02T12:00:00Z")
-    monkeypatch.setattr(cli_registry_mod.org_config_mod, "load_org_config", lambda root: {})
+    monkeypatch.setattr(org_config, "load_org_config", lambda root: {})
     transport = RelayTransport(host="relay.invalid", user="svc", key="/dev/null", root=str(tmp_path),
                                ntlm_logs=str(tmp_path / "logs"))
-    monkeypatch.setattr(cli_registry_mod.org_config_mod, "stage_transport", lambda *args: transport)
+    monkeypatch.setattr(org_config, "stage_transport", lambda *args: transport)
     with sqlite3.connect(tmp_path / "Responder.db") as db:
         db.execute("CREATE TABLE responder(timestamp TEXT,module TEXT,type TEXT,client TEXT,user TEXT,hash TEXT)")
         observations = [
@@ -317,11 +317,11 @@ def test_a_connection_the_raw_listener_recorded_reaches_the_job(monkeypatch, tmp
     job = WorkflowJob(job_id="job-1", status="running", claimed_at="2026-09-01T10:00:00Z",
                       updated_at="2026-09-01T11:00:00Z")
     monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime: _store([job]))
-    monkeypatch.setattr(cli_registry_mod.org_config_mod, "load_org_config", lambda root: {})
+    monkeypatch.setattr(org_config, "load_org_config", lambda root: {})
     monkeypatch.setattr(kernel, "now_iso", lambda: "2026-09-02T12:00:00Z")
     transport = RelayTransport(host="relay.invalid", user="svc", key="/dev/null", root=str(tmp_path),
                                listener_unit="raw listener.service")
-    monkeypatch.setattr(cli_registry_mod.org_config_mod, "stage_transport", lambda *args: transport)
+    monkeypatch.setattr(org_config, "stage_transport", lambda *args: transport)
     # Answers only for the unit it is asked about, as the relay's journal does.
     journal = tmp_path / "journalctl"
     journal.write_text('#!/bin/sh\n[ "$2" = "raw listener.service" ] && cat "$0.rows"\n')

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import artifact_models as artifact_models_mod, spend_models as spend_models_mod
 from dastlib.domain.check_result_models import PRODVAL_PREFIX
-from dastlib.findings import run_insights as run_insights_mod
+from dastlib.findings import production_gate as production_gate_mod
 
 
 def _print_exploration_summary(metrics):
@@ -64,12 +64,12 @@ def _print_prod_validation_summary(prod_validation, prod_validation_required, ha
         counts = prod_validation.counts
         print(
             f"PROD-VALIDATION: {prod_validation.findings} confirmed finding(s) — "
-            + " · ".join(f"{answer} {counts.get(answer, 0)}" for answer in run_insights_mod.PROD_ANSWERS)
+            + " · ".join(f"{answer} {counts.get(answer, 0)}" for answer in production_gate_mod.PROD_ANSWERS)
         )
         for entry in prod_validation.items:
             if entry.reason:
                 print(f"  {entry.finding}: {entry.prod} — {entry.reason}")
-        pending = counts.get(run_insights_mod.PENDING, 0)
+        pending = counts.get(production_gate_mod.PENDING, 0)
         if not pending:
             return
         if prod_validation_required:

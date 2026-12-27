@@ -8,7 +8,11 @@ from dataclasses import dataclass, replace
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import analysis_models as analysis_models_mod, check_result_models as check_result_models_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod, plan_state as plan_state_mod
+from dastlib.run import (
+    activity_evidence as activity_evidence_mod,
+    lifecycle as lifecycle_mod,
+    plan_state as plan_state_mod,
+)
 from dastlib.workflow import result_identity as result_identity_mod
 
 
@@ -98,20 +102,34 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
         production = targets_mod.production_surface_for_run(runs_dir, run_id)
         if not production:
             raise ValueError("PRODVAL requires a controlled-write production asset")
-        source_assets = tuple(str(value or "") for value in source.assets)
-        source_is_already_production = any(production.holds(asset) for asset in source_assets) or any(
-            row.item == check_record.item
-            and production.holds(row.target)
-            and not check_result_models_mod.is_derived_check_id(row.check_id)
-            for row in recorded_results.rows
-        )
-        if source_is_already_production:
+        # Judged by the verdicts it re-tests, because every reader finds a re-test from one of them.
+        re_tested = recorded_results.re_tested_by(check_id, check_record.item)
+        if not re_tested:
+            recorded = ", ".join(repr(row.item) for row in recorded_results.re_tested_by(check_id)) or "none"
+            raise ValueError(
+                f"PRODVAL names no recorded verdict: its item must be the verdict's own; recorded for it: {recorded}"
+            )
+        elsewhere = tuple(row.target for row in re_tested if not production.holds(row.target))
+        if not elsewhere:
             raise ValueError("PRODVAL source verdict is already on the production asset")
-        expected_assets = tuple(kernel_mod.dedup_keep_order(
-            production.counterpart(asset) for asset in (source_assets or ("",))
-        ))
+        expected_assets = tuple(filter(None, map(production.counterpart, elsewhere)))
         if not expected_assets:
-            raise ValueError("PRODVAL source asset has no address on the controlled-write tier")
+            raise ValueError(
+                "PRODVAL source asset has no address on the controlled-write tier, so no finding would read this "
+                "verdict: " + "; ".join(kernel_mod.dedup_keep_order(map(production.unvalidated_reason, elsewhere)))
+                + ". Where production does run it, declare its address in the target spec and test it in a new run"
+            )
+        # The status a client reads comes from this verdict at once, before any audit could take it back.
+        fault = activity_evidence_mod.fault(
+            check_result_models_mod.cited_evidence_seqs(check_record.evidence_seqs),
+            activity_evidence_mod.citable(runs_dir, run_id),
+        )
+        if (fault and check_record.status in check_result_models_mod.VERDICT_STATUSES
+                and not check_record.evidence_files.strip()):
+            raise ValueError(
+                f"PRODVAL '{check_record.status}' {fault} and names no evidence file; "
+                "without either only `not-tested` can be recorded"
+            )
     mismatch = result_identity_mod.registered_check_mismatch(
         source,
         asset=check_record.target,
@@ -201,7 +219,6 @@ def record_checks(
             if decisions is not None:
                 trace = _redacted_trace(
                     decisions[(check_record.check_id, check_record.target)], redactor,
-                    target=check_record.target, item=check_record.item,
                 )
             published = _revision(
                 publication.record,
@@ -238,35 +255,10 @@ def _require_result_array(payload):
         raise lifecycle_mod.LifecycleArtifactInvalid("check_results.json must be a complete array of verdict objects")
 
 
-def _settled_trace_prod_status(parsed, target, item):
-    """The trace's production answer in the vocabulary's own spelling, or exactly as it was written.
-
-    Called from both paths a trace reaches disk by — `_redacted_trace` for the CLI, an agent job's typed
-    result and repair, and `store_decision_view` for a backfilled set — so one spelling reaches the triage
-    board, which draws this field as a pill. A value the vocabulary does not contain is kept verbatim and
-    named to the operator, never rewritten: no rule tells a verdict's grounds from its denial
-    (`prod-vulnerable=no` means not vulnerable), and blanking it would erase a cross-validation an author
-    performed. Every consumer treats an unreadable value as no claim.
-    """
-    written = str(parsed.prod_status or "")
-    settled = analysis_models_mod.as_prod_status(written)
-    if written and not analysis_models_mod.stated_prod_status(written):
-        # Printed, not logged: the engine's root logger has the `null` target for every CLI invocation,
-        # so stdout is the operator's channel.
-        print(
-            f"  warning: decision trace for {item!r} on {target!r}: prod_status {written.strip()!r} is "
-            f"not one of {', '.join(analysis_models_mod.PROD_STATUSES)}, so no production verdict is "
-            "published for it"
-        )
-    return parsed.model_copy(update={"prod_status": settled})
-
-
-def _redacted_trace(trace, redactor, *, target="", item=""):
+def _redacted_trace(trace, redactor):
     if trace is None:
         return None
-    parsed = _settled_trace_prod_status(
-        analysis_models_mod.DecisionTrace.model_validate(trace), target, item
-    )
+    parsed = analysis_models_mod.DecisionTrace.model_validate(trace)
     return analysis_models_mod.DecisionTrace.model_validate(
         redactor.payload(parsed.model_dump(mode="json", by_alias=True, exclude_unset=True))
     )
@@ -387,7 +379,6 @@ def store_decision_view(runs_dir, run_id, decisions):
             if candidate is None and len(same_label) == 1:
                 candidate = traces.get(decision_trace_key(previous.target, previous.item))
             if candidate is not None:
-                candidate = _settled_trace_prod_status(candidate, previous.target, previous.item)
                 results.rows[index] = _revision(previous, previous, candidate, previous_decision=prior_traces.get(key))
         if results.to_list() != current:
             lifecycle_mod.atomic_store(path, results.to_list())
@@ -402,7 +393,7 @@ def store_decision_trace(runs_dir, run_id, *, target, item, trace, redactor, key
     decisions_path = run_folder.decisions_file(runs_dir, run_id)
     legacy_key = decision_trace_key(target, item)
     decision_key = key or legacy_key
-    validated = _redacted_trace(trace, redactor, target=target, item=item)
+    validated = _redacted_trace(trace, redactor)
     with lifecycle_mod.transaction(runs_dir, run_id):
         results_path = run_folder.check_results_file(runs_dir, run_id)
         current = lifecycle_mod.load_json(results_path, [])

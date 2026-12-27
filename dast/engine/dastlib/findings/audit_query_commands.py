@@ -55,46 +55,31 @@ def cmd_verdict(args, *, runs_dir):
         # field sends it to investigate a settled question. The field is omitted and the reason named,
         # so "this run states no production verdict" stays distinguishable from "none was derived".
         print(f"verdict: {error}; no production verdict is derived for this record", file=sys.stderr)
-        ambiguous = False
+        answer = check_result_models_mod.ProductionAnswer()
     else:
-        ambiguous = _add_production_answer(record, rows, wanted[0], production)
-    print(json.dumps(record, indent=2, ensure_ascii=False))
-    # The record is printed either way; the code still says the run states no production answer for it.
-    return 3 if ambiguous else None
-
-
-def _add_production_answer(record, rows, source, production):
-    """Put this run's production answer for `source` on the record; True when its rows contradict.
-
-    Several rows at one address answer nothing, and that is a fact about the run rather than about this
-    query, so it leaves by the code the command refuses by while the record still reaches its reader.
-    """
-    speaking = check_result_models_mod.production_status_rows(rows, source, production)
-    # The cross-validations among them. `production_status_rows` answers either those or the source row
-    # as a fallback, and the two mean different things on the record: only a cross-validation is a
-    # `prod_validation` entry.
-    prod = [row for row in speaking if row is not source]
-    if check_result_models_mod.production_rows_contradict(speaking):
+        answer = check_result_models_mod.production_answer(rows, wanted[0], production)
+    if answer.contradictory:
+        # A fact about the run rather than about this query, so it leaves by the code the command refuses by
+        # while the record still reaches its reader.
         print(
-            f"verdict: {len(prod)} prod cross-validation rows name this finding — "
-            + ", ".join(f"{row.target or '-'}/{row.status}" for row in prod),
+            f"verdict: {len(answer.validations)} prod cross-validation rows name this finding — "
+            + ", ".join(f"{row.target or '-'}/{row.status}" for row in answer.validations),
             file=sys.stderr,
         )
-        return True
-    # One mechanical business answer, from the rule the store publishes by: a cross-validation row when
-    # the run recorded one, the source verdict when its own asset is production, prod-not-validated when
-    # production does not carry its component.
-    prod_status = check_result_models_mod.measured_prod_status(speaking, source, production)
-    if prod_status:
-        record["prod_status"] = prod_status
-    if not prod and production and (reason := production.unvalidated_reason(source.target)):
-        record["prod_status_reason"] = reason
-    if prod:
-        record["prod_validation"] = {
-            "status": prod[0].status,
-            "evidence_seqs": prod[0].evidence_seqs,
-        }
-    return False
+    else:
+        record.update(_production_fields(answer))
+    print(json.dumps(record, indent=2, ensure_ascii=False))
+    # The record is printed either way; the code still says the run states no production answer for it.
+    return 3 if answer.contradictory else None
+
+
+def _production_fields(answer):
+    """What the queried record states of this run's production answer; a field with nothing to say is left out."""
+    fields = {"prod_status": answer.status, "prod_status_reason": answer.reason}
+    if answer.validations:
+        [re_test] = answer.validations
+        fields["prod_validation"] = {"status": re_test.status, "evidence_seqs": re_test.evidence_seqs}
+    return {name: value for name, value in fields.items() if value}
 
 
 def cmd_decision(args, *, runs_dir):

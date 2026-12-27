@@ -144,7 +144,8 @@ class BaseFinding(ArtifactModel):
         Text,
         name="description",
         guidance="What is broken, who can use it and what causes it, in up to three short Markdown paragraphs "
-        "for a developer who did not see the scan. Proof belongs in the steps and consequences in the impact.",
+        "for a developer who did not see the scan. It says whether production is affected when the run states it. "
+        "Proof belongs in the steps and consequences in the impact.",
     ) = ""
     source_item: Text = ""
     source_verdict_id: OmitWhenBlank[Text] = ""

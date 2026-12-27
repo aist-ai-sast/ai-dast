@@ -222,13 +222,13 @@ def test_a_prior_finding_is_retested_where_its_asset_lives_on_this_tier(monkeypa
 def test_a_fixed_host_verdict_is_backed_only_by_its_own_agents_probes():
     """A verdict naming an asset is credited with ANY agent's probe of it; a fixed-host run's agents all probe
     the same few hosts, so its verdicts name none and each stays on its recording agent's evidence."""
-    from dastlib.findings import run_insights
+    from dastlib.findings import agent_attribution
     from dastlib.scenarios.base import RecordedFinding
 
     spec = TargetSpec.from_mapping(SPEC)
     findings = [RecordedFinding(recorded_target="https://admin.example.com/users", check_id="IDOR-admin")]
     assert fixed_host.finding_assets(spec, workspace_dir="", findings=findings) == ("",)
-    assert run_insights.verdict_assets([("https://admin.example.com/users", "IDOR-admin")],
+    assert agent_attribution.verdict_assets([("https://admin.example.com/users", "IDOR-admin")],
                                        target_spec=spec, workspace_dir="") == {}
 
 

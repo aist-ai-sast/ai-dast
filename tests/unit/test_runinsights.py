@@ -2,7 +2,11 @@ import dataclasses
 import json
 
 from dastlib.domain.production_surface import ProductionSurface
-from dastlib.findings import run_insights as run_insights_mod
+from dastlib.findings import (
+    agent_attribution as agent_attribution_mod,
+    production_gate as production_gate_mod,
+    run_insights as run_insights_mod,
+)
 
 from tests.conftest import network_services_spec, write_asset_pool
 
@@ -40,7 +44,7 @@ def _write_discovery_artifact(run_dir, payload):
 
 def _index(**fields):
     """An agent index holding exactly `fields`, everything else empty."""
-    return run_insights_mod.AgentIndex(
+    return agent_attribution_mod.AgentIndex(
         **{"seq_agent": {}, "agent_probes": {}, "asset_probes": {}, "checkcalls": [], "has_agent": False, **fields})
 
 
@@ -170,7 +174,7 @@ def test_prod_validation_counts_each_answer_its_rows_settle(isolated_dast):
     connection = runtime.open_connection()
     try:
         # The run tested the `api` asset on qa; production carries it at its own address.
-        prod_validation = run_insights_mod.prod_validation(
+        prod_validation = production_gate_mod.prod_validation(
             connection, run_id,
             production=ProductionSurface(addresses={"api": "prod.api.example"}, tested={"api": "qa.api.example"}))
     finally:
@@ -223,10 +227,10 @@ def test_agent_index_labels_and_verdict_resolution_use_recording_agent(isolated_
         encoding="utf-8",
     )
 
-    agent_index = run_insights_mod.agent_index(runtime.layout.runs_dir, run_id)
-    labels = run_insights_mod.agent_labels(agent_index)
-    authn_sequences = run_insights_mod.verdict_agent_seqs("Broken auth chain", "AUTHN", agent_index)
-    agent_summary = run_insights_mod.agent_summary(
+    agent_index = agent_attribution_mod.agent_index(runtime.layout.runs_dir, run_id)
+    labels = agent_attribution_mod.agent_labels(agent_index)
+    authn_sequences = agent_attribution_mod.verdict_agent_seqs("Broken auth chain", "AUTHN", agent_index)
+    agent_summary = agent_attribution_mod.agent_summary(
         [
             {"agent_label": labels["agent-a"]},
             {"agent_label": labels["agent-b"]},
@@ -253,7 +257,7 @@ def test_a_check_option_without_a_value_does_not_create_a_false_match():
         agent_probes={"agent-a": [1]},
     )
 
-    assert run_insights_mod.verdict_agent_seqs("different item", "AUTHN", payload) == []
+    assert agent_attribution_mod.verdict_agent_seqs("different item", "AUTHN", payload) == []
 
 
 def test_a_mentioned_check_command_is_not_recorded_as_execution(isolated_dast):
@@ -279,7 +283,7 @@ def test_a_mentioned_check_command_is_not_recorded_as_execution(isolated_dast):
         encoding="utf-8",
     )
 
-    index = run_insights_mod.agent_index(runtime.layout.runs_dir, run_id)
+    index = agent_attribution_mod.agent_index(runtime.layout.runs_dir, run_id)
 
     assert index.checkcalls == [
         ("agent-a", "dast snapshot run-1 && dast check --check-id AUTHN --item 'Broken auth'")
@@ -294,7 +298,7 @@ def test_option_equals_item_matches_the_recording_agent():
         agent_probes={"agent-a": [3, 4]},
     )
 
-    assert run_insights_mod.verdict_agent_seqs("Broken auth chain", "", payload) == [3, 4]
+    assert agent_attribution_mod.verdict_agent_seqs("Broken auth chain", "", payload) == [3, 4]
 
 
 def test_only_the_scenario_decides_which_asset_a_verdict_names(tmp_path):
@@ -307,10 +311,10 @@ def test_only_the_scenario_decides_which_asset_a_verdict_names(tmp_path):
     write_asset_pool(tmp_path, ["alias.example.invalid"])
     rows = [("https://alias.example.invalid:8443/admin", ""), ("some-component", "")]
 
-    placed = run_insights_mod.verdict_assets(
+    placed = agent_attribution_mod.verdict_assets(
         rows, target_spec=network_services_spec(name="net-probe"), workspace_dir=str(tmp_path)
     )
-    unplaced = run_insights_mod.verdict_assets(rows, target_spec=None, workspace_dir=str(tmp_path))
+    unplaced = agent_attribution_mod.verdict_assets(rows, target_spec=None, workspace_dir=str(tmp_path))
 
     # The URL reduces to its pooled host through the pool's own normaliser; the component names no asset.
     assert placed == {("https://alias.example.invalid:8443/admin", ""): "alias.example.invalid"}
@@ -330,8 +334,9 @@ def test_the_asset_probe_is_preferred_to_the_recording_agents_probes():
         asset_probes={"alias.example.invalid": [1]},
     )
 
-    assert run_insights_mod.verdict_evidence_seqs("alias.example.invalid", "Reachable both ways", None, payload) == [1]
-    assert run_insights_mod.verdict_evidence_seqs("", "Reachable both ways", None, payload) == [2]
+    evidence_seqs = agent_attribution_mod.verdict_evidence_seqs
+    assert evidence_seqs("alias.example.invalid", "Reachable both ways", None, payload) == [1]
+    assert evidence_seqs("", "Reachable both ways", None, payload) == [2]
 
 
 def test_only_an_annotated_probe_backs_its_asset(isolated_dast):
@@ -384,10 +389,10 @@ def test_only_an_annotated_probe_backs_its_asset(isolated_dast):
         encoding="utf-8",
     )
 
-    index = run_insights_mod.agent_index(runtime.layout.runs_dir, run_id)
+    index = agent_attribution_mod.agent_index(runtime.layout.runs_dir, run_id)
 
     assert index.asset_probes == {"alias.example.invalid": [1, 4]}
-    assert run_insights_mod.verdict_asset_seqs("alias.example.invalid", index) == [1, 4]
+    assert agent_attribution_mod.verdict_asset_seqs("alias.example.invalid", index) == [1, 4]
 
 
 def test_the_recording_agent_is_read_from_the_check_call_and_is_blank_for_an_unstamped_log():
@@ -403,9 +408,9 @@ def test_the_recording_agent_is_read_from_the_check_call_and_is_blank_for_an_uns
     )
     unstamped = dataclasses.replace(stamped, has_agent=False)
 
-    assert run_insights_mod.verdict_recording_agent("Broken auth chain", "", stamped) == "recorder"
-    assert run_insights_mod.verdict_recording_agent("A verdict nobody recorded", "", stamped) == ""
-    assert run_insights_mod.verdict_recording_agent("Broken auth chain", "", unstamped) == ""
+    assert agent_attribution_mod.verdict_recording_agent("Broken auth chain", "", stamped) == "recorder"
+    assert agent_attribution_mod.verdict_recording_agent("A verdict nobody recorded", "", stamped) == ""
+    assert agent_attribution_mod.verdict_recording_agent("Broken auth chain", "", unstamped) == ""
 
 
 def test_a_label_counts_every_check_id_in_one_batched_command():
@@ -426,7 +431,7 @@ def test_a_label_counts_every_check_id_in_one_batched_command():
         agent_probes={"agent-a": [1]},
     )
 
-    assert run_insights_mod.agent_labels(payload) == {"agent-a": "AUTHN +1"}
+    assert agent_attribution_mod.agent_labels(payload) == {"agent-a": "AUTHN +1"}
 
 
 def test_agent_index_classifies_pre_rename_historical_commands(isolated_dast):
@@ -455,7 +460,7 @@ def test_agent_index_classifies_pre_rename_historical_commands(isolated_dast):
         encoding="utf-8",
     )
 
-    agent_index = run_insights_mod.agent_index(runtime.layout.runs_dir, run_id)
+    agent_index = agent_attribution_mod.agent_index(runtime.layout.runs_dir, run_id)
 
     assert agent_index.checkcalls == [
         ("agent-a", "python3 dast/engine/legacy_dast.py check --check-id AUTHN --item 'Broken auth chain'")

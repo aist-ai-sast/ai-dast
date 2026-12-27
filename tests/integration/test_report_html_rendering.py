@@ -40,7 +40,7 @@ assets:
 RUN = "2026-08-20_prod_deep_acme-api"
 #: A later run of the SAME target, which is what gives the report a previous run to diff against.
 SECOND_RUN = "2026-08-21_prod_deep_acme-api"
-#: The finding's title is the item its `vuln` verdict was recorded against: `run_insights.finding_report_href`
+#: The finding's title is the item its `vuln` verdict was recorded against: `findings.report_lookup`
 #: links a verdict to its report by the `<run_id>_<slug>.html` convention over the verdict's own item, so a
 #: finding that matches no verdict leaves every `href` in the run payload empty.
 FIXTURE_FINDING_TITLE = "AUTHZ: toy bookmark labels are visible to another sample user"

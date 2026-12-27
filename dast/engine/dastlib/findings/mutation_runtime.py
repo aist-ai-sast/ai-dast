@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 
 from pydantic import ValidationError
@@ -28,7 +29,7 @@ from dastlib.domain import (
     finding_models as finding_models_mod,
 )
 from dastlib.findings.authored_artifact_store import (
-    say_disputes,
+    republish_production_status,
     store_change_analysis,
     store_curated_finding,
     store_inconclusive_finding,
@@ -166,9 +167,10 @@ def _decision_flow_steps(flow_spec, observed_spec, redact):
     return steps
 
 
-def cmd_check(args, *, runs_dir, history_dir, project_root, database_path):
+def cmd_check(args, *, layout, history_db, load_spec, render_finding, render_inconclusive_finding):
     """Record a per (target x checklist-item) verdict."""
-    run_id = _current_run_id(history_dir, args.run_id)
+    runs_dir = layout.runs_dir
+    run_id = _current_run_id(layout.history_dir, args.run_id)
     if not run_id:
         print("no run_id (pass --run-id or run snapshot first)")
         return
@@ -177,7 +179,7 @@ def cmd_check(args, *, runs_dir, history_dir, project_root, database_path):
         print("check: --check-id must be nonblank", file=sys.stderr)
         return 3
     args.check_id = check_id
-    redactor = secret_scrub_mod.project_redactor(project_root, database_path)
+    redactor = secret_scrub_mod.project_redactor(layout.project_root, layout.database_path)
     check_record = _check_result_record(args, redactor)
     try:
         published = record_check(runs_dir, run_id, check_record, redactor=redactor)
@@ -200,27 +202,47 @@ def cmd_check(args, *, runs_dir, history_dir, project_root, database_path):
     redactor.announce("this verdict's hypothesis and reasoning")
     verb = "updated" if superseded else "recorded"
     print(f"{verb} check: [{args.target}] {args.item} -> {args.status}")
+    if not check_result_models_mod.is_production_validation(check_id):
+        return None
+    try:
+        republished = republish_production_status(
+            run_id,
+            published.record,
+            layout=layout,
+            history_db=history_db,
+            load_spec=load_spec,
+            render_finding=render_finding,
+            render_inconclusive_finding=render_inconclusive_finding,
+            redactor=redactor,
+        )
+    except (OSError, ValueError, sqlite3.Error) as refusal:
+        print(f"check: the verdict is recorded, but its finding's report was not updated: {refusal}", file=sys.stderr)
+        return 3
+    for finding in (row.finding for row in republished):
+        print(
+            f"  note: the published report {finding.title!r} now states "
+            f"{finding.prod_status or 'no production status'}. Its text was written before this verdict: "
+            f"check what it says about production. The run's own page takes the status from `dast reindex` and then "
+            f"`dast report {run_id}`, "
+            f"and an envelope already exported from `dast export-findings {run_id}`"
+        )
+    return None
+
+
+def _announce_replaced_prod_status(stated, published):
+    """Tell the author their production status was not the one published, and where that answer is recorded."""
+    if stated.prod_status and stated.prod_status != published.prod_status:
+        print(
+            f"  note: prod_status {stated.prod_status!r} was not published; the run's own answer is "
+            f"{published.prod_status or 'blank'!r}. Record the production re-test with `dast check --check-id "
+            f"{check_result_models_mod.PRODVAL_PREFIX}<check-id> --target <production address>` and its "
+            "--evidence-seqs or --evidence-files"
+        )
 
 
 def cmd_set_decision(args, *, runs_dir, project_root, database_path):
     """Record a verdict decision trace so the report can render the decision flow."""
     redactor = secret_scrub_mod.project_redactor(project_root, database_path)
-    written = getattr(args, "prod_status", "") or ""
-    # Through the vocabulary's own reader, so the refusal and the funnel that stores the value cannot
-    # come to disagree about how it is spelled.
-    prod_status = analysis_models_mod.stated_prod_status(written)
-    if written and not prod_status:
-        print(
-            f"set-decision: --prod-status takes {', '.join(analysis_models_mod.PROD_STATUSES)}, "
-            f"not {written.strip()!r}.\n"
-            "  A finding on the production asset needs no value here: the engine settles its production "
-            "status from the verdict.\n"
-            "  Why this run has no production tier to validate against belongs in --summary.",
-            file=sys.stderr,
-        )
-        # 4, not 2: argparse owns 2 and spends it before this handler runs, so a mistyped flag would
-        # otherwise read as this refusal.
-        return 4
     flow = _decision_flow_steps(args.flow, getattr(args, "observed", ""), redactor)
     trace = analysis_models_mod.DecisionTrace(
         verdict=args.verdict or "",
@@ -228,7 +250,6 @@ def cmd_set_decision(args, *, runs_dir, project_root, database_path):
         flow=flow,
         conclusion=redactor(args.conclusion or ""),
         origin=getattr(args, "origin", "") or analysis_models_mod.ORIGIN_AUTHORED,
-        prod_status=prod_status,
         ruled_out=redactor(getattr(args, "ruled_out", "") or ""),
     )
     decision_key = store_decision_trace(
@@ -261,7 +282,7 @@ def cmd_set_finding(args, *, layout, history_db, load_spec, render_finding):
     except ValueError as refusal:
         print(f"set-finding: {refusal}", file=sys.stderr)
         return 3
-    say_disputes(published)
+    _announce_replaced_prod_status(finding, published.finding)
     return 0
 
 
@@ -307,7 +328,7 @@ def cmd_set_inconclusive_finding(
     except ValueError as refusal:
         print(f"set-inconclusive-finding: {refusal}", file=sys.stderr)
         return 3
-    say_disputes(published)
+    _announce_replaced_prod_status(finding, published.finding)
     return 0
 
 

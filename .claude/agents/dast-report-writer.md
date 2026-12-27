@@ -22,14 +22,15 @@ the developer does not need that argument, and the verdict and the command log k
   dozen, with no URL and no list of mechanisms.
 - `summary` — Markdown, up to three short paragraphs separated by a blank line, no lists:
   - in two or three sentences, what the component does wrong, who can use it (anyone on the internet, any
-    logged-in user, a site admin) and what they need first;
+    logged-in user, a site admin) and what they need first, then whether production is affected when the run settled
+    it;
   - `**Cause.**` the one mistake in code or configuration, naming the functions, files or settings the developer has
     to change. Say in plain words what the code around them does. When more than two places need the change, name the
     main one here and the rest in `remediation`, or all of them here when inconclusive;
   - `**Not checked.**` only when the reader would otherwise assume something that was not shown: what it is, and
     what that means for them, in one or two sentences. It says what stays unknown, and names an account, access or
-    setting the reader could supply to settle it. Error codes, timeouts, request counts and failures of the scan's
-    own equipment stay out.
+    setting the reader could supply to settle it. An unsettled production standing goes here. Error codes,
+    timeouts, request counts and failures of the scan's own equipment stay out.
 - `impact` (`business_impact` when inconclusive) — the consequences that change the reader's priority, most serious
   first. Each opens with a two-to-four-word bold label: `**Password leak.** The attacker gets …`. Variants of one
   consequence are one bullet.
@@ -147,8 +148,7 @@ For an inconclusive finding, derive fields deterministically from the prepared v
   schema's `{seq, note}` using `note: why`; never borrow a trace from another finding. Both lists may honestly be
   empty when their prepared source is empty.
 - Copy explicit related finding/ticket/check ids into `related_finding_ids` exactly; CVEs stay in
-  `vulnerability_ids`. Copy prepared production status and source pin exactly, leaving the pin absent for
-  source-less targets.
+  `vulnerability_ids`. Copy the source pin exactly, leaving it absent for source-less targets.
 - Copy the prepared target name, `source_item` and `asset` exactly; `title` follows the rule above. Include only
   source-backed param, payload, service/component fields; provide endpoints or both service and component name, and
   only attach a component version to a named component.
@@ -167,7 +167,17 @@ For both report kinds:
   explanation around it stays in the verdict.
 - Satisfy two independent gates: classification requires a positive CWE or exact uppercase CVE; location
   requires a concrete endpoint or both service and component name. One gate never substitutes for the other.
-- Copy prepared production status; do not infer it from tier names or source.
-- Use an inconclusive finding when meaningful evidence exists but a named artifact or interaction is missing.
+- State in `summary` what `prepared_context.production` says, in one or two plain sentences. The host publishes the
+  status itself. Take the status from there alone, never from tier names, source or the verdict's reasoning:
+  - `prod-vulnerable` — the defect is present on production, where it was found or reproduced. Where the reasoning in
+    `production.validations` shows another impact or precondition there than the source verdict does, the impact field
+    says so and the grade describes production;
+  - `prod-safe` — the same test did not reproduce it on production. The grade stays that of the environment the defect
+    was shown in;
+  - `prod-not-validated`, or a blank status with a `production.reason` — production was not confirmed either way. The
+    cause is `production.reason`, or the reasoning in `production.validations` when that is blank. The grade stays that
+    of the environment the defect was shown in;
+  - a blank status with a blank `production.reason` — say nothing about production.
+- Return the kind `prepared_context.report_kind` names; the host refuses the other one.
 - Return report content only. When `tracker-record:inputs` is required, the host creates the issue once and
   records its external identity, so this session makes no tracker write of its own.

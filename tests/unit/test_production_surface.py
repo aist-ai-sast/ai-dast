@@ -79,8 +79,9 @@ def test_a_finding_on_a_component_production_does_not_carry_owes_no_production_v
     owed = verdict_queues.prodval_candidates(rows, production=surface)
     assert [candidate.item for candidate in owed] == ["search"]
     source = rows.rows[1]
-    assert check_result_models.measured_prod_status((), source, surface) == PROD_NOT_VALIDATED
-    assert "production runs no 'webhooks'" in surface.unvalidated_reason("https://hooks.stage2.example.net/cb")
+    answer = check_result_models.production_answer(rows.rows, source, surface)
+    assert answer.status == PROD_NOT_VALIDATED
+    assert "production runs no 'webhooks'" in answer.reason
 
 
 def test_a_host_no_tested_asset_owns_is_not_validated_for_its_own_reason():

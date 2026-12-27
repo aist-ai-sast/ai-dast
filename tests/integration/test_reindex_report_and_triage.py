@@ -513,6 +513,91 @@ def test_the_audit_looks_for_an_inconclusive_report_where_the_writer_stored_it(i
 
 
 @pytest.mark.integration
+def test_a_board_row_shows_the_production_status_of_the_run_whose_trace_it_shows(isolated_dast):
+    """One finding reported by two runs is one row, and production may be fixed between them. A status taken from
+    another run than the trace beside it tells the reviewer production is still vulnerable."""
+    for run_id, prod_status in ((RUN, "prod-vulnerable"), (OTHER_RUN, "prod-safe")):
+        _armed(isolated_dast, run_id)
+        _confirmed_bookmark_read(isolated_dast, run_id)
+        isolated_dast.run("reindex")
+        finding = isolated_dast.root / "curated.json"
+        finding.write_text(json.dumps({
+            "target": TARGET, "title": BOOKMARK_ITEM, "asset": HOST, "severity": {"label": "High", "score": 8.1},
+            "summary": "The toy bookmark handler returns labels owned by a different sample user.",
+            "impact": ["A sample user's private bookmark label is disclosed to another sample user."],
+            "prod_status": prod_status, "cwe": 639, "source_item": BOOKMARK_ITEM,
+            "endpoints": [{"protocol": "https", "host": "api.acme.example.test", "path": "toy/bookmarks/red"}],
+        }), encoding="utf-8")
+        isolated_dast.run("set-finding", run_id, "--file", str(finding))
+        isolated_dast.run("report", run_id)
+    isolated_dast.run("triage", "refresh")
+
+    runtime = isolated_dast.load_runtime()
+    conn = runtime.open_connection()
+    try:
+        [row] = triage_board_mod.triage_rows(
+            conn, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir,
+            load_spec=runtime.load_spec,
+        )
+    finally:
+        conn.close()
+
+    assert sorted(row["runs"]) == [RUN, OTHER_RUN]
+    assert (row["wb"]["context"]["run_id"], row["wb"]["prod_status"]) == (OTHER_RUN, "prod-safe")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reported_again", [False, True])
+def test_a_run_reported_by_an_earlier_engine_shows_its_status_and_no_bare_conclusion(isolated_dast, reported_again):
+    """An upgrade rewrites neither the run payload nor the finding, and either may name the verdict without its
+    assigned identity: the payload until the run is reported again, the finding when it was published before
+    identities. The payload may also hold a conclusion that only repeats the status word."""
+    _armed(isolated_dast, RUN)
+    _confirmed_bookmark_read(isolated_dast, RUN)
+    isolated_dast.run("reindex")
+    finding = isolated_dast.root / "curated.json"
+    finding.write_text(json.dumps({
+        "target": TARGET, "title": BOOKMARK_ITEM, "asset": HOST, "severity": {"label": "High", "score": 8.1},
+        "summary": "The toy bookmark handler returns labels owned by a different sample user.",
+        "impact": ["A sample user's private bookmark label is disclosed to another sample user."],
+        "prod_status": "prod-vulnerable", "cwe": 639, "source_item": BOOKMARK_ITEM,
+        "endpoints": [{"protocol": "https", "host": "api.acme.example.test", "path": "toy/bookmarks/red"}],
+    }), encoding="utf-8")
+    isolated_dast.run("set-finding", RUN, "--file", str(finding))
+    isolated_dast.run("report", RUN)
+    [sidecar] = isolated_dast.reports_dir.glob(f"*/{RUN}_*.json")
+    stored = isolated_dast.read_json(sidecar)
+    if reported_again:
+        del stored["source_verdict_id"]
+    else:
+        stored["asset"] = f"{HOST}/toy/bookmarks - the bookmark service"
+    sidecar.write_text(json.dumps(stored), encoding="utf-8")
+    run_json = isolated_dast.reports_dir / "_runs" / RUN / "run.json"
+    if reported_again:
+        isolated_dast.run("report", RUN)
+    payload = isolated_dast.read_json(run_json)
+    for verdict in payload["verdicts"]:
+        if not reported_again:
+            del verdict["prod_status"], verdict["verdict_id"]
+        verdict["decision"]["conclusion"] = "vuln"
+    run_json.write_text(json.dumps(payload), encoding="utf-8")
+    isolated_dast.run("triage", "refresh")
+
+    runtime = isolated_dast.load_runtime()
+    conn = runtime.open_connection()
+    try:
+        [row] = triage_board_mod.triage_rows(
+            conn, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir,
+            load_spec=runtime.load_spec,
+        )
+    finally:
+        conn.close()
+
+    assert row["wb"]["prod_status"] == "prod-vulnerable"
+    assert row["wb"]["decision"]["summary"] and "conclusion" not in row["wb"]["decision"]
+
+
+@pytest.mark.integration
 def test_a_board_row_keeps_the_white_box_trace_of_the_run_it_belongs_to(isolated_dast):
     """The decision-trace deep link is what a reviewer opens a board row for.
 
@@ -561,3 +646,7 @@ def test_a_board_row_keeps_the_white_box_trace_of_the_run_it_belongs_to(isolated
     assert context["run_id"] == RUN, f"the row's trace came from {context['run_id']!r}, not its run"
     assert context["program"] == PROGRAM, f"the trace was matched under program {context['program']!r}"
     assert row["wb"]["decision"], "the matched verdict carries no decision trace to deep-link"
+    assert row["wb"]["prod_status"] == "prod-not-validated", "the board does not show the published status"
+    run_json = isolated_dast.read_json(isolated_dast.reports_dir / "_runs" / RUN / "run.json")
+    assert [verdict["prod_status"] for verdict in run_json["verdicts"]] == ["prod-not-validated"], \
+        "the run report does not show the published status"
