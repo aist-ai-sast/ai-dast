@@ -6,7 +6,6 @@ import fcntl
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -121,7 +120,7 @@ class OnboardingPublisher:
                     connection,
                     integrator_id=int(task.owner),
                     target=target.target,
-                    now=datetime.fromtimestamp(self.store.now(), UTC).isoformat(),
+                    now=kernel.utc_iso(self.store.now()),
                     replacing=task.replaces_other(target.target, target.replaces_revision),
                 )
         finally:
@@ -160,7 +159,7 @@ class OnboardingPublisher:
                             integrator_id=int(owner),
                             target=proposed.target,
                             publication_id=f"{task.id}:{task.approved_digest}",
-                            now=datetime.fromtimestamp(self.store.now(), UTC).isoformat(),
+                            now=kernel.utc_iso(self.store.now()),
                             replacing=task.replaces_other(proposed.target, proposed.replaces_revision),
                         )
                     finally:

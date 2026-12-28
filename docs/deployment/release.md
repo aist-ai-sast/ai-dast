@@ -119,7 +119,8 @@ it: a consumer without one of the block kinds in `required_renderers` disables t
 An engine without support for this proposal representation (structured limitations,
 explanations of components and checks, `withheld_files`, `proposal_refused`), a draft shown during research
 (`outline`), what research has read of the conversation (`input_revision`, `changes_inputs`), an attachment's
-`problem` or `removed` state, persisted progress steps,
+`problem` or `removed` state, persisted progress steps, a turn reported in several messages (`continued`)
+or cut short (`interrupted`), a stopped turn or task (`stopped`, `stopped_session`),
 `deleting`/`deleted` task states or an unfinished publication's `activated_targets`
 cannot read those records. The last one is gone once that publication completes or its
 task is deleted, so settle unfinished publications before rolling back. Stop the worker and gateway before restoring a

@@ -12,17 +12,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 from dastlib import kernel
+from dastlib.domain.conversation import ConversationMessage, MessageRole
 from dastlib.domain.onboarding_models import (
-    MessageRole,
     OnboardingClaim,
     OnboardingInput,
-    OnboardingMessage,
     OnboardingProposal,
     OnboardingState,
     OnboardingTask,
-    ProgressStep,
     ProposalOutline,
-    ResearchProgress,
     StoppedSession,
 )
 from dastlib.domain.onboarding_resources import OnboardingResource, ResourceKind, ResourceUploadCommand
@@ -31,8 +28,6 @@ from dastlib.registry.target_bundles import ActivationConflict
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.shared_files import create_directory, share_file
 
-# The chat keeps the latest steps; the session log retains the complete redacted stream.
-PROGRESS_STEPS = 100
 PROGRESS_COMMAND_TEXT = 600
 _INPUTS = "-inputs"
 STOPPED = ("**DAST is waiting for you.** Its notes and drafts are kept. "
@@ -205,7 +200,7 @@ class OnboardingStore:
             self._require_accepting(task)
             self._require_in_force(connection, owner, task_id, resource_id)
             resource = self._change_resource(connection, task, resource_id, removed=True)
-            task.messages.append(self._message(MessageRole.OPERATOR, f"Removed {resource.name}"))
+            task.messages.append(self._operator_message(f"Removed {resource.name}"))
             task.revision += 1
             return self._commit_command(connection, task, request_id, command)
 
@@ -357,8 +352,8 @@ class OnboardingStore:
                 owner=owner,
                 request=safe_request,
                 updated_at=self.now(),
-                messages=[self._message(
-                    MessageRole.OPERATOR, safe_request.prompt or safe_request.target_url,
+                messages=[self._operator_message(
+                    safe_request.prompt or safe_request.target_url,
                     [*safe_request.resource_refs, *(resource.id for resource in resources)],
                 )],
             )
@@ -370,13 +365,9 @@ class OnboardingStore:
                 self._insert_resource(connection, owner, resource)
             return self._commit_command(connection, task, request_id, body)
 
-    def _message(self, role, body, resource_refs=()) -> OnboardingMessage:
-        return OnboardingMessage(
-            id=uuid.uuid4().hex,
-            role=role,
-            body=self.redactor(body),
-            created_at=self.now(),
-            resource_refs=resource_refs,
+    def _operator_message(self, body, resource_refs=()) -> ConversationMessage:
+        return ConversationMessage(
+            role=MessageRole.OPERATOR, body=self.redactor(body), created_at=self.now(), resource_refs=resource_refs,
         )
 
     @staticmethod
@@ -396,10 +387,7 @@ class OnboardingStore:
         self._require_accepting(task)
         if not body.strip() and not resource_refs:
             raise OnboardingConflict("message has no content")
-        task.input_revision += 1
-        task.messages.append(self._message(MessageRole.OPERATOR, body, resource_refs).model_copy(update={
-            "input_revision": task.input_revision, "changes_inputs": changes_inputs,
-        }))
+        task.add_input(self._operator_message(body, resource_refs), changes_inputs=changes_inputs)
         task.revision += 1
         # The last proposal stays readable while it is reworked; without its approval it cannot be published.
         task.approved_digest = task.approval_request_id = ""
@@ -479,14 +467,8 @@ class OnboardingStore:
             task.state = OnboardingState.RESEARCHING
             task.lease_token = uuid.uuid4().hex
             task.lease_until = self.now() + lease_seconds
-            if not task.stopped:
-                # A stopped turn whose worker died only settles its stop; what the operator wrote is for the next one.
-                task.claimed_input_revision = task.input_revision
-            self._complete_progress(task)
-            task.messages.append(OnboardingMessage(
-                id=task.lease_token, role=MessageRole.DAST, body="", created_at=self.now(),
-                progress=ResearchProgress(),
-            ))
+            # A stopped turn whose worker died only settles its stop.
+            task.begin_turn(at=self.now(), reads_input=not task.stopped)
             task.revision += 1
             self._write(connection, task)
             return OnboardingClaim(task_id=task.id, owner=task.owner, token=task.lease_token)
@@ -515,38 +497,17 @@ class OnboardingStore:
             return self._held(connection, claim)
 
     def mark_read(self, claim: OnboardingClaim, message_id: str) -> None:
-        """Advance what research has read to this message, unless something up to it needs a new turn."""
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            taken = next((message.input_revision for message in task.unread_messages if message.id == message_id), 0)
-            for message in task.unread_messages:
-                if message.changes_inputs or message.input_revision > taken:
-                    break
-                task.claimed_input_revision = message.input_revision
+            task.mark_read(message_id)
             self._write(connection, task)
 
     def record_progress(self, claim: OnboardingClaim, *, said: str = "", did: str = ""):
-        """Add what the session said, or count a command it ran under what it said last.
-
-        What it said is kept whole: it may be a question to the operator.
-        """
+        """Report a step of the turn. What it said is kept whole: it may be a question to the operator."""
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            for index, message in enumerate(task.messages):
-                if message.id == claim.token and message.progress is not None:
-                    steps = message.progress.steps
-                    if said or not steps:
-                        steps = (*steps, ProgressStep(
-                            at=self.now(), text=self.redactor(said) or self._command_text(did)))
-                    if did:
-                        steps = (*steps[:-1], steps[-1].model_copy(update={
-                            "actions": steps[-1].actions + 1, "latest_action": self._command_text(did),
-                        }))
-                    task.messages[index] = message.model_copy(update={
-                        "progress": message.progress.model_copy(update={"steps": steps[-PROGRESS_STEPS:]}),
-                    })
-                    self._write(connection, task)
-                    break
+            if task.report_step(at=self.now(), said=self.redactor(said), did=self._command_text(did)):
+                self._write(connection, task)
 
     def record_outline(self, claim: OnboardingClaim, outline: ProposalOutline) -> None:
         """Keep the draft the operator reads. Like progress, it changes nothing an action could refer to."""
@@ -560,30 +521,18 @@ class OnboardingStore:
     def _command_text(self, text):
         return kernel.one_line(self.redactor(text), PROGRESS_COMMAND_TEXT)
 
-    def _complete_progress(self, task, body=None, *, stopped=False):
-        """Settle the existing turn message without flooding the conversation with stream fragments."""
-        found = False
-        for index, message in enumerate(task.messages):
-            if message.progress is not None and message.progress.completed_at is None:
-                values = {"progress": message.progress.model_copy(update={"completed_at": self.now()})}
-                if body is not None:
-                    values["body"] = self.redactor(body)
-                if stopped:
-                    values["stopped"] = True
-                task.messages[index] = message.model_copy(update=values)
-                found = True
-        if body and not found:
-            task.messages.append(self._message(MessageRole.DAST, body).model_copy(update={"stopped": stopped}))
+    def _settle_report(self, task, body="", **ending):
+        task.settle_report(at=self.now(), body=self.redactor(body), **ending)
 
-    def _settle_stop(self, task, message=""):
+    def _settle_stop(self, task, message="", *, interrupted=False):
         """End stopped work: it waits for the operator, unless they already wrote what to do next."""
         if task.pending_preparation is not None:
             # Its container is the worker's to end, which the next claim does.
-            self._complete_progress(task, message)
+            self._settle_report(task, message, interrupted=interrupted)
             task.stopped, task.state = True, OnboardingState.QUEUED
             return
         waits = not task.input_unread
-        self._complete_progress(task, "\n\n".join(filter(None, (message, waits and STOPPED))), stopped=True)
+        self._settle_report(task, "\n\n".join(filter(None, (message, waits and STOPPED))), stopped=True)
         task.state = OnboardingState.WAITING if waits else OnboardingState.QUEUED
         task.stopped = waits
 
@@ -635,10 +584,12 @@ class OnboardingStore:
                 raise OnboardingConflict("this task resumed before cleanup")
             return self._record_preparation(connection, task, receipt)
 
-    def checkpoint(self, claim: OnboardingClaim, *, message: str, stopped_session: StoppedSession | None = None):
+    def checkpoint(self, claim: OnboardingClaim, *, message: str, stopped_session: StoppedSession | None = None,
+                   interrupted: bool = False):
         """Record the turn's message and release the task for the next worker invocation.
 
-        `stopped_session` is the session that invocation continues.
+        `stopped_session` is the session that invocation continues. `interrupted`: the turn was cut short, and the
+        message says why instead of answering.
         """
         with self._transaction() as connection:
             task = self._held(connection, claim)
@@ -646,9 +597,9 @@ class OnboardingStore:
             task.research_error = ""
             task.stopped_session = stopped_session
             if task.stopped:
-                self._settle_stop(task, message)
+                self._settle_stop(task, message, interrupted=interrupted)
             else:
-                self._complete_progress(task, message)
+                self._settle_report(task, message, interrupted=interrupted)
                 task.state = OnboardingState.QUEUED
             task.lease_token = ""
             task.lease_until = 0
@@ -666,7 +617,7 @@ class OnboardingStore:
             # The stop of a preparation that could not be ended stands, so no later turn runs it.
             task.stopped = task.stopped and task.pending_preparation is not None
             task.stopped_session = None
-            self._complete_progress(task)
+            self._settle_report(task)
             task.state = (OnboardingState.QUEUED if task.input_unread and not task.stopped
                           else OnboardingState.FAILED)
             task.lease_token = ""
@@ -685,7 +636,7 @@ class OnboardingStore:
     ):
         with self._transaction() as connection:
             task = self._held(connection, claim)
-            self._complete_progress(task, message)
+            self._settle_report(task, message)
             task.stopped, task.stopped_session = False, None
             task.research_turns += 1
             task.research_error = task.publication_error = ""
@@ -746,7 +697,7 @@ class OnboardingStore:
             if task.state in {OnboardingState.DELETING, OnboardingState.DELETED}:
                 raise OnboardingConflict("task deletion is already in progress")
             task.state = OnboardingState.CANCELLED
-            self._complete_progress(task)
+            self._settle_report(task)
             task.lease_token = ""
             task.lease_until = 0
             task.revision += 1

@@ -21,6 +21,11 @@ def now_iso():
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
+def utc_iso(timestamp: float) -> str:
+    """A stored epoch time in UTC, with its offset."""
+    return datetime.datetime.fromtimestamp(timestamp, datetime.UTC).isoformat()
+
+
 def now_utc_z():
     """The instant in UTC, `Z`-suffixed — the spelling every stored timestamp uses.
 

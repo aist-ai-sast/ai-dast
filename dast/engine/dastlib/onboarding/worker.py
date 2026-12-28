@@ -102,7 +102,7 @@ class OnboardingWorker:
                 detail = str(error) if isinstance(error, (ValueError, OSError, RuntimeError)) else type(error).__name__
             try:
                 if self.stopping.is_set():
-                    return self.store.checkpoint(claim, message="Research paused for worker restart.",
+                    return self.store.checkpoint(claim, message="Research paused for worker restart.", interrupted=True,
                                                  stopped_session=self.store.held_task(claim).stopped_session)
                 return self.store.fail(claim, error=f"Research did not finish: {detail}")
             except OnboardingConflict:

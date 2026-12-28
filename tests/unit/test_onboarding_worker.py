@@ -15,10 +15,10 @@ import pytest
 import yaml
 from dastlib import claude_backend, layout as layout_mod, model_acceptance
 from dastlib.credentials_store import load_credentials_store
+from dastlib.domain.conversation import ConversationMessage, ProgressStep, TurnProgress
 from dastlib.domain.onboarding_models import (
     OnboardingClaim,
     OnboardingInput,
-    OnboardingMessage,
     OnboardingState,
     OnboardingTask,
     StoppedSession,
@@ -1053,6 +1053,60 @@ def test_a_message_read_during_the_turn_is_part_of_the_answer_it_settles(isolate
     assert len(worker.session.turns) == 1
 
 
+def test_a_message_is_marked_unread_only_until_the_working_session_takes_it(isolated_dast):
+    worker, task, _owner = _task(isolated_dast, Researcher({
+        "decision": "question", "message": "Which build is deployed?", "notes": "n"}))
+    seen = []
+
+    def look():
+        document = onboarding_document(worker.runtime, worker.store.get(task.owner, task.id))
+        seen.append([message.get("unread", False) for message in document["data"]["messages"]
+                     if message["author"] == "operator"])
+
+    def work(_task):
+        inbox = worker.session.turns[-1].inbox
+        worker.store.add_message(task.owner, task.id, "say", expected_revision=task.revision, body="Skip billing")
+        look()
+        inbox.mark_read(inbox.unread()[0].id)
+        look()
+
+    worker.session.during = work
+    worker.run_once()
+    look()
+    assert seen == [[False, True], [False, False], [False, False]]
+
+
+@needs_session_sandbox
+def test_the_next_session_gets_the_answer_of_a_divided_turn_and_not_its_steps(tmp_path, monkeypatch):
+    session, workspace = _scripted_session(tmp_path, monkeypatch, """
+        import json, sys
+        told = json.loads(sys.stdin.read())['conversation']
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'num_turns': 1, 'structured_output': {
+            'result': {'decision': 'question', 'message': json.dumps(told)}}}), flush=True)
+    """)
+
+    def report(name, *, body="", continued=False):
+        return ConversationMessage(id=name, role="dast", body=body, created_at=1, continued=continued,
+                                   progress=TurnProgress(steps=(ProgressStep(at=1, text=f"{name} step"),),
+                                                         completed_at=2))
+
+    def said(body, revision=0):
+        return ConversationMessage(id=body, role="operator", body=body, created_at=1, input_revision=revision)
+
+    task = OnboardingTask(
+        id="divided", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"),
+        input_revision=4, claimed_input_revision=4,
+        messages=[said("Inspect target"), report("answered", continued=True), said("Is it needed?", 2),
+                  report("answer", body="Not needed"), said("Go on", 3), report("cut", continued=True),
+                  said("Hurry", 4), report("short")],
+    )
+    result = session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None))
+    assert [(message["body"], [step["text"] for step in message.get("progress", {}).get("steps", ())])
+            for message in json.loads(result.message)] == [
+        ("Inspect target", []), ("Is it needed?", []), ("Not needed", []), ("Go on", []),
+        ("", ["cut step"]), ("Hurry", []), ("", ["short step"])]
+
+
 def test_a_message_names_the_attachments_it_refers_to_and_never_reads_as_a_client_command(isolated_dast):
     worker, task, _owner = _task(isolated_dast, Researcher({
         "decision": "question", "message": "Which build is deployed?", "notes": "n"}))
@@ -1410,6 +1464,7 @@ def test_a_stopped_turn_hands_its_session_to_the_turn_the_operator_starts(isolat
     worker.store.add_message(owner, task.id, "go", expected_revision=task.revision, body="Skip the admin console")
 
     def restarted(_task):
+        worker.store.record_progress(worker.session.turns[-1].claim, said="Reading the roles")
         worker.stopping.set()
         raise RuntimeError("worker is stopping")
 
@@ -1418,6 +1473,7 @@ def test_a_stopped_turn_hands_its_session_to_the_turn_the_operator_starts(isolat
     worker.stopping.clear()
     worker.session.during = None
     worker.run_once()
+    assert "Reading the roles" in json.dumps(worker.session.packets[-1].history())
     expected = StoppedSession(job_id="opened", attempt=1, input_revision=task.input_revision)
     assert [packet.stopped_session for packet in worker.session.packets] == [None, expected, expected]
     assert worker.store.get(owner, task.id).stopped_session is None
@@ -1484,7 +1540,8 @@ def test_a_stopped_session_is_continued_with_what_changed_or_replaced_once_it_is
         id="stopped", owner="1", updated_at=1, request=OnboardingInput(prompt="Inspect target"),
         input_revision=2, claimed_input_revision=2,
         stopped_session=StoppedSession(job_id="opened", attempt=1, input_revision=1),
-        messages=[OnboardingMessage(id=str(revision), role="operator", body=body, created_at=1, input_revision=revision)
+        messages=[ConversationMessage(id=str(revision), role="operator", body=body, created_at=1,
+                                      input_revision=revision)
                   for revision, body in ((1, "Inspect target"), (2, "Skip the admin console"))],
     )
     result = session.investigate(ResearchTurn(_claim(task), task, workspace, tmp_path, lambda: None))

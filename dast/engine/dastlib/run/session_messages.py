@@ -24,6 +24,14 @@ class SessionMessage:
     text: str
 
 
+def operator_text(body: str, *notes: str | bool) -> str:
+    """What the operator wrote, with the notes that apply, as `SessionMessage.text`.
+
+    It goes under a lead-in: the client takes text that starts with `/` for a command of its own.
+    """
+    return "\n\n".join(filter(None, (f"The operator writes:\n{body}", *notes)))
+
+
 class SessionInbox(ABC):
     """The job owner's messages for its running session.
 

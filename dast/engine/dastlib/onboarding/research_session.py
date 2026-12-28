@@ -33,6 +33,7 @@ from dastlib.run import (
 )
 from dastlib.run.runner_one_shot import ProcessRequest, invoke_process
 from dastlib.run.session_messages import SessionInbox
+from dastlib.run.session_progress import SessionProgress
 from dastlib.scaffold import scaffold_target_spec
 from dastlib.scan_launch import (
     build_correction_input,
@@ -63,7 +64,6 @@ def draft_repair(drafts: Path) -> str:
             "settle a refusal, return a question instead.")
 
 
-#: Told once per wait: the client reports every repeated call, and a wait can last hours.
 WAITS_FOR_MODEL = (
     "The model service is at its limit. The research waits and continues by itself. "
     "If this outlasts the plan's limit, check the account's balance."
@@ -75,13 +75,6 @@ CONTINUED = (
     "The packet below replaces the earlier one, paths included. Its `conversation` holds only the operator's messages "
     "since then, some of which you may have seen; take them up and go on with the research."
 )
-
-
-def _described(call) -> str:
-    """One tool call for the operator: its own description, else the tool and the file it works on."""
-    given = call.get("input") if isinstance(call.get("input"), dict) else {}
-    name = str(call.get("name") or "")
-    return str(given.get("description") or f"{name} {os.path.basename(str(given.get('file_path') or ''))}").strip()
 
 
 class ResearchSessionSettings(BaseModel):
@@ -183,12 +176,12 @@ class ResearchSession:
         with ExitStack() as cleanup:
             return self._investigate(turn, cleanup)
 
-    def _investigate(self, turn: ResearchTurn, cleanup):
+    def _packet(self, turn: ResearchTurn):
+        """What a session is given to work from; writes the target schema it names into the workspace."""
         task = turn.task
-        command, connection = self._launch(turn, cleanup)
         target_schema = turn.workspace / "target.schema.json"
         target_schema.write_text(json.dumps(research_target_schema(resolve_spec_model(task.request.target_kind))))
-        packet = {
+        return {
             "request": task.request.model_dump(mode="json", exclude={"prompt"}),
             "target_schema": str(target_schema),
             "drafts_directory": str(turn.drafts),
@@ -216,12 +209,14 @@ class ResearchSession:
                 ],
             },
             "execution_profiles": self.execution_profiles,
-            # A settled turn is told by its message; one cut short left only its progress. What arrived after
-            # the turn was claimed reaches the session through its inbox.
-            "conversation": [message.model_dump(
-                mode="json", exclude={"progress"} if message.body and not message.stopped else None,
-            ) for message in task.read_messages],
+            # What arrived after the turn was claimed reaches the session through its inbox.
+            "conversation": task.history(),
         }
+
+    def _investigate(self, turn: ResearchTurn, cleanup):
+        task = turn.task
+        command, connection = self._launch(turn, cleanup)
+        packet = self._packet(turn)
 
         def accept_result(raw):
             result = parse_research_result(
@@ -237,8 +232,7 @@ class ResearchSession:
         opened, continued = turn.attribution, None
         if (stopped := task.stopped_session) is not None:
             earlier = session_registry.SessionAttribution(job_id=stopped.job_id, attempt=stopped.attempt)
-            since = [message.model_dump(mode="json") for message in task.read_messages
-                     if message.input_revision > stopped.input_revision]
+            since = task.history(after=stopped.input_revision)
             continued = stopped_session.continue_stopped(
                 command=command, session=job_session_id(turn.run_id, earlier.job_id, earlier.attempt),
                 launch=launching(earlier),
@@ -271,29 +265,7 @@ class ResearchSession:
     def _invoke(self, turn: ResearchTurn, command, connection, packet, attribution):
         workspace, progress, run_id = turn.workspace, turn.progress, turn.run_id
         turn.guard()
-        waiting = False
-
-        def record(line):
-            nonlocal waiting
-            if progress is None:
-                return
-            try:
-                event = json.loads(line)
-            except ValueError:
-                return
-            if not isinstance(event, dict):
-                return
-            if message_blocks.capacity_refusal(event) and not waiting:
-                waiting = True
-                progress(said=WAITS_FOR_MODEL)
-            if event.get("type") == message_blocks.EventType.ASSISTANT:
-                waiting = False
-                for block in message_blocks.content_blocks(event):
-                    kind = block.get("type")
-                    if kind == message_blocks.BlockType.TOOL_USE and block.get("name") != message_blocks.HAND_IN_TOOL:
-                        progress(did=_described(block))
-                    elif kind == message_blocks.BlockType.TEXT and str(block.get(kind) or "").strip():
-                        progress(said=block[kind])
+        record = progress and SessionProgress(progress, waits_for_model=WAITS_FOR_MODEL)
 
         request = ProcessRequest(
             command=list(command), project_root=self.boundary.project_root, instruction=packet,

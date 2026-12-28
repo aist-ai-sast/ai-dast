@@ -27,9 +27,53 @@ def test_progress_is_redacted_and_updates_one_turn_without_invalidating_actions(
     assert "private-password" not in current.model_dump_json()
     finished = store.finish(claim, message="Which environment should be investigated?")
     assert len(finished.messages) == 2
-    assert finished.messages[-1].id == claim.token
+    assert finished.messages[-1].id == current.messages[-1].id
     assert finished.messages[-1].progress.completed_at == 100
     assert finished.messages[-1].body == "Which environment should be investigated?"
+
+
+def _told(task):
+    """Each message after the opening request: its author, and its body or else the text of its steps."""
+    return [(message.role.value, message.body or [step.text for step in message.progress.steps])
+            for message in task.messages[1:]]
+
+
+def test_work_and_answer_follow_the_question_they_take_up(tmp_path):
+    clock = [100]
+    store = _store(tmp_path, now=lambda: clock[0])
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=600)
+    store.record_progress(claim, said="Registering accounts")
+    first, second = (store.add_message("a", task.id, body, expected_revision=task.revision, body=body).messages[-1]
+                     for body in ("Is a media server needed?", "And the partner accounts?"))
+    store.record_progress(claim, said="Still registering")
+    waiting = ["Registering accounts", "Still registering"]
+    assert _told(store.get("a", task.id)) == [
+        ("dast", waiting), ("operator", first.body), ("operator", second.body)]
+    clock[0] = 160
+    store.mark_read(claim, first.id)
+    store.record_progress(claim, said="Checking the source")
+    current = store.get("a", task.id)
+    assert _told(current) == [
+        ("dast", waiting), ("operator", first.body), ("dast", ["Checking the source"]), ("operator", second.body)]
+    assert [message.progress.completed_at for message in current.messages if message.progress] == [160, None]
+    store.mark_read(claim, second.id)
+    finished = store.finish(claim, message="Neither is needed")
+    assert _told(finished)[-2:] == [("operator", second.body), ("dast", "Neither is needed")]
+    assert finished.state == OnboardingState.WAITING
+
+
+def test_a_stop_after_a_question_was_read_is_reported_below_it(tmp_path):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    claim = store.claim(lease_seconds=30)
+    store.record_progress(claim, said="Registering accounts")
+    question = store.add_message("a", task.id, "ask", expected_revision=task.revision, body="Which accounts?")
+    store.mark_read(claim, question.messages[-1].id)
+    _stop(store, task)
+    settled = store.checkpoint(claim, message="")
+    assert _told(settled) == [("dast", ["Registering accounts"]), ("operator", "Which accounts?"), ("dast", STOPPED)]
+    assert [message.stopped for message in settled.messages if message.progress] == [False, True]
 
 
 def test_a_limitation_that_redaction_lengthens_leaves_the_task_usable(tmp_path):

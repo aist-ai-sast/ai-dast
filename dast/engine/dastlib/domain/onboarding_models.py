@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
+from dastlib.domain.conversation import Conversation
 from dastlib.domain.plan_models import PlanSection
 from dastlib.preparation.models import PreparationReceipt, PreparationRequest
 
@@ -25,11 +26,6 @@ class OnboardingState(StrEnum):
     FAILED = "failed"
     DELETING = "deleting"
     DELETED = "deleted"
-
-
-class MessageRole(StrEnum):
-    OPERATOR = "operator"
-    DAST = "dast"
 
 
 class OnboardingInput(BaseModel):
@@ -89,44 +85,6 @@ class ConfigureOnboardingCommand(OnboardingMutation):
 
 class ApproveOnboardingCommand(OnboardingMutation):
     proposal_digest: str = Field(min_length=1)
-
-
-class ProgressStep(BaseModel):
-    """One thing the session said it is doing, and the commands it ran before saying the next one."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    at: float
-    text: str
-    actions: int = 0
-    latest_action: str = ""
-
-
-class ResearchProgress(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    #: Read from older records only; a turn records steps.
-    text: str = ""
-    steps: tuple[ProgressStep, ...] = ()
-    completed_at: float | None = None
-
-
-class OnboardingMessage(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    id: str
-    role: MessageRole
-    body: str
-    created_at: float
-    resource_refs: tuple[str, ...] = ()
-    progress: ResearchProgress | None = None
-    #: The task's `input_revision` this operator input produced. 0 for the initial request, for input that
-    #: asks nothing of research, and in older records.
-    input_revision: int = Field(default=0, exclude_if=lambda revision: not revision)
-    #: It changes files or settings a turn is started with, so only a new turn can take it up.
-    changes_inputs: bool = Field(default=False, exclude_if=lambda changes: not changes)
-    #: The operator stopped the work this message reports on.
-    stopped: bool = Field(default=False, exclude_if=lambda stopped: not stopped)
 
 
 class ProposedBinding(BaseModel):
@@ -279,16 +237,12 @@ class StoppedSession(BaseModel):
     input_revision: int
 
 
-class OnboardingTask(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class OnboardingTask(Conversation):
     id: str
     owner: str
     revision: int = 1
-    input_revision: int = 1
     state: OnboardingState = OnboardingState.QUEUED
     request: OnboardingInput
-    messages: list[OnboardingMessage] = Field(default_factory=list)
     proposal: OnboardingProposal | None = None
     #: The proposal research is writing now; the finished one takes its place.
     outline: ProposalOutline | None = Field(default=None, exclude_if=lambda outline: outline is None)
@@ -305,8 +259,6 @@ class OnboardingTask(BaseModel):
     storage_receipt: str = ""
     lease_token: str = ""
     lease_until: float = 0
-    #: The newest operator input the current or last research turn has read.
-    claimed_input_revision: int = 0
     #: The operator stopped the work: what is under way ends, and nothing starts until they write.
     stopped: bool = Field(default=False, exclude_if=lambda stopped: not stopped)
     stopped_session: StoppedSession | None = Field(default=None, exclude_if=lambda session: session is None)
@@ -327,9 +279,10 @@ class OnboardingTask(BaseModel):
         return value
 
     @property
-    def input_unread(self) -> bool:
-        """Whether the operator sent something research has not read; its answer then cannot settle the task."""
-        return self.input_revision != self.claimed_input_revision
+    def closed(self) -> bool:
+        """Whether the work is over: published, cancelled, deleted or being deleted."""
+        return self.state in {OnboardingState.PUBLISHED, OnboardingState.CANCELLED,
+                              OnboardingState.DELETING, OnboardingState.DELETED}
 
     @property
     def accepts_input(self) -> bool:
@@ -342,14 +295,6 @@ class OnboardingTask(BaseModel):
         """Whether there is work to stop: a turn under way, or what a task between two turns goes on with."""
         return not self.stopped and (self.state == OnboardingState.RESEARCHING or self.state == OnboardingState.QUEUED
                                      and (not self.input_unread or self.pending_preparation is not None))
-
-    @property
-    def unread_messages(self) -> list[OnboardingMessage]:
-        return [message for message in self.messages if message.input_revision > self.claimed_input_revision]
-
-    @property
-    def read_messages(self) -> list[OnboardingMessage]:
-        return [message for message in self.messages if message.input_revision <= self.claimed_input_revision]
 
     @property
     def shown_outline(self) -> ProposalOutline | None:

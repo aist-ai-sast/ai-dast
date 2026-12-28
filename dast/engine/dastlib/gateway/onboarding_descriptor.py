@@ -1,6 +1,5 @@
 """DAST-owned onboarding fields; consumers supply their own visual components."""
 
-from datetime import UTC, datetime
 from enum import StrEnum
 from textwrap import shorten
 
@@ -26,8 +25,18 @@ from dastlib.domain.onboarding_resources import (
     ResourceRemoval,
     ResourceUploadInput,
 )
+from dastlib.gateway.conversation_view import Activity, ActivityState, conversation_data, working
 from dastlib.gateway.onboarding_proposal import ProposalView, counted, publication_effect
 from dastlib.integration_contract import onboarding_href
+
+
+class Renderer(StrEnum):
+    """What a consumer must be able to show besides the document's blocks."""
+
+    FORM = "form"
+    FILE = "file"
+    MULTIPART = "multipart"
+
 
 #: The form of an action that asks for nothing.
 _NO_INPUT = {"type": "object", "additionalProperties": False}
@@ -83,7 +92,7 @@ def creation_document() -> OnboardingDocument:
             "Describe the target. DAST will investigate it and return a proposal for your approval. "
             "AWS access is optional; unavailable cloud context is reported with its coverage limitations."
         ),
-        required_renderers=("form", "multipart"),
+        required_renderers=(Renderer.FORM, Renderer.MULTIPART),
         actions=(
             DocumentAction(
                 id="create",
@@ -109,14 +118,10 @@ class StageState(StrEnum):
 _STAGES = ("Research", "Your review", "Publishing", "Available")
 
 
-_WORKING_UNREAD = "DAST is working, your message is next"
-
-
 def _status(task: OnboardingTask) -> str:
     return {
         OnboardingState.QUEUED: "Stopping" if task.stopped else "Starting",
-        OnboardingState.RESEARCHING:
-            "Stopping" if task.stopped else _WORKING_UNREAD if task.input_unread else "DAST is working",
+        OnboardingState.RESEARCHING: "Stopping" if task.stopped else "DAST is working",
         OnboardingState.WAITING: "Waiting for you" if task.stopped else "Your answer is needed",
         OnboardingState.PROPOSED: "Your decision is needed",
         OnboardingState.PUBLISHING:
@@ -127,6 +132,19 @@ def _status(task: OnboardingTask) -> str:
         OnboardingState.DELETING: "Deleting",
         OnboardingState.DELETED: "Deleted",
     }[task.state]
+
+
+def _activity(task: OnboardingTask, *, approvable: bool) -> Activity | None:
+    """None once the work is over. `approvable`: whether the document offers the approval."""
+    if task.closed:
+        return None
+    if task.state in {OnboardingState.QUEUED, OnboardingState.RESEARCHING, OnboardingState.PUBLISHING}:
+        return working(task)
+    asked = "Reply here to continue"
+    if approvable:
+        asked = ("Retry the publication or reply here" if task.publication_retryable else
+                 "Approve the proposal or reply here")
+    return Activity(state=ActivityState.NEEDS_YOU, detail=asked)
 
 
 def _stages(task: OnboardingTask) -> list[dict]:
@@ -346,7 +364,7 @@ def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[Docum
                 ui_schema={"prompt": {"ui:widget": "textarea"}},
             )
         )
-    if approvable and (task.state == OnboardingState.PROPOSED or task.publication_retryable):
+    if approvable:
         actions.append(
             DocumentAction(
                 id="approve",
@@ -388,6 +406,11 @@ def task_document(
     task: OnboardingTask, resources: tuple[OnboardingResource, ...] = (), *, view: ProposalView,
 ) -> OnboardingDocument:
     stages = _stages(task)
+    outline = task.shown_outline
+    proposal = (view.render(task.proposal) if task.proposal is not None else
+                view.render_outline(outline) if outline is not None else None)
+    approvable = (proposal is not None and proposal.complete
+                  and (task.state == OnboardingState.PROPOSED or task.publication_retryable))
     blocks = [
         DocumentBlock(id="stages", kind=BlockKind.STAGES, title="Progress", data_key="stages") if stages else
         DocumentBlock(id="state", kind=BlockKind.TEXT, title="Investigation status", data_key="state"),
@@ -397,17 +420,7 @@ def task_document(
     data = {
         "state": task.state.value,
         "stages": stages,
-        "messages": [
-            {
-                "id": message.id,
-                "author": message.role.value,
-                "body": message.body,
-                "created_at": datetime.fromtimestamp(message.created_at, UTC).isoformat(),
-                **({"progress": message.progress.model_dump(mode="json")} if message.progress else {}),
-                **({"stopped": True} if message.stopped else {}),
-            }
-            for message in task.messages
-        ],
+        **conversation_data(task, _activity(task, approvable=approvable), will_be_read=not task.closed),
     }
     notice_blocks, notice_data = _notices(task, resources)
     blocks.extend(notice_blocks)
@@ -424,9 +437,6 @@ def task_document(
             )
         )
         data["published_targets"] = [target.model_dump(mode="json") for target in task.published_targets]
-    outline = task.shown_outline
-    proposal = (view.render(task.proposal) if task.proposal is not None else
-                view.render_outline(outline) if outline is not None else None)
     if proposal is not None:
         blocks.extend(proposal.blocks)
         data.update(proposal.data)
@@ -450,9 +460,9 @@ def task_document(
                 OnboardingState.DELETING,
             }
             else None,
-            required_renderers=tuple(dict.fromkeys(("form", "file", *(block.kind for block in blocks)))),
+            required_renderers=tuple(dict.fromkeys((Renderer.FORM, Renderer.FILE, *(block.kind for block in blocks)))),
             blocks=tuple(blocks),
-            actions=tuple(_actions(task, resources, approvable=proposal is not None and proposal.complete)),
+            actions=tuple(_actions(task, resources, approvable=approvable)),
             data=data,
         )
     )

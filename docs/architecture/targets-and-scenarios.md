@@ -420,8 +420,25 @@ as host scan sessions, without onboarding-specific filesystem masks. PID isolati
 and the shared stop supervisor terminate detached descendants when the session ends.
 Optional recipe profiles remain available for work that needs their toolchain.
 
-Nonfinal text and thinking events pass through the existing stream redactor into
-one bounded progress block per research turn in the conversation document. Progress
+The conversation belongs to no job in particular: `domain/conversation.py` keeps the messages, what was
+read and what a turn reports, `run/session_messages.py` carries messages to the running session, `run/session_progress.py` reads
+what that session says and does from its stream, and `gateway/conversation_view.py` describes the
+conversation to a consumer. A job adds its own storage and wording.
+
+Nonfinal text and the description of each tool call pass through the existing stream redactor into
+a progress block in the conversation document. It keeps every step: what the session said, how many tool calls
+followed and the description of the latest. A turn that reads an operator message
+goes on in a new block below it (a block with no steps yet moves there instead), so its steps and its answer
+follow what they take up; messages it has not read stay last and are marked `unread`. The session is the same
+one. A message that changes the attachments or settings, and any after it, stays `unread` until the next turn,
+although the running session is told of it. A new session is given a turn's answer without its steps, or all the
+steps of a turn that was cut short without an answer. A stopped session that is continued is given only the
+operator's messages since.
+
+The document's `activity` has three keys. `state` is `working` or `needs_you`. `since` is when the turn
+under way began, and null while none is. `detail` is the last thing the turn's session reported, or what the
+operator is asked to do; it is empty when there is nothing to name. `activity` itself is null once the task is published,
+cancelled or being deleted. Progress
 updates do not change the action revision. The full redacted transport stream remains
 in the runner's private session log; AIST presents the excerpt inline in the chat.
 
