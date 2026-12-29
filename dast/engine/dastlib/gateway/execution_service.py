@@ -11,6 +11,7 @@ from dastlib.domain.integration_context import IntegrationContext
 from dastlib.gateway import (
     integrators as integrators_mod,
     run_records as run_records_mod,
+    source_mirrors as source_mirrors_mod,
     stand_resolution as stand_resolution_mod,
     supervisor as supervisor_mod,
 )
@@ -112,7 +113,7 @@ def _select_declared_inventory(request: ExecutionRequest) -> _SelectedStand:
             candidates=candidates,
             trigger=command.trigger,
             eligibility=eligibility,
-            history=stand_resolution_mod.history_for_spec(runtime, spec),
+            history=source_mirrors_mod.history_for_spec(runtime, spec),
             resolved_at=runtime.now(),
         )
         if command.trigger is not None
@@ -186,7 +187,7 @@ def execute(request: ExecutionRequest):
             trigger_resolution_json=json.dumps(selected.trigger_resolution, sort_keys=True),
             source_commits_before_json=json.dumps(selected.source_commits_before, sort_keys=True),
         )
-        if DastRunState(run_records_mod.run_snapshot(runtime, run_id)["status"]).terminal:
+        if DastRunState(run_records_mod.stored_run(runtime, run_id).status).terminal:
             return
         redactor = secret_scrub_mod.gateway_redactor(
             runtime.layout.database_path, project_root=runtime.layout.project_root,
@@ -217,11 +218,12 @@ def execute(request: ExecutionRequest):
             message="scan process started",
         )
     except StandSelectionError:
-        run_records_mod.fail_run(
-            runtime,
-            run_id,
-            command.correlation_id,
-            DastContractError(ContractErrorCode.NO_ELIGIBLE_STAND, "no eligible compatible stand"),
-        )
+        _fail_start(request, DastContractError(ContractErrorCode.NO_ELIGIBLE_STAND, "no eligible compatible stand"))
     except Exception as error:
-        run_records_mod.fail_run(runtime, run_id, command.correlation_id, error)
+        _fail_start(request, error)
+
+
+def _fail_start(request, error):
+    """Record why the run never started, and give back the capacity admission reserved for it."""
+    run_records_mod.fail_run(request.runtime, request.run_id, request.command.correlation_id, error)
+    supervisor_mod.fail_reserved_v2_run(request.run_id)

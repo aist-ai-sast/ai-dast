@@ -46,16 +46,26 @@ class TerminalProjection:
     failure: str = ""
 
 
-def read_report(
-    runtime,
-    run_id,
-    *,
-    expected_source_commits=None,
-    terminal_status="",
-    source_verified=False,
-):
+def read_report(runtime, run_id, *, terminal_status, expected_source_commits=None, source_verified=False):
+    """The run's report, or the contract error saying why it cannot be delivered."""
     runs_dir = runtime.layout.runs_dir
-    path = run_folder.run_file(runs_dir, run_id, aist_export_mod.REPORT_FILENAME)
+    report = _load_envelope(run_folder.run_file(runs_dir, run_id, aist_export_mod.REPORT_FILENAME))
+    # None for a run whose stand the scan session resolved live: its own source-pin gate asserted the commits.
+    if expected_source_commits is not None:
+        _refuse_other_commits(report, expected_source_commits, runs_dir=runs_dir, run_id=run_id)
+    validation = aist_export_mod.validate_report(
+        report, terminal_status=terminal_status, source_verified=source_verified
+    )
+    if not validation.valid:
+        raise DastContractError(
+            ContractErrorCode.REPORT_INVALID,
+            "report quality is invalid: " + "; ".join(validation.errors),
+        )
+    _refuse_missing_audit_state(run_folder.run_state_file(runs_dir, run_id))
+    return report
+
+
+def _load_envelope(path):
     if not os.path.exists(path):
         raise DastContractError(ContractErrorCode.REPORT_MISSING, "validated report is missing")
     if os.path.getsize(path) > MAX_REPORT_BYTES:
@@ -67,45 +77,33 @@ def read_report(
         raise DastContractError(ContractErrorCode.REPORT_INVALID, "report is not valid JSON") from exc
     if aist_export_mod.envelope_findings(report) is None:
         raise DastContractError(ContractErrorCode.REPORT_INVALID, "report envelope is invalid")
-    metadata = report.get("dast_run_metadata")
-    if not isinstance(metadata, dict):
+    if not isinstance(report.get("dast_run_metadata"), dict):
         raise DastContractError(ContractErrorCode.AUDIT_INCOMPLETE, "report audit metadata is missing")
-    source_commits = metadata.get("source_commits")
-    # expected_source_commits is None for dynamic runs (no gateway-side pre-selection to compare
-    # against — the scan session resolved the stand live and its own source-pin gate asserted it).
-    if expected_source_commits is not None:
-        # Both sides on the basis that travels. A report publishes the declared repository keys only,
-        # so a stand pinning a repository the integration does not declare would mismatch on a
-        # difference the report cannot express — failing a run whose selected commits never moved.
-        declared = aist_export_mod.declared_repository_keys(runs_dir, run_id)
-        expected = (
-            aist_export_mod.RunMetadata(
-                run_id=run_id, source_commits=expected_source_commits
-            ).published_source_commits(declared)
-            if declared
-            else expected_source_commits
-        )
-        if source_commits != expected:
-            raise DastContractError(
-                ContractErrorCode.SOURCE_DRIFT, "report source commits do not match selected stand"
-            )
-    validation = aist_export_mod.validate_report(
-        report, terminal_status=terminal_status, source_verified=source_verified
+    return report
+
+
+def _refuse_other_commits(report, selected, *, runs_dir, run_id):
+    """Refuse a report about other commits than the selected stand runs.
+
+    A report publishes the declared repository keys only, so a stand pinning a repository the integration does
+    not declare is compared without it.
+    """
+    declared = aist_export_mod.declared_repository_keys(runs_dir, run_id)
+    expected = (
+        aist_export_mod.RunMetadata(run_id=run_id, source_commits=selected).published_source_commits(declared)
+        if declared
+        else selected
     )
-    if not validation.valid:
-        raise DastContractError(
-            ContractErrorCode.REPORT_INVALID,
-            "report quality is invalid: " + "; ".join(validation.errors),
-        )
-    state_path = run_folder.run_state_file(runs_dir, run_id)
+    if report["dast_run_metadata"].get("source_commits") != expected:
+        raise DastContractError(ContractErrorCode.SOURCE_DRIFT, "report source commits do not match selected stand")
+
+
+def _refuse_missing_audit_state(path):
     try:
-        with open(state_path, encoding="utf-8") as handle:
-            run_state = json.load(handle)
+        with open(path, encoding="utf-8") as handle:
+            json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
         raise DastContractError(ContractErrorCode.AUDIT_INCOMPLETE, "run audit state is missing") from exc
-    if not terminal_status and run_state.get("audit_done") is not True:
-        raise DastContractError(ContractErrorCode.AUDIT_INCOMPLETE, "run audit is incomplete")
-    return report
 
 
 def terminal_message(runtime, run_id, state, report, failure):
@@ -139,23 +137,23 @@ class RunFinalization:
     def of_stored_run(cls, runtime, run_id) -> RunFinalization | None:
         """The finalization a previous worker's start installed, rebuilt from the run's row. None for a run
         with no stored selection, which then settles to the lifecycle its engine recorded."""
-        row = run_records_mod.run_snapshot(runtime, run_id)
-        if row is None or not row["selection_json"]:
+        run = run_records_mod.stored_run(runtime, run_id)
+        if run is None or not run.selection_json:
             return None
-        record = json.loads(row["selection_json"])
+        record = run.selection
         selection = UnselectedStand.from_wire(record) or StandSelection.from_wire(
             record,
-            source_commits=json.loads(row["source_commits_before_json"]) if row["source_commits_before_json"] else {},
-            trigger_resolution=run_records_mod.trigger_resolution_from_json(row["trigger_resolution_json"]),
+            source_commits=run.source_commits_before,
+            trigger_resolution=run.trigger_resolution,
         )
-        return cls(runtime, run_id, row["correlation_id"], row["target"], selection)
+        return cls(runtime, run_id, run.correlation_id, run.target, selection)
 
     def settle(self, process_status: ProcessExit) -> DastRunState:
         """Finalize without raising to the supervisor; an unexpected failure is recorded as the run's own."""
         try:
             return self.finalize(process_status)
         except Exception as error:
-            run_records_mod.fail_run(self.runtime, self.run_id, self.correlation_id, error, release_capacity=False)
+            run_records_mod.fail_run(self.runtime, self.run_id, self.correlation_id, error)
             return DastRunState.FAILED
 
     def finalize(self, process_status: ProcessExit) -> DastRunState:
@@ -291,13 +289,12 @@ def _stored_settlement(runtime, run_id):
 
 def _fail_unreconcilable(runtime, run_id, reason):
     """Fail a run a restarted gateway cannot carry on with, saying why."""
-    row = run_records_mod.run_snapshot(runtime, run_id)
+    run = run_records_mod.stored_run(runtime, run_id)
     run_records_mod.fail_run(
         runtime,
         run_id,
-        row["correlation_id"] if row else "",
+        run.correlation_id if run else "",
         DastContractError(ContractErrorCode.INTERNAL_ERROR, reason),
-        release_capacity=False,
     )
 
 

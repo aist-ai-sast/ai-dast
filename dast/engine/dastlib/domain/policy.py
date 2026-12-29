@@ -170,22 +170,24 @@ def run_policy(runs_dir, run_id) -> RunPolicy:
     return RunPolicy.from_context(IntegrationContext.carried(runs_dir, run_id))
 
 
-#: Who authorised a gate's answer, as `GateDegradation.answer_source` and `gate-answers.json` carry it.
-#: One classifier, so one field carries one rule; separate writers of it disagree about who authorised
-#: an answer.
-ANSWER_SOURCES = ("operator", "registered", "schema-default")
+class AnswerSource(StrEnum):
+    """Who authorised a gate's answer, as `GateDegradation.answer_source` and `gate-answers.json` carry it."""
+
+    OPERATOR = "operator"
+    REGISTERED = "registered"
+    SCHEMA_DEFAULT = "schema-default"
 
 
-def answer_source(policy: RunPolicy, gate, *, attended: bool) -> str:
-    """Which of `ANSWER_SOURCES` authorised this gate's answer.
+def answer_source(policy: RunPolicy, gate, *, attended: bool) -> AnswerSource:
+    """Who authorised this gate's answer.
 
     An attended run's gates are settled by the person at the keyboard whatever its policy holds, and a
     run carrying no policy has no integrator to credit — both answer `operator`. A carried policy
     answers `registered`, or `schema-default` where admission filled the field.
     """
     if attended or not policy.carried:
-        return "operator"
-    return "schema-default" if policy.answered_from_schema_default(gate) else "registered"
+        return AnswerSource.OPERATOR
+    return AnswerSource.SCHEMA_DEFAULT if policy.answered_from_schema_default(gate) else AnswerSource.REGISTERED
 
 
 class GateNotRegistrable(ValueError):

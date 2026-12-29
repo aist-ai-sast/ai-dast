@@ -91,6 +91,7 @@ from dastlib.gateway import (
     finalization_service as finalization_service_mod,
     integrators as integrators_mod,
     onboarding_service,
+    query_service as query_service_mod,
     responses,
     supervisor as supervisor_mod,
 )
@@ -148,6 +149,8 @@ app.config["VALIDATION_ERROR_STATUS_CODE"] = 400
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 app.config.update(MAX_CONTENT_LENGTH=None)
 COMMAND_MAX_BYTES = 64 * 1024
+#: A request that carries findings with their text.
+FINDINGS_MAX_BYTES = 10 * 1024 * 1024
 #: The commands a caller may send findings with, which are bounded as the findings a report delivers are.
 _CARRIES_FINDINGS = frozenset({"start_run_v2", "preview_retest_v2"})
 app.security_schemes = {
@@ -184,7 +187,7 @@ def _authorize():
         ResourceIntakeSettings.model_validate(RUNTIME.settings.org.get("onboarding_resources") or {}).maximum_bytes
         if request.endpoint == "attach_onboarding_resource_v2" or (
             request.endpoint == "create_onboarding_v2" and request.mimetype == "multipart/form-data"
-        ) else finalization_service_mod.MAX_REPORT_BYTES if request.endpoint in _CARRIES_FINDINGS
+        ) else FINDINGS_MAX_BYTES if request.endpoint in _CARRIES_FINDINGS
         else COMMAND_MAX_BYTES
     )
     return responses.authorize(RUNTIME)
@@ -390,7 +393,7 @@ def preview_retest_v2(json_data):
 @app.doc(operation_id="getRunStatusV2", security="BearerAuth")
 def run_status_v2(run_id):
     return responses.v2_call(
-        lambda: admission_mod.get_run_status(
+        lambda: query_service_mod.get_run_status(
             RUNTIME.admission_runtime().history_db,
             integrator_id=g.integrator["id"],
             run_id=run_id,
@@ -405,7 +408,7 @@ def run_status_v2(run_id):
 @limiter.limit("120 per minute")
 def run_logs_v2(run_id, query_data):
     return responses.v2_call(
-        lambda: admission_mod.get_log_page(
+        lambda: query_service_mod.get_log_page(
             RUNTIME.admission_runtime().history_db,
             integrator_id=g.integrator["id"],
             run_id=run_id,
@@ -420,7 +423,7 @@ def run_logs_v2(run_id, query_data):
 @app.doc(operation_id="getRunResultsV2", security="BearerAuth")
 def run_results_v2(run_id):
     return responses.v2_call(
-        lambda: admission_mod.get_terminal_result(
+        lambda: query_service_mod.get_terminal_result(
             RUNTIME.admission_runtime().history_db,
             integrator_id=g.integrator["id"],
             run_id=run_id,
@@ -434,7 +437,7 @@ def run_results_v2(run_id):
 @limiter.limit("10 per minute")
 def stop_run_v2(run_id):
     def stop():
-        status_value, requested = admission_mod.request_stop(
+        status_value, requested = query_service_mod.request_stop(
             RUNTIME.admission_runtime(),
             integrator_id=g.integrator["id"],
             run_id=run_id,

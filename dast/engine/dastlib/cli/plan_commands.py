@@ -6,6 +6,7 @@ import json
 import sys
 
 from dastlib.domain.plan_models import PHASES, PLAN_SECTIONS, SETTABLE_PLAN_ROW_STATUSES
+from dastlib.domain.policy import AnswerSource
 from dastlib.run import plan_state as plan_state_mod
 from dastlib.workflow import (
     application as application_mod,
@@ -157,7 +158,7 @@ def _run_gate_answer(args, runtime):
         )
         return 3
     row = workflow_gates_mod.record_answer(
-        runs_dir, args.run_id, gate.name, answer=args.answer, source="operator", detail=args.detail
+        runs_dir, args.run_id, gate.name, answer=args.answer, source=AnswerSource.OPERATOR, detail=args.detail
     )
     print(json.dumps(row, default=str))
     return 0

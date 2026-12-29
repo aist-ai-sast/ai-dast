@@ -1554,7 +1554,7 @@ def test_v2_rejects_oversized_body_with_typed_error(isolated_dast, monkeypatch):
     response = client.post(
         "/integrations/v2/runs",
         headers={**_auth(public_id, secret), "Content-Type": "application/json"},
-        data=b'{' + b'"padding":"' + (b"x" * finalization_service.MAX_REPORT_BYTES) + b'"}',
+        data=b'{' + b'"padding":"' + (b"x" * gateway.FINDINGS_MAX_BYTES) + b'"}',
     )
 
     assert response.status_code == 413

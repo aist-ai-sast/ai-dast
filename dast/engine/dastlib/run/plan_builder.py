@@ -6,13 +6,14 @@ from dataclasses import dataclass, field
 
 from dastlib import kernel as kernel_mod
 from dastlib.domain import plan_models as plan_models_mod
+from dastlib.domain.artifact_models import TrackerSyncStatus
 
 
 @dataclass(frozen=True)
 class Worklist:
     """The rows of one plan build, by the section each belongs to."""
 
-    tracker_status: str
+    tracker_status: TrackerSyncStatus
     floor: list = field(default_factory=list)
     explore: list = field(default_factory=list)
     retest: list = field(default_factory=list)
@@ -31,7 +32,7 @@ def build_check_plan(*, run_id, target_name, run_type, resolved_target, worklist
         env_rules=resolved_target.env_rules,
         generated_at=kernel_mod.now_iso(),
         built_at=kernel_mod.now_iso(),
-        tracker_status=worklist.tracker_status,
+        tracker_status=worklist.tracker_status.value,
         floor=worklist.floor,
         explore=worklist.explore,
         retest=worklist.retest,

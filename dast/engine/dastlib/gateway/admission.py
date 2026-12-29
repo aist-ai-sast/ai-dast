@@ -1,4 +1,4 @@
-"""Admit a v2 run, and answer an integrator about the runs it owns."""
+"""Admit a v2 run, or say why it is refused."""
 
 from __future__ import annotations
 
@@ -14,14 +14,10 @@ import jsonschema
 from dastlib import observability
 from dastlib.domain.plan_models import RunType
 from dastlib.domain.workflow_models import EventLevel
-from dastlib.gateway import (
-    query_service as query_service_mod,
-    run_records as run_records_mod,
-    supervisor as supervisor_mod,
-)
+from dastlib.gateway import run_records as run_records_mod, supervisor as supervisor_mod
 from dastlib.gateway.execution_service import ExecutionRequest, execute
 from dastlib.gateway.retest_service import RetestService
-from dastlib.gateway.stand_resolution import source_mirrors_for_spec
+from dastlib.gateway.source_mirrors import source_mirrors_for_spec
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
     IN_FLIGHT_STATES,
@@ -37,8 +33,6 @@ from dastlib.layout import ProjectLayout
 from dastlib.registry import targets as targets_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.store import history_store as history_store_mod
-
-MAX_LOG_LIMIT = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,43 +242,6 @@ def admit_run(runtime, *, integrator, command):
     _start_background(
         execute, (ExecutionRequest(runtime, integrator, command, spec, parameters, run_id, environment),))
     return AdmissionResult(DastStartAccepted(run_id=run_id, correlation_id=command.correlation_id), created=True)
-
-
-def get_run_status(history_db, *, integrator_id, run_id):
-    return query_service_mod.get_run_status(
-        history_db,
-        integrator_id=integrator_id,
-        run_id=run_id,
-    )
-
-
-def get_log_page(history_db, *, integrator_id, run_id, cursor, limit):
-    return query_service_mod.get_log_page(
-        history_db,
-        integrator_id=integrator_id,
-        run_id=run_id,
-        cursor=cursor,
-        limit=limit,
-        max_limit=MAX_LOG_LIMIT,
-    )
-
-
-def get_terminal_result(history_db, *, integrator_id, run_id):
-    return query_service_mod.get_terminal_result(
-        history_db,
-        integrator_id=integrator_id,
-        run_id=run_id,
-    )
-
-
-def request_stop(runtime, *, integrator_id, run_id):
-    return query_service_mod.request_stop(
-        runtime,
-        integrator_id=integrator_id,
-        run_id=run_id,
-        supervisor=supervisor_mod,
-        set_state=run_records_mod.set_state,
-    )
 
 
 def error_envelope(error, *, correlation_id=None):

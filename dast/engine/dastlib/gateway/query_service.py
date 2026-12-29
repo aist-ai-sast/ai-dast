@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from dastlib.gateway import run_records as run_records_mod, supervisor as supervisor_mod
 from dastlib.integration_contract import (
     ContractErrorCode,
     DastContractError,
@@ -13,6 +14,8 @@ from dastlib.integration_contract import (
     DastRunStatus,
     RunEventCode,
 )
+
+MAX_LOG_LIMIT = 500
 
 
 def owned_row(history_db, *, integrator_id, run_id):
@@ -44,8 +47,8 @@ def get_run_status(history_db, *, integrator_id, run_id):
     )
 
 
-def get_log_page(history_db, *, integrator_id, run_id, cursor, limit, max_limit):
-    if cursor < 0 or limit < 1 or limit > max_limit:
+def get_log_page(history_db, *, integrator_id, run_id, cursor, limit):
+    if cursor < 0 or limit < 1 or limit > MAX_LOG_LIMIT:
         raise DastContractError(ContractErrorCode.INVALID_REQUEST, "invalid log cursor or limit")
     if owned_row(history_db, integrator_id=integrator_id, run_id=run_id) is None:
         raise DastContractError(ContractErrorCode.UNKNOWN_RUN, "unknown run")
@@ -75,12 +78,12 @@ def get_terminal_result(history_db, *, integrator_id, run_id):
     return json.loads(row[5])
 
 
-def request_stop(runtime, *, integrator_id, run_id, supervisor, set_state):
+def request_stop(runtime, *, integrator_id, run_id):
     status = get_run_status(runtime.history_db, integrator_id=integrator_id, run_id=run_id)
     if status.status.terminal:
         return status, False
-    supervisor.request_stop(run_id, runs_dir=runtime.layout.runs_dir)
-    set_state(
+    supervisor_mod.request_stop(run_id, runs_dir=runtime.layout.runs_dir)
+    run_records_mod.set_state(
         runtime,
         run_id,
         status.correlation_id,
@@ -89,7 +92,7 @@ def request_stop(runtime, *, integrator_id, run_id, supervisor, set_state):
         message="cooperative stop requested",
         stop_requested=1,
     )
-    handle = supervisor.get_handle(run_id)
+    handle = supervisor_mod.get_handle(run_id)
     if handle is not None:
         with handle.lock:
             handle.status = DastRunState.STOP_REQUESTED

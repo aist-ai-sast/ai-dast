@@ -1015,7 +1015,11 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     # The delivery gate itself, on the file the export wrote: a sectioned report is admitted rather
     # than refused REPORT_INVALID, which is what decides whether the run delivers anything at all.
     (run_dir / "run-state.json").write_text(json.dumps({"audit_done": True}), encoding="utf-8")
-    admitted = finalization_service.read_report(runtime, "run-two-repos")
+    finished = aist_export_mod.with_terminal_metadata(
+        envelope, delivery_quality="complete", audit_state="complete", findings_complete=True, operator_summary={})
+    (run_dir / "generic-aist-report.json").write_text(json.dumps(finished), encoding="utf-8")
+    admitted = finalization_service.read_report(
+        runtime, "run-two-repos", terminal_status=DastRunState.SUCCEEDED.value, source_verified=True)
     assert [section["repository"] for section in admitted["results"]] == ["core", "portal"]
 
     # Terminal finalization's own read of the same file: a sectioned run that ends badly still has

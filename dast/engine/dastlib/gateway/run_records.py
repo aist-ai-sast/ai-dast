@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, fields
 
 from dastlib import observability
 from dastlib.domain.workflow_models import EventLevel
-from dastlib.gateway import stream_log as stream_log_mod, supervisor as supervisor_mod
+from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
     ContractErrorCode,
@@ -81,68 +82,65 @@ def record_stream_event(runtime, run_id, correlation_id, line, redactor):
     observability.get_logger().bind(run_id=run_id).debug("run.supervisor.log", message=message)
 
 
-def run_snapshot(runtime, run_id):
+@dataclass(frozen=True, slots=True)
+class StoredRun:
+    """The columns of a run's row that starting and settling it read."""
+
+    status: str
+    target: str
+    correlation_id: str
+    error_code: str | None
+    selection_json: str | None
+    source_commits_before_json: str | None
+    trigger_resolution_json: str | None
+
+    @property
+    def selection(self) -> dict:
+        return json.loads(self.selection_json) if self.selection_json else {}
+
+    @property
+    def source_commits_before(self) -> dict:
+        return json.loads(self.source_commits_before_json) if self.source_commits_before_json else {}
+
+    @property
+    def trigger_resolution(self) -> DastTriggerResolution | None:
+        """The commit the gateway resolved, or `None` where the host's scan session resolves it and the column
+        holds only a marker naming the trigger."""
+        data = json.loads(self.trigger_resolution_json) if self.trigger_resolution_json else None
+        if not isinstance(data, dict) or "type" not in data or "resolved_commit" not in data:
+            return None
+        return DastTriggerResolution(
+            type=data["type"],
+            ref=data["ref"],
+            resolved_commit=data["resolved_commit"],
+            resolved_at=data["resolved_at"],
+        )
+
+
+def stored_run(runtime, run_id) -> StoredRun | None:
+    columns = ", ".join(field.name for field in fields(StoredRun))
     conn = runtime.history_db.connect()
     try:
         row = conn.execute(
-            "SELECT status, selection_json, trigger_resolution_json, source_commits_before_json, "
-            "error_code, integrator_id, integrator_public_id, target, trigger_json, "
-            "parameters_json, correlation_id, stop_requested "
-            "FROM integration_runs WHERE run_id=? AND contract_version=?",
+            f"SELECT {columns} FROM integration_runs WHERE run_id=? AND contract_version=?",  # noqa: S608
             (run_id, CONTRACT_VERSION),
         ).fetchone()
-        if row is None:
-            return None
-        keys = (
-            "status",
-            "selection_json",
-            "trigger_resolution_json",
-            "source_commits_before_json",
-            "error_code",
-            "integrator_id",
-            "integrator_public_id",
-            "target",
-            "trigger_json",
-            "parameters_json",
-            "correlation_id",
-            "stop_requested",
-        )
-        return dict(zip(keys, row, strict=True))
     finally:
         conn.close()
+    return StoredRun(*row) if row is not None else None
 
 
-def trigger_resolution_from_json(value):
-    if not value:
-        return None
-    data = json.loads(value)
-    # Dynamic runs store a marker ({"resolution": "dynamic", "trigger": {...}}) here, not a real
-    # DastTriggerResolution — the stand is resolved live by the scan session, not gateway-side.
-    # Treat anything without the resolution fields as "no gateway-side resolution" (None).
-    if not isinstance(data, dict) or "type" not in data or "resolved_commit" not in data:
-        return None
-    return DastTriggerResolution(
-        type=data["type"],
-        ref=data["ref"],
-        resolved_commit=data["resolved_commit"],
-        resolved_at=data["resolved_at"],
-    )
-
-
-def fail_run(runtime, run_id, correlation_id, error, *, release_capacity=True):
+def fail_run(runtime, run_id, correlation_id, error):
     code = error.code if isinstance(error, DastContractError) else ContractErrorCode.INTERNAL_ERROR
     message = error.message if isinstance(error, DastContractError) else "provider execution failed"
-    row = run_snapshot(runtime, run_id)
-    selection = json.loads(row["selection_json"]) if row and row["selection_json"] else {}
-    source_commits = json.loads(row["source_commits_before_json"]) if row and row["source_commits_before_json"] else {}
-    trigger_resolution = trigger_resolution_from_json(row["trigger_resolution_json"]) if row else None
+    run = stored_run(runtime, run_id)
     result = DastTerminalResult(
         run_id=run_id,
         status=DastRunState.FAILED,
-        selection=selection,
-        source_commits=source_commits,
+        selection=run.selection if run else {},
+        source_commits=run.source_commits_before if run else {},
         report={"findings": []},
-        trigger_resolution=trigger_resolution,
+        trigger_resolution=run.trigger_resolution if run else None,
         audit={"correlation_id": correlation_id, "source_verified": False, "error_code": code.value},
     )
     set_state(
@@ -156,5 +154,3 @@ def fail_run(runtime, run_id, correlation_id, error, *, release_capacity=True):
         error_detail=message,
         terminal_result_json=json.dumps(result.to_wire(), sort_keys=True),
     )
-    if release_capacity:
-        supervisor_mod.fail_reserved_v2_run(run_id)

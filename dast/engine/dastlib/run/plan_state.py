@@ -454,11 +454,11 @@ class _AssessmentWorklist:
         `cmd_tracker_sync` does — as disabled.
         """
         if not artifact_facts_mod.tracker_is_enabled(self.layout.runs_dir, self.run_id):
-            return artifact_models_mod.TrackerSyncStatus.DISABLED.value
+            return artifact_models_mod.TrackerSyncStatus.DISABLED
         if not os.path.exists(run_folder.known_issues_file(self.layout.runs_dir, self.run_id)):
             raise _PlanRefused(f"run {self.run_id!r} requires tracker-sync before its plan is built")
         recorded = artifact_facts_mod.tracker_status(self.layout.runs_dir, self.run_id)
-        return (recorded or artifact_models_mod.TrackerSyncStatus.FAILED).value
+        return recorded or artifact_models_mod.TrackerSyncStatus.FAILED
 
 
 @dataclasses.dataclass(frozen=True)
@@ -478,7 +478,7 @@ class _RetestWorklist:
         for row in rows:
             if row.status == PlanRowStatus.PENDING:
                 row.status = self.inputs.status_of(PlanSection.RETEST, row.id)
-        return Worklist(artifact_models_mod.TrackerSyncStatus.DISABLED.value, retest=rows)
+        return Worklist(artifact_models_mod.TrackerSyncStatus.DISABLED, retest=rows)
 
 
 def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):

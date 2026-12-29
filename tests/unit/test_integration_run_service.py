@@ -11,7 +11,9 @@ from dastlib.gateway import (
     admission,
     finalization_service,
     integrators,
+    query_service,
     run_records,
+    source_mirrors,
     stand_resolution,
     supervisor as run_supervisor,
 )
@@ -470,7 +472,7 @@ def test_unsafe_stand_fails_before_history_or_scan_process(isolated_dast, monkey
     process_calls = []
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process_calls.append(1))
     monkeypatch.setattr(
-        stand_resolution,
+        source_mirrors,
         "history_for_spec",
         lambda *args: (_ for _ in ()).throw(AssertionError("history must not run for unsafe stand")),
     )
@@ -485,7 +487,7 @@ def test_unsafe_stand_fails_before_history_or_scan_process(isolated_dast, monkey
         integrator=integrator,
         command=_command(spec),
     )
-    status = admission.get_run_status(
+    status = query_service.get_run_status(
         runtime.history_db(),
         integrator_id=integrator["id"],
         run_id=admitted.accepted.run_id,
@@ -494,6 +496,7 @@ def test_unsafe_stand_fails_before_history_or_scan_process(isolated_dast, monkey
     assert status.status == DastRunState.FAILED
     assert status.error_code.value == "NO_ELIGIBLE_STAND"
     assert process_calls == []
+    assert run_supervisor.active_run_count() == 0, "a run that never started holds the capacity of the next one"
 
 
 def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_dast, monkeypatch):
@@ -502,7 +505,7 @@ def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_d
     spec = _spec()
     runtime = dataclasses.replace(runtime, load_spec=lambda name: spec)
     integrator, _secret = _integrator(runtime)
-    monkeypatch.setattr(stand_resolution, "history_for_spec", lambda *args: _ExactHistory())
+    monkeypatch.setattr(source_mirrors, "history_for_spec", lambda *args: _ExactHistory())
     popen_calls = []
 
     def _popen(*args, **kwargs):
@@ -522,7 +525,7 @@ def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_d
         integrator=integrator,
         command=_command(spec),
     )
-    status = admission.get_run_status(
+    status = query_service.get_run_status(
         runtime.history_db(),
         integrator_id=integrator["id"],
         run_id=admitted.accepted.run_id,
@@ -562,7 +565,7 @@ def test_a_re_test_reaches_the_runner_with_the_findings_it_was_asked_about(isola
     spec = _spec()
     runtime = dataclasses.replace(runtime, load_spec=lambda name: spec)
     integrator, _secret = _integrator(runtime)
-    monkeypatch.setattr(stand_resolution, "history_for_spec", lambda *args: _ExactHistory())
+    monkeypatch.setattr(source_mirrors, "history_for_spec", lambda *args: _ExactHistory())
     monkeypatch.setattr(admission, "_start_background", lambda target, args: target(*args))
 
     command = _retest_command(spec)
@@ -609,9 +612,9 @@ def test_a_re_test_the_requester_sent_to_production_runs_there_and_not_on_the_te
     run_id = admission.admit_run(_runtime(runtime), integrator=integrator, command=command).accepted.run_id
 
     context = isolated_dast.read_json(run_folder.integration_context_file(runtime.layout.runs_dir, run_id))
-    snapshot = run_records.run_snapshot(_runtime(runtime), run_id)
+    snapshot = run_records.stored_run(_runtime(runtime), run_id)
     assert (context["retest"]["tier"], context["selected_stand"]["mode"]) == ("prod", "none")
-    assert snapshot["status"] == "running"
+    assert snapshot.status == "running"
     assert admission.preview_retest(
         _runtime(runtime), target_id="acme-backend", request=command.retest)["refusal"] == ""
 
@@ -627,7 +630,7 @@ def test_a_run_gets_the_answers_its_integrator_registered_before_the_key_existed
     stale = {**integrator, "autonomous_policy": {
         key: fields for key, fields in integrator["autonomous_policy"].items()
         if key not in ("aws_asset_source", "stand_confirmation")}}
-    monkeypatch.setattr(stand_resolution, "history_for_spec", lambda *args: _ExactHistory())
+    monkeypatch.setattr(source_mirrors, "history_for_spec", lambda *args: _ExactHistory())
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("the gateway must not start a process"))
     monkeypatch.setattr(
         admission,
@@ -749,7 +752,7 @@ def test_a_stand_selecting_target_with_no_repository_is_admitted_and_runs_on_its
         parameters={},
     )
     monkeypatch.setattr(
-        stand_resolution,
+        source_mirrors,
         "history_for_spec",
         lambda *args: (_ for _ in ()).throw(AssertionError("no trigger, so no git history is ranked")),
     )
@@ -763,7 +766,7 @@ def test_a_stand_selecting_target_with_no_repository_is_admitted_and_runs_on_its
     assert refusal.value.code is ContractErrorCode.INVALID_REQUEST
 
     admitted = admission.admit_run(_runtime(runtime), integrator=integrator, command=command)
-    status = admission.get_run_status(
+    status = query_service.get_run_status(
         runtime.history_db(), integrator_id=integrator["id"], run_id=admitted.accepted.run_id,
     )
     context_path = run_folder.integration_context_file(runtime.layout.runs_dir, admitted.accepted.run_id)
@@ -815,7 +818,8 @@ def test_a_priority_selected_run_delivers_its_sourceless_report_after_a_gateway_
 
     finalization_service.reconcile_on_startup(admission_runtime)
 
-    result = admission.get_terminal_result(admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+    result = query_service.get_terminal_result(
+        admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
     assert result["status"] == "succeeded", result
     assert result["selection"] == {
         "stand_id": "qa", "relation": None, "distance": None, "fallback": "", "rule": "declared-priority",
@@ -865,7 +869,7 @@ def test_clean_audited_report_is_success_and_source_drift_is_failure(isolated_da
         _runtime(runtime), run_id, "pipeline-1", "acme-backend", selection,
     ).finalize("finished")
     assert final == "succeeded"
-    result = admission.get_terminal_result(
+    result = query_service.get_terminal_result(
         runtime.history_db(),
         integrator_id=integrator["id"],
         run_id=run_id,
@@ -881,7 +885,7 @@ def test_clean_audited_report_is_success_and_source_drift_is_failure(isolated_da
         _runtime(runtime), run_id, "pipeline-1", "acme-backend", selection,
     ).finalize("finished")
     assert failed == "failed"
-    status = admission.get_run_status(
+    status = query_service.get_run_status(
         runtime.history_db(),
         integrator_id=integrator["id"],
         run_id=run_id,
@@ -982,7 +986,7 @@ def test_dynamic_finalize_records_the_report_commits_and_the_stand_the_session_r
         _runtime(runtime), run_id, "pipeline-dyn", "acme-backend", marker,
     ).finalize("finished")
     assert final == "succeeded"
-    result = admission.get_terminal_result(
+    result = query_service.get_terminal_result(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
     )
     assert result["status"] == "succeeded"
@@ -1040,7 +1044,7 @@ def test_a_stopped_dynamic_run_carries_the_commits_its_report_names(isolated_das
         assert RunFinalization(
             _runtime(runtime), run_id, "pipeline-dyn", "acme-backend", marker,
         ).finalize("stopped") == "stopped"
-        delivered[key] = admission.get_terminal_result(
+        delivered[key] = query_service.get_terminal_result(
             runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
         )
 
@@ -1083,17 +1087,17 @@ def test_dynamic_worker_records_live_resolution_before_launching_exactly_one_sca
     monkeypatch.setattr(run_supervisor, "start_reserved_v2_run", start_reserved)
     execute(ExecutionRequest(runtime, integrator, command, spec, {}, admitted.accepted.run_id))
 
-    snapshot = run_records.run_snapshot(runtime, admitted.accepted.run_id)
-    assert snapshot["status"] == "running"
-    assert json.loads(snapshot["selection_json"]) == {
+    snapshot = run_records.stored_run(runtime, admitted.accepted.run_id)
+    assert snapshot.status == "running"
+    assert json.loads(snapshot.selection_json) == {
         "commit_repo": "core",
         "mode": "dynamic",
         "note": "stand + deployed commit resolved live by the scan session against the trigger ref",
         "resolver": "deployed-stands",
         "tier": "test",
     }
-    assert json.loads(snapshot["trigger_resolution_json"])["resolution"] == "dynamic"
-    assert json.loads(snapshot["trigger_json"]) == {"repository_key": "core", "type": "GIT_BRANCH", "ref": "master"}
+    assert json.loads(snapshot.trigger_resolution_json)["resolution"] == "dynamic"
+    assert launches[0]["context"].trigger == {"repository_key": "core", "type": "GIT_BRANCH", "ref": "master"}
     assert len(launches) == 1
     assert launches[0]["context"].selected_stand["mode"] == "dynamic"
     # The two things the run's own log depends on, asserted where they are actually wired: without the
@@ -1102,7 +1106,7 @@ def test_dynamic_worker_records_live_resolution_before_launching_exactly_one_sca
     assert launches[0]["reports_dir"] == runtime.layout.reports_dir
     launches[0]["event_callback"](
         f"[WARN] tool refused: Bash — curl -H 'Bearer {integrator['token_public_id']}.{secret}'")
-    recorded = admission.get_log_page(
+    recorded = query_service.get_log_page(
         runtime.history_db, integrator_id=integrator["id"], run_id=admitted.accepted.run_id,
         cursor=0, limit=50,
     )
@@ -1155,15 +1159,14 @@ def test_a_standless_scenario_launches_instead_of_reporting_an_internal_error(is
     monkeypatch.setattr(run_supervisor, "start_reserved_v2_run", start_reserved)
     execute(ExecutionRequest(runtime, integrator, command, spec, {}, admitted.accepted.run_id))
 
-    snapshot = run_records.run_snapshot(runtime, admitted.accepted.run_id)
-    assert snapshot["status"] == "running", (
-        f"a stand-less scenario did not reach RUNNING: {snapshot['status']} / {snapshot['error_code']}"
+    snapshot = run_records.stored_run(runtime, admitted.accepted.run_id)
+    assert snapshot.status == "running", (
+        f"a stand-less scenario did not reach RUNNING: {snapshot.status} / {snapshot.error_code}"
     )
-    assert snapshot["error_code"] is None
-    assert json.loads(snapshot["selection_json"])["mode"] == "none"
-    assert json.loads(snapshot["trigger_resolution_json"])["resolution"] == "none"
-    assert json.loads(snapshot["trigger_resolution_json"])["trigger"] is None
-    assert json.loads(snapshot["trigger_json"]) is None
+    assert snapshot.error_code is None
+    assert json.loads(snapshot.selection_json)["mode"] == "none"
+    assert json.loads(snapshot.trigger_resolution_json)["resolution"] == "none"
+    assert json.loads(snapshot.trigger_resolution_json)["trigger"] is None
     assert len(launches) == 1
     assert launches[0]["context"].trigger is None
 
@@ -1185,12 +1188,12 @@ def test_a_standless_scenario_launches_instead_of_reporting_an_internal_error(is
     launches[0]["terminal_callback"]("finished")
 
     # Admitted, started AND settled: the pairing `R24` owes, end to end rather than in two halves.
-    settled = run_records.run_snapshot(runtime, admitted.accepted.run_id)
-    assert settled["status"] == "succeeded", (
+    settled = run_records.stored_run(runtime, admitted.accepted.run_id)
+    assert settled.status == "succeeded", (
         f"a stand-less run did not reach a clean terminal state: "
-        f"{settled['status']} / {settled['error_code']}"
+        f"{settled.status} / {settled.error_code}"
     )
-    assert settled["error_code"] is None
+    assert settled.error_code is None
 
 
 def test_a_spec_that_declares_a_stand_pool_keeps_its_eligibility_and_drift_checks(isolated_dast):
@@ -1324,9 +1327,9 @@ def test_a_standless_run_finalizes_without_demanding_source_commits(isolated_das
     ).finalize("finished")
 
     assert status == "succeeded", f"a clean stand-less run did not succeed: {status}"
-    assert run_records.run_snapshot(runtime, run_id)["error_code"] is None
+    assert run_records.stored_run(runtime, run_id).error_code is None
     # The report carried an empty `dast_run_metadata`, which is what the live-resolution branch fails on.
-    terminal = admission.get_terminal_result(
+    terminal = query_service.get_terminal_result(
         runtime.history_db, integrator_id=integrator["id"], run_id=run_id
     )
     assert terminal["dast_run_metadata"]["source_commits"] == {}
@@ -1368,7 +1371,8 @@ def test_a_run_that_finished_while_the_gateway_was_down_delivers_its_result_afte
 
     finalization_service.reconcile_on_startup(admission_runtime)
 
-    result = admission.get_terminal_result(admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+    result = query_service.get_terminal_result(
+        admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
     assert result["status"] == "succeeded"
     assert result["selection"]["stand_id"] == selection.winner.stand_id
     assert result["trigger_resolution"] == selection.trigger_resolution.to_wire()
@@ -1407,10 +1411,11 @@ def test_a_stored_run_the_restart_cannot_read_fails_alone_and_the_rest_are_recon
 
     finalization_service.reconcile_on_startup(admission_runtime)
 
-    failed = admission.get_run_status(admission_runtime.history_db, integrator_id=integrator["id"], run_id=unreadable)
+    failed = query_service.get_run_status(
+        admission_runtime.history_db, integrator_id=integrator["id"], run_id=unreadable)
     assert failed.status is DastRunState.FAILED and failed.result_ready
     assert failed.error_code is ContractErrorCode.INTERNAL_ERROR
-    delivered = admission.get_terminal_result(
+    delivered = query_service.get_terminal_result(
         admission_runtime.history_db, integrator_id=integrator["id"], run_id=readable,
     )
     assert delivered["status"] == "succeeded"
@@ -1438,22 +1443,26 @@ def test_a_restart_leaves_no_run_holding_capacity_it_can_never_give_back(isolate
     finalization_service.reconcile_on_startup(admission_runtime)
 
     for run_id in (unpublished, stopped):
-        status = admission.get_run_status(admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+        status = query_service.get_run_status(
+            admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
         assert status.status.terminal and status.result_ready, (run_id, status.status)
     assert run_supervisor.active_run_count() == 0
 
 
-def test_trigger_resolution_from_json_tolerates_the_dynamic_marker(isolated_dast):
-    # Regression: a dynamic run stores a marker (no `type`) in trigger_resolution_json; _fail_run
-    # must not crash reading it back (it did — KeyError: 'type' — leaving the run stuck at selecting).
-    isolated_dast.load_module()
-    f = run_records.trigger_resolution_from_json
-    assert f(None) is None
-    assert f(json.dumps({"resolution": "dynamic",
-                         "trigger": {"repository_key": "core", "type": "GIT_BRANCH", "ref": "main"}})) is None
-    real = json.dumps({"type": "GIT_BRANCH", "ref": "main", "resolved_commit": "a" * 40,
+def test_a_run_whose_stand_the_scan_resolves_has_no_commit_the_gateway_resolved():
+    """Its row holds a marker naming the trigger, which recording the run's failure has to read past."""
+    def stored(resolution):
+        return run_records.StoredRun(
+            status="selecting", target="acme-backend", correlation_id="c", error_code=None, selection_json=None,
+            source_commits_before_json=None, trigger_resolution_json=resolution)
+
+    marker = json.dumps({"resolution": "dynamic",
+                         "trigger": {"repository_key": "core", "type": "GIT_BRANCH", "ref": "main"}})
+    real = json.dumps({"type": "GIT_BRANCH", "ref": "main", "resolved_commit": SHA,
                        "resolved_at": "2026-07-25T00:00:00Z"})
-    assert f(real).resolved_commit == "a" * 40
+    assert stored(None).trigger_resolution is None
+    assert stored(marker).trigger_resolution is None
+    assert stored(real).trigger_resolution.resolved_commit == SHA
 
 
 def test_terminal_callback_uses_the_existing_failed_result_owner_on_unexpected_failure(
@@ -1464,8 +1473,8 @@ def test_terminal_callback_uses_the_existing_failed_result_owner_on_unexpected_f
     def fail_finalize(*_args, **_kwargs):
         raise RuntimeError("terminal serialization failed")
 
-    def record_failure(_runtime, run_id, correlation_id, error, *, release_capacity=True):
-        calls.append((run_id, correlation_id, str(error), release_capacity))
+    def record_failure(_runtime, run_id, correlation_id, error):
+        calls.append((run_id, correlation_id, str(error)))
 
     monkeypatch.setattr(RunFinalization, "finalize", fail_finalize)
     monkeypatch.setattr(run_records, "fail_run", record_failure)
@@ -1475,7 +1484,7 @@ def test_terminal_callback_uses_the_existing_failed_result_owner_on_unexpected_f
     ).settle("finished")
 
     assert status == "failed"
-    assert calls == [("r" * 32, "pipeline-terminal", "terminal serialization failed", False)]
+    assert calls == [("r" * 32, "pipeline-terminal", "terminal serialization failed")]
 
 
 def test_admission_schema_has_no_execution_deadline_or_duplicate_process_id(isolated_dast, monkeypatch):
@@ -1531,7 +1540,7 @@ def test_log_cursor_resumes_without_loss_or_duplicates_after_module_restart(isol
     conn.commit()
     conn.close()
 
-    first_page = admission.get_log_page(
+    first_page = query_service.get_log_page(
         runtime.history_db(),
         integrator_id=integrator["id"],
         run_id=run_id,
@@ -1541,14 +1550,14 @@ def test_log_cursor_resumes_without_loss_or_duplicates_after_module_restart(isol
     # A fresh composition root stands in for a restarted worker: the cursor has to survive a process
     # that resolved its own store handle rather than inheriting this one.
     restarted = isolated_dast.load_runtime()
-    second_page = admission.get_log_page(
+    second_page = query_service.get_log_page(
         restarted.history_db(),
         integrator_id=integrator["id"],
         run_id=run_id,
         cursor=first_page.next_cursor,
         limit=2,
     )
-    exhausted = admission.get_log_page(
+    exhausted = query_service.get_log_page(
         restarted.history_db(),
         integrator_id=integrator["id"],
         run_id=run_id,
@@ -1565,7 +1574,7 @@ def test_log_cursor_resumes_without_loss_or_duplicates_after_module_restart(isol
 
 
 def test_the_repository_map_the_stand_ranking_reads_is_built_under_the_project_root(isolated_dast):
-    """`_history_for_spec` resolves a target's declared repositories, and the result is the git history
+    """`history_for_spec` resolves a target's declared repositories, and the result is the git history
     stand selection ranks candidates against on the ordinary static-inventory admission path.
 
     Every case that reaches it substitutes it, so the location field it converted (`ctx.PROJ` ->
@@ -1605,7 +1614,7 @@ def test_the_repository_map_the_stand_ranking_reads_is_built_under_the_project_r
         layout=dataclasses.replace(runtime.layout, instance_root=str(project_root)),
     )
 
-    history = stand_resolution.history_for_spec(admission_runtime, spec)
+    history = source_mirrors.history_for_spec(admission_runtime, spec)
 
     assert history.relation("inside", head, head) == (GitRelation.EXACT, 0), (
         "the repository declared under the sources root did not resolve, so the history was built "
@@ -1693,7 +1702,7 @@ def test_a_stopped_run_still_delivers_the_audited_report_it_produced(isolated_da
     ).finalize("stopped")
 
     assert final == "stopped"
-    result = admission.get_terminal_result(
+    result = query_service.get_terminal_result(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
     )
     assert result["status"] == "stopped"
@@ -1728,7 +1737,7 @@ def test_a_stop_cannot_buy_an_attribution_a_finished_run_would_be_refused(isolat
         _runtime(runtime), run_id, "pipeline-1", "acme-backend", selection,
     ).finalize("stopped") == "failed"
 
-    result = admission.get_terminal_result(
+    result = query_service.get_terminal_result(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
     )
     assert result["report"]["findings"] == []
@@ -1755,7 +1764,7 @@ def test_a_stopped_run_with_no_audited_report_delivers_nothing(isolated_dast, mo
     ).finalize("stopped")
 
     assert final == "stopped"
-    result = admission.get_terminal_result(
+    result = query_service.get_terminal_result(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
     )
     assert result["report"]["findings"] == []
@@ -1786,7 +1795,7 @@ def test_a_delivering_run_whose_record_names_no_report_is_not_served_as_an_empty
     # not terminal, so fetching one at all proves the run was filed as ended rather than withheld; the
     # sibling case above fetches the same shape for a STOPPED run, which is why the state the row
     # carries is the only thing separating a delivering run's failure from a stopped run's nothing.
-    result = admission.get_terminal_result(
+    result = query_service.get_terminal_result(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
     )
     assert result["report"]["findings"] == []
@@ -1830,7 +1839,7 @@ def test_a_report_whose_quality_contradicts_the_stored_record_is_refused(isolate
     ).finalize("succeeded")
 
     assert final == "failed"
-    page = admission.get_log_page(
+    page = query_service.get_log_page(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id, cursor=0, limit=50)
     # Matched on the whole sentence: "report quality" alone is also carried by the admission-side
     # refusal of a malformed finding, so a substring match would be satisfied by either message and
@@ -1865,11 +1874,11 @@ def test_an_invalid_engine_report_fails_closed_even_when_the_process_was_stopped
     ).finalize("stopped")
 
     assert final == "failed"
-    result = admission.get_terminal_result(
+    result = query_service.get_terminal_result(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
     )
     assert result["report"]["findings"] == []
     assert result["audit"]["source_verified"] is False
-    page = admission.get_log_page(
+    page = query_service.get_log_page(
         runtime.history_db(), integrator_id=integrator["id"], run_id=run_id, cursor=0, limit=50)
     assert any("report quality" in event.message for event in page.events), [e.message for e in page.events]
