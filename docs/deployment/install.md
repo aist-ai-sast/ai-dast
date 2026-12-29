@@ -17,11 +17,12 @@ them:
 - the password for the durable backup repository
 - where the system disk is small, a data disk mounted at its own mount point (for example
   `/srv/dast-data`, by an fstab line on the disk's UUID). Name it as `dast_data_root` in the
-  configuration: the deployment then bind-mounts `/opt` and the runner home from it and fails if
-  either ends up anywhere else. The toolchain under those two takes tens of gigabytes.
+  configuration: the deployment then bind-mounts `/opt` and the runner home from it, points Docker's
+  data at `<data root>/docker`, and fails if any of them ends up anywhere else. The toolchain under those two takes tens of gigabytes.
 
   On a host where `/opt` or the runner home already holds data, the deployment does not move it. It
-  stops and prints the copy step for that path instead. Do that copy once, with the runner stopped
+  stops and prints the copy step for that path instead; the same holds for the data of a Docker already
+  running there. Do that copy once, with the runner stopped
   and the runner account logged out:
 
   ```bash
@@ -81,6 +82,9 @@ deployment/deploy provision --config <config> \
     --known-hosts <known-hosts> \
     --bundle-output <bundle>
 ```
+
+Where this changes Docker's settings, it restarts Docker. Run on the host it provisions, the command itself runs in a
+Docker container and ends at that restart: run it again.
 
 This installs all five components. In order, it validates the configuration and the facts it read
 from the host, installs the container runtime and creates the persistent identities and directories,

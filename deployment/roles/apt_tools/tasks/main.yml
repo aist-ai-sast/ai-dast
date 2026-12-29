@@ -162,8 +162,11 @@
 # afterwards. Several of these tools write into their working directory (routersploit's
 # `routersploit.log`, an `output/` log directory) or refuse root outright (gvm-cli); run as root from the
 # tools user's home, they leave root-owned files there that then break the tool for that user.
+#
+# Bash reports a missing command by name, and a line that greps for that name would take the report for the tool.
 - name: Verify the tools whose failure mode is producing nothing rather than being absent
   ansible.builtin.shell: |
+    command_not_found_handle() { return 127; }
     work=$(mktemp -d) || exit 1
     trap 'cd / && rm -rf "$work"' EXIT
     cd "$work" || exit 1
@@ -236,7 +239,7 @@
     - "qemu-aarch64 -version 2>&1 | grep -qi 'qemu-aarch64 version'"
     # The firmware check calls a payload encrypted only once every decompressor has refused it, so
     # an absent zstd turns a compressed image into an encrypted one by silence.
-    - "zstd --version 2>&1 | grep -qi zstd"
+    - "printf dast | zstd -q | zstd -dq | grep -qx dast"
     # Confirm the multiarch build really carries the target architectures, not only the host's.
     - "gdb-multiarch --batch -ex 'set architecture aarch64' 2>&1 | grep -qi aarch64"
     - "prips 10.0.0.0/30 | wc -l | grep -qx 4"

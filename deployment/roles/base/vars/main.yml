@@ -11,14 +11,20 @@ base_docker_network_plan:
     - "{{ dast_docker_default_bridge_cidr }}"
   reserved: "{{ dast_docker_reserved_networks }}"
 
-# What the daemon on this host is set to, and the two settings this deployment owns in the same file.
+# What the daemon on this host is set to, where that puts its data, and where this deployment wants it: on the data
+# disk when the config names one, otherwise where it is.
 base_docker_host_settings: >-
   {{ base_docker_settings.content | b64decode | trim | default('{}', true) | from_json
      if base_docker_settings_file.stat.exists else {} }}
-# One expression, so the size stays a number: the daemon refuses a quoted one.
-base_docker_address_plan: >-
+base_docker_current_root: "{{ base_docker_host_settings['data-root'] | default('/var/lib/docker') }}"
+base_docker_planned_root: >-
+  {{ dast_data_root ~ '/docker' if dast_data_root | default('') | length > 0 else base_docker_current_root }}
+# The settings this deployment owns in the same file. One expression, so the size stays a number: the daemon refuses
+# a quoted one.
+base_docker_owned_settings: >-
   {{ {'default-address-pools': [{'base': dast_docker_address_pool_base, 'size': dast_docker_address_pool_size | int}],
-      'bip': dast_docker_default_bridge_cidr} }}
+      'bip': dast_docker_default_bridge_cidr}
+     | combine({'data-root': base_docker_planned_root} if dast_data_root | default('') | length > 0 else {}) }}
 
 # The launcher takes 128 KiB of command in all and has no setting for that. These let one argument use it.
 base_session_launcher_limits:

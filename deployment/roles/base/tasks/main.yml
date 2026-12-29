@@ -358,58 +358,10 @@
   notify: Restart journald
   tags: ["gateway", "triage", "backup"]
 
-# Where the daemon may allocate container networks, for the same reason the journal ceiling above is
-# here: it is host policy, and both product stacks inherit it. The daemon's own default avoids only
-# what the host routes when it allocates, so a range reached through a gateway that comes up later is
-# taken and then swallowed — the bridge is on-link, a /16 beats the default route, and the hosts in
-# that range stop answering instead of refusing. `group_vars/all.yml` states the address plan.
-#
-# Validated before it is put in place: a daemon.json the parser rejects leaves dockerd unable to
-# start and says nothing about why.
-- name: Ensure the Docker configuration directory exists
-  ansible.builtin.file:
-    path: /etc/docker
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
-  tags: ["gateway", "triage", "backup"]
-
-- name: Look for the host's own Docker daemon settings
-  ansible.builtin.stat:
-    path: /etc/docker/daemon.json
-  register: base_docker_settings_file
-  tags: ["gateway", "triage", "backup"]
-
-- name: Read the host's own Docker daemon settings
-  ansible.builtin.slurp:
-    path: /etc/docker/daemon.json
-  register: base_docker_settings
-  when: base_docker_settings_file.stat.exists
-  tags: ["gateway", "triage", "backup"]
-
-# The host's other settings stay: a daemon that loses its `data-root` starts with no containers, images
-# or volumes.
-- name: Keep Docker's container networks off the ranges this host must reach
-  ansible.builtin.copy:
-    dest: /etc/docker/daemon.json
-    owner: root
-    group: root
-    mode: "{{ base_docker_settings_file.stat.mode | default('0644') }}"
-    validate: python3 -c "import json,sys; json.load(open(sys.argv[1]))" %s
-    content: "{{ base_docker_host_settings | combine(base_docker_address_plan) | to_nice_json }}\n"
-  notify: Restart docker
-  tags: ["gateway", "triage", "backup"]
-
-# The handler restarts a unit that may not exist yet: `base` runs before `apt_tools`, and the gateway
-# role installs Docker in a later play. Handlers flush at the end of their own play, so on a host that
-# already runs Docker the unit is there and the restart happens; on a fresh one it is not, and the
-# first daemon to start reads the file above anyway.
-- name: Read whether this host already runs the Docker daemon
-  ansible.builtin.stat:
-    path: /lib/systemd/system/docker.service
-  register: base_docker_unit
-  tags: ["gateway", "triage", "backup"]
+# The daemon's settings are a property of the machine, so `provision` sets them and a release neither writes them
+# nor restarts Docker.
+- name: Set where Docker keeps its data and allocates its networks
+  ansible.builtin.import_tasks: docker_settings.yml
 
 # `default-address-pools` governs what the daemon allocates FROM NOW ON: a network that already holds
 # a colliding subnet keeps it until something recreates it, and `docker compose up` refuses to adopt a
@@ -431,11 +383,10 @@
     fail_msg: >-
       A Docker bridge range collides with a range this host must reach:
       {{ (base_docker_network_report.stdout | from_json).overlaps }}.
-      Where the collision is in the plan, change dast_docker_address_pool_base or the pinned stack
-      subnets in group_vars/all.yml. Where an existing bridge holds it, that network predates this
-      address plan and only recreation moves it:
-      `docker compose -p <project> down && docker compose -p <project> up -d` in each stack's
-      deployment root, after which this release converges.
+      Where the collision is in the plan, change dast_docker_address_pool_base in group_vars/all.yml and run
+      `provision`, which gives Docker the new plan. Where an existing bridge holds it, that network predates
+      the address plan: run `provision --only os` if this host never had one, then recreate the network with
+      `docker compose -p <project> down && docker compose -p <project> up -d` in each stack's deployment root.
     success_msg: "Docker ranges clear of this host's reachable ranges"
   tags: ["gateway", "triage", "backup"]
 

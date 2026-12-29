@@ -73,6 +73,24 @@ def test_a_release_learns_whether_the_instance_can_offer_its_checks(instance, is
     assert git(tmp_path, "ls-remote", "--heads", str(tmp_path / "library.git"), "growth") == "", "nothing is published"
 
 
+@pytest.mark.parametrize("credential_ref", ["checks-publisher", None])
+def test_an_instance_shares_its_checks_with_its_own_token_or_the_account_s_github_login(
+        instance, isolated_dast, tmp_path, credential_ref):
+    organisation = tmp_path / "library-org.yaml"
+    declared = yaml.safe_load(organisation.read_text(encoding="utf-8"))
+    if credential_ref is None:
+        del declared["checks"]["library"]["credential_ref"], declared["creds_path"]
+        organisation.write_text(yaml.safe_dump(declared), encoding="utf-8")
+    token = "unused by a local remote" if credential_ref else ""
+    client = tmp_path / "client" / "gh"
+    client.parent.mkdir()
+    client.write_text(f'#!/bin/sh\necho 0\n[ "$GH_TOKEN" = "{token}" ]\n', encoding="utf-8")
+    client.chmod(0o755)
+    isolated_dast.env["PATH"] = f"{client.parent}:{os.environ['PATH']}"
+
+    assert isolated_dast.run("check-library", check=False).returncode == 0
+
+
 @pytest.mark.parametrize(("another_run_driven", "used"), [(False, "learned\n"), (True, TARGET_CHECK)])
 def test_a_new_run_starts_from_the_latest_checks_unless_another_is_live(
         instance, isolated_dast, spool_root, tmp_path, monkeypatch, another_run_driven, used):  # noqa: F811

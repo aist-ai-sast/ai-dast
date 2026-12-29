@@ -1,0 +1,83 @@
+---
+# The daemon's own network default avoids only what the host routes when it allocates, so a range reached through a
+# gateway that comes up later is taken and then swallowed: the bridge is on-link, a /16 beats the default route, and
+# the hosts in that range stop answering instead of refusing. `group_vars/all.yml` states the address plan.
+- name: Ensure the Docker configuration directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/docker
+    - /etc/systemd/system/docker.service.d
+
+- name: Look for the host's own Docker daemon settings
+  ansible.builtin.stat:
+    path: /etc/docker/daemon.json
+  register: base_docker_settings_file
+
+- name: Read the host's own Docker daemon settings
+  ansible.builtin.slurp:
+    path: /etc/docker/daemon.json
+  register: base_docker_settings
+  when: base_docker_settings_file.stat.exists
+
+- name: Look for Docker data outside its planned location
+  ansible.builtin.command: find "{{ base_docker_current_root }}/" -mindepth 1 -maxdepth 1 -print -quit
+  register: base_docker_stray_data
+  changed_when: false
+  failed_when: false
+  when: base_docker_planned_root != base_docker_current_root
+
+# Data is never moved here: the daemon may be running, and this play itself may run in one of its containers.
+- name: Refuse to start Docker without the data it already has
+  ansible.builtin.assert:
+    that: (base_docker_stray_data.stdout | default('')) | length == 0
+    fail_msg: >-
+      Docker keeps its data in {{ base_docker_current_root }}, and the data disk puts it in
+      {{ base_docker_planned_root }}. Move it once, by hand, then re-run the provision:
+      `systemctl stop dast-runner.service docker.socket docker.service`;
+      `mkdir -p {{ base_docker_planned_root }} && rsync -aHAX --numeric-ids {{ base_docker_current_root }}/
+      {{ base_docker_planned_root }}/`; `mv {{ base_docker_current_root }}
+      {{ base_docker_current_root }}.pre-data-disk`; set `"data-root": "{{ base_docker_planned_root }}"` in
+      /etc/docker/daemon.json; `systemctl start docker.service dast-runner.service`. Delete
+      {{ base_docker_current_root }}.pre-data-disk once the provision has passed.
+
+# The host's other settings stay. Validated before it is put in place: a file the parser rejects leaves dockerd
+# unable to start and says nothing about why.
+- name: Write the Docker daemon settings
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "{{ base_docker_settings_file.stat.mode | default('0644') }}"
+    validate: python3 -c "import json,sys; json.load(open(sys.argv[1]))" %s
+    content: "{{ base_docker_host_settings | combine(base_docker_owned_settings) | to_nice_json }}\n"
+  notify: Restart docker
+
+# Without it the daemon can start before the data disk is mounted, and fill the empty directory underneath.
+- name: Start Docker only once the data disk is mounted
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/docker.service.d/dast-storage.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      RequiresMountsFor={{ base_docker_planned_root }}
+  when: dast_data_root | default('') | length > 0
+  notify: Restart docker
+
+# The handler restarts a unit that may not exist yet: `base` runs before `apt_tools`, and the gateway
+# role installs Docker in a later play. On a fresh host the first daemon to start reads the file above anyway.
+- name: Read whether this host already runs the Docker daemon
+  ansible.builtin.stat:
+    path: /lib/systemd/system/docker.service
+  register: base_docker_unit
+
+# Now, not at the end of the play: a failure in between would drop the restart, and the next provision, finding the
+# files already written, would not ask for it again.
+- name: Restart Docker on the settings just written
+  ansible.builtin.meta: flush_handlers

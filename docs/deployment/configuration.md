@@ -46,8 +46,9 @@ Three settings deserve to be read twice:
 - **Where the shared store lives.** Point it at the tree the scans actually use. That single choice
   is what makes an unattended run and an operator's run share one history.
 - **Where the toolchain lives.** `dast_data_root` names the data disk's mount point. With it, `/opt`
-  and the runner home are bind-mounted from that disk and every provision checks that they are on it.
-  Without it, both stay on whatever disk holds them, and on a small system disk the toolchain fills it.
+  and the runner home are bind-mounted from that disk, Docker keeps its data in `<data root>/docker`, and
+  every provision checks that they are on it.
+  Without it, all three stay on whatever disk holds them, and on a small system disk the toolchain fills it.
   [Install](install.md#before-you-start) has the one-time step for a host that already has data there.
 - **Which account runs scans.** It has to be a real operator account, distinct from the gateway's own
   service identity, already logged in once as itself. The path that account's tools are found on is
@@ -96,14 +97,17 @@ stays in their records.
 | `accepted_branch` | the branch a person accepts changes into |
 | `growth_branch` | the branch every instance publishes its audited changes to; one pull request offers it to the person |
 | `author_name`, `author_email` | who the instance's commits are by |
-| `credential_ref` | the credentials-store record that may read and publish the checks |
+| `credential_ref` | optional: the credentials-store record that may read and publish the checks |
+
+Without `credential_ref` the runner account's own GitHub login (`gh auth login`) reads and publishes them. It needs
+write access to the checks repository, and agent sessions of that account can use it too.
 
 The credentials-store record is `{"secret": "github_pat_..."}`: a fine-grained token with write access to contents
 and pull requests of the checks repository and to nothing else, because what it writes, every instance runs.
 [Store it](#what-research-can-read) like any other record. Any agent session that reads the credentials store
 [can read it](../security/trust-boundaries.md) and could write to every branch the token may write to, so protect the
-accepted branch. The growth branch stays writable with it. The GitHub login agents use for research is a different
-one, and needs no write access anywhere.
+accepted branch. The growth branch stays writable with it. With such a record, the GitHub login agents use for research
+is a different one, and needs no write access anywhere.
 
 `dast check-library` proves that the instance can read the repository, publish to the growth branch and list its
 pull requests, and changes nothing. It uses the GitHub client, which `deployment/deploy provision` installs. A release

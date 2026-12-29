@@ -28,8 +28,7 @@ PUSH_ATTEMPTS = 3
 #: The version the checkout was last moved to, which it may be moved from although the library has dropped it.
 _ADOPTED = "refs/dast/adopted"
 #: Git's own way to be given a credential outside its arguments and configuration; the empty one drops the account's.
-_GIT_CREDENTIAL = ("-c", "credential.helper=", "-c",
-                   'credential.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f')
+_GIT_CREDENTIAL = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
 _REVIEW_TITLE = "Checks taught by confirmed findings"
 _REVIEW_BODY = "Every change here was written from a confirmed finding and accepted by an independent audit."
 
@@ -288,7 +287,9 @@ class CheckLibrary:
                 "GIT_COMMITTER_EMAIL": email}
 
     def _credential(self) -> dict[str, str]:
-        """The credential for one command, in the variable `gh` itself reads."""
+        """The credential for one command, in the variable `gh` itself reads; none where its own login serves."""
+        if not self.settings.credential_ref:
+            return {}
         try:
             return {"GH_TOKEN": stored_secret(self.settings.credential_ref, self._creds_path)}
         except CredentialsUnavailable as error:

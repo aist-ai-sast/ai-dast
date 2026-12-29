@@ -82,8 +82,9 @@ class LibrarySettings(BaseModel):
     #: Who the growth commits are by.
     author_name: str = Field(min_length=1)
     author_email: str = Field(min_length=1)
-    #: The credentials-store key of the record whose `secret` may read and publish the library.
-    credential_ref: str = Field(min_length=1)
+    #: The credentials-store key of the record whose `secret` may read and publish the library. Blank: the account's
+    #: own `gh` login does.
+    credential_ref: str = ""
 
     @field_validator("accepted_branch", "growth_branch")
     @classmethod

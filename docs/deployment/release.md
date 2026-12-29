@@ -21,7 +21,9 @@ deployment/deploy release --config <config> \
 ```
 
 This ships the code as it stands in your working tree, rebuilds and restarts the stacks, and leaves
-the machine's own toolchain alone — that is a property of the machine, not of the revision.
+the machine's own toolchain and Docker's settings alone — those are properties of the machine, not of the
+revision. A `provision` that includes `os` sets them
+([what happens to Docker](install.md#4-install)).
 
 Onboarding on a compatible model backend needs an acceptance that covers messages sent while research works and
 stopping it. When the backend was accepted by an engine without either probe, run `dast model-check --acceptance` as the runner account
