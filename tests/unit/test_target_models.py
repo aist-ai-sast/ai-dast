@@ -1407,7 +1407,7 @@ def test_the_artifact_snapshot_writes_carries_the_auth_methods_and_pin_a_check_r
         run_type="deep",
         stand="local",
         tier="local",
-        target_scope="https://127.0.0.1:8123",
+        scope_hosts=("https://127.0.0.1:8123",),
         env_rules="full",
     ).model_dump(by_alias=True, exclude_unset=True)
 

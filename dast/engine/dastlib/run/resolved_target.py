@@ -15,7 +15,7 @@ def resolved_target_payload(
     load_spec,
     run_type="",
     tier="",
-    target_scope="",
+    scope_hosts=(),
     env_rules="",
 ):
     """The resolved-target artifact for `run_id`, or `{}` when the target has no usable spec."""
@@ -30,6 +30,6 @@ def resolved_target_payload(
         scenario_type=scenarios_registry.scenario_type_for(target_spec.to_dict()),
         run_type=run_type,
         tier=tier,
-        target_scope=target_scope,
+        scope_hosts=scope_hosts,
         env_rules=env_rules,
     ).model_dump(by_alias=True, exclude_unset=True)

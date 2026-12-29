@@ -28,9 +28,8 @@ class RetestEnvironment:
 
     tier: str = ""
     stand: str = ""
-    #: Every host the run is armed with, in `--hosts` form, when some address is not declared; blank arms the tier
-    #: as declared.
-    hosts: str = ""
+    #: Every host the run is armed with when some address is not declared; none arms the tier as declared.
+    hosts: tuple[str, ...] = ()
     #: The assets a pool target's run is confined to, in `--scope` form.
     scope: str = ""
     env_rules: str = ""
@@ -102,7 +101,7 @@ class RetestAdmission:
         targets = tuple(dict.fromkeys(row.target for row in rows))
         if not self.spec.declared_addresses():
             return RetestEnvironment(
-                tier=tier, stand=stand, scope=host_scope_mod.scope_naming(targets),
+                tier=tier, stand=stand, scope=host_scope_mod.scope_naming(map(host_scope_mod.canonical_host, targets)),
                 env_rules=self._rules(tier or self.spec.default_tier()))
         declared = {target: places for target in targets if (places := self._declared_places(target, tier=tier))}
         chosen = self._one_place(declared, tier=tier, stand=stand)
@@ -152,10 +151,10 @@ class RetestAdmission:
         naming the one address alone means to `TargetSpec.resolve_environment`.
         """
         if not undeclared:
-            return ""
+            return ()
         own = self.spec.tier_addresses(*place)
         moved = alone and len(own) == 1 and len(undeclared) == 1
-        return host_scope_mod.scope_naming([*(() if moved else own.values()), *undeclared])
+        return tuple(dict.fromkeys([*(() if moved else own.values()), *undeclared]))
 
     def _rules(self, tier):
         """The rules at an address the spec does not vouch for: never wider than a production tier's."""

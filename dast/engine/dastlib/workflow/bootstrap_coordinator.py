@@ -65,7 +65,7 @@ class LaunchInputs:
     target: str
     parameters: dict[str, Any]
     scope: str
-    hosts_override: str
+    hosts_override: tuple[str, ...]
     env_rules_override: str
     note: str
     limit: int
@@ -141,7 +141,8 @@ class BootstrapCoordinator:
         parameters = context.get("parameters") if isinstance(context.get("parameters"), dict) else {}
         recorded = existing.invocation
         scope = self.services.admitted_value("scope", self.request.scope, recorded.scope)
-        hosts_override = self.services.admitted_value("hosts override", self.request.hosts, recorded.hosts)
+        hosts_override = self.services.admitted_value(
+            "hosts override", self.request.hosts, tuple(recorded.hosts), empty=())
         env_rules_override = self.services.admitted_value(
             "environment rules override", self.request.env_rules, recorded.env_rules
         )
@@ -160,7 +161,7 @@ class BootstrapCoordinator:
                 "scope": scope,
                 "scope_is_file": scope_is_file,
                 "limit": limit,
-                "hosts": hosts_override,
+                "hosts": list(hosts_override),
                 "env_rules": env_rules_override,
                 "note": note,
                 **({"retest": list(self.request.retest)} if self.request.retest else {}),
@@ -228,7 +229,7 @@ class BootstrapCoordinator:
                     tier=tier,
                     run_type=run_type,
                     stand=stand,
-                    target_scope=inputs.hosts_override,
+                    scope_hosts=inputs.hosts_override,
                     settings=self.runtime.settings,
                     history_db=self.runtime.history_db(),
                     load_valid_spec=lambda name: inputs.spec if name == inputs.target else None,

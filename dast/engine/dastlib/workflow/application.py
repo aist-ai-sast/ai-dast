@@ -23,7 +23,6 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.domain import (
-    host_scope as host_scope_mod,
     plan_models as plan_models_mod,
     stand_models as stand_models_mod,
 )
@@ -75,7 +74,7 @@ class BootstrapRequest:
     run_type: str = ""
     tier: str = ""
     env_rules: str = ""
-    hosts: str = ""
+    hosts: tuple[str, ...] = ()
     connection: str = ""
     note: str = ""
     scope: str = ""
@@ -841,7 +840,7 @@ def arm_snapshot(runtime, run_id):
             argparse.Namespace(
                 stand=prepared.stand,
                 type=prepared.run_type,
-                hosts=host_scope_mod.scope_naming(launch.hosts),
+                hosts=tuple(launch.hosts),
                 connection=launch.connection,
                 findings="",
                 note=launch.note,

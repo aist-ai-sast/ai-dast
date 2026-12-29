@@ -19,7 +19,6 @@ from dastlib import (
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     artifact_models as artifact_models_mod,
-    host_scope as host_scope_mod,
     plan_models as plan_models_mod,
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
@@ -175,8 +174,7 @@ def _resolved_target_payload_for_plan(runs_dir, run_id, target_name, run_meta, *
         run_meta.get("stand", ""),
         load_spec=load_spec,
         run_type=run_meta.get("run_type", ""),
-        target_scope=host_scope_mod.scope_naming(
-            target_context.environment.addresses.values()) or target_context.environment.host,
+        scope_hosts=tuple(target_context.environment.addresses.values()) or (target_context.environment.host,),
     )
     kernel_mod.jdump(resolved_target_file, resolved_target_payload)
     return resolved_target_payload

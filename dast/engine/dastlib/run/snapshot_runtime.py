@@ -21,7 +21,6 @@ from dastlib import (
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.domain import (
-    host_scope as host_scope_mod,
     resolved_target_models as resolved_target_models_mod,
     stand_models as stand_models_mod,
     target_context_models as target_context_models_mod,
@@ -196,7 +195,7 @@ def capture_target_context(
     project_root,
     repos,
     tier_override="",
-    target_scope="",
+    scope_hosts=(),
     rules_override="",
 ):
     """Build analysis-time runtime context for the target."""
@@ -210,7 +209,7 @@ def capture_target_context(
         generated_at="",
         scenario_type=scenarios_registry_mod.scenario_type_for(target_spec.to_dict()),
         tier=tier_override,
-        target_scope=target_scope,
+        scope_hosts=scope_hosts,
         env_rules=rules_override,
     )
     return _target_context_from_resolved(
@@ -295,7 +294,7 @@ class ArmedTarget(NamedTuple):
     error: Any = None
 
 
-def resolve_arming(target_name, run_id, stand, run_type, *, load_spec, hosts="", tier="", env_rules=""):
+def resolve_arming(target_name, run_id, stand, run_type, *, load_spec, hosts=(), tier="", env_rules=""):
     """Resolve the target this run arms with, and rule the operator's scope against it.
 
     Asked before the run folder is written, because the scope ruling is a refusal: taken afterwards it
@@ -318,7 +317,7 @@ def resolve_arming(target_name, run_id, stand, run_type, *, load_spec, hosts="",
             scenario_type=scenarios_registry_mod.scenario_type_for(armed_spec.to_dict()),
             run_type=run_type,
             tier=tier or "",
-            target_scope=hosts or "",
+            scope_hosts=hosts,
             env_rules=env_rules or "",
         )
     except Exception as error:
@@ -428,7 +427,7 @@ def cmd_snapshot(args, *, settings, history_db, load_spec, load_valid_spec):
         args.stand,
         run_type,
         load_spec=load_spec,
-        hosts=args.hosts or "",
+        hosts=args.hosts,
         tier=getattr(args, "tier", "") or "",
         env_rules=getattr(args, "env_rules", "") or "",
     )
@@ -440,7 +439,7 @@ def cmd_snapshot(args, *, settings, history_db, load_spec, load_valid_spec):
     source_heads = snapshot_source_heads(target_spec, project_root=layout.instance_root, repos=settings.repos)
     _write_json(run_folder.source_heads_file(layout.runs_dir, run_id), source_heads)
 
-    mitigation_headers = snapshot_mitigation_headers(host_scope_mod.named_hosts(args.hosts))
+    mitigation_headers = snapshot_mitigation_headers(args.hosts)
     _write_json(os.path.join(snapshot_dir, "headers.json"), mitigation_headers)
 
     endpoint_inventory = snapshot_endpoint_inventory(args.stand, target_spec, schema_urls=settings.schema_urls)

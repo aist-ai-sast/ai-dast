@@ -85,7 +85,7 @@ def arm(isolated_dast, runtime, **overrides):
     case that builds them by hand keeps passing after the command stops reading one of them.
     """
     arguments = {
-        "stand": "stand01", "type": "deep", "hosts": "", "connection": "direct", "findings": "",
+        "stand": "stand01", "type": "deep", "hosts": (), "connection": "direct", "findings": "",
         "note": "fixture snapshot", "target": "probe-target", "tier": "", "env_rules": "read-only",
     }
     return isolated_dast.load_command("snapshot", runtime)(Namespace(**{**arguments, **overrides}))
@@ -141,7 +141,7 @@ def test_snapshot_writes_target_context_and_orchestration_artifacts(isolated_das
     monkeypatch.setattr(kernel_mod, "sh", _fake_shell)
     runtime, _spec = _use_synthetic_spec(runtime, schema_urls={})
 
-    run_id = arm(isolated_dast, runtime, hosts="https://stand01.example.test")
+    run_id = arm(isolated_dast, runtime, hosts=("https://stand01.example.test",))
 
     run_dir = isolated_dast.history_dir / "runs" / run_id
     snapshot_dir = run_dir / "snapshot"
@@ -251,7 +251,7 @@ def test_fresh_fixture_snapshot_reaches_the_next_agent_packet_without_target_los
         path.write_text(text, encoding="utf-8")
     run_id = arm(
         isolated_dast, runtime,
-        hosts="https://stand01.example.test", note="fixture snapshot-to-agent boundary",
+        hosts=("https://stand01.example.test",), note="fixture snapshot-to-agent boundary",
     )
     run_dir = isolated_dast.history_dir / "runs" / run_id
     runbook = run_dir / "artifacts" / "runbook.json"
@@ -383,11 +383,11 @@ def test_a_scope_that_names_several_hosts_and_not_the_declared_one_narrows_the_r
         return resolved["target_host"], resolved["addresses"]
 
     # A single named host on a one-asset tier is that asset on the named host, still served under its declared path.
-    scoped = arm(isolated_dast, runtime, hosts="https://only.example.test", note="scope fixture")
+    scoped = arm(isolated_dast, runtime, hosts=("https://only.example.test",), note="scope fixture")
     assert armed(scoped) == (
         "https://only.example.test/probe/api", {"probe": "https://only.example.test/probe/api"}), \
         "a scope naming one host no longer gives the run that host under the asset's path"
-    declared = arm(isolated_dast, runtime, hosts="", note="scope fixture")
+    declared = arm(isolated_dast, runtime, hosts=(), note="scope fixture")
     assert armed(declared) == (
         "https://stand01.example.test/probe/api", {"probe": "https://stand01.example.test/probe/api"}), \
         "a run confined to nothing no longer resolves the address its spec declares"
@@ -396,7 +396,7 @@ def test_a_scope_that_names_several_hosts_and_not_the_declared_one_narrows_the_r
     # arm re-arms it, and what it resolved must carry neither the declared address nor any single host.
     estate = arm(
         isolated_dast, runtime, note="scope fixture",
-        hosts="https://one.example.test,https://two.example.test,https://three.example.test",
+        hosts=("https://one.example.test", "https://two.example.test", "https://three.example.test"),
     )
     assert estate == declared
     assert armed(estate) == ("", {}), \

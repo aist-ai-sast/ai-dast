@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from dastlib.cli.job_query import load_job
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.policy import CONNECTION_MODES
 from dastlib.domain.retest_models import RetestSubject
@@ -141,7 +142,7 @@ def configure_workflow_bootstrap(parser):
     parser.add_argument("--type", default="")
     parser.add_argument("--tier", default="")
     parser.add_argument("--env-rules", dest="env_rules", default="", choices=[rules.value for rules in EnvRules])
-    parser.add_argument("--hosts", default="")
+    parser.add_argument("--hosts", type=host_scope_mod.named_hosts, default=())
     parser.add_argument("--connection", default="", choices=CONNECTION_MODES)
     parser.add_argument("--note", default="")
     parser.add_argument("--scope", default="")

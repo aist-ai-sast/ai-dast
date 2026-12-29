@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator
 
-from dastlib.domain.domain_base import ArtifactModel, Count, Flag, Loose, Mapping, Rows, Text, Texts
+from dastlib.domain.domain_base import ArtifactModel, Count, Flag, Loose, Mapping, Rows, Text, Texts, comma_values
 from dastlib.domain.retest_models import RetestSubject
 from dastlib.domain.stand_models import StandOption
 from dastlib.domain.workflow_models import LaunchMode
@@ -15,6 +15,12 @@ from dastlib.domain.workflow_models import LaunchMode
 def _known_mode(value: Any) -> Any:
     """A recorded launch mode this engine knows, or `""` for any other value."""
     return value if isinstance(value, str) and value in tuple(LaunchMode) else ""
+
+
+#: The hosts an operator confined a run to; a launch recorded as one comma-separated string is read the same.
+NamedHosts = Annotated[
+    Texts, BeforeValidator(lambda value: list(comma_values(value)) if isinstance(value, str) else value)
+]
 
 
 class LaunchFloor(ArtifactModel):
@@ -74,7 +80,7 @@ class LaunchInvocation(ArtifactModel):
     scope: Text = ""
     scope_is_file: Flag = False
     limit: Count = 0
-    hosts: Text = ""
+    hosts: NamedHosts = []
     env_rules: Text = ""
     note: Text = ""
     retest: Rows[RetestSubject] = []

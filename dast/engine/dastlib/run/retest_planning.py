@@ -133,10 +133,10 @@ class RetestPlanner:
     def _refusal(self, subject, source, address):
         if source is None and not subject.title:
             return f"no recorded finding {subject.finding_id!r} on this host; send the finding itself to re-test it"
-        if len(host_scope_mod.named_hosts(address)) > 1:
-            return f"{address!r} names more than one address; ask about each separately"
-        if not host_scope_mod.canonical_host(address):
+        if not address:
             return "the finding is recorded against no address; name the one to re-test it at"
+        if not host_scope_mod.canonical_host(address):
+            return f"{address!r} is not one address a client can reach"
         declared = dict(enumerate(address for _asset, address in self.spec.declared_addresses()))
         try:
             self.spec.refuse_excluded_names((address,), declared)

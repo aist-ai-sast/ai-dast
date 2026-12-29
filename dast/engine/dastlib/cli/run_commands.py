@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dastlib import change_intelligence as change_intelligence_mod
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.policy import CONNECTION_MODES, ConnectionMode
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.findings import decision_backfill as decision_backfill_mod
@@ -18,7 +19,7 @@ from dastlib.store import (
 def _configure_snapshot(parser):
     parser.add_argument("--stand", required=True)
     parser.add_argument("--type", default="auto")
-    parser.add_argument("--hosts", default="")
+    parser.add_argument("--hosts", type=host_scope_mod.named_hosts, default=())
     parser.add_argument("--connection", default=ConnectionMode.DIRECT.value, choices=CONNECTION_MODES)
     parser.add_argument("--findings", default="")
     parser.add_argument("--note", default="")

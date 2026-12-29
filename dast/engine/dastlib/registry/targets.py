@@ -7,7 +7,6 @@ import os
 from dataclasses import replace
 
 from dastlib import kernel as kernel_mod, run_folder
-from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.production_surface import ProductionSurface
 from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.target_context_models import EnvRules
@@ -207,7 +206,7 @@ def resolved_target_from_spec(
     scenario_type,
     run_type="",
     tier="",
-    target_scope="",
+    scope_hosts=(),
     env_rules="",
 ):
     """Project a validated spec and required scenario type into the run artifact."""
@@ -219,7 +218,7 @@ def resolved_target_from_spec(
         scenario_type=scenario_type,
         run_type=run_type,
         tier=tier,
-        target_scope=target_scope,
+        scope_hosts=scope_hosts,
         env_rules=env_rules,
     )
     return target
@@ -234,18 +233,18 @@ def resolved_target_and_environment_from_spec(
     scenario_type,
     run_type="",
     tier="",
-    target_scope="",
+    scope_hosts=(),
     env_rules="",
 ):
     """Resolve one environment and project its canonical declared target together.
 
-    `target_scope` is the scope the operator confined the run to: the hosts it names narrow the tier's
-    assets, and any host no asset owns joins the run without an asset's floor.
+    `scope_hosts` are the hosts the operator confined the run to: they narrow the tier's assets, and any
+    host no asset owns joins the run without an asset's floor.
     """
     resolved_environment = spec.resolve_environment(
         stand,
         tier_override=tier,
-        scope_hosts=host_scope_mod.named_hosts(target_scope),
+        scope_hosts=scope_hosts,
         rules_override=env_rules,
     )
     target = ResolvedTarget(

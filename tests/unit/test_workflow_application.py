@@ -1083,7 +1083,7 @@ def test_interactive_resume_keeps_every_invocation_fact_supplied_before_the_conn
             tier="test",
             run_type="deep",
             env_rules="read-only",
-            hosts="override.example",
+            hosts=("override.example",),
             note="operator note",
             scope="approved-scope.txt",
             scope_is_file=True,
@@ -1114,12 +1114,12 @@ def test_interactive_resume_keeps_every_invocation_fact_supplied_before_the_conn
     )
     assert application.arm_snapshot(runtime, ready.run_id) == 0
     # Arming is handed the hosts the scenario sealed into the launch, not the request's raw scope.
-    assert snapshot_args[0].hosts == "fixed.example"
+    assert snapshot_args[0].hosts == ("fixed.example",)
     assert snapshot_args[0].env_rules == "read-only"
     assert snapshot_args[0].note == "operator note"
 
 
-def _armed_launch(tmp_path, monkeypatch, *, hosts=""):
+def _armed_launch(tmp_path, monkeypatch, *, hosts=()):
     """Bootstrap the registered-spec target to its connection gate, with `hosts` as the operator scope.
 
     The arm and the resume are separate because the launch document is sealed by the resume, and the
@@ -1148,7 +1148,7 @@ def _resume_launch(runtime, waiting):
         runtime, application.BootstrapRequest(run_id=waiting.run_id, mode="attended"))
 
 
-def _scoped_launch(tmp_path, monkeypatch, hosts=""):
+def _scoped_launch(tmp_path, monkeypatch, hosts=()):
     """Launch the registered-spec target with `hosts` as the operator's scope, through to READY."""
     runtime, waiting = _armed_launch(tmp_path, monkeypatch, hosts=hosts)
     return runtime, _resume_launch(runtime, waiting)
@@ -1160,7 +1160,7 @@ def test_a_scope_naming_one_host_is_the_host_every_job_of_the_run_falls_back_to(
     The spec declares `https://fixed.example`; the operator names a different one. Taking the declared
     host here would point every prepared job at an asset the operator never asked for.
     """
-    runtime, ready = _scoped_launch(tmp_path, monkeypatch, "https://named.example")
+    runtime, ready = _scoped_launch(tmp_path, monkeypatch, ("https://named.example",))
 
     assert ready.kind == "READY"
     assert ready.preparation["target_host"] == "https://named.example"
@@ -1176,7 +1176,7 @@ def test_a_scope_naming_several_hosts_narrows_the_run_to_what_it_named(tmp_path,
     no job falls back to one — carrying the declared host through would hand every job an asset the scope
     may never have named.
     """
-    runtime, ready = _scoped_launch(tmp_path, monkeypatch, "https://fixed.example,https://other.example")
+    runtime, ready = _scoped_launch(tmp_path, monkeypatch, ("https://fixed.example", "https://other.example"))
 
     assert ready.kind == "READY"
     assert ready.preparation["addresses"] == {"site": "https://fixed.example"}
@@ -1192,7 +1192,7 @@ def test_a_scope_naming_only_hosts_no_asset_owns_owes_no_asset_floor(tmp_path, m
 
     The declared asset is outside the scope, so neither its address nor its floor reaches the launch.
     """
-    runtime, ready = _scoped_launch(tmp_path, monkeypatch, "a.example,b.example")
+    runtime, ready = _scoped_launch(tmp_path, monkeypatch, ("a.example", "b.example"))
 
     assert ready.kind == "READY"
     assert ready.preparation["addresses"] == {}
@@ -1200,6 +1200,19 @@ def test_a_scope_naming_only_hosts_no_asset_owns_owes_no_asset_floor(tmp_path, m
     assert ready.preparation["floor"]["ids"] == []
     launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, ready.run_id), {})
     assert "https://fixed.example" not in json.dumps(launch["prepared"])
+
+
+def test_a_run_recorded_with_its_hosts_as_one_string_resumes_on_those_hosts(tmp_path, monkeypatch):
+    runtime, waiting = _armed_launch(tmp_path, monkeypatch, hosts=("https://fixed.example", "https://other.example"))
+    path = run_folder.workflow_launch_file(runtime.layout.runs_dir, waiting.run_id)
+    launch = kernel.jload(path, {})
+    launch["invocation"]["hosts"] = "https://fixed.example,https://other.example"
+    kernel.jdump(path, launch)
+
+    ready = _resume_launch(runtime, waiting)
+
+    assert ready.kind == "READY"
+    assert ready.preparation["addresses"] == {"site": "https://fixed.example"}
 
 
 def test_bootstrap_refuses_to_change_durable_invocation_scope_on_resume(tmp_path, monkeypatch):
@@ -1298,7 +1311,7 @@ def test_bootstrap_cli_stdout_is_exactly_one_machine_response(tmp_path, monkeypa
         type="deep",
         tier="",
         env_rules="",
-        hosts="",
+        hosts=(),
         connection="direct",
         note="",
         scenario_input=[],

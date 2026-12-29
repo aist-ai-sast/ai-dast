@@ -219,7 +219,7 @@ def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment,
     kernel_mod.jdump(run_folder.resolved_target_file(runs, run_id),
                      resolved_target_mod.resolved_target_payload(
                          spec.name, run_id, stand, load_spec=runtime.load_spec,
-                         run_type=RunType.DEEP, tier=tier, target_scope=host,
+                         run_type=RunType.DEEP, tier=tier, scope_hosts=(host,),
                          env_rules=str(environment.block.get("rules", "")),
                      ))
     # Bound by plan-build's own owner, from the resolved target above: every agent-authored lead the

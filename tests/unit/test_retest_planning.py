@@ -136,11 +136,17 @@ def test_a_finding_this_host_never_recorded_is_re_tested_from_its_own_text_or_re
     assert nowhere.status == PlanRowStatus.CANNOT_PERFORM and "no address" in nowhere.rationale
 
 
+def test_an_address_with_a_comma_in_it_is_one_address(found):
+    address = f"{NEW_STAND}/orders?ids=1,2"
+
+    assert _admit(found, address, tier="stage").hosts[-1] == address
+
+
 def test_one_request_row_names_one_address(found):
     """The run is armed with every host a value names, and only the first would be judged."""
     (row,) = _planner(found).rows([_described(f"{NEW_STAND},{PROD_SITE}")])
 
-    assert row.status == PlanRowStatus.CANNOT_PERFORM and "more than one address" in row.rationale
+    assert row.status == PlanRowStatus.CANNOT_PERFORM and "not one address" in row.rationale
 
 
 def test_an_excluded_address_is_refused_whoever_names_it(found):
@@ -214,8 +220,8 @@ def test_a_re_test_prepares_the_environment_its_addresses_are_declared_on(found)
     prod = _admit(found, PROD_SITE, tier="prod")
     stage = _admit(found, SITE, ADMIN)
 
-    assert (prod.tier, prod.hosts, prod.env_rules) == ("prod", "", "")
-    assert (stage.tier, stage.hosts, stage.env_rules) == ("stage", "", "")
+    assert (prod.tier, prod.hosts, prod.env_rules) == ("prod", (), "")
+    assert (stage.tier, stage.hosts, stage.env_rules) == ("stage", (), "")
 
 
 @pytest.mark.parametrize("address", [
@@ -256,7 +262,7 @@ def test_a_stand_under_the_production_domain_is_tested_as_the_stand_it_is(found)
     unheard_of = _admit(found, new, spec=spec, tier="stage")
 
     assert (declared.tier, declared.env_rules) == ("stage", "")
-    assert (unheard_of.tier, unheard_of.hosts, unheard_of.env_rules) == ("stage", new, "controlled-write")
+    assert (unheard_of.tier, unheard_of.hosts, unheard_of.env_rules) == ("stage", (new,), "controlled-write")
     with pytest.raises(RetestUnconfirmed):
         _admit(found, new, spec=spec)
 
@@ -268,7 +274,7 @@ def test_a_target_of_discovered_hosts_is_never_tested_beyond_production_rules(fo
 
     environment = _admit(found, "https://host-1.example.test", spec=spec)
 
-    assert (environment.scope, environment.env_rules) == ("https://host-1.example.test", "controlled-write")
+    assert (environment.scope, environment.env_rules) == ("host-1.example.test", "controlled-write")
 
 
 def test_an_address_the_target_never_declared_joins_the_run_under_production_rules(found):
@@ -277,7 +283,7 @@ def test_an_address_the_target_never_declared_joins_the_run_under_production_rul
     environment = _admit(found, SITE, NEW_STAND)
 
     assert environment.tier == "stage"
-    assert environment.hosts.split(",") == [SITE, ADMIN, NEW_STAND]
+    assert environment.hosts == (SITE, ADMIN, NEW_STAND)
     assert environment.env_rules == "controlled-write"
 
 

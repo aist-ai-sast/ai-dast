@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 from dastlib import secret_scrub as secret_scrub_mod
 from dastlib.credentials_store import CredentialsStoreState, absent_credentials
-from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.launch_models import RunPreparation
 from dastlib.registry import targets as targets_mod
 from dastlib.run import snapshot_runtime as snapshot_runtime_mod
@@ -73,11 +72,11 @@ def _operator_gates(scenario_type):
 
 
 def prepare(
-    target_name, *, tier="", run_type="", stand="", target_scope="", settings, history_db, load_valid_spec
+    target_name, *, tier="", run_type="", stand="", scope_hosts=(), settings, history_db, load_valid_spec
 ):
     """Resolve launch facts or raise ``RunPrepRefused`` for an invalid target.
 
-    `target_scope` is the operator's `--hosts` as written. It resolves THROUGH the spec rather than beside
+    `scope_hosts` are the hosts the operator named. They resolve THROUGH the spec rather than beside
     it: a named host that is an asset's address keeps that asset with its declared path, and a host no
     asset owns joins the run without an asset's floor.
     """
@@ -91,7 +90,7 @@ def prepare(
     scenario_type = scenarios_registry_mod.scenario_type_for(spec.to_dict())
     try:
         resolved = spec.resolve_environment(
-            stand, tier_override=tier, scope_hosts=host_scope_mod.named_hosts(target_scope)
+            stand, tier_override=tier, scope_hosts=scope_hosts
         )
     except targets_mod.ExcludedHostNamed as refused:
         raise RunPrepRefused(str(refused)) from refused
