@@ -61,6 +61,8 @@ class StandEligibilityPolicy:
 
     required_labels: dict[str, str]
     denied_labels: dict[str, set[str]] = field(default_factory=dict)
+    #: The one stand a request asked for; blank admits every stand the labels do.
+    stand_id: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "required_labels", dict(self.required_labels))

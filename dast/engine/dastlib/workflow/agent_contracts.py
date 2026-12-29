@@ -15,7 +15,11 @@ from dastlib.workflow import (
     agent_result_publication as result_publication_mod,
 )
 from dastlib.workflow.agent_result_models import AgentResultApplicator
-from dastlib.workflow.agent_result_policy import DISCOVERY_WITHHELD_PAYLOAD_FIELDS, REVIEW_OWNED_VERDICT_FIELDS
+from dastlib.workflow.agent_result_policy import (
+    CHECK_WITHHELD_VERDICT_FIELDS,
+    DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
+    REVIEW_OWNED_VERDICT_FIELDS,
+)
 
 
 @dataclass(frozen=True)
@@ -188,7 +192,7 @@ AGENT_CONTRACTS = {
         context_model=input_models.CheckContext,
         result_model=execution_models.CheckResult,
         applicator=result_publication_mod.CHECK_APPLICATOR,
-        withheld_payload_fields=REVIEW_OWNED_VERDICT_FIELDS,
+        withheld_payload_fields=CHECK_WITHHELD_VERDICT_FIELDS,
         mandatory=(
             "exact_assignment",
             "prepared_resources",
@@ -267,10 +271,25 @@ AGENT_CONTRACTS = {
         context_model=input_models.ProdvalContext,
         result_model=execution_models.ProdvalResult,
         applicator=result_publication_mod.PRODVAL_APPLICATOR,
-        withheld_payload_fields=REVIEW_OWNED_VERDICT_FIELDS,
+        withheld_payload_fields=CHECK_WITHHELD_VERDICT_FIELDS,
         mandatory=("source_verdict_evidence", "validation_asset"),
         resolved_fields=("stand", "target_host", "env_rules", "auth_methods", "account_refs", "capabilities"),
         allow_new_jobs=True,
+    ),
+    AgentContractName.RETEST.value: AgentContract(
+        profile="dast-retest",
+        projector=input_projection_mod.project_retest,
+        context_model=input_models.RetestContext,
+        result_model=execution_models.CheckResult,
+        applicator=result_publication_mod.RETEST_APPLICATOR,
+        withheld_payload_fields=REVIEW_OWNED_VERDICT_FIELDS,
+        mandatory=("finding", "address", "prepared_resources"),
+        optional=("original", "callback"),
+        resolved_fields=(
+            "stand", "target_host", "env_rules", "component_type", "auth_methods", "account_refs", "sources",
+            "source_pin", "depends_on", "capabilities",
+        ),
+        needs_callback_channel=True,
     ),
     AgentContractName.REPORT.value: AgentContract(
         profile="dast-report-writer",

@@ -1,7 +1,6 @@
 """A deployed product's assets: each tier tests the assets it addresses, each with the checks declared on it."""
 
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
 from dastlib.domain import plan_models
@@ -197,26 +196,6 @@ def test_the_budget_defers_the_floor_row_tested_most_recently_so_the_next_run_st
     plan_state._budget_worklist(floor, [], [], target_spec=spec, parameters={}, org_default=None)
     deferred = [row.id for row in floor if row.status == plan_models.PlanRowStatus.DEFERRED_ROTATION]
     assert deferred == ["AUTH-site"]
-
-
-def test_a_prior_finding_is_retested_where_its_asset_lives_on_this_tier(monkeypatch):
-    spec = TargetSpec.from_mapping(SPEC)
-    prod = spec.resolve_environment("", tier_override="prod")
-    placed = [
-        plan_models.PlanRow(id="REG-admin", skill="idor", target="admin", status=plan_models.PlanRowStatus.PENDING,
-                            origin=plan_models.PlanRowOrigin.REGRESSION),
-        plan_models.PlanRow(id="REG-gone", skill="idor", target="https://stage-only.example.net",
-                            status=plan_models.PlanRowStatus.OUT_OF_SCOPE, origin=plan_models.PlanRowOrigin.REGRESSION),
-    ]
-    monkeypatch.setattr(plan_state, "regression_items", lambda *_args, **_kwargs: [row.model_copy() for row in placed])
-    rows = plan_state._regression_rows(
-        plan_state._PlanInputs.of(spec, prod, target_name="estate", history_db=SimpleNamespace()),
-        work_of=None, performable=None,
-    )
-    assert [(row.id, row.target) for row in rows] == [
-        ("REG-admin", "https://admin.example.com"),
-        ("REG-gone", "https://stage-only.example.net"),
-    ]
 
 
 def test_a_fixed_host_verdict_is_backed_only_by_its_own_agents_probes():

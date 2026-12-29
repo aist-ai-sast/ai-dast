@@ -22,6 +22,7 @@ from dastlib import (
     run_folder,
     secret_scrub as secret_scrub_mod,  # noqa: F401 -- compatibility facade for gateway callers
 )
+from dastlib.domain.plan_models import RunType
 from dastlib.domain.workflow_models import EventLevel
 from dastlib.findings import check_publication
 from dastlib.gateway import (
@@ -31,6 +32,7 @@ from dastlib.gateway import (
     stream_log as stream_log_mod,
     supervisor as supervisor_mod,
 )
+from dastlib.gateway.retest_service import RetestService
 from dastlib.gateway.supervisor_stream import ProcessExit
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
@@ -48,6 +50,7 @@ from dastlib.integration_contract import (
 from dastlib.layout import ProjectLayout
 from dastlib.observability import metrics as metrics_mod
 from dastlib.registry import targets as targets_mod
+from dastlib.run.retest_admission import RetestEnvironment
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.stand_selection import (
     LocalGitHistory,
@@ -72,6 +75,8 @@ class AdmissionRuntime:
     load_spec: Callable[[str], targets_mod.TargetSpec | None]
     load_valid_spec: Callable[[str], targets_mod.TargetSpec]
     max_concurrent_runs: int
+    #: The organisation's own check budget, for a target that declares none.
+    check_budget_default: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +93,8 @@ class ExecutionRequest:
     spec: targets_mod.TargetSpec
     parameters: dict
     run_id: str
+    #: What a run that re-tests findings prepares; None for a run that looks for defects.
+    environment: RetestEnvironment | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,16 +136,27 @@ def _event(conn, *, run_id, correlation_id, now, level, code, message):
     )
 
 
-def _load_capability(runtime, command):
-    # Unattended runs fail closed on invalid target configuration.
+def _valid_spec(runtime, target_id):
+    """The target's spec; unattended runs fail closed on an invalid one."""
     try:
-        spec = runtime.load_valid_spec(command.target_id)
+        return runtime.load_valid_spec(target_id)
     except targets_mod.TargetSpecInvalid as error:
         raise DastContractError(
             ContractErrorCode.POLICY_DENIED,
             f"target spec is not valid ({len(error.problems)} problem(s)); "
-            f"run `dast targets validate {command.target_id}`",
+            f"run `dast targets validate {target_id}`",
         ) from error
+
+
+def preview_retest(runtime, *, target_id, request, parameters=None):
+    """What a run asked to re-test these findings would do with each, launching nothing."""
+    spec, _launch, capability = _ready_target(runtime, target_id)
+    return RetestService(runtime, target_id, spec).preview(request, _admitted_parameters(capability, parameters))
+
+
+def _ready_target(runtime, target_id):
+    """A target's spec, launch requirements and capability, refused unless integrators may launch it."""
+    spec = _valid_spec(runtime, target_id)
     # Scenario requirements determine the capability contract.
     launch = scenarios_registry_mod.launch_requirements_for(spec.to_dict())
     try:
@@ -153,6 +171,13 @@ def _load_capability(runtime, command):
         ) from error
     if capability is None or not spec.allows_integration_scenario("autonomous"):
         raise DastContractError(ContractErrorCode.POLICY_DENIED, "target is not enabled for autonomous integration")
+    if not capability.autonomous_ready:
+        raise DastContractError(ContractErrorCode.POLICY_DENIED, "target autonomous safety policy is not ready")
+    return spec, launch, capability
+
+
+def _load_capability(runtime, command):
+    spec, launch, capability = _ready_target(runtime, command.target_id)
     if command.capability_revision != capability.capability_revision:
         raise DastContractError(
             ContractErrorCode.CAPABILITY_REVISION_MISMATCH,
@@ -171,15 +196,17 @@ def _load_capability(runtime, command):
             ContractErrorCode.INVALID_REQUEST,
             "trigger repository is not advertised by target",
         )
-    if not capability.autonomous_ready:
-        raise DastContractError(ContractErrorCode.POLICY_DENIED, "target autonomous safety policy is not ready")
-    # Request values override defaults per key.
-    parameters = {**capability.defaults, **(command.parameters or {})}
+    return spec, capability, _admitted_parameters(capability, command.parameters)
+
+
+def _admitted_parameters(capability, requested):
+    """The run's parameters: the target's defaults under what the request states, checked against its schema."""
+    parameters = {**capability.defaults, **(requested or {})}
     try:
         jsonschema.Draft202012Validator(capability.parameter_schema).validate(parameters)
     except jsonschema.ValidationError as exc:
         raise DastContractError(ContractErrorCode.INVALID_REQUEST, "parameters do not match target schema") from exc
-    return spec, capability, parameters
+    return parameters
 
 
 def _accepted_from_row(row):
@@ -199,6 +226,10 @@ def admit_run(runtime, *, integrator, command):
         tier = targets_mod.integration_dynamic_config(spec).tier
     except targets_mod.TargetCapabilityError:
         tier = ""
+    environment = (
+        RetestService(runtime, command.target_id, spec).environment(command.retest, parameters)
+        if command.retest else None
+    )
     digest = _request_digest(command)
     run_id = secrets.token_hex(16)
     conn = runtime.history_db.connect()
@@ -243,8 +274,8 @@ def admit_run(runtime, *, integrator, command):
             integrator_id=integrator["id"],
             target=command.target_id,
             # Denormalized operator columns; JSON payloads remain authoritative.
-            tier=tier,
-            depth=str(parameters.get("depth") or ""),
+            tier=environment.tier if environment else tier,
+            depth=RunType.RETEST.value if environment else str(parameters.get("depth") or ""),
             status=DastRunState.ACCEPTED.value,
             contract_version=CONTRACT_VERSION,
             idempotency_key=command.idempotency_key,
@@ -285,7 +316,8 @@ def admit_run(runtime, *, integrator, command):
     finally:
         conn.close()
 
-    _start_background(_execute_admitted_run, (runtime, integrator, command, spec, parameters, run_id))
+    _start_background(_execute_admitted_run, (
+        runtime, integrator, command, spec, parameters, run_id, environment))
     return AdmissionResult(DastStartAccepted(run_id=run_id, correlation_id=command.correlation_id), created=True)
 
 
@@ -470,11 +502,13 @@ def _stand_resolution_for(spec):
     return StandResolution.GATEWAY_SELECTED
 
 
-def _standless_selection_record():
-    """Return an explicit terminal selection record for a stand-less scenario."""
+def _standless_selection_record(environment=None):
+    """Return an explicit terminal selection record for a run no stand is selected for."""
+    named = environment is not None and environment.tier
     return {
         "mode": str(StandResolution.NONE),
-        "note": "this scenario declares no stands; what the run tests is resolved by the scenario itself",
+        "note": f"the re-test was requested on {environment.tier}" if named else
+        "this scenario declares no stands; what the run tests is resolved by the scenario itself",
     }
 
 
@@ -489,7 +523,7 @@ def _dynamic_selection_record(cfg):
     }
 
 
-def _execute_admitted_run(runtime, integrator, command, spec, parameters, run_id):
+def _execute_admitted_run(runtime, integrator, command, spec, parameters, run_id, environment=None):
     return _execute_request(
         ExecutionRequest(
             runtime,
@@ -498,6 +532,7 @@ def _execute_admitted_run(runtime, integrator, command, spec, parameters, run_id
             spec,
             parameters,
             run_id,
+            environment,
         )
     )
 
@@ -583,7 +618,7 @@ def _read_report(
 
 
 def _terminal_message(runtime, run_id, state, report, failure):
-    """Render terminal outcome, failure, verdict tally, and delivered-envelope finding count."""
+    """Render terminal outcome, failure, verdict tally, and how many findings or re-test answers were delivered."""
     tally = check_publication.projected_recorded_results(runtime.layout.runs_dir, run_id).counts_by_status()
     parts = [f"run {state.value}"]
     if failure:
@@ -591,7 +626,11 @@ def _terminal_message(runtime, run_id, state, report, failure):
     if tally:
         parts.append("verdicts " + ", ".join(f"{count} {status}" for status, count in sorted(tally.items())))
     delivered = len(aist_export_mod.envelope_findings(report) or ())
-    parts.append(f"{delivered} finding{'' if delivered == 1 else 's'} reported")
+    answered = report.get("retests")
+    if answered is None:
+        parts.append(f"{delivered} finding{'' if delivered == 1 else 's'} reported")
+    else:
+        parts.append(f"{len(answered)} re-test{'' if len(answered) == 1 else 's'} answered")
     return " — ".join(parts)
 
 

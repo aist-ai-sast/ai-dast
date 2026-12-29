@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BeforeValidator
 
 from dastlib.domain.domain_base import ArtifactModel, Count, Flag, Loose, Mapping, Rows, Text, Texts
+from dastlib.domain.retest_models import RetestSubject
 from dastlib.domain.stand_models import StandOption
 from dastlib.domain.workflow_models import LaunchMode
 
@@ -76,6 +77,7 @@ class LaunchInvocation(ArtifactModel):
     hosts: Text = ""
     env_rules: Text = ""
     note: Text = ""
+    retest: Rows[RetestSubject] = []
 
 
 class WorkflowLaunch(ArtifactModel):

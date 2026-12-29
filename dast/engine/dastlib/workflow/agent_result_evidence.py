@@ -113,29 +113,33 @@ def validate_check_payload(runs_dir, run_id, job, results):
 
 
 def _refuse_inadequate_decision_trace(verdict, decision):
-    """A confirmed vuln carries a trace that EXPLAINS it, judged by the predicate its readers apply.
+    """Refuse a `vuln` whose trace the audit would reject, while its author can still correct it."""
+    if verdict.status == VerdictStatus.VULN:
+        _require_decision_trace(verdict, decision)
 
-    `DecisionTrace` is the bar the Phase-6 wave barrier and the audit hold a vuln to. Asking here only
-    whether a trace EXISTS admits one they will reject, and the author is told a wave later — when
-    their own job has closed and the remedy is a repair job. Applying the same bar at the earliest
-    point puts the refusal in front of whoever can still fix it.
 
-    The unmet conditions are asked of the trace rather than re-derived here: the refusal text is the
-    one corrective turn a re-dispatched session gets, so a condition this module did not know about
-    would cost that session a message naming nothing.
-    """
-    if verdict.status != VerdictStatus.VULN:
-        return
+def _require_decision_trace(verdict, decision):
     if decision is None:
         raise AgentResultInvalid(
-            f"check {verdict.check_id} settles `vuln` with no decision trace; a confirmed finding carries one"
+            f"check {verdict.check_id} settles `{verdict.status}` with no decision trace, and this answer carries one"
         )
     unmet = decision.inadequacy_reasons()
-    if not unmet:
-        return
-    raise AgentResultInvalid(
-        f"check {verdict.check_id} settles `vuln` with a decision trace the audit rejects: " + "; ".join(unmet)
-    )
+    if unmet:
+        raise AgentResultInvalid(
+            f"check {verdict.check_id} settles `{verdict.status}` with a decision trace the audit rejects: "
+            + "; ".join(unmet)
+        )
+
+
+def refuse_unproven_retest(verdict, decision):
+    """Refuse a "fixed" nothing demonstrates, and a partial fix stated on a verdict that leaves nothing open."""
+    if verdict.status == VerdictStatus.SAFE:
+        _require_decision_trace(verdict, decision)
+    if verdict.fixed_part.strip() and verdict.status != VerdictStatus.VULN:
+        raise AgentResultInvalid(
+            f"check {verdict.check_id} states `fixed_part` on a `{verdict.status}` verdict; a partial fix leaves the "
+            "defect `vuln`, and a complete one is `safe` with `fixed_part` blank"
+        )
 
 
 def _refuse_safe_from_an_unusable_channel(runs_dir, run_id, job, verdict):

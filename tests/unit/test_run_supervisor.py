@@ -1444,7 +1444,7 @@ def test_a_working_run_says_so_on_its_own_clock(isolated_dast, monkeypatch, tmp_
     assert "min elapsed" in heartbeats[0]
     # Where the run has got to and what it has decided, both read from its own artifacts: a bare elapsed
     # time says only that the reader is alive, which is not what an operator is asking.
-    assert "phase 6 — depth: floor, explore, discovery" in heartbeats[0]
+    assert "phase 6 — checks & discovery" in heartbeats[0]
     assert "verdicts 1 safe, 2 vuln" in heartbeats[0]
 
 
@@ -1652,7 +1652,7 @@ def test_the_reader_gives_each_run_record_to_the_phrase_that_reports_it(isolated
         json.dumps(
             {
                 "run_id": run_id,
-                "phase": "5",
+                "phase": "6",
                 "updated_at": "2026-08-12T00:00:00",
                 "coverage": {
                     "unit": "endpoint",
@@ -1671,7 +1671,7 @@ def test_the_reader_gives_each_run_record_to_the_phrase_that_reports_it(isolated
         json.dumps(
             {
                 "last_closed_phase": {
-                    "phase": "5",
+                    "phase": "4",
                     "at": "2026-08-12T00:10:00",
                     "calls": 12,
                     "tokens": 120000,
@@ -1726,7 +1726,9 @@ def test_the_reader_gives_each_run_record_to_the_phrase_that_reports_it(isolated
         "[INFO] endpoint coverage: 17 discovered, 3 reachable, 2 analysed of 2 planned — b-example-com"
         in handle.log_lines
     )
-    assert "[INFO] step 5 done — regression — 12 model calls, 120k tokens (33% of run so far)" in handle.log_lines
+    assert (
+        "[INFO] step 4 done — drift & check plan — 12 model calls, 120k tokens (33% of run so far)" in handle.log_lines
+    )
     assert "[INFO] job row-floor-AUTHZ-cross-tenant finished: success" in handle.log_lines
 
 

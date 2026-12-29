@@ -32,7 +32,7 @@ from dastlib.findings import (
 from dastlib.registry import targets as targets_mod
 from dastlib.reporting import evidence as evidence_mod, hub_projection as hub_projection_mod
 from dastlib.reporting.command_display import describe_step
-from dastlib.run import activity_writer as activity_writer_mod
+from dastlib.run import activity_writer as activity_writer_mod, artifact_facts as artifact_facts_mod
 from dastlib.store import history_runtime as history_runtime_mod
 
 
@@ -266,7 +266,8 @@ def _previous_same_target_run(db_connection, run_id, target_name, *, runs_dir):
     ordered_run_ids = history_runtime_mod.ordered_runs(db_connection)
     previous_run_id = None
     if run_id in ordered_run_ids and ordered_run_ids.index(run_id) > 0:
-        for candidate_run_id in reversed(ordered_run_ids[: ordered_run_ids.index(run_id)]):
+        earlier = artifact_facts_mod.assessments(runs_dir, ordered_run_ids[: ordered_run_ids.index(run_id)])
+        for candidate_run_id in reversed(earlier):
             if not target_name or (run_folder.meta(runs_dir, candidate_run_id).get("target") or "") == target_name:
                 previous_run_id = candidate_run_id
                 break

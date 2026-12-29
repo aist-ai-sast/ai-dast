@@ -25,11 +25,7 @@ class PlanRowStatus(StrEnum):
     RUNNING = "running"
     DONE = "done"
     BLOCKED = "blocked"
-    #: A row this run's scope excludes. Phase 6 launches rows whose status is `pending`, so this is what
-    #: settles a prior finding without spending a check-runner on it.
-    OUT_OF_SCOPE = "out-of-scope"
-    #: A row that is in scope but not due: an explore item this rotation skipped, or a prior finding still
-    #: inside its regression cooldown or past the run's share of them.
+    #: A row that is in scope but not due: work this run's rotation or budget left to a later one.
     DEFERRED_ROTATION = "deferred-rotation"
     #: A row whose check REQUIRES a value this run will never supply — the callback host on a run with no
     #: channel, the second principal on a target whose spec declares one. The skill declares what it needs,
@@ -56,10 +52,12 @@ SETTLED_PLAN_ROW_STATUSES = tuple(status for status in PlanRowStatus if status n
 
 
 class RunType(StrEnum):
-    """How much of the worklist a run takes on: the whole explore menu, or a rotation slice of it."""
+    """What worklist a run takes on: the whole explore menu, a rotation slice of it, or only the findings it
+    was launched to re-test."""
 
     DEEP = "deep"
     LIGHT = "light"
+    RETEST = "retest"
 
 
 class RunPhase(StrEnum):
@@ -75,7 +73,6 @@ class RunPhase(StrEnum):
     SNAPSHOT = "2"
     PRECONDITIONS = "3"
     PLAN = "4"
-    REGRESSION = "5"
     DEPTH = "6"
     VERIFY = "7"
     PROD_VALIDATION = "7b"
@@ -92,7 +89,7 @@ class PlanSection(StrEnum):
 
     FLOOR = "floor"
     EXPLORE = "explore"
-    REGRESSION = "regression"
+    RETEST = "retest"
     CHANGE_DRIVEN = "change_driven"
 
 
@@ -102,7 +99,7 @@ class PlanSection(StrEnum):
 SECTION_PHASE = {
     PlanSection.FLOOR: RunPhase.DEPTH,
     PlanSection.EXPLORE: RunPhase.DEPTH,
-    PlanSection.REGRESSION: RunPhase.REGRESSION,
+    PlanSection.RETEST: RunPhase.DEPTH,
     PlanSection.CHANGE_DRIVEN: RunPhase.DEPTH,
 }
 
@@ -122,7 +119,7 @@ class PlanRowOrigin(StrEnum):
     REQUIRED = "required"
     SCENARIO = "scenario"
     EXPLORATION = "exploration"
-    REGRESSION = "regression"
+    RETEST = "retest"
     CHANGE_ANALYSIS = "change-analysis"
     CHANGE_ANALYSIS_ENDPOINT = "change-analysis-endpoint"
     BACKLOG = "backlog"
@@ -134,8 +131,7 @@ PHASE_NAMES = {
     RunPhase.SNAPSHOT: "snapshot & logging canary",
     RunPhase.PRECONDITIONS: "preconditions",
     RunPhase.PLAN: "drift & check plan",
-    RunPhase.REGRESSION: "regression",
-    RunPhase.DEPTH: "depth: floor, explore, discovery",
+    RunPhase.DEPTH: "checks & discovery",
     RunPhase.VERIFY: "verify",
     RunPhase.PROD_VALIDATION: "prod cross-validation",
     RunPhase.AUDIT: "audit, report, durability",
@@ -312,11 +308,11 @@ class PlanRow(ArtifactModel):
     model_config = ConfigDict(frozen=False, validate_assignment=True)
 
     id: Text = ""
-    #: Historical/source check id carried by a regression row.  The current row's ``id`` registers this
+    #: Historical/source check id carried by a re-test row.  The current row's ``id`` registers this
     #: run's work and is what its verdict records as ``check_id``; this field never addresses a verdict.
     check_id: Text = ""
     #: Exact business-result identity only when this row already names a known result (principally a
-    #: regression).  A new floor/exploration/change hypothesis leaves it blank because its claimant authors
+    #: re-test).  A new floor/exploration/change hypothesis leaves it blank because its claimant authors
     #: the stable result statement after investigating; blank here never makes ``check_id`` optional.
     item: Text = ""
     skill: Text = ""
@@ -325,6 +321,8 @@ class PlanRow(ArtifactModel):
     status: Status = PlanRowStatus.PENDING
     source_run: Text = ""
     source_date: Text = ""
+    #: The verdict that recorded the finding in `source_run`; `check_id` alone may name one per asset there.
+    source_verdict_id: Text = ""
     last_tested: Text = ""
     #: Persisted as `from`, because `from` is a Python keyword. A `PlanRowOrigin` member when the planner
     #: writes it, kept as text because a stored plan is read back whatever it recorded.
@@ -461,7 +459,8 @@ class CheckPlan(ArtifactModel):
     tracker_status: Text = ""
     floor: Rows[PlanRow] = []
     explore: Rows[PlanRow] = []
-    regression: Rows[PlanRow] = []
+    #: The findings a re-test run was asked about.
+    retest: Rows[PlanRow] = []
     change_driven: Rows[PlanRow] = []
     updated_at: OmitWhenBlank[Text] = ""
     #: When `plan-build` materialised this plan; blank for the placeholder a run is created with, whose empty

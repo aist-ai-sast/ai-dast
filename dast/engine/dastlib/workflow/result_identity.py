@@ -12,6 +12,7 @@ from dastlib.domain import (
     check_result_models,
     workflow_models as workflow_models_mod,
 )
+from dastlib.domain.plan_models import PlanRowOrigin
 from dastlib.domain.workflow_models import VERDICT_AUTHORING_CONTRACTS, AgentContractName, JobStatus
 from dastlib.run import plan_persistence as plan_persistence_mod
 
@@ -76,6 +77,12 @@ def registered_check_source(runs_dir, run_id, check_id, *, load_json=None):
     matches = []
     for row in plan.all_rows():
         if row.id == source_id and str(row.origin or "").strip():
+            # A re-test asks the question of the work that found the defect, so its verdict keeps that
+            # finding's key and the history reads both as one finding.
+            asked = (
+                registered_check_source(runs_dir, row.source_run, row.check_id, load_json=load_json)
+                if row.origin == PlanRowOrigin.RETEST and row.source_run not in ("", run_id) else None
+            )
             matches.append(
                 RegisteredCheckSource(
                     kind=RegisteredWorkKind.PLAN,
@@ -86,7 +93,7 @@ def registered_check_source(runs_dir, run_id, check_id, *, load_json=None):
                     assets=(row.target,) if row.target else (),
                     skill=row.skill,
                     repository=row.repository,
-                    definition=["plan", row.id, row.skill],
+                    definition=asked.definition if asked is not None else ["plan", row.id, row.skill],
                 )
             )
     ledger = workflow_models_mod.JobLedger.model_validate(read(run_folder.workflow_jobs_file(runs_dir, run_id), {}))
@@ -131,22 +138,6 @@ def memoizing_json_reader():
         return parsed[path]
 
     return read
-
-
-def registered_check_sources(runs_dir, addresses):
-    """The registered work each `(run_id, check_id)` names, in order; `None` where none resolves.
-
-    The work itself rather than one field of it, so a caller can tell "that run's plan no longer
-    registers this" from "the work registers no check" — two different things to tell an operator —
-    and can carry the repository beside the check, which is what makes a source-reading re-test
-    bindable on a target naming several.
-
-    Batched because the caller asks about many verdicts at once and each answer reads the whole plan
-    and ledger of the run that recorded it.
-    """
-    read = memoizing_json_reader()
-    return tuple(registered_check_source(runs_dir, run_id, check_id, load_json=read)
-                 for run_id, check_id in addresses)
 
 
 def finding_key(source, target):

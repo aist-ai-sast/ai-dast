@@ -121,7 +121,6 @@ def audit_requirements():
 
 
 finding_assets = fixed_host_mod.finding_assets
-prior_finding_assets = fixed_host_mod.prior_finding_assets
 
 
 def command_assets(spec, *, workspace_dir, command_texts):

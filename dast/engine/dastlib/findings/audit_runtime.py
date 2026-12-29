@@ -20,6 +20,7 @@ from dastlib.domain import (
     report_models as report_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.workflow_models import DerivedQueueName
 from dastlib.findings import (
     agent_attribution as agent_attribution_mod,
     audit_operational_commands as operational_commands_mod,
@@ -36,11 +37,10 @@ from dastlib.run import (
     activity_writer as activity_writer_mod,
     command_assets as command_assets_mod,
     lifecycle as lifecycle_mod,
-    plan_persistence as plan_persistence_mod,
 )
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 from dastlib.store import indexing as indexing_mod
-from dastlib.workflow import launch_authority as launch_authority_mod
+from dastlib.workflow import facts as workflow_facts_mod, launch_authority as launch_authority_mod
 
 _transcript_epoch = transcript_reconciliation_mod._transcript_epoch
 _run_window_start = transcript_reconciliation_mod._run_window_start
@@ -130,7 +130,6 @@ class AuditAssessment:
     plan_built: bool
     missing_required_check_ids: tuple[str, ...]
     unplaced_items: object
-    settled_regression_rows: tuple
     cve_research_evidenced: bool
     vuln_verdict_count: int
     missing_decision_items: tuple[str, ...]
@@ -154,7 +153,6 @@ class AuditTargetAssessment:
     plan_built: bool
     missing_required_check_ids: tuple[str, ...]
     unplaced_items: object
-    settled_regression_rows: tuple
     exploration_metrics: report_models_mod.ExplorationMetrics | None
     cve_research_evidenced: bool
     prod_validation_required: bool
@@ -284,18 +282,7 @@ def _unplaced_verdicts(db_connection, run_id, target_name, target_spec, requirem
     )
 
 
-def _settled_regression_rows(runs_dir, run_id):
-    """Return settled regression rows as ``(id, asset, reason)`` tuples."""
-    plan = plan_persistence_mod.load_plan(runs_dir, run_id)
-    return [
-        (row.id, row.target or "?", row.rationale or "no reason recorded")
-        for row in plan.regression
-        if row.status in plan_models_mod.SETTLED_PLAN_ROW_STATUSES
-    ]
-
-
 _print_unplaced_verdict_summary = audit_rendering_mod._print_unplaced_verdict_summary
-_print_settled_regression_summary = audit_rendering_mod._print_settled_regression_summary
 _print_cve_research_summary = audit_rendering_mod._print_cve_research_summary
 _print_known_issues_warning = audit_rendering_mod._print_known_issues_warning
 
@@ -546,7 +533,7 @@ def _audit_target(db_connection, run_id, target_name, target_spec, requirements,
     lost = missing_published_results(layout.runs_dir, run_id)
     if not target_name:
         return AuditTargetAssessment(
-            plan_built=True, missing_required_check_ids=lost, unplaced_items=None, settled_regression_rows=(),
+            plan_built=True, missing_required_check_ids=lost, unplaced_items=None,
             exploration_metrics=None, cve_research_evidenced=True, prod_validation_required=False,
             has_prod_tier=False,
         )
@@ -560,18 +547,18 @@ def _audit_target(db_connection, run_id, target_name, target_spec, requirements,
         requirements,
         workspace_dir=layout.operator_workspace_dir,
     )
-    settled_regression_rows = tuple(_settled_regression_rows(layout.runs_dir, run_id))
     exploration_metrics = run_insights_mod.exploration_metrics(db_connection, run_id, runs_dir=layout.runs_dir)
+    work = workflow_facts_mod.run_work(layout.runs_dir, run_id)
     return AuditTargetAssessment(
         plan_built=required_check_ids is not None,
         missing_required_check_ids=tuple(dict.fromkeys([
             *lost, *(check_id for check_id in required_check_ids or () if check_id not in covered_check_ids),
         ])),
         unplaced_items=unplaced_items,
-        settled_regression_rows=settled_regression_rows,
         exploration_metrics=exploration_metrics,
-        cve_research_evidenced=exploration_metrics.cve_research_evidenced,
-        prod_validation_required=prod_validation_applies(requirements, target_spec),
+        cve_research_evidenced=not work.research or exploration_metrics.cve_research_evidenced,
+        prod_validation_required=(
+            DerivedQueueName.PRODVAL in work.queues and prod_validation_applies(requirements, target_spec)),
         has_prod_tier=bool(target_spec and target_spec.capabilities().has_prod_tier),
     )
 
@@ -595,7 +582,7 @@ def _audit_remaining_gates(db_connection, run_id, *, layout, load_spec, known_fa
         reports_dir=layout.reports_dir,
         load_spec=load_spec,
         known_families=known_families,
-    )
+    ) if DerivedQueueName.REPORT in workflow_facts_mod.run_work(layout.runs_dir, run_id).queues else []
     aist_report_applies, aist_report_ok, aist_report_reason = _aist_report_gate(layout.runs_dir, run_id)
     return AuditRemainingGates(
         extra_check_count,
@@ -715,7 +702,6 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
         plan_built=target.plan_built,
         missing_required_check_ids=target.missing_required_check_ids,
         unplaced_items=target.unplaced_items,
-        settled_regression_rows=target.settled_regression_rows,
         cve_research_evidenced=target.cve_research_evidenced,
         vuln_verdict_count=remaining.vuln_verdict_count,
         missing_decision_items=remaining.missing_decision_items,

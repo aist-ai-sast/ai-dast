@@ -23,8 +23,7 @@ def _arm_tracker_run(isolated_dast, run_id="tracker-run", resolved=None):
                     "queries": [
                         {
                             "id": "open-security",
-                            "purposes": ["dedup", "regression"],
-                            "skill": "web-vuln-hunter",
+                            "purposes": ["dedup"],
                             "require_asset_match": True,
                             "jql": (
                                 'project = SEC AND summary ~ "literal ORDER BY token" '
@@ -207,13 +206,9 @@ def test_tracker_record_refuses_noncanonical_or_conflicting_identity(isolated_da
         assert status == (4 if refusal == "conflict" else 3), refusal
 
 
-#: The two tracker queries a spec declares, in spec order.
-_BOTH_TRACKER_QUERIES = ("recent-target-mentions", "active-security-issues")
-
 #: A target declaring the tracker shape these cases are about: asset aliases, and two queries whose
-#: purposes are `dedup` only. Declared here rather than loaded from the registry — the cases opt one
-#: query into `regression` and assert what that changes, so a registry edit to a live target's
-#: `purposes` would decide the outcome instead.
+#: purposes are `dedup` only. Declared here rather than loaded from the registry, so an edit to a live
+#: target's queries does not decide the outcome.
 _TRACKED_SPEC = """\
 name: orbit-backend
 description: Synthetic backend whose tracker block carries the two queries these cases read.
@@ -280,16 +275,8 @@ required_checks: []
 """
 
 
-def _arm_shipped_target_run(isolated_dast, target_name="orbit-backend", run_id="monthly-tracker-run",
-                            *, regression_queries=()):
-    """Arm a run on the tracked spec this module declares.
-
-    `regression_queries` names the armed snapshot's queries, by id, that this case opts into the
-    `regression` purpose. A spec declares `dedup` only — turning a tracked issue into a re-test row
-    needs an asset binding a tokenising `text ~` search cannot promise — so a case that exercises that
-    mechanism states its own opt-in. Naming the queries rather than opting all of them in is what lets
-    a case assert that purposes stay bound per query, which opting in wholesale silently erases.
-    """
+def _arm_shipped_target_run(isolated_dast, target_name="orbit-backend", run_id="monthly-tracker-run"):
+    """Arm a run on the tracked spec this module declares."""
     isolated_dast.add_target(
         target_name, _TRACKED_ESTATE_SPEC if target_name == "estate" else _TRACKED_SPEC)
     runtime = isolated_dast.load_runtime()
@@ -298,12 +285,6 @@ def _arm_shipped_target_run(isolated_dast, target_name="orbit-backend", run_id="
     snapshot.mkdir(parents=True)
     spec = runtime.load_spec(target_name)
     armed = spec.to_dict()
-    for query in armed.get("tracker", {}).get("queries") or []:
-        if query.get("id") in regression_queries and "regression" not in query.get("purposes", []):
-            query["purposes"] = [*query.get("purposes", []), "regression"]
-            # A regression query names the check that re-tests its issues, because a tracker issue
-            # records no work this engine performed and a re-test row is one methodology on one asset.
-            query["skill"] = "web-vuln-hunter"
     (snapshot / "target-spec.armed.json").write_text(json.dumps(armed), encoding="utf-8")
     (snapshot / "resolved-target.json").write_text(
         json.dumps(
@@ -409,12 +390,11 @@ def test_a_run_of_several_assets_matches_issues_on_every_assets_host(monkeypatch
     assert "admin.demo.example" in artifact["issues"][0]["matched_assets"]
 
 
-def test_monthly_target_syncs_jira_then_plans_and_queries_the_regression(monkeypatch, isolated_dast, capsys):
-    """The operator's business flow, armed from the shipped catalog exactly as a real run arms it.
+def test_monthly_target_syncs_jira_then_plans_and_queries_the_issues(monkeypatch, isolated_dast, capsys):
+    """The operator's business flow, armed on the tracked spec this module declares.
 
-    The catalog declares `purposes: [dedup]`, so what this flow delivers is dedup CONTEXT: the issue is
-    collected, redacted, queryable and recorded as complete, and it plans no re-test row. Arming this
-    case with a purpose no shipped spec declares would certify a flow no target can perform.
+    What this flow delivers is dedup context: the issue is collected, redacted, queryable and recorded as
+    complete.
     """
     isolated_dast.run("init")
     runtime, run = _arm_shipped_target_run(isolated_dast)
@@ -450,7 +430,7 @@ def test_monthly_target_syncs_jira_then_plans_and_queries_the_regression(monkeyp
                 {
                     "key": "SEC-43",
                     "fields": {
-                        "summary": "A second api.demo.example regression",
+                        "summary": "A second api.demo.example issue",
                         "status": {"name": "Open", "statusCategory": {"name": "In Progress"}},
                         "priority": {"name": "Medium"},
                         "updated": "2026-08-19T10:00:00.000+0000",
@@ -488,20 +468,6 @@ def test_monthly_target_syncs_jira_then_plans_and_queries_the_regression(monkeyp
     keyed_result = isolated_dast.run("tracker-issues", "monthly-tracker-run", "--key", "SEC-43")
     keyed = json.loads(keyed_result.stdout)["issues"]
     assert [issue["key"] for issue in keyed] == ["SEC-43"]
-
-    rows = isolated_dast.load_command("plan-rows", runtime=runtime)
-    assert rows(Namespace(run_id="monthly-tracker-run", section="regression", status="pending")) == 0
-    planned = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    # The shipped stance, asserted here rather than left to the mechanism cases: a tracked issue is dedup
-    # context, and a `text ~` match on a hostname is not an asset binding a re-test row may rest on.
-    assert [row["id"] for row in planned if row["id"].startswith("REG-JIRA-")] == [], (
-        "the shipped catalog planned a Jira-derived re-test row")
-    assert all(
-        query.get("purposes") == ["dedup"]
-        for query in (runtime.load_spec("orbit-backend").tracker.get("queries") or [])
-    ), "a shipped tracker query declares a purpose beyond dedup"
-    # What makes the empty list above a statement rather than a vacuous pass is that the issue WAS
-    # collected: it is queryable as dedup two assertions up, and it is in the artifact three below.
 
     artifact_text = (run / "artifacts" / "jira-known-issues.json").read_text()
     plan_text = (run / "plan" / "check-plan.json").read_text()
@@ -598,12 +564,11 @@ def test_tracker_consumers_refuse_before_the_monthly_sync(isolated_dast, capsys)
     assert invalid_limit.returncode != 0 and "must be at least 1" in invalid_limit.stderr
 
 
-def test_estate_jira_uses_the_run_frozen_selection_and_plans_each_asset(monkeypatch, isolated_dast, capsys):
+def test_estate_jira_uses_the_run_frozen_selection(monkeypatch, isolated_dast, capsys):
     """An estate selection belongs to one run: both configured JQL queries use that surface,
-    a shared issue keeps both purposes, and a later workspace selection cannot alter refresh."""
+    a shared issue keeps every asset binding, and a later workspace selection cannot alter refresh."""
     isolated_dast.run("init")
-    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="estate-tracker-run",
-                                            regression_queries=_BOTH_TRACKER_QUERIES)
+    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="estate-tracker-run")
     selection = isolated_dast.root / "scenario-output" / "selected-external-assets.json"
     selection.parent.mkdir(parents=True)
     selection.write_text(json.dumps({"all": ["edge-one.example", "https://edge-two.example/path"]}), encoding="utf-8")
@@ -656,7 +621,7 @@ def test_estate_jira_uses_the_run_frozen_selection_and_plans_each_asset(monkeypa
                     "key": "SEC-77",
                     "fields": {
                         # Jira may have matched a comment/environment field not retained in the compact artifact.
-                        # The exact per-asset request, not a local substring guess, owns the regression binding.
+                        # The exact per-asset request, not a local substring guess, owns the asset binding.
                         "summary": "Exposure confirmed by the environment record",
                         "status": {"name": "Open"},
                         "updated": "2026-08-20",
@@ -671,7 +636,7 @@ def test_estate_jira_uses_the_run_frozen_selection_and_plans_each_asset(monkeypa
     artifact = json.loads((run / "artifacts" / "jira-known-issues.json").read_text())
     issue = artifact["issues"][0]
     assert issue["matched_assets"] == ["edge-one.example", "edge-two.example"]
-    assert issue["purposes"] == ["dedup", "regression"]
+    assert issue["purposes"] == ["dedup"]
     assert artifact["issues"][1]["matched_assets"] == []
     assert len(rendered) == 8
     assert sum('text ~ "edge-one.example"' in jql for jql in rendered) == 4
@@ -684,19 +649,6 @@ def test_estate_jira_uses_the_run_frozen_selection_and_plans_each_asset(monkeypa
         )
         is None
     )
-    capsys.readouterr()
-    assert (
-        isolated_dast.load_command("plan-rows", runtime=runtime)(
-            Namespace(run_id="estate-tracker-run", section="regression", status="pending")
-        )
-        == 0
-    )
-    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert {row["target"] for row in rows if row["id"].startswith("REG-JIRA-SEC-77-")} == {
-        "edge-one.example",
-        "edge-two.example",
-    }
-    assert not any("SEC-78" in row["id"] or row["target"] == "estate" for row in rows)
 
     selection.write_text(json.dumps({"all": ["other-run.example"]}), encoding="utf-8")
     assert (
@@ -742,14 +694,13 @@ def test_estate_jira_uses_the_run_frozen_selection_and_plans_each_asset(monkeypa
     assert frozen["all"] == ["edge-one.example", "https://edge-two.example/path"]
 
 
-def test_one_host_estate_keeps_target_alias_for_dedup_without_inventing_a_regression_host(
+def test_one_host_estate_keeps_target_alias_for_dedup_without_inventing_a_host(
     monkeypatch, isolated_dast, capsys
 ):
     """A target-wide inventory ticket is useful dedup context, but it cannot claim that the run's
     sole selected endpoint is the affected host unless that endpoint's own JQL clause returned it."""
     isolated_dast.run("init")
-    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="one-host-estate",
-                                            regression_queries=_BOTH_TRACKER_QUERIES)
+    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="one-host-estate")
     selection = isolated_dast.root / "scenario-output" / "one-host.json"
     selection.parent.mkdir(parents=True)
     selection.write_text(json.dumps({"all": ["only-edge.example"]}), encoding="utf-8")
@@ -791,29 +742,18 @@ def test_one_host_estate_keeps_target_alias_for_dedup_without_inventing_a_regres
         )
         is None
     )
-    capsys.readouterr()
-    assert (
-        isolated_dast.load_command("plan-rows", runtime=runtime)(
-            Namespace(run_id="one-host-estate", section="regression", status="pending")
-        )
-        == 0
-    )
-    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert any("SEC-HOST" in row["id"] and row["target"] == "only-edge.example" for row in rows)
-    assert not any("SEC-ALIAS" in row["id"] for row in rows)
 
 
-def test_estate_partial_fanout_preserves_purpose_asset_binding_and_query_limit(monkeypatch, isolated_dast, capsys):
-    """A bounded estate collection may degrade differently per asset and JQL purpose. The run
-    keeps at most the configured number of issues per reviewed query and only plans the asset that
-    a successful regression request actually associated with the shared ticket."""
+def test_estate_partial_fanout_preserves_asset_binding_and_query_limit(monkeypatch, isolated_dast, capsys):
+    """A bounded estate collection may degrade differently per asset and query. The run
+    keeps at most the configured number of issues per reviewed query and binds a ticket only to an
+    asset whose own request returned it."""
     isolated_dast.run("init")
-    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="bounded-estate",
-                                            regression_queries=("active-security-issues",))
+    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="bounded-estate")
     runtime.settings.org["tracker"]["max_issues_per_query"] = 1
     selection = isolated_dast.root / "scenario-output" / "bounded-assets.json"
     selection.parent.mkdir(parents=True)
-    selection.write_text(json.dumps({"all": ["dedup-only.example", "regression.example"]}), encoding="utf-8")
+    selection.write_text(json.dumps({"all": ["dedup-only.example", "active-only.example"]}), encoding="utf-8")
 
     def issue(key):
         return {"key": key, "fields": {"summary": f"Jira row {key}", "status": {"name": "Open"}}}
@@ -828,16 +768,16 @@ def test_estate_partial_fanout_preserves_purpose_asset_binding_and_query_limit(m
                 term in jql
                 for term in (
                     'text ~ "dedup-only.example"',
-                    'text ~ "regression.example"',
+                    'text ~ "active-only.example"',
                 )
             ):
-                return [issue("SEC-SHARED"), issue("SEC-RECENT-EXTRA" if recent else "SEC-REGRESSION-EXTRA")]
+                return [issue("SEC-SHARED"), issue("SEC-RECENT-EXTRA" if recent else "SEC-ACTIVE-EXTRA")]
             if 'text ~ "dedup-only.example"' in jql:
                 if not recent:
-                    raise tracker_mod.atlassian_mod.AtlassianError("regression view unavailable for A")
+                    raise tracker_mod.atlassian_mod.AtlassianError("active view unavailable for A")
                 return [issue("SEC-SHARED")]
-            if 'text ~ "regression.example"' in jql:
-                return [issue("SEC-RECENT-EXTRA")] if recent else [issue("SEC-SHARED"), issue("SEC-REGRESSION-EXTRA")]
+            if 'text ~ "active-only.example"' in jql:
+                return [issue("SEC-RECENT-EXTRA")] if recent else [issue("SEC-SHARED"), issue("SEC-ACTIVE-EXTRA")]
             return []
 
     monkeypatch.setattr(tracker_mod.atlassian_mod, "client_from_org", lambda org, service: PartlyAvailableJira())
@@ -852,10 +792,10 @@ def test_estate_partial_fanout_preserves_purpose_asset_binding_and_query_limit(m
     assert [query["issue_count"] for query in artifact["queries"]] == [1, 1]
     assert all(query["truncated"] for query in artifact["queries"])
     shared = next(issue for issue in artifact["issues"] if issue["key"] == "SEC-SHARED")
-    assert shared["matched_assets"] == ["dedup-only.example", "regression.example"]
+    assert shared["matched_assets"] == ["dedup-only.example", "active-only.example"]
     assert {(match["asset"], tuple(match["purposes"])) for match in shared["matches"] if match["asset"]} == {
         ("dedup-only.example", ("dedup",)),
-        ("regression.example", ("dedup", "regression")),
+        ("active-only.example", ("dedup",)),
     }
     assert any("ordered result exceeded" in failure for failure in artifact["failures"])
 
@@ -867,21 +807,21 @@ def test_estate_partial_fanout_preserves_purpose_asset_binding_and_query_limit(m
                 run_id="bounded-estate",
                 key="",
                 asset="dedup-only.example",
-                purpose="regression",
+                purpose="dedup",
                 candidate="",
                 limit=20,
             )
         )
         == 0
     )
-    assert json.loads(capsys.readouterr().out)["issues"] == []
+    assert [row["key"] for row in json.loads(capsys.readouterr().out)["issues"]] == ["SEC-SHARED"]
     assert (
         query(
             Namespace(
                 run_id="bounded-estate",
                 key="",
-                asset="regression.example",
-                purpose="regression",
+                asset="active-only.example",
+                purpose="dedup",
                 candidate="",
                 limit=20,
             )
@@ -896,24 +836,13 @@ def test_estate_partial_fanout_preserves_purpose_asset_binding_and_query_limit(m
         )
         is None
     )
-    capsys.readouterr()
-    assert (
-        isolated_dast.load_command("plan-rows", runtime=runtime)(
-            Namespace(run_id="bounded-estate", section="regression", status="pending")
-        )
-        == 0
-    )
-    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    jira_rows = [row for row in rows if row["id"].startswith("REG-JIRA-")]
-    assert [(row["id"], row["target"]) for row in jira_rows] == [("REG-JIRA-SEC-SHARED", "regression.example")]
 
 
 def test_estate_query_limit_keeps_jira_order_across_selected_assets(monkeypatch, isolated_dast, capsys):
     """When only one active issue may be retained, the reviewed JQL's global priority order wins;
     the first selected asset must not displace a higher-ranked issue belonging to a later asset."""
     isolated_dast.run("init")
-    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="ordered-estate",
-                                            regression_queries=_BOTH_TRACKER_QUERIES)
+    runtime, run = _arm_shipped_target_run(isolated_dast, target_name="estate", run_id="ordered-estate")
     runtime.settings.org["tracker"]["max_issues_per_query"] = 1
     selection = isolated_dast.root / "scenario-output" / "ordered-assets.json"
     selection.parent.mkdir(parents=True)
@@ -968,24 +897,14 @@ def test_estate_query_limit_keeps_jira_order_across_selected_assets(monkeypatch,
         )
         is None
     )
-    capsys.readouterr()
-    assert (
-        isolated_dast.load_command("plan-rows", runtime=runtime)(
-            Namespace(run_id="ordered-estate", section="regression", status="pending")
-        )
-        == 0
-    )
-    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    jira_rows = [row for row in rows if row["id"].startswith("REG-JIRA-")]
-    assert [(row["id"], row["target"]) for row in jira_rows] == [("REG-JIRA-SEC-CRITICAL", "later-critical.example")]
 
 
 def test_partial_jira_input_stays_usable_and_visible_to_plan_audit_and_inventory(monkeypatch, isolated_dast, capsys):
-    """One Jira view being unavailable must retain the other view's regression work while every
+    """One Jira view being unavailable must retain the other view's issues while every
     downstream operator surface continues to say that the known-issues input is partial."""
     isolated_dast.run("init")
     runtime, run = _arm_shipped_target_run(
-        isolated_dast, run_id="partial-jira", regression_queries=_BOTH_TRACKER_QUERIES)
+        isolated_dast, run_id="partial-jira")
 
     class PartlyAvailableJira:
         site_url = "https://tracker.example"
@@ -1024,14 +943,6 @@ def test_partial_jira_input_stays_usable_and_visible_to_plan_audit_and_inventory
         is None
     )
     assert json.loads((run / "plan" / "check-plan.json").read_text())["tracker_status"] == "partial"
-    capsys.readouterr()
-    assert (
-        isolated_dast.load_command("plan-rows", runtime=runtime)(
-            Namespace(run_id="partial-jira", section="regression", status="pending")
-        )
-        == 0
-    )
-    assert "REG-JIRA-SEC-AVAILABLE" in capsys.readouterr().out
 
     isolated_dast.load_command("check", runtime=runtime)(
         Namespace(

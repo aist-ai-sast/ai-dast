@@ -216,7 +216,7 @@ function Changed() {
 function Regression() {
   const r = D.regression || [];
   if (!r.length) return html`<p className=note>No prior findings tracked for regression on this run.</p>`;
-  const col = {fixed:"var(--safe)", open:"var(--vuln)", regressed:"var(--unv)", inconclusive:"var(--inc)"};
+  const col = {fixed:"var(--safe)", open:"var(--vuln)", regressed:"var(--unv)", "partly-fixed":"var(--unv)", inconclusive:"var(--inc)"};
   return html`<table className=t><tr><th>Finding</th><th>Status this run</th></tr>
     ${r.map((x,i)=>html`<tr key=${i}><td>${x.finding}</td>
       <td style=${{fontWeight:700, color:col[x.status]||"#333"}}>${x.status}</td></tr>`)}</table>`;

@@ -31,22 +31,23 @@ def _discovery_artifact_payload(runs_dir, run_id):
 
 
 def floor_check_ids(runs_dir, run_id):
-    """The floor THIS run is accountable for — its materialised plan's floor — or `None` when the run never
-    built its plan, so the floor it owed is unknown.
+    """The checks THIS run is accountable for — its plan's floor and the findings it
+    re-tests — or `None` when the run never built its plan, so what it owed is unknown.
 
     `plan-build` writes the run's floor into `plan/check-plan.json`: the rows of the assets the run's tier
     addresses, or for a network target the rows generated per selected asset and skill. No spec-wide list
     stands in for an unbuilt plan: it would hold the run to every tier's rows, or to none at all.
 
-    A floor row the per-run budget deferred (`deferred-rotation`), or the scenario put out of scope, is
-    NOT part of what this run is accountable for: the limit outranks the floor, so the deferred rows are
-    left to the next run's own plan rather than owed here. Only the planner sets those settled statuses — an
-    agent cannot — so excluding them relaxes the gate for exactly the rows the engine itself deferred.
+    A floor row the per-run budget deferred (`deferred-rotation`) is NOT part of what this run is
+    accountable for: the limit outranks the floor, so the deferred rows are left to the next run's own plan
+    rather than owed here. Only the planner sets that status — an agent cannot — so excluding them
+    relaxes the gate for exactly the rows the engine itself deferred.
     """
     plan = plan_persistence_mod.load_built_plan(runs_dir, run_id)
     if plan is None:
         return None
-    return tuple(row.id for row in plan.floor if row.id and row.status not in plan_models_mod.SETTLED_PLAN_ROW_STATUSES)
+    settled = plan_models_mod.SETTLED_PLAN_ROW_STATUSES
+    return tuple(row.id for row in (*plan.floor, *plan.retest) if row.id and row.status not in settled)
 
 
 def cve_research_evidence(discovery_payload):

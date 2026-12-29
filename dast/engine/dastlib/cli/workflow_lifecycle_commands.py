@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from dastlib.cli.job_query import load_job
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.policy import CONNECTION_MODES
+from dastlib.domain.retest_models import RetestSubject
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import EventLevel, WorkflowOperation
 from dastlib.registry import targets as targets_mod
@@ -113,6 +115,19 @@ def run_workflow_status(args, runtime):
     return None
 
 
+def _retest_subjects(path):
+    """The findings a `--retest` file names; argparse reports what is wrong with it against the flag."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            rows = json.load(handle)
+    except (OSError, ValueError) as fault:
+        raise argparse.ArgumentTypeError(f"{path} is not a readable JSON file: {fault}") from fault
+    try:
+        return RetestSubject.requested(rows)
+    except ValueError as fault:
+        raise argparse.ArgumentTypeError(f"{path}: {fault}") from fault
+
+
 def configure_workflow_bootstrap(parser):
     parser.add_argument("run_id", nargs="?", default="", help="the run to prepare or resume")
     parser.add_argument("--target", default="", help="target for a new interactive run, or an admitted match")
@@ -132,6 +147,14 @@ def configure_workflow_bootstrap(parser):
     parser.add_argument("--scope", default="")
     parser.add_argument("--scope-file", dest="scope_is_file", action="store_true")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument(
+        "--retest",
+        type=_retest_subjects,
+        default=(),
+        metavar="FILE",
+        help="re-test findings instead of looking for new ones: a JSON list of objects naming `finding_id` and, "
+        "when needed, `source_run`, `address`, `note` and the exported `finding` itself",
+    )
     parser.add_argument(
         "--scenario-input",
         action="append",
@@ -174,6 +197,7 @@ def run_workflow_bootstrap(args, runtime, *, services):
                 scope=args.scope,
                 scope_is_file=args.scope_is_file,
                 limit=args.limit,
+                retest=tuple(getattr(args, "retest", ()) or ()),
                 objectives=tuple(getattr(args, "objective", ()) or ()),
                 validation_requirements=tuple(getattr(args, "validation_requirement", ()) or ()),
             ),

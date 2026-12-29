@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -136,6 +137,13 @@ class _Projection:
         self.work_dir = str(work_dir or "")
         self.draft_file = str(draft_file or "")
         self.hashes: dict[str, str] = {}
+        self._hashed_from = run_folder.run_dir(runs_dir, run_id)
+
+    def of_run(self, run_id):
+        """The same reader over an earlier run, recording what it reads beside this run's own inputs."""
+        earlier = copy.copy(self)
+        earlier.run_id = run_id
+        return earlier
 
     def json(self, path, *, required=False, default=None):
         checked = _assert_readable(path, self.boundary)
@@ -151,7 +159,7 @@ class _Projection:
             if required:
                 raise AgentInputBuildError(f"required prepared artifact is invalid: {path}: {error}") from error
             return unread(ArtifactReadState.DEGRADED, str(error))
-        relative = os.path.relpath(checked, run_folder.run_dir(self.runs_dir, self.run_id))
+        relative = os.path.relpath(checked, self._hashed_from)
         self.hashes[relative] = "sha256:" + hashlib.sha256(raw).hexdigest()
         return payload
 

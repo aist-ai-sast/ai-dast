@@ -26,6 +26,7 @@ from dastlib.domain.queue_control_models import (
 from dastlib.domain.queue_edit_fields import submittable_fields
 from dastlib.domain.queue_review_models import QuestionReview
 from dastlib.domain.workflow_models import (
+    DEFERRABLE_CONTRACTS,
     HELD_JOB_STATUSES,
     OPERATOR_EDITABLE_CONTRACTS,
     AttemptOutcome,
@@ -85,6 +86,11 @@ class WorkflowControlMixin:
     @staticmethod
     def _operator_editable(job):
         return job.executor == JobExecutor.AGENT and job.agent_contract in OPERATOR_EDITABLE_CONTRACTS
+
+    @staticmethod
+    def _disposition_actions(job):
+        """How an operator may take this work out of the run."""
+        return [QueueAction.CANCEL, *([QueueAction.DELAY] if job.agent_contract in DEFERRABLE_CONTRACTS else [])]
 
     def acknowledge_stopped(self, run_id, job_id, claim_token):
         """Host-only acknowledgement after the owned process namespace has exited.
@@ -236,6 +242,8 @@ class WorkflowControlMixin:
         if command.action is QueueAction.EDIT:
             self._edit_pending(run_id, ledger, job, command)
             return job.job_id, QueueReceiptStatus.APPLIED
+        if command.action not in self._disposition_actions(job):
+            raise JobInvalid(f"no later run takes up {job.agent_contract!s} work; cancel it instead")
         return job.job_id, self._request_disposition(ledger, job, action=command.action, reason=command.reason)
 
     def _admit_corrected_proposal(self, run_id, ledger, command, rejected):
@@ -437,11 +445,11 @@ class WorkflowControlMixin:
         if armed:
             jobs.extend(
                 scenario_steps.agent_job_for_step(step, authority)
-                for step in scenario.steps()
-                if step.seed_agent_job and facts.step_applies(scenario, step, spec=spec)
+                for step in facts.owed_steps(self.runs_dir, run_id, scenario, spec=spec)
+                if step.seed_agent_job
             )
             tracker_required = run_facts.report_tracker_required
-            for queue in queue_updates.owed_queues(scenario, spec):
+            for queue in queue_updates.owed_queues(self.runs_dir, run_id, scenario, spec):
                 jobs.extend(self.planned_queue_jobs(
                     run_id, queue, report_tracker_required=tracker_required, ledger=ledger, results=results,
                 ))

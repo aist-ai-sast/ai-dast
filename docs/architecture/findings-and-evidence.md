@@ -90,7 +90,8 @@ Before anything is published, the run is held against its own record. Each of th
 - a verdict whose evidence does not appear in the command log
 - a confirmed finding with no step-by-step trace of how it was reached
 - an inconclusive lead that owes a written report and has none
-- no evidenced search for newly published vulnerabilities against the deployed build
+- a finding a re-test was asked about and did not answer
+- no evidenced search for newly published vulnerabilities against the deployed build (not asked of a re-test)
 - a target specification that changed after the run began
 
 The reason this is mechanical rather than a matter of judgement is that judgement is exactly what

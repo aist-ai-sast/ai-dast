@@ -26,6 +26,7 @@ class CandidateExclusionCode(StrEnum):
     NO_ELIGIBLE_STAND = "NO_ELIGIBLE_STAND"
     MISSING_SAFETY_LABEL = "MISSING_SAFETY_LABEL"
     EXPLICITLY_DENIED = "EXPLICITLY_DENIED"
+    OTHER_STAND_REQUESTED = "OTHER_STAND_REQUESTED"
     REPOSITORY_MISMATCH = "REPOSITORY_MISMATCH"
     COMMIT_RESOLUTION_FAILED = "COMMIT_RESOLUTION_FAILED"
     DESCENDANT = "DESCENDANT"
@@ -145,6 +146,12 @@ class GitHistory(Protocol):
 
 
 def _eligible(candidate: StandCandidate, policy: StandEligibilityPolicy) -> CandidateExclusion | None:
+    if policy.stand_id and candidate.stand_id != policy.stand_id:
+        return CandidateExclusion(
+            stand_id=candidate.stand_id,
+            code=CandidateExclusionCode.OTHER_STAND_REQUESTED,
+            detail=f"the run was asked for on {policy.stand_id}",
+        )
     for label, denied_values in policy.denied_labels.items():
         if candidate.labels.get(label) in denied_values:
             return CandidateExclusion(

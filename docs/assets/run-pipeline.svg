@@ -24,7 +24,7 @@ SOFTWARE.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1160" height="770" viewBox="0 0 1160 770" role="img" aria-labelledby="title desc">
  <title id="title">How one DAST run proceeds</title>
- <desc id="desc">A run prepares before it probes: it resolves the target and tier, stops at a connection gate and an operator go-ahead, authenticates and restores history, then snapshots the target and proves its command logging works or aborts. It then compares against the previous run, builds a worklist, and re-tests prior findings. Testing runs four channels — the audited required-check floor, the target's exploration menu, discovery of fresh vulnerabilities, and checks driven by the source diff. Candidates are challenged for false positives, audited for evidence, and only then published and persisted. Verification drops refuted candidates; the audit downgrades unsupported verdicts and fails the run.</desc>
+ <desc id="desc">A run prepares before it probes: it resolves the target and tier, stops at a connection gate and an operator go-ahead, authenticates and restores history, then snapshots the target and proves its command logging works or aborts. It then compares against the previous run and builds a worklist. A re-test is a launch of its own that checks only the findings it was given. Testing runs four channels — the audited required-check floor, the target's exploration menu, discovery of fresh vulnerabilities, and checks driven by the source diff. Candidates are challenged for false positives, audited for evidence, and only then published and persisted. Verification drops refuted candidates; the audit downgrades unsupported verdicts and fails the run.</desc>
  <defs>
   <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0L0 6L9 3z" fill="#52616b"/></marker>
   <style>text{font-family:Arial,sans-serif;fill:#17212b}.h{font-size:19px;font-weight:700}.t{font-size:15px}.s{font-size:13px;fill:#52616b}.b{stroke:#52616b;stroke-width:1.5;rx:12}.l{stroke:#52616b;stroke-width:2;fill:none;marker-end:url(#a)}.c{stroke:#52616b;stroke-width:2;fill:none}.lane{fill:#f7f9fb;stroke:#d4dce3;stroke-width:1.5;rx:16}.chip{fill:#ffffff;fill-opacity:.92;stroke:#d4dce3;stroke-width:1}</style>
@@ -74,11 +74,10 @@ SOFTWARE.
  <circle cx="362" cy="293" r="11" class="chip"/><use href="#ico-branch" x="354" y="285" width="16" height="16" aria-hidden="true"/>
  <path d="M378 308L414 308" class="l"/>
  <rect x="414" y="280" width="300" height="56" class="b" fill="#edf5ff" stroke="#3f7d92"/>
- <text x="434" y="306" class="t">Build this run's worklist</text><text x="434" y="326" class="s">floor, exploration, regression, change-driven</text>
+ <text x="434" y="306" class="t">Build this run's worklist</text><text x="434" y="326" class="s">floor, exploration, change-driven</text>
  <circle cx="698" cy="293" r="11" class="chip"/><use href="#ico-list-check" x="690" y="285" width="16" height="16" aria-hidden="true"/>
- <path d="M714 308L750 308" class="l"/>
  <rect x="750" y="280" width="336" height="56" class="b" fill="#edf5ff" stroke="#3f7d92"/>
- <text x="770" y="306" class="t">Re-test prior findings in scope</text><text x="770" y="326" class="s">fixed, still open, or fixed and back again</text>
+ <text x="770" y="306" class="t">Or: re-test the findings it was given</text><text x="770" y="326" class="s">a separate launch, instead of the four channels</text>
  <circle cx="1070" cy="293" r="11" class="chip"/><use href="#ico-refresh" x="1062" y="285" width="16" height="16" aria-hidden="true"/>
 
  <rect x="50" y="376" width="1060" height="180" class="lane"/>
@@ -123,6 +122,6 @@ SOFTWARE.
  <rect x="640" y="724" width="236" height="34" class="b" fill="#f2f4f6" stroke="#8b98a4"/>
  <text x="660" y="746" class="s">downgraded; the run fails</text>
  <path d="M990 178L990 226L64 226L64 308L78 308" class="l"/>
- <path d="M960 336L960 366L64 366L64 465L78 465" class="l"/>
+ <path d="M564 336L564 366L64 366L64 465L78 465" class="l"/>
  <path d="M64 590L971 590" class="c"/><path d="M64 590L64 670L78 670" class="l"/>
 </svg>

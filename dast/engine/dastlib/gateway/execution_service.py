@@ -62,12 +62,12 @@ def _select_stand(request, operations, stand_resolution) -> _SelectedStand:
     the declared inventory."""
     command = request.command
     if stand_resolution is operations.resolution_type.NONE:
-        selection = operations.standless_selection()
+        selection = operations.standless_selection(request.environment)
         return _SelectedStand(
             selection, selection,
             {"resolution": str(operations.resolution_type.NONE), "trigger": optional_trigger_wire(command.trigger)},
             RunEventCode.STAND_SELECTION_NOT_APPLICABLE,
-            "the scenario declares no stands, so no stand is selected", {},
+            selection["note"], {},
         )
     if stand_resolution is operations.resolution_type.RESOLVED_LIVE:
         selection = operations.dynamic_selection(targets_mod.integration_dynamic_config(request.spec))
@@ -81,10 +81,20 @@ def _select_stand(request, operations, stand_resolution) -> _SelectedStand:
     return _select_declared_inventory(request, operations)
 
 
+def _stand_resolution(request, operations):
+    """How this run gets its stand. The inventory lists the stands of the default tier, so a re-test sent to
+    another tier by name takes the environment its request was admitted with."""
+    environment = request.environment
+    if environment is not None and environment.tier not in ("", request.spec.default_tier()):
+        return operations.resolution_type.NONE
+    return operations.stand_resolution_for(request.spec)
+
+
 def _select_declared_inventory(request, operations) -> _SelectedStand:
     """Rank the declared inventory's eligible stands, and refuse a winner that drifted before launch."""
     runtime, command, spec = request.runtime, request.command, request.spec
-    eligibility = targets_mod.integration_eligibility_policy(spec)
+    eligibility = targets_mod.integration_eligibility_policy(
+        spec, stand=request.environment.stand if request.environment else "")
     # Refused before anything else is read: a target with no eligible stand never reaches its git history,
     # which a stand that may not be tested gives no reason to fetch.
     candidates, exclusions = filter_eligible_stands(targets_mod.integration_stand_candidates(spec), eligibility)
@@ -119,7 +129,6 @@ def execute(request, operations: ExecutionOperations):
     runtime = request.runtime
     integrator = request.integrator
     command = request.command
-    spec = request.spec
     parameters = request.parameters
     run_id = request.run_id
     observability.bind_run(run_id)
@@ -136,7 +145,7 @@ def execute(request, operations: ExecutionOperations):
         message="selecting an eligible stand",
     )
     try:
-        stand_resolution = operations.stand_resolution_for(spec)
+        stand_resolution = _stand_resolution(request, operations)
         selected = _select_stand(request, operations, stand_resolution)
         selection, selection_wire, trigger_resolution_wire = (
             selected.selection, selected.wire, selected.trigger_resolution)
@@ -163,6 +172,7 @@ def execute(request, operations: ExecutionOperations):
             trigger=optional_trigger_wire(command.trigger),
             trigger_resolution=trigger_resolution_wire,
             parameters=parameters,
+            retest=command.retest.to_wire() if command.retest else None,
             selection=selection_wire,
             integrator_name=integrator["name"],
             autonomous_policy=run_policy,

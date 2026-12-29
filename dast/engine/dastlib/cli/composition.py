@@ -252,6 +252,7 @@ class EngineRuntime:
             load_spec=self.load_spec,
             load_valid_spec=self.load_valid_spec,
             max_concurrent_runs=self.max_concurrent_runs,
+            check_budget_default=org_config_mod.check_budget_default(self.settings.org),
         )
 
 

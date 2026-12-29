@@ -115,8 +115,8 @@ def _asset_inputs(
         str(resolved.get("target_host") or resolved.get("target_name") or "")
     )
     # A target-wide alias can select relevant Jira issues, but on a dynamic perimeter it does not name
-    # which concrete selected host can be re-tested. Keep it in JQL without inventing the target name as
-    # a host; concrete selected terms remain the only regression bindings.
+    # which concrete selected host the issue is about. Keep it in JQL without inventing the target name as
+    # a host; concrete selected terms remain the only asset bindings.
     alias_identity = "" if assets.get("include_selected_assets") else target_identity
     bindings.extend((alias, alias_identity) for alias in aliases)
     bindings = list(dict.fromkeys(bindings))
@@ -169,7 +169,7 @@ def _normalise_issue(
         "url": atlassian_mod.issue_url(site_url, key) if key else "",
         # This binding comes from the exact asset-scoped JQL request that returned the issue. Inferring it
         # from the subset of Jira text fields retained in this artifact loses matches from comments and
-        # environment, while binding a target-wide alias invents a concrete regression host.
+        # environment, while binding a target-wide alias invents a concrete host.
         "matched_assets": [matched_identity] if matched_identity else [],
         "query_ids": [str(query.get("id") or "")],
         "purposes": list(query.get("purposes") or []),
@@ -177,9 +177,6 @@ def _normalise_issue(
             "asset": matched_identity,
             "query_id": str(query.get("id") or ""),
             "purposes": list(query.get("purposes") or []),
-            # The check this query declares for re-testing its issues, carried per match because that
-            # is where the plan reads one: the issue itself records no work this engine performed.
-            "skill": str(query.get("skill") or ""),
         }],
     }
 
@@ -210,7 +207,7 @@ def _merge_issue(existing: dict, incoming: dict) -> dict:
 
 
 def _request_groups(asset_bindings: list[tuple[str, str]]) -> list[tuple[str, list[str]]]:
-    """Group equivalent terms while keeping each concrete regression identity in its own JQL request."""
+    """Group equivalent terms while keeping each concrete asset identity in its own JQL request."""
     terms_by_identity: dict[str, list[str]] = {}
     for term, identity in asset_bindings:
         terms_by_identity.setdefault(identity, []).append(term)

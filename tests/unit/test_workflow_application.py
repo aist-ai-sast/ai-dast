@@ -273,7 +273,7 @@ def test_dynamic_stand_resolution_admits_the_branch_trigger_aist_sends_and_persi
         }
     )
     monkeypatch.setattr(source_scenario.targets_mod, "integration_dynamic_config", lambda _spec: object())
-    monkeypatch.setattr(source_scenario.targets_mod, "integration_eligibility_policy", lambda _spec: object())
+    monkeypatch.setattr(source_scenario.targets_mod, "integration_eligibility_policy", lambda _spec, **_: object())
     calls = []
     selection = SimpleNamespace(
         to_wire=lambda: {"stand_id": "qa-2", "relation": "ancestor", "distance": 4},
@@ -358,7 +358,7 @@ def test_dynamic_stand_resolver_refusal_is_a_named_bootstrap_failure(tmp_path, m
         "trigger": {"repository_key": "source", "type": "GIT_BRANCH", "ref": "develop"},
     }
     monkeypatch.setattr(source_scenario.targets_mod, "integration_dynamic_config", lambda _spec: object())
-    monkeypatch.setattr(source_scenario.targets_mod, "integration_eligibility_policy", lambda _spec: object())
+    monkeypatch.setattr(source_scenario.targets_mod, "integration_eligibility_policy", lambda _spec, **_: object())
     monkeypatch.setattr(
         stand_resolution,
         "resolve_stand_for_trigger",

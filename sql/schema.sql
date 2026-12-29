@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS check_results (
   audited INTEGER DEFAULT 0,
   verdict_id TEXT NOT NULL,
   finding_key TEXT NOT NULL DEFAULT '',
+  fixed_part TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (run_id, verdict_id));
 
 -- ---- triage layer (AppSec finding tracking; NOT wiped by reindex) ----

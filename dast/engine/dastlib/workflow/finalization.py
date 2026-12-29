@@ -446,6 +446,8 @@ class RunFinalizer:
 
     def _run_prepublication_operations(self):
         for operation in PREPUBLICATION_OPERATIONS:
+            if operation.key is TerminalOperationKey.COVERAGE and not self.facts.owes_coverage:
+                continue
             self._run_operation(operation, self._operation_callable(operation))
 
     def _operation_callable(self, operation):

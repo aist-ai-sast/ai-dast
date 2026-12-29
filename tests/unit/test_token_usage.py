@@ -329,25 +329,25 @@ def _run_through_phases(tmp_path, monkeypatch, run_id, work_per_phase):
 def test_a_finished_run_says_which_step_cost_the_most(tmp_path, monkeypatch):
     """The question the whole measurement exists to answer, asked of a run that has been through its steps.
 
-    Regression here does 5x the work of planning and half the work of depth, and those proportions are
+    The checks here do 5x the work of planning and half the work of verification, and those proportions are
     what the operator acts on: an answer built without per-phase attribution names one step for the
     whole run and sends them to the wrong place.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-cost", [("4", 1), ("5", 5), ("6", 10), ("8", 1)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-cost", [("4", 1), ("6", 5), ("7", 10), ("8", 1)])
     token_usage_mod.write(runs_dir, "run-cost")
 
     by_phase = token_usage_mod.collect(runs_dir, "run-cost").by_phase
     costliest = max(by_phase, key=lambda phase: token_usage_mod.total_tokens(by_phase[phase]))
 
-    assert costliest == "6"
-    assert by_phase["6"].calls == 10
-    assert by_phase["5"].calls == 5
-    assert by_phase["5"].output == 500
+    assert costliest == "7"
+    assert by_phase["7"].calls == 10
+    assert by_phase["6"].calls == 5
+    assert by_phase["6"].output == 500
     # The same answer reaches the operator, who reads this run through the integrator rather than on
     # the host.
     published = aist_export_mod.compute_run_metadata("run-cost", runs_dir=runs_dir).token_usage
-    assert published["by_phase"]["6"]["name"] == plan_models_mod.PHASE_NAMES["6"]
-    assert published["by_phase"]["6"]["calls"] == 10
+    assert published["by_phase"]["7"]["name"] == plan_models_mod.PHASE_NAMES["7"]
+    assert published["by_phase"]["7"]["calls"] == 10
     assert published["total"]["calls"] == 17
 
 
@@ -374,21 +374,21 @@ def test_a_step_that_ends_reports_its_own_cost_not_the_previous_steps(tmp_path, 
     Refreshed at the wrong moment it carries the previous step forward, and every step in the log
     reads one step behind — the operator chases the step that already finished.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-close", [("4", 1), ("5", 6), ("6", 1)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-close", [("4", 1), ("6", 6), ("7", 1)])
 
     # What the gateway reads to publish the step that just closed, through its own reader.
     closed = stream_log_mod.recorded_token_usage(runs_dir, "run-close")["last_closed_phase"]
 
     spend = token_usage_mod.collect(runs_dir, "run-close").by_phase
-    assert closed["phase"] == "5"
+    assert closed["phase"] == "6"
     assert closed["calls"] == 6
-    assert closed["name"] == plan_models_mod.PHASE_NAMES["5"]
-    assert closed["tokens"] == token_usage_mod.total_tokens(spend["5"])
+    assert closed["name"] == plan_models_mod.PHASE_NAMES["6"]
+    assert closed["tokens"] == token_usage_mod.total_tokens(spend["6"])
     assert closed["tokens"] != token_usage_mod.total_tokens(spend["4"])
-    # The share the operator reads is of the run as it stood when the step closed — phases 4 and 5,
-    # not phase 6, which had not started. Computed against the step itself it would always read
+    # The share the operator reads is of the run as it stood when the step closed — phases 4 and 6,
+    # not phase 7, which had not started. Computed against the step itself it would always read
     # 100% and say nothing.
-    at_close = token_usage_mod.total_tokens(spend["4"]) + token_usage_mod.total_tokens(spend["5"])
+    at_close = token_usage_mod.total_tokens(spend["4"]) + token_usage_mod.total_tokens(spend["6"])
     assert closed["share_percent"] == round(100 * closed["tokens"] / at_close)
     assert closed["share_percent"] < 100
 
@@ -428,32 +428,32 @@ def test_the_run_log_announces_a_closed_step_once(tmp_path, monkeypatch):
 
     The stored record outlives its transition, so a reader without a seen-marker re-announces it on
     every later `state-set` — and the contract issues one per wave and one per queue update. An
-    operator would be told step 5 closed while step 6 was running.
+    operator would be told step 6 closed while step 7 was running.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-log", [("4", 1), ("5", 4), ("6", 1)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-log", [("4", 1), ("6", 4), ("7", 1)])
     reader = functools.partial(stream_log_mod.recorded_token_usage, runs_dir, "run-log")
     counter = stream_log_mod.StreamCounters()
 
-    issue, result = _state_set_pair("run-log", "6")
+    issue, result = _state_set_pair("run-log", "7")
     stream_log_mod.map_stream_line(issue, counter, None, reader)
     at_transition = _published_line(stream_log_mod.map_stream_line(result, counter, None, reader))
 
-    again_issue, again_result = _state_set_pair("run-log", "6")
+    again_issue, again_result = _state_set_pair("run-log", "7")
     stream_log_mod.map_stream_line(again_issue, counter, None, reader)
     after = _published_line(stream_log_mod.map_stream_line(again_result, counter, None, reader))
 
     assert at_transition is not None
-    assert "step 5" in at_transition and plan_models_mod.PHASE_NAMES["5"] in at_transition
+    assert "step 6" in at_transition and plan_models_mod.PHASE_NAMES["6"] in at_transition
     assert after is None
 
 
 def test_a_state_set_that_fails_says_so_rather_than_reporting_a_step(tmp_path, monkeypatch):
     """A command that did not complete cannot have closed a step; the operator is told it failed."""
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-fail", [("4", 1), ("5", 2)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-fail", [("4", 1), ("6", 2)])
     reader = functools.partial(stream_log_mod.recorded_token_usage, runs_dir, "run-fail")
     counter = stream_log_mod.StreamCounters()
 
-    issue, result = _state_set_pair("run-fail", "6", failed=True)
+    issue, result = _state_set_pair("run-fail", "7", failed=True)
     stream_log_mod.map_stream_line(issue, counter, None, reader)
     published = stream_log_mod.map_stream_line(result, counter, None, reader)
 
@@ -494,7 +494,7 @@ def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path,
 
     The host publishes the canonical sample; the gateway does not open its private transcripts.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-spend", [("5", 1), ("6", 2)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-spend", [("6", 1), ("7", 2)])
     _subagent(tmp_path, "run-spend", "a1b2c3", [
         _assistant("s0", "2026-08-16T09:35:00.000Z", output=700, attribution="dast-check-runner"),
     ])
@@ -518,8 +518,8 @@ def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path,
     )
     by_step, by_agent = lines[1], lines[2]
     assert by_step.startswith("[INFO] spend by step: ")
-    assert "6 depth: floor, explore, discovery" in by_step, "a bare phase id names nothing to a reader"
-    assert "5 regression" in by_step
+    assert "7 verify" in by_step, "a bare phase id names nothing to a reader"
+    assert "6 checks & discovery" in by_step
     assert by_agent.startswith("[INFO] spend by agent: ")
     assert "dast-check-runner" in by_agent and "orchestrator" in by_agent
 
@@ -546,12 +546,12 @@ def test_two_transitions_in_one_second_keep_their_calls_apart(tmp_path, monkeypa
         json.dumps({"ts": at, "agent": "main", "agent_type": ""}) + "\n"
     )
     _Clock.advance(1 / 600)
-    _state_set(_state_set_args("run-fast", "5"), runs_dir)
+    _state_set(_state_set_args("run-fast", "6"), runs_dir)
 
     by_phase = token_usage_mod.collect(runs_dir, "run-fast").by_phase
 
     assert by_phase["4"].calls == 1
-    assert "5" not in by_phase
+    assert "6" not in by_phase
 
 
 def test_the_first_phase_a_run_announces_is_recorded_even_when_it_moves_nothing(tmp_path, monkeypatch):
@@ -605,7 +605,7 @@ def test_the_metrics_endpoint_reports_what_each_step_spent(tmp_path, monkeypatch
     Its `phase` label carries the artifact's keys, so a step with no name would reach the store as a
     series of its own.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-metrics", [("5", 3), ("6", 1)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-metrics", [("6", 3), ("7", 1)])
     token_usage_mod.write(runs_dir, "run-metrics")
     collector = metrics_mod.RunTokenCollector(runs_dir)
     monkeypatch.setattr(
@@ -618,8 +618,8 @@ def test_the_metrics_endpoint_reports_what_each_step_spent(tmp_path, monkeypatch
         (sample.labels["phase"], sample.labels["kind"]): sample.value
         for sample in families["dast_run_tokens"].samples
     }
-    assert spend[("5", "output")] == 300.0
-    assert spend[("6", "output")] == 100.0
+    assert spend[("6", "output")] == 300.0
+    assert spend[("7", "output")] == 100.0
     calls = {
         sample.labels["agent_type"]: sample.value
         for sample in families["dast_run_model_calls"].samples
@@ -665,7 +665,7 @@ def test_a_phase_the_engine_does_not_know_is_not_published(tmp_path, monkeypatch
     The stored record is a file in the run tree, which is not a closed set; the membership test is
     what keeps a value the engine never authored out of the integration log.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-vocab", [("4", 1), ("5", 2)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-vocab", [("4", 1), ("6", 2)])
     stored = token_usage_mod.write(runs_dir, "run-vocab", closed_phase="4", closed_at="2026-08-16T09:31:00+00:00")
     stored["last_closed_phase"]["phase"] = "regression\nAWS_SECRET_ACCESS_KEY=wJalrXUt"
     (tmp_path / "runs" / "run-vocab" / "token-usage.json").write_text(json.dumps(stored))
@@ -680,7 +680,7 @@ def test_a_transition_that_could_not_be_written_publishes_nothing(tmp_path, monk
     Published once, every later `state-set` — one per wave, one per queue update — would re-announce
     the same closed step, which is the defect the stamp exists to remove.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-nostamp", [("4", 1), ("5", 2)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-nostamp", [("4", 1), ("6", 2)])
     stored = token_usage_mod.write(runs_dir, "run-nostamp", closed_phase="4", closed_at="")
     (tmp_path / "runs" / "run-nostamp" / "token-usage.json").write_text(json.dumps(stored))
     reader = functools.partial(stream_log_mod.recorded_token_usage, runs_dir, "run-nostamp")
@@ -704,10 +704,10 @@ def test_a_spend_record_that_cannot_be_written_does_not_cost_the_state_change(tm
         raise OSError("read-only file system")
 
     monkeypatch.setattr(token_usage_mod, "write", _refuse)
-    _state_set(_state_set_args("run-ro", "5"), runs_dir)
+    _state_set(_state_set_args("run-ro", "6"), runs_dir)
 
     state = json.loads((tmp_path / "runs" / "run-ro" / "run-state.json").read_text())
-    assert state["phase"] == "5"
+    assert state["phase"] == "6"
 
 
 def test_an_unreadable_transcript_does_not_fail_the_audit(tmp_path, monkeypatch, capsys):
@@ -738,7 +738,7 @@ def test_refreshing_the_figures_keeps_a_transition_the_gateway_has_not_published
     Dropping the pending transition costs the operator that step's line — the same loss `dast tokens`
     was fixed for, arriving instead from the command every run must pass.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-keep", [("4", 1), ("5", 2)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-keep", [("4", 1), ("6", 2)])
     closed = token_usage_mod.write(
         runs_dir, "run-keep", closed_phase="4", closed_at="2026-08-16T09:31:00+00:00"
     )["last_closed_phase"]

@@ -27,6 +27,7 @@ from dastlib.domain import (
     spend_models as spend_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.report_models import FindingDisplayStatus
 from dastlib.domain.workflow_models import DerivedQueueName
 from dastlib.findings import (
     aist_validation as aist_validation_mod,
@@ -52,6 +53,13 @@ from dastlib.findings.aist_validation import (
 from dastlib.observability import token_usage as token_usage_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.workflow import queue_updates as queue_updates_mod, result_identity as result_identity_mod
+from dastlib.workflow.retest_answers import RetestAnswers
+from dastlib.workflow.retested_finding import RetestedFindings
+
+#: Every status a re-test answer may carry.
+RETEST_STATUSES = frozenset(
+    str(FindingDisplayStatus.of(status, fixed_part=part)) for status in VerdictStatus for part in ("", "part")
+)
 
 REPORT_FILENAME = run_folder.AIST_REPORT_FILENAME
 
@@ -614,6 +622,10 @@ def _assemble_curated_findings(
     return CuratedAssembly(tuple(findings), tuple(exclusions), tuple(errors))
 
 
+#: How the consuming platform recognises this engine's report.
+_ENVELOPE_IDENTITY = {"name": "DAST", "type": "DAST Autonomous Scan"}
+
+
 def assemble_curated_envelope(
     run_id,
     *,
@@ -622,6 +634,9 @@ def assemble_curated_envelope(
     redactor=None,
 ):
     """Build the production envelope from curated reports plus engine-owned verdict facts."""
+    retested = tuple(RetestedFindings(runs_dir, run_id))
+    if retested:
+        return _retest_envelope(run_id, retested, runs_dir=runs_dir, redactor=redactor), []
     repository_keys = declared_repository_keys(runs_dir, run_id)
     assembly = _assemble_curated_findings(
         run_id,
@@ -633,7 +648,7 @@ def assemble_curated_envelope(
     assembled_findings = list(assembly.findings)
     excluded = list(assembly.exclusions)
     errors = list(assembly.errors)
-    run_metadata = compute_run_metadata(run_id, runs_dir=runs_dir, redactor=redactor)
+    run_metadata = _published_metadata(run_id, repository_keys, runs_dir=runs_dir, redactor=redactor)
     if excluded:
         run_metadata.delivery_quality = plan_models_mod.DeliveryQuality.PARTIAL
         run_metadata.audit_state = plan_models_mod.AuditState.INCOMPLETE
@@ -641,9 +656,7 @@ def assemble_curated_envelope(
         run_metadata.excluded_findings = excluded
         run_metadata.excluded_findings_total = len(excluded)
         run_metadata.excluded_findings_truncated = False
-    if repository_keys:
-        run_metadata.source_commits = run_metadata.published_source_commits(repository_keys)
-    envelope = {"name": "DAST", "type": "DAST Autonomous Scan"}
+    envelope = dict(_ENVELOPE_IDENTITY)
     # The consuming platform files each section against its own project, so a target published under
     # several repositories states which one each finding belongs to. One published under a single
     # repository has nothing to split, and that platform reads the flat list as one section — so the
@@ -678,6 +691,29 @@ def assemble_curated_envelope(
     return envelope, errors
 
 
+def _retest_envelope(run_id, retested, *, runs_dir, redactor):
+    """The envelope of a re-test run: what it says about a finding is an answer, never a finding of its own."""
+    metadata = _published_metadata(
+        run_id, declared_repository_keys(runs_dir, run_id), runs_dir=runs_dir, redactor=redactor)
+    answers = RetestAnswers.of_run(runs_dir, run_id).to_wire(retested)
+    version = metadata.version_string()
+    return {
+        **_ENVELOPE_IDENTITY,
+        "findings": [],
+        **({"version": version} if version else {}),
+        "dast_run_metadata": metadata.model_dump(exclude_none=True),
+        "retests": [redactor.payload(answer) for answer in answers] if redactor else answers,
+    }
+
+
+def _published_metadata(run_id, repository_keys, *, runs_dir, redactor):
+    """The run's metadata, naming the commits of the repositories the target publishes under."""
+    metadata = compute_run_metadata(run_id, runs_dir=runs_dir, redactor=redactor)
+    if repository_keys:
+        metadata.source_commits = metadata.published_source_commits(repository_keys)
+    return metadata
+
+
 def export_findings(run_id, *, settings):
     """Publish the run's Generic Findings Import envelope through the production path."""
     layout = settings.layout
@@ -710,6 +746,13 @@ def report_format():
                 "naming a single key, or none, publishes the flat `findings` list, which the platform "
                 "reads as one section. A finding never carries a repository field of its own — the "
                 "section is where that fact lives."
+            ),
+            "retests_in": (
+                "A run launched to re-test findings publishes `retests` beside an empty `findings`: one row per "
+                "finding and address, with the caller's `finding_id`, `status` "
+                f"({', '.join(sorted(RETEST_STATUSES))}), the `reasoning`, what a partial fix closed (`fixed_part`), "
+                "where the finding was found, and whether it was found on production and re-tested elsewhere "
+                "(`awaits_production`)."
             ),
         },
         "vocabularies": {

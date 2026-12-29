@@ -13,6 +13,8 @@ from pathlib import Path
 
 from dastlib import run_folder
 
+from tests.conftest import write_sealed_launch
+
 
 def shop_spec(*, source_pin: str = "") -> str:
     """A target scoping two directories of repository `app`, optionally pinned to that repository's head."""
@@ -173,3 +175,31 @@ def test_a_run_armed_without_a_target_gets_an_empty_change_artifact(isolated_das
         "used_for_diff": False,
     }
     assert artifact["repo_comparisons"] == []
+
+
+def test_a_re_test_between_two_runs_hides_none_of_the_change_from_the_later_one(isolated_dast):
+    """A re-test looks at its findings and analyses no change, so what changed before it is still unread."""
+    isolated_dast.run("init")
+    isolated_dast.add_target("shop", shop_spec())
+    repo = isolated_dast.root / "project" / "source-target" / "app"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q")
+    first = commit(repo, {"api/a.py": "one\n"}, "first")
+    isolated_dast.arm("2026-08-18_prod_deep_shop", "shop")
+    commit(repo, {"api/a.py": "two\n"}, "second")
+    isolated_dast.run(
+        "snapshot", "--run-id", "2026-08-19_prod_retest_shop", "--type", "retest", "--stand", "prod",
+        "--target", "shop", "--tier", "prod", "--env-rules", "read-only", "--hosts", "")
+    write_sealed_launch(isolated_dast.history_dir / "runs", "2026-08-19_prod_retest_shop",
+                        target="shop", prepared={"run_type": "retest"})
+    commit(repo, {"lib/c.py": "c\n"}, "third")
+    isolated_dast.arm("2026-08-20_prod_light_shop", "shop", run_type="light")
+    runtime = isolated_dast.load_runtime()
+
+    isolated_dast.load_command("changeset", runtime)(Namespace(cmd="changeset", run_id="2026-08-20_prod_light_shop"))
+
+    artifact = isolated_dast.read_json(Path(
+        run_folder.change_intelligence_file(runtime.layout.runs_dir, "2026-08-20_prod_light_shop")))
+    assert artifact["baseline_run_id"] == "2026-08-18_prod_deep_shop"
+    assert {row["path"] for row in artifact["changes"]} == {"api/a.py", "lib/c.py"}
+    assert artifact["repo_comparisons"][0]["previous_ref"] == first

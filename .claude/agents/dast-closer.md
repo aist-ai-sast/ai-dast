@@ -22,8 +22,8 @@ connection and writes teardown state.
      exact resource is absent or unbound afterwards: `cleaned`. A removal you attempted whose absence you
      did not verify — still present, errored for any reason other than a permission refusal, or unknown —
      is `failed`, never `unverified`.
-- Propose replacement skill content only for techniques backed by current confirmed findings and an existing
-  path under `.claude/commands/`. Do not edit skills here.
+- Propose replacement skill content only for techniques backed by the packet's `current_findings` and an
+  existing path under `.claude/commands/`; when it lists none, propose nothing. Do not edit skills here.
 - Draft each proposal with `dast skill-draft <path> --run <run_id> --job <job_id>`: it prints a file already holding
   the current body, or your own earlier edits on a repeated attempt. Edit only what the finding teaches, and return the same `<path>` with its `check_id`; the
   host finds the draft by it.

@@ -53,6 +53,7 @@ from dastlib.workflow.agent_result_evidence import (
     prepare_discovery,
     prepare_verification,
     refresh_production_status,
+    refuse_unproven_retest,
     reserved_revisions,
     store_redacted_json,
     validate_check_payload,
@@ -303,6 +304,13 @@ def _prepared_check(context, payload, _additional_scope):
         except ValueError as error:
             raise AgentResultInvalid(str(error)) from error
     return reserved_revisions(context.decision.agent_input, payload.results)
+
+
+def _prepared_retest(context, payload, additional_scope):
+    """A re-test closes a finding or says what of it remains, so its answer is held to more than a check's."""
+    for entry in payload.results:
+        refuse_unproven_retest(entry.verdict, entry.decision)
+    return _prepared_check(context, payload, additional_scope)
 
 
 def _apply_check(context, payload, prepared):
@@ -624,9 +632,10 @@ CHANGE_APPLICATOR = AgentResultApplicator(_prepared_change, _apply_change)
 CHECK_APPLICATOR = AgentResultApplicator(_prepared_check, _apply_check)
 DISCOVERY_APPLICATOR = AgentResultApplicator(_prepared_discovery_result, _apply_discovery_result)
 VERIFY_APPLICATOR = AgentResultApplicator(_prepared_verify, _apply_verify)
-#: Both verdict-authoring contracts publish through one pair; which kind a job owes is its own
-#: `agent_contract`, read where it matters rather than carried alongside as a flag.
+#: Every verdict-authoring contract applies through `_apply_check`; a re-test's answer is prepared by its own
+#: stricter check.
 PRODVAL_APPLICATOR = AgentResultApplicator(_prepared_check, _apply_check)
+RETEST_APPLICATOR = AgentResultApplicator(_prepared_retest, _apply_check)
 REPORT_APPLICATOR = AgentResultApplicator(_prepared_report, _apply_report_result)
 CLOSE_APPLICATOR = AgentResultApplicator(prepared_close, _apply_close)
 QUEUE_REVIEW_APPLICATOR = AgentResultApplicator(_prepared_queue_review, _apply_queue_review)

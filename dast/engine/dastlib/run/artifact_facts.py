@@ -3,8 +3,10 @@
 from pydantic import ValidationError
 
 from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.policy import ConnectionMode
+from dastlib.domain.run_work import RunWork
 
 
 def tracker_is_enabled(runs_dir, run_id):
@@ -12,6 +14,16 @@ def tracker_is_enabled(runs_dir, run_id):
     armed = run_folder.armed_target_spec(runs_dir, run_id) or {}
     tracker = armed.get("tracker")
     return isinstance(tracker, dict) and bool(tracker.get("enabled"))
+
+
+def tracker_status(runs_dir, run_id):
+    """The status the tracker sync recorded, or `None` when it recorded none this run can use.
+
+    A word the sync never writes answers `None`: it is a damaged artifact, not an answer.
+    """
+    payload = kernel_mod.jload(run_folder.known_issues_file(runs_dir, run_id), {})
+    recorded = str(payload.get("status") or "") if isinstance(payload, dict) else ""
+    return TrackerSyncStatus(recorded) if recorded in TrackerSyncStatus.recorded_by_sync() else None
 
 
 class UnreadableLaunch(ValueError):
@@ -41,6 +53,20 @@ def launch(runs_dir, run_id):
         raise UnreadableLaunch(
             f"this run's launch record carries a value no field of it can read: {unreadable}"
         ) from unreadable
+
+
+def run_work(runs_dir, run_id):
+    """The work this run owes for the kind of run it was launched as."""
+    return RunWork.of(launch(runs_dir, run_id).prepared.run_type)
+
+
+def assessments(runs_dir, run_ids):
+    """Those of `run_ids` that studied the target itself, in the order given.
+
+    What changed since the last run is asked of these alone: a re-test looks at its findings, so a change it
+    ran past has still been seen by nobody.
+    """
+    return [run_id for run_id in run_ids if run_work(runs_dir, run_id).scenario_steps]
 
 
 def env_rules(runs_dir, run_id):

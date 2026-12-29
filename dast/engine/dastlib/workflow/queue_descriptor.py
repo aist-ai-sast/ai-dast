@@ -344,6 +344,10 @@ _CONTRACT = {
         label="Check", icon="play",
         help="Hunts one registered question and records a verdict against it.",
     ),
+    AgentContractName.RETEST: VocabularyEntry(
+        label="Re-test", icon="check",
+        help="Re-tests one reported finding and states whether it is fixed.",
+    ),
     AgentContractName.DISCOVERY: VocabularyEntry(
         label="Discovery", icon="bulb",
         help="Extends the worklist from versions, advisories and attack chains.",

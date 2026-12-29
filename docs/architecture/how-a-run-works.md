@@ -49,20 +49,8 @@ Compared with the previous run of the same target:
 - new or changed endpoints, service versions that moved, defences that got weaker
 - where the target has source, the diff between the two builds, read for security consequence
 
-Every prior finding is re-tested → **fixed** · **still open** · **fixed and back again**. The last is
-the most important result a run can produce.
-
-Not every finding is re-tested, and the run says which and why:
-
-- its asset is outside this run's slice of the pool
-- it was answered recently — each finding rests for a cooldown after any verdict was reached on it,
-  and a run takes only its share of the rested ones, oldest first. A re-test the audit later refused
-  to trust still counts as an answer; a row saying it was not tested does not. Both the cooldown and
-  the share are per-target settings with an engine default.
-- the engine cannot name the check that would re-test it. A re-test is handed to a runner as one
-  methodology bound to one asset, and the check comes from the work the original finding was
-  recorded against — so a finding whose source run's own plan is no longer readable settles here,
-  with that reason, instead of becoming work nothing can perform.
+A run searches for new defects. It does not re-test the findings of earlier runs; that is
+[a launch of its own](#a-re-test).
 
 All of it becomes a **worklist** file. That file, not a conversation, drives the run: work is claimed
 from it, marked as it completes, and resumed from it after an interruption.
@@ -119,12 +107,40 @@ confirmed, false positive, or not settled.
 not support is downgraded, and the run fails rather than rendering a clean result.
 [What the audit refuses](findings-and-evidence.md#what-the-audit-checks).
 
+## A re-test
+
+A **re-test** is a run asked one question about findings that were already reported: are they fixed? It
+starts only on request, with the list of findings to check, from the command line
+(`dast workflow-bootstrap --retest <file>`) or through the [integration gateway](integration-gateway.md).
+
+- The environment is prepared once for the whole list, as for any run of the target. Then each finding is
+  checked on its own, at the address it was found on or at the one the request names instead.
+- One run prepares one environment, so findings from different environments are separate requests.
+- There is no floor, no exploration, no discovery and no coverage figure, no new report is written, and the
+  run proposes no change to the check skills.
+- Each finding is answered **fixed**, **partly fixed**, **open** or **not settled**, with the steps that let
+  a person repeat the check. At the address it was found on, the status changes on the finding itself; at
+  another address the answer is recorded for that address, and whoever asked decides what it means for the
+  original.
+- *Fixed* has to be shown: the protection answers, or what was vulnerable is gone while the rest of the
+  application still answers the same client. A request that merely failed does not show it.
+- One session answers for each finding. Independent verification and production validation are not repeated:
+  they ask whether a finding is real and reaches production, and the run that found it settled that. The audit
+  still checks every answer against the command log.
+- The audit fails the run when a requested finding has no answer. A re-test that is stopped and still
+  delivers its report answers for each: a finding it did not reach is *not settled*, with the reason.
+- Production is tested only when the request names it, or when it is the target's default environment. Naming
+  it is the permission.
+- A finding found on production and re-tested elsewhere is marked in the gateway's report as still unchecked
+  there.
+
 ## What a run leaves behind
 
-- a report per confirmed finding, and one per inconclusive lead
-- a run bundle — what changed since last time, how much of the surface was worked, the command log,
-  the evidence
-- where the surface is enumerable: how much of what it discovered it went on to analyse — the answer
+- a report per confirmed finding, and one per inconclusive lead; from a re-test, an answer per requested
+  finding instead
+- a run bundle — the command log and the evidence and, except for a re-test, what changed since last time and
+  how much of the surface was worked
+- except for a re-test, where the surface is enumerable: how much of what it discovered it went on to analyse — the answer
   to *"it reported nothing, but did it look?"*
 - an updated hub of every finding across runs, and a triage board to work through them
 - a snapshot of all of it in a durable repository off the machine
@@ -133,8 +149,8 @@ not support is downgraded, and the run fails rather than rendering a clean resul
 — evidence on one machine only is evidence that can be lost. It can be switched off deliberately
 ([backup and recovery](../operations/backup-and-recovery.md#persisting-is-a-hard-requirement)).
 
-Then the run releases what it created on the stand and records the techniques that produced confirmed
-findings. While that cleanup can still be retried, it keeps the network path it raised and the services it kept
+Then the run releases what it created on the stand and, unless it was a re-test, records the techniques that
+produced confirmed findings. While that cleanup can still be retried, it keeps the network path it raised and the services it kept
 running; it releases both once the cleanup is verified, or when the run ends without that. On a `full` tier,
 something it created that the access available to this run cannot remove (read-only access, or a
 removal the provider refused for permission), cannot prove the state of, or finds carrying a run marker

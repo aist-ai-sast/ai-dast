@@ -117,7 +117,6 @@ class TargetSpec:
     exclude: list[str] = field(default_factory=list)
     network_checks: list[dict] = field(default_factory=list)
     network_scope: dict = field(default_factory=dict)
-    regression: dict = field(default_factory=dict)
     checks: dict = field(default_factory=dict)
     tracker: dict = field(default_factory=dict)
     history: dict = field(default_factory=dict)
@@ -149,7 +148,6 @@ class TargetSpec:
             exclude=deepcopy(payload.get("exclude") or []),
             network_checks=deepcopy(payload.get("network_checks") or []),
             network_scope=deepcopy(payload.get("network_scope") or {}),
-            regression=deepcopy(payload.get("regression") or {}),
             checks=deepcopy(payload.get("checks") or {}),
             tracker=deepcopy(payload.get("tracker") or {}),
             history=deepcopy(payload.get("history") or {}),
@@ -178,7 +176,6 @@ class TargetSpec:
             "assets": deepcopy(self.assets),
             "exclude": deepcopy(self.exclude),
             "network_checks": deepcopy(self.network_checks),
-            "regression": deepcopy(self.regression),
             "checks": deepcopy(self.checks),
             "tracker": deepcopy(self.tracker),
             "history": deepcopy(self.history),
@@ -241,11 +238,32 @@ class TargetSpec:
 
     def declared_addresses(self):
         """Every concrete `(asset id, address)` on any tier and declared stand, in declaration order."""
-        pairs = []
-        for tier in self.environments or {}:
-            for stand in self.scannable_stand_ids(tier):
-                pairs.extend(self.tier_addresses(tier, stand).items())
-        return tuple(dict.fromkeys(pair for pair in pairs if pair[1]))
+        return tuple(dict.fromkeys(
+            pair for place in self.places() for pair in self.tier_addresses(*place).items() if pair[1]
+        ))
+
+    def places(self):
+        """Every `(tier, declared stand)`, in declaration order."""
+        return tuple((tier, stand) for tier in self.environments or {} for stand in self.scannable_stand_ids(tier))
+
+    def environments_on_host(self, target):
+        """The `(tier, stand)` places declared on the host `target` names.
+
+        Those on its own origin when any is; else those on that host at another port or scheme, which is still
+        the machine they serve from.
+        """
+        host = host_scope_mod.canonical_host(target)
+        return (self._places_where(lambda address: host_scope_mod.same_origin(target, address))
+                or self._places_where(lambda address: host_scope_mod.canonical_host(address) == host))
+
+    def environments_above(self, target):
+        """The `(tier, stand)` places declared on a domain `target`'s host is below."""
+        host = host_scope_mod.canonical_host(target)
+        return self._places_where(
+            lambda address: host_scope_mod.is_at_or_below(host, host_scope_mod.canonical_host(address)))
+
+    def _places_where(self, matches):
+        return tuple(place for place in self.places() if any(map(matches, self.tier_addresses(*place).values())))
 
     def asset_of(self, target):
         """The asset whose address, on any tier, owns `target` (`host_scope.owning_key`); `""` for none.
@@ -377,10 +395,6 @@ class TargetSpec:
         if addresses and not any(spec_models.STAND_PLACEHOLDER in address for address in addresses.values()):
             return [str(tier)]
         return []
-
-    def regression_setting(self, key, default):
-        """Return a regression setting or the caller's default."""
-        return self._spec_setting(self.regression, key, default)
 
     def network_scope_setting(self, key, default):
         """Return a network-scope setting or the caller's default."""

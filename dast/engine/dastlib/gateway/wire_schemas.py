@@ -26,6 +26,60 @@ class V2TriggerSchema(Schema):
     ref = String(required=True)
 
 
+class V2RetestSubjectSchema(Schema):
+    class Meta:
+        unknown = RAISE
+
+    finding_id = String(required=True, metadata={"description": "The `unique_id_from_tool` this engine exported."})
+    source_run = String(metadata={"description": "The run that reported it; blank takes the latest one."})
+    address = String(metadata={"description": "Where to re-test it; blank keeps the address it was found at."})
+    note = String(metadata={"description": "What is known about the fix."})
+    finding = Dict(metadata={
+        "description": "The exported finding, which a finding this engine no longer has on record needs."})
+
+
+class V2RetestSchema(Schema):
+    class Meta:
+        unknown = RAISE
+
+    findings = List(Nested(V2RetestSubjectSchema), required=True)
+    tier = String(metadata={
+        "description": "The environment to re-test on. Naming one other than the target's default, such as "
+        "production, is the permission to test there; its own rules still bind the run."})
+    stand = String()
+
+
+class V2RetestPreviewRequestSchema(Schema):
+    class Meta:
+        unknown = RAISE
+
+    target_id = String(required=True)
+    retest = Nested(V2RetestSchema, required=True)
+    parameters = Dict(keys=String(), values=Raw(allow_none=True), allow_none=True)
+
+
+class V2RetestPlaceSchema(Schema):
+    tier = String()
+    stand = String()
+    address = String()
+
+
+class V2PreviewedFindingSchema(Schema):
+    finding_id = String()
+    title = String()
+    address = String()
+    refusal = String()
+    places = List(Nested(V2RetestPlaceSchema))
+
+
+class V2RetestPreviewSchema(Schema):
+    findings = List(Nested(V2PreviewedFindingSchema))
+    tier = String()
+    stand = String()
+    env_rules = String()
+    refusal = String()
+
+
 class V2RunRequestSchema(Schema):
     class Meta:
         unknown = RAISE
@@ -44,6 +98,7 @@ class V2RunRequestSchema(Schema):
     # default") is sent as null. `allow_none` on the outer Dict permits a null whole object; the values
     # need their own `allow_none` or a nullable parameter is rejected here before admission ever reads it.
     parameters = Dict(keys=String(), values=Raw(allow_none=True), allow_none=True, required=False)
+    retest = Nested(V2RetestSchema, required=False, allow_none=True)
 
 
 class V2PingResponseSchema(Schema):

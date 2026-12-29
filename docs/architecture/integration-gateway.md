@@ -14,7 +14,7 @@ Each fails closed.
 |---|---|
 | Bearer token | the credential matches, compared in constant time so a wrong guess reveals nothing by timing |
 | Source address | the caller is on the allowlist written for *that* caller, trusting exactly one proxy hop |
-| Target name | this caller is permitted to scan this target — what stops the gateway becoming a scanner pointed anywhere |
+| Target name | this caller is permitted to scan this target. A re-test may name an address the target does not declare; its exclusions still refuse, and the run keeps to rules no wider than production's |
 | Request shape | the payload is exactly what was expected; an unknown field is a rejection, not something ignored |
 | Rate limit | this caller has not asked for more, faster, than it is allowed |
 
@@ -47,7 +47,8 @@ proposal itself, such as a target that changed since, needs a new proposal; afte
 operator can also resolve the reason and retry the unchanged approved proposal.
 
 - **An integrator never declares its own authorisation.** What it sends is a request; authority stays
-  on this side of the boundary.
+  on this side of the boundary. The one exception is a [re-test](how-a-run-works.md#a-re-test): naming
+  production in the request is the permission to re-test there, within that environment's own rules.
 - Registration produces a one-time bundle: the gateway address, the public certificate material
   needed to trust it, and the token. Nothing private to the certificate authority is in it.
 - Tokens rotate as a deliberate action, never as a side effect of a deployment.
@@ -76,6 +77,11 @@ the gateway container's own mount restrictions do not restrict that agent. See
 ## What a caller can ask for
 
 - start a run of a permitted target, idempotently — a retried request does not start a second run
+- start a run that [re-tests findings](how-a-run-works.md#a-re-test) reported earlier, naming each by the
+  identifier it was published under; the answers arrive in the report's `retests`, and its `findings` list is
+  empty
+- preview such a request without starting it: where each finding would be checked, where else the target
+  declares the same asset, and what would be refused
 - read a run's typed status
 - read a run's activity as bounded, cursor-paged events rather than an unbounded log dump
 - read a run's typed terminal result
@@ -161,7 +167,8 @@ the commands that send them. The authenticated API description owns the schemas.
 
 The terminal result says which stand was tested, how it stood against the version the request named,
 and whether the mainline relaxation admitted it — or, for a scenario declaring no stands, a record
-saying exactly that. The rules behind it are in
+saying exactly that. A re-test sent to a tier other than the target's default has no stand selected by the
+gateway; its record names that tier instead. The rules behind it are in
 [Targets and scenarios](targets-and-scenarios.md#which-stand-a-run-tests).
 
 | Endpoint | What it says about the stand |
@@ -195,21 +202,23 @@ not a reduced mode. Two differences:
 | Progress | milestones, recorded coverage, and what each step spent at the model |
 | Why something did not happen | a step's failure output, a refused tool call with the platform's own denial message, a gate degraded with its reason, a session waiting out a rate limit |
 | Liveness | an immediate warning for a failed shell action, one for a process killed for memory once an activity record shows it, and a five-minute heartbeat naming the active assignment, phase-job completion, durable action and evidence counters, and settled verdicts |
-| One closing line | how the run ended, what it decided, how many findings reached the integrator report |
+| One closing line | how the run ended, what it decided, how many findings or re-test answers reached the integrator report |
 
 **It does not carry** one line per probe call, or a model's hidden reasoning. A run makes thousands of
 probe calls; the evidence-bearing ones live in the run's activity log.
 
 ### Reading the closing line
 
-- A **failed** run delivers no findings, whatever it stored along the way.
-- A **stopped** run delivers its report only if it wound down far enough to write one *and* that
-  report's audit passed. A stop asks the scan to finish its current work; a stop whose grace period
+- A **failed** run delivers no findings, whatever it stored along the way. A failed re-test still
+  delivers the answers it wrote, in `retests`; the status says the run did not pass, so read them as
+  unconfirmed.
+- A **stopped** run delivers its report if it wound down far enough to write one. The report's `audit_state`
+  says whether its audit passed. A stop asks the scan to finish its current work; a stop whose grace period
   expires is escalated to a signal that ends the session where it stands, and a run cut that way
   leaves no audited report. The envelope names which reason applied rather than going quiet.
 - `source_verified: false` is a **separate** signal and does not mean the report is empty. A stopped
   run whose stand moved under it, and one whose live-resolved report names no commits, are both
-  delivered in full with that flag false. Read the finding count for what arrived; read the flag for
+  delivered in full with that flag false. Read the finding count, or a re-test's answer count, for what arrived; read the flag for
   whether its attribution was checked.
 
 ### Redaction: what is removed, and what is not

@@ -133,13 +133,12 @@ def test_floor_check_ids_excludes_budget_deferred_floor(tmp_path):
                     {"id": "F-1", "status": "pending"},
                     {"id": "F-2", "status": "done"},
                     {"id": "F-3", "status": plan_models_mod.PlanRowStatus.DEFERRED_ROTATION},
-                    {"id": "F-4", "status": plan_models_mod.PlanRowStatus.OUT_OF_SCOPE},
                 ],
             }
         )
     )
     accountable = run_insights_mod.floor_check_ids(str(runs_dir), run_id)
-    # The run is held to what it ran or will run, never to the rows the budget/scenario settled away.
+    # The run is held to what it ran or will run, never to the rows the budget settled away.
     assert accountable == ("F-1", "F-2")
 
 

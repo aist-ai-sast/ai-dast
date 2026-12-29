@@ -199,20 +199,9 @@ def _print_unplaced_verdict_summary(target_name, unplaced):
         print(
             f"  ASSET UNPLACED [{target_name}]: {len(unplaced.unplaceable)} verdict(s) name an asset this "
             f"target's discovered pool does not hold — or this run built no pool, having been given its "
-            f"scope — so every future run re-tests them: "
+            f"scope: "
             f"{_sample(unplaced.unplaceable)}"
         )
-
-
-def _print_settled_regression_summary(target_name, settled_rows):
-    if not target_name or not settled_rows:
-        return
-    print(
-        f"  REGRESSION SETTLED [{target_name}]: {len(settled_rows)} prior finding(s) NOT re-tested — asset "
-        f"outside this run's selected scope, or rested less than the regression cooldown (full list with "
-        f"the reason per row in plan/check-plan.json): "
-        + _sample([f"{row_id} ({asset}: {why})" for row_id, asset, why in settled_rows], width=120)
-    )
 
 
 def _print_cve_research_summary(target_name, cve_research_evidenced):
@@ -294,7 +283,6 @@ def render_assessment(assessment, *, runs_dir):
     _print_required_floor_summary(
         assessment.target_name, assessment.missing_required_check_ids, plan_built=assessment.plan_built)
     _print_unplaced_verdict_summary(assessment.target_name, assessment.unplaced_items)
-    _print_settled_regression_summary(assessment.target_name, assessment.settled_regression_rows)
     _print_cve_research_summary(assessment.target_name, assessment.cve_research_evidenced)
     _print_known_issues_warning(runs_dir, assessment.run_id, assessment.target_name, assessment.vuln_verdict_count)
     if assessment.missing_decision_items:

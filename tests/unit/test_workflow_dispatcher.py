@@ -409,7 +409,7 @@ def _complete_declared_outputs(store, run_id, decision, runs_dir):
                 plan = kernel_mod.jload(run_folder.check_plan_file(str(runs_dir), run_id))
                 by_id = {
                     row["id"]: row
-                    for section in ("floor", "explore", "regression", "change_driven")
+                    for section in ("floor", "explore", "retest", "change_driven")
                     for row in plan.get(section, [])
                 }
                 registered = [
@@ -469,7 +469,7 @@ def test_every_applicable_stage_runs_in_phase_order_and_then_the_run_is_done(tmp
         "reindex_and_audit",
         "teardown",
     ]
-    assert stages.announced == ["3", "4", "5", "6", "7", "7b", "8", "9"]
+    assert stages.announced == ["3", "4", "6", "7", "7b", "8", "9"]
     assert decision.kind == "DONE"
 
 
@@ -483,7 +483,7 @@ PRODUCT_SCENARIOS = (
 )
 
 
-def _scenario_lifecycle(tmp_path, scenario_type, mode, scenario_stage_ids):
+def _scenario_lifecycle(tmp_path, scenario_type, mode, scenario_stage_ids, *, run_type="", invocation=None):
     """One run of `scenario_type` armed at phase 0, ready to be driven through its whole lifecycle.
 
     Mechanical callables are hermetic stand-ins; every job and required output uses the production ledger.
@@ -493,8 +493,8 @@ def _scenario_lifecycle(tmp_path, scenario_type, mode, scenario_stage_ids):
     work.mkdir(parents=True)
     write_sealed_launch(
         runs_dir, run_id, target="qa-target", scenario_type=scenario_type, mode=mode,
-        connection="direct",
-        prepared={"env_rules": "controlled-write", "auth": {"missing_account_refs": []}})
+        connection="direct", invocation=invocation or {},
+        prepared={"env_rules": "controlled-write", "run_type": run_type, "auth": {"missing_account_refs": []}})
     (work / "target-spec.json").write_text(
         json.dumps(
             {
@@ -591,6 +591,35 @@ def _scenario_lifecycle(tmp_path, scenario_type, mode, scenario_stage_ids):
     stages.callables["restore_prepare"] = restore_prepare
     stages.callables["snapshot"] = snapshot
     return runs_dir, run_id, store, stages, spec
+
+
+def test_a_re_test_run_reaches_done_having_only_answered_for_its_finding(tmp_path):
+    """It has no floor, and nothing it does not owe may be waited for: no discovery, second opinion, coverage
+    or report."""
+    runs_dir, run_id, store, stages, spec = _scenario_lifecycle(
+        tmp_path, "source-driven", "unattended", (), run_type="retest",
+        invocation={"retest": [{"finding_id": "f-1"}]})
+    row = {"id": "RETEST-1", "item": "Order read", "target": "qa.example"}
+    _write_plan(runs_dir, run_id, {"retest": [{**row, "status": "pending"}]})
+    stages.facts.plan_rows, stages.facts.floor_rows = 1, 0
+    owed = facts_mod.run_work(str(runs_dir), run_id)
+    stages.facts.owes_research, stages.facts.owes_required_checks, stages.facts.owes_coverage = (
+        owed.research, owed.required_checks, owed.coverage)
+    performed = []
+
+    for _ in range(40):
+        decision = _advance(store, run_id, stages, mode="unattended", load_spec=lambda _name: spec)
+        if decision.kind == "RUN_AGENT":
+            performed.append(decision.agent_contract)
+            _complete_declared_outputs(store, run_id, decision, runs_dir)
+            if decision.agent_contract == "retest":
+                _write_plan(runs_dir, run_id, {"retest": [{**row, "status": "done"}]})
+        elif not decision.call_again:
+            break
+
+    assert (decision.kind, decision.complete) == ("DONE", True), decision.wire_dump()
+    assert performed == ["retest", "close"]
+    assert not {"record_coverage", "changeset", "scenario:collect-recon"} & set(stages.calls)
 
 
 @pytest.mark.parametrize(("scenario_type", "mode", "scenario_stage_ids"), PRODUCT_SCENARIOS)
@@ -1832,7 +1861,7 @@ def test_an_attempt_that_asks_the_host_for_a_package_does_not_spend_the_bound(tm
 
 
 def test_a_settled_plan_row_is_not_minted_as_work(tmp_path):
-    """`plan-build` settles a row it declines to re-test — out of scope, or rested this rotation — and a
+    """`plan-build` settles a row this run does not owe — one past its budget — and a
     settled row owes no verdict, so minting it would spawn a runner for work the plan already closed."""
     runs_dir, run_id = _runs(tmp_path)
     _write_state(runs_dir, run_id, audit_done=True)
@@ -1840,9 +1869,9 @@ def test_a_settled_plan_row_is_not_minted_as_work(tmp_path):
         runs_dir,
         run_id,
         {
-            "regression": [
-                {"id": "REG-1", "skill": "checks:auth", "target": "gone.example", "status": "out-of-scope"},
-                {"id": "REG-2", "skill": "checks:auth", "target": "qa.example", "status": "done"},
+            "explore": [
+                {"id": "XPL-1", "skill": "checks:auth", "target": "later.example", "status": "deferred-rotation"},
+                {"id": "XPL-2", "skill": "checks:auth", "target": "qa.example", "status": "done"},
             ]
         },
     )
@@ -5214,7 +5243,7 @@ def test_a_row_naming_no_check_at_all_is_settled_in_the_plan(tmp_path):
 
 @pytest.mark.parametrize("non_check", ["searchsploit", "AGENTS", "CLAUDE", "README"])
 def test_the_planner_and_spec_validation_ask_the_check_question_not_the_any_kind_one(tmp_path, non_check):
-    """Target floors and regression queries cannot admit development or reference documents.
+    """Target floors cannot admit development or reference documents.
 
     Use the production composition's resolver, so widening the catalog would admit an
     unexecutable check even if callers' injected-resolver tests still passed.
@@ -5241,19 +5270,6 @@ def test_the_planner_and_spec_validation_ask_the_check_question_not_the_any_kind
         "product_family": "p",
         "environments": {"default_tier": "test", "test": {"addresses": {"probe": "https://qa.example.test"}}},
         "assets": [{"id": "probe", "required_checks": [{"id": "CVE-stack", "skill": non_check, "scope": "s"}]}],
-        # The fourth place a spec names a check: a regression tracker query declares the check that
-        # re-tests the issues it returns, and it is judged by the same resolver as the three sections.
-        "tracker": {
-            "enabled": True,
-            "assets": {"include_resolved_hosts": True},
-            "queries": [{
-                "id": "tracked-regressions",
-                "purposes": ["regression"],
-                "skill": non_check,
-                "require_asset_match": True,
-                "jql": "project = SEC AND ${asset_clause} ${key_clause}",
-            }],
-        },
     }
     problems = targets_mod.validate_target_spec(
         spec,
@@ -5266,7 +5282,7 @@ def test_the_planner_and_spec_validation_ask_the_check_question_not_the_any_kind
     )
 
     named = {problem.split(":", 1)[0] for problem in problems if non_check in problem and "not a check" in problem}
-    assert named == {"assets['probe'].required_checks", "tracker.queries"}, problems
+    assert named == {"assets['probe'].required_checks"}, problems
 
 
 def test_a_skill_name_that_is_not_one_path_segment_resolves_to_no_check(tmp_path):
@@ -6109,6 +6125,8 @@ def test_a_dependency_the_runbook_prepared_is_reported_met_and_an_unprepared_one
 
 
 def test_every_contract_registry_projector_builds_its_typed_job_relative_context(tmp_path):
+    from dastlib.domain.retest_models import RetestSubject
+    from dastlib.run import retest_planning as retest_planning_mod
     from dastlib.workflow import (
         agent_contracts as contracts_mod,
     )
@@ -6136,6 +6154,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
         json.dumps(
             {
                 "target": "qa-target",
+                "invocation": {"retest": [{"finding_id": "finding-1", "finding": {"title": "Login bypass"}}]},
                 "prepared": {
                     "tier": "test",
                     "stand": "qa",
@@ -6170,6 +6189,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
     (run_dir / "artifacts" / "change-intelligence.json").write_text(
         json.dumps({"source_pin": {"commit": "abc"}, "changes": ["auth"]}), encoding="utf-8"
     )
+    retested = retest_planning_mod.row_id(RetestSubject(finding_id="finding-1"), "qa.example.test")
     (run_dir / "plan" / "check-plan.json").write_text(
         json.dumps(
             {
@@ -6182,6 +6202,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
                         "origin": "required",
                     }
                 ],
+                "retest": [{"id": retested, "item": "Login bypass", "target": "qa.example.test", "origin": "retest"}],
             }
         ),
         encoding="utf-8",
@@ -6315,6 +6336,10 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
             inputs=["login"],
             scope=["qa.example.test"],
             validation_asset="https://prod.example.test",
+        ),
+        "retest": WorkflowJob(
+            job_id="retest", agent_contract="retest", plan_rows=[retested], inputs=[retested],
+            scope=["qa.example.test"],
         ),
         "report": WorkflowJob(job_id="report", agent_contract="report", queue_item="login", scope=["qa.example.test"]),
         "close": WorkflowJob(job_id="close", agent_contract="close"),
@@ -6450,10 +6475,9 @@ def _claimed_contract_result_job(
             job_id=job_id,
             agent_contract=contract,
             agent_execution_version=1,
-            purpose=contract,
             objective=f"exercise {contract}",
             phase=phase,
-            **(job_fields or {}),
+            **{"purpose": contract, **(job_fields or {})},
         ),
     )
     claim = store.claim(run_id, "runner", job_id=job_id)
@@ -7239,7 +7263,7 @@ def test_every_contracts_agent_schema_omits_exactly_what_that_contract_refuses()
             # declared no payload properties whatsoever would satisfy the assertion above.
             sibling = {"report": "finding", "close": "check_id", "skill-revision": "addressed",
                        "skill-audit": "defects", "check": "evidence_seqs",
-                       "prodval": "evidence_seqs"}.get(name, "new_checks")
+                       "prodval": "evidence_seqs", "retest": "evidence_seqs"}.get(name, "new_checks")
             assert sibling in everywhere, (
                 f"{name}'s payload model is absent from the schema, so withholding proves nothing"
             )
@@ -8938,6 +8962,70 @@ def test_a_close_settles_with_the_estate_proposals_for_the_tools_the_run_lacked(
          "proposal": "nmap=7.95", "disposition": "already-pinned",
          "reason": "estate already carries the measured version"},
     ]
+
+
+_FIX_SHOWN = {
+    "flow": [{"seq": 1, "why": "Reads another tenant's order; the same account still reads its own.",
+              "observed": "403"}],
+    "conclusion": "The tenant check now refuses the read.",
+}
+
+
+def _retest_answer(tmp_path, *, decision=None, **verdict):
+    """A re-test session's answer to its one finding, ready to be applied."""
+    row = "RETEST-1"
+    agent_result_mod, layout, _store_, claim, held = _claimed_contract_result_job(
+        tmp_path, "retest", job_id=f"row-{row}",
+        job_fields={"purpose": "check", "plan_rows": [row], "inputs": [row], "scope": ["qa-source"]})
+    run = pathlib.Path(layout.runs_dir, held.run_id)
+    _write_plan(pathlib.Path(layout.runs_dir), held.run_id, {
+        "retest": [{"id": row, "item": "Order read", "target": "qa-source"}]})
+    held = held.model_copy(update={
+        "agent_input": check_handout(layout.runs_dir, held.run_id, claim).model_dump_json()})
+    (run / "evidence" / "auto").mkdir(parents=True)
+    (run / "evidence" / "auto" / "0001.txt").write_text("403\n", encoding="utf-8")
+    pathlib.Path(run_folder.activity_log_file(layout.runs_dir, held.run_id)).write_text(
+        json.dumps({"seq": 1, "evidence_file": "evidence/auto/0001.txt"}) + "\n", encoding="utf-8")
+    result = {
+        "run_id": held.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+        "payload": {"results": [{
+            "verdict": {
+                "check_id": row, "item": "Order read", "target": "qa-source", "hypothesis": "still readable",
+                "reasoning": "1. Open the order.", "evidence_seqs": "1", "evidence_files": "evidence/auto/0001.txt",
+                **verdict},
+            **({"decision": decision} if decision else {}),
+        }]},
+    }
+    stored = pathlib.Path(run_folder.check_results_file(layout.runs_dir, held.run_id))
+    return lambda: agent_result_mod.apply_agent_result(layout=layout, decision=held, raw_result=result), stored
+
+
+@pytest.mark.parametrize(("answer", "problem"), [
+    ({"status": "safe"}, "no decision trace"),
+    ({"status": "safe", "fixed_part": "The list route.", "decision": _FIX_SHOWN}, "states `fixed_part`"),
+    ({"status": "inconclusive", "fixed_part": "The list route."}, "states `fixed_part`"),
+])
+def test_a_re_test_answer_that_proves_less_than_it_states_goes_back_to_its_session(tmp_path, answer, problem):
+    from dastlib.workflow.agent_result_models import AgentResultInvalid
+
+    apply, stored = _retest_answer(tmp_path, **answer)
+
+    with pytest.raises(AgentResultInvalid, match=problem):
+        apply()
+    assert not stored.exists()
+
+
+@pytest.mark.parametrize("answer", [
+    {"status": "safe", "decision": _FIX_SHOWN},
+    {"status": "vuln", "fixed_part": "The list route.", "decision": _FIX_SHOWN},
+    {"status": "inconclusive"},
+])
+def test_a_re_test_answer_that_shows_its_proof_is_recorded(tmp_path, answer):
+    apply, stored = _retest_answer(tmp_path, **answer)
+
+    assert apply() == "completed"
+    (verdict,) = json.loads(stored.read_text(encoding="utf-8"))
+    assert (verdict["status"], verdict.get("fixed_part", "")) == (answer["status"], answer.get("fixed_part", ""))
 
 
 def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publishes_it(tmp_path):

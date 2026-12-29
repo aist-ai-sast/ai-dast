@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tests.conftest import completed_check_job, network_estate_spec
+from tests.conftest import network_estate_spec
 
 TARGET = "acme-web"
 QA = "https://qa.acme.example.test"
@@ -161,88 +161,6 @@ def test_explore_plan_offers_the_least_recently_tested_slice_first(isolated_dast
     assert tested["XPL-csp-bypass"] == (today, "(csp-bypass)")
     assert len(tested) == 5, result.stdout
     assert set(list(tested)[-2:]) == {"XPL-prototype", "XPL-csp-bypass"}, result.stdout
-
-
-@pytest.mark.integration
-def test_plan_build_settles_prior_findings_outside_the_selected_assets(isolated_dast):
-    """The bound as `plan-build` actually wires it, which is what a perimeter run spends its money on.
-
-    Asserted through the command rather than its helpers because the two arguments that decide the bound —
-    the assets this run selected and the assets the target has — are both host lists, so swapping them
-    leaves every unit test green while the run settles exactly the findings it did select and re-tests the
-    ones it did not.
-    """
-    import os
-
-    from dastlib.scenarios.network import assets as network_assets
-
-    isolated_dast.run("init")
-    # A network target of this case's own. Driven against a committed one, an edit to that target's
-    # assets or checks decides this case's verdict, and the case is about the asset bound alone.
-    isolated_dast.add_target(ESTATE, ESTATE_SPEC)
-    workspace = isolated_dast.env["DAST_OPERATOR_WORKSPACE"]
-    # Through the scenario's own resolver: the pool lives under the SCENARIO's namespace, not under the
-    # target's name, so a path written out here would stop being the one plan-build reads.
-    recon = network_assets.recon_dir(workspace)
-    os.makedirs(recon, exist_ok=True)
-    pool = ["picked.example.com", "skipped.example.com"]
-    with open(network_assets.pool_file(workspace), "w") as fh:
-        json.dump({"all": pool, "domains": pool, "ips": []}, fh)
-    # The scoped file is this case's own: it is handed to `plan-build` as `--assets-file`, so the test
-    # chooses the path rather than reading one the scenario owns.
-    scoped_path = os.path.join(recon, "assets-scoped.json")
-    with open(scoped_path, "w") as fh:
-        json.dump({"all": ["picked.example.com"], "domains": ["picked.example.com"], "ips": []}, fh)
-
-    # Dated well past the regression cooldown, so what this test measures is the scope bound alone: a
-    # finding settled within the cooldown is deferred whichever side of the bound it falls, and would make
-    # both halves of the assertion below pass for the wrong reason.
-    run_id = f"2026-01-15_external_deep_{ESTATE}"
-    run_dir = isolated_dast.history_dir / "runs" / run_id
-    (run_dir / "snapshot").mkdir(parents=True)
-    (run_dir / "check_results.json").write_text(
-        json.dumps(
-            [
-                {
-                    "target": "picked.example.com",
-                    "item": "open admin console",
-                    "status": "vuln",
-                    "check_id": "AGENT-open-admin",
-                },
-                {
-                    "target": "skipped.example.com",
-                    "item": "anonymous upload",
-                    "status": "vuln",
-                    "check_id": "AGENT-anonymous-upload",
-                },
-            ]
-        )
-    )
-    # The work each verdict was recorded against. A verdict whose `check_id` names nothing registered
-    # cannot be published at all, and a later run asks this ledger which check produced the finding, so
-    # a fixture without it describes a state production does not reach. Built through the models that
-    # own the artifact, so a field they gain fails here rather than inside plan-build.
-    for check_id, item, asset in (
-        ("AGENT-open-admin", "open admin console", "picked.example.com"),
-        ("AGENT-anonymous-upload", "anonymous upload", "skipped.example.com"),
-    ):
-        completed_check_job(run_dir.parent, run_id, check_id=check_id, asset=asset, item=item, skill="cors",
-                            origin="agent")
-    (run_dir / "snapshot" / "baseline.json").write_text(
-        json.dumps({"run_id": run_id, "target": ESTATE, "run_date": "2026-01-15"})
-    )
-    isolated_dast.run("reindex")
-
-    result = isolated_dast.run("plan-build", run_id, "--target", ESTATE, "--assets-file", scoped_path)
-    plan = isolated_dast.read_json(run_dir / "plan" / "check-plan.json")
-
-    settled = {row["item"]: row for row in plan["regression"] if row["status"] == "out-of-scope"}
-    dispatched = {row["item"] for row in plan["regression"] if row["status"] == "pending"}
-    assert set(settled) == {"anonymous upload"}
-    assert settled["anonymous upload"]["target"] == "skipped.example.com"
-    assert "open admin console" in dispatched
-    # The summary counts every settled state, so the number left is the number Phase 5 will launch.
-    assert "regression 1 +1 settled" in result.stdout
 
 
 @pytest.mark.integration

@@ -2,10 +2,8 @@
 
 import dataclasses
 import functools
-import hashlib
 import json
 import os
-import re
 import sys
 
 import pydantic
@@ -27,7 +25,7 @@ from dastlib.domain import (
     target_context_models as target_context_models_mod,
 )
 from dastlib.domain.plan_models import PlanRowStatus, PlanSection
-from dastlib.registry import spec_models as spec_models_mod, targets as targets_mod
+from dastlib.registry import targets as targets_mod
 from dastlib.registry.target_spec import ResolvedEnvironment
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
@@ -37,18 +35,14 @@ from dastlib.run import (
     plan_mutations as plan_mutations_mod,
     plan_persistence as plan_persistence_mod,
     plan_queries as plan_queries_mod,
-    regression_planning as regression_planning_mod,
     resolved_target as resolved_target_mod,
+    retest_planning as retest_planning_mod,
     run_state_store as run_state_store_mod,
     scoped_assets as scoped_assets_mod,
 )
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 from dastlib.store import history_store as history_store_mod
-from dastlib.workflow import result_identity as result_identity_mod, skill_arguments as skill_arguments_mod
-
-#: The purpose a tracker issue must carry for this planner to re-test it, as the spec's own vocabulary
-#: spells it — the artifact stores the enum's value, so the comparison is against that.
-_REGRESSION_PURPOSE = spec_models_mod.TrackerQueryPurpose.REGRESSION.value
+from dastlib.workflow import skill_arguments as skill_arguments_mod
 
 initial_check_plan = run_state_store_mod.initial_check_plan
 initial_run_state = run_state_store_mod.initial_run_state
@@ -56,10 +50,6 @@ initialise_workflow_artifacts = run_state_store_mod.initialise_workflow_artifact
 initialise_run_state = run_state_store_mod.initialise_run_state
 settle_completed_run = run_state_store_mod.settle_completed_run
 read_terminal_outcome = run_state_store_mod.read_terminal_outcome
-REGRESSION_ID_PREFIX = regression_planning_mod.REGRESSION_ID_PREFIX
-REGRESSION_COOLDOWN_DAYS = regression_planning_mod.REGRESSION_COOLDOWN_DAYS
-REGRESSION_MAX_ROWS_PER_RUN = regression_planning_mod.REGRESSION_MAX_ROWS_PER_RUN
-regression_items = regression_planning_mod.regression_items
 mark_row_done_by_check_id = plan_mutations_mod.mark_row_done_by_check_id
 mark_row_done_by_check_id_unlocked = plan_mutations_mod.mark_row_done_by_check_id_unlocked
 cmd_plan_mark = plan_mutations_mod.cmd_plan_mark
@@ -83,7 +73,7 @@ def cmd_plan_row(a, *, layout):
 
     def wanted(row):
         # A row is addressed only by the current plan id. Historical check_id is provenance carried into a
-        # regression row, not an alternate selector for current work.
+        # re-test row, not an alternate selector for current work.
         if a.id:
             return a.id == row.id
         return bool(a.skill) and row.skill == a.skill and (not a.scope or row.scope == a.scope)
@@ -203,7 +193,7 @@ class _PlanInputs:
     previous_status_by_row: dict = dataclasses.field(default_factory=dict)
     target_name: str = ""
     default_asset: str = ""
-    #: The run history rotation and regression read; `None` where the caller reads none.
+    #: The run history rotation reads; `None` where the caller reads none.
     history_db: history_store_mod.HistoryDatabase | None = None
 
     @classmethod
@@ -298,133 +288,6 @@ def _explore_rows(inputs, run_type, top_n):
     return exploration_rows
 
 
-def _regression_rows(inputs, *, work_of, performable, assets=(), workspace_dir="", today=None):
-    """The prior findings this run re-tests, each placed on its asset and re-tested where that asset lives on
-    this tier.
-
-    The assets this run addresses bound which prior findings it re-tests: a scenario's selected slice
-    (`assets`), else the asset ids the run's tier gives an address. The target's own pacing applies where it
-    states one, the engine's default otherwise.
-    """
-    target_spec, environment = inputs.target_spec, inputs.environment
-    retarget = _asset_address_on(environment, target_spec)
-    rows = []
-    for row in regression_items(
-        inputs.target_name,
-        history_db=inputs.history_db,
-        in_scope=tuple(assets) or tuple(environment.addresses),
-        assets_of=_assets_of(inputs, workspace_dir),
-        work_of=work_of,
-        performable=performable,
-        today=today,
-        cooldown_days=target_spec.regression_setting("cooldown_days", REGRESSION_COOLDOWN_DAYS),
-        max_rows=target_spec.regression_setting("max_rows_per_run", REGRESSION_MAX_ROWS_PER_RUN),
-    ):
-        # This run's scope and its cooldown are decisions this build just made, so a status carried from the
-        # previous build never overrides them — and a carried `out-of-scope` never overrides a row this
-        # build put in play. What a carried status IS for: a row already worked earlier in this same run.
-        settled = plan_models_mod.SETTLED_PLAN_ROW_STATUSES
-        carried = inputs.status_of(PlanSection.REGRESSION, row.id, default=None)
-        if row.status not in settled and carried and carried not in settled:
-            row.status = carried
-        # A row names the asset its finding was placed on; it is re-tested where that asset lives on this tier.
-        moved = retarget(row.target) if row.status not in settled else ""
-        if moved:
-            row.target = moved
-        if not row.target:
-            row.target = inputs.default_asset
-        rows.append(row)
-    return rows
-
-
-def _asset_address_on(environment, target_spec):
-    """A regression row's placement — an asset id, or a host one of the target's assets owns — as that
-    asset's address on this run's tier; `""` for a placement this tier gives no address."""
-    return lambda placed: environment.address(placed) or environment.address(target_spec.asset_of(placed))
-
-
-def _regression_skill_by_asset(issue):
-    """Each asset a tracked issue is bound to for a re-test, with the check its query declares.
-
-    First binding wins: a row is addressed by its asset, so one asset yields one re-test. Where two
-    regression queries bind the same asset under different checks, the first match in the artifact
-    decides, and the row's rationale names the check it took.
-    """
-    by_asset = {}
-    for match in issue.get("matches") or []:
-        if not isinstance(match, dict) or not match.get("asset"):
-            continue
-        if _REGRESSION_PURPOSE in (match.get("purposes") or []):
-            by_asset.setdefault(str(match["asset"]), str(match.get("skill") or ""))
-    return by_asset
-
-
-def _tracker_regression_rows(runs_dir, run_id, previous_status_by_row):
-    """Materialise configured Jira rows and return the snapshot's explicit source state."""
-    path = run_folder.known_issues_file(runs_dir, run_id)
-    if not os.path.exists(path):
-        return [], artifact_models_mod.TrackerSyncStatus.MISSING.value
-    payload = kernel_mod.jload(path, {})
-    failed = artifact_models_mod.TrackerSyncStatus.FAILED.value
-    recorded = str(payload.get("status") or "") if isinstance(payload, dict) else ""
-    # A word the sync never writes is a damaged artifact, not an answer: `MISSING` and `DISABLED` are
-    # the plan's own, and reading one back here would report the run's tracker as switched off while
-    # slipping the refusal above, which fires only on a missing artifact.
-    status = recorded if recorded in artifact_models_mod.TrackerSyncStatus.recorded_by_sync() else failed
-    if status not in artifact_models_mod.TrackerSyncStatus.usable():
-        return [], status
-    rows = []
-    for issue in payload.get("issues") or []:
-        if not isinstance(issue, dict) or _REGRESSION_PURPOSE not in (issue.get("purposes") or []):
-            continue
-        key = str(issue.get("key") or "").strip()
-        if not key:
-            continue
-        # One re-test per asset, carrying the check the query that bound it declares.
-        skill_by_asset = _regression_skill_by_asset(issue)
-        if not skill_by_asset:
-            # Every regression tracker query is asset-bounded by the target model. A dynamic query can
-            # still match a target-wide alias; that proves dedup relevance but not which selected host
-            # can be re-tested, so no impossible target-name row is manufactured.
-            continue
-        for asset, skill in skill_by_asset.items():
-            key_slug = re.sub(r"[^A-Za-z0-9-]+", "-", key).strip("-").upper()
-            suffix = ""
-            if len(skill_by_asset) > 1:
-                suffix = "-" + hashlib.sha1(asset.encode()).hexdigest()[
-                    : regression_planning_mod.REGRESSION_ID_DIGEST_LENGTH
-                ]
-            row_id = f"REG-JIRA-{key_slug}{suffix}"
-            # The check is in the rationale as well as on the row: where two regression queries bound
-            # this asset, the row takes one of them and the operator can see which without the artifact.
-            # Only when there is one — a snapshot taken before the query declared a check names none,
-            # and "re-tested by " would assert a re-tester that does not exist.
-            details = [str(issue.get("status") or "open")]
-            if skill:
-                details.append(f"re-tested by {skill}")
-            if issue.get("priority"):
-                details.append(f"priority {issue['priority']}")
-            if issue.get("url"):
-                details.append(str(issue["url"]))
-            rows.append(
-                plan_models_mod.PlanRow(
-                    id=row_id,
-                    item=f"{key}: {issue.get('summary') or 'tracked security issue'}",
-                    skill=skill,
-                    scope=f"Re-test Jira issue {key} on {asset}",
-                    rationale="; ".join(details),
-                    status=previous_status_by_row.get((PlanSection.REGRESSION, row_id), PlanRowStatus.PENDING),
-                    # Jira is not a run in the local history store; keeping this blank avoids a broken
-                    # source-run link while the regression row id, item key and URL retain provenance.
-                    source_run="",
-                    source_date=str(issue.get("updated") or ""),
-                    origin=plan_models_mod.PlanRowOrigin.REGRESSION,
-                    target=asset,
-                )
-            )
-    return rows, status
-
-
 def _plan_time_values(runs_dir, run_id, layout, target_spec):
     """What the argument map can already read when the plan is built.
 
@@ -467,27 +330,6 @@ def _source_checkouts(run_id, layout, target_spec):
     except layout_mod.SourceLocationRefused as refused:
         observability.get_logger().bind(run_id=run_id).warning("source checkouts unresolved", reason=str(refused))
         return {}
-
-
-def _performable(check_skill_path, plan_values):
-    """Bind the run's performability question to this run, for a caller that only needs the answer.
-
-    The planner asks it to decide which rows are worth a share of the run; the settler asks the same
-    owner for the reason it prints. One question, two askers, so the share cannot be spent on a row
-    the settler then closes.
-    """
-
-    # Keyed on the pair the answer actually depends on, as the settler keys its own: the question
-    # reads a check file, and a target's findings ask it once per finding over a handful of checks.
-    answered = {}
-
-    def answer(skill, repository):
-        binding = (skill, repository)
-        if binding not in answered:
-            answered[binding] = not unperformable_reason(skill, check_skill_path, plan_values, repository)
-        return answered[binding]
-
-    return answer
 
 
 #: `RunValues` as `plan/plan-values.json` holds it: the dataclass itself, so the file carries exactly the
@@ -560,8 +402,8 @@ def performability_judge(layout):
 def unperformable_reason(skill, check_skill_path, plan_values, repository=""):
     """Why check work naming `skill` and reading `repository` can never be performed, or ``""``.
 
-    The one statement of the rule: the planner, the settler and the admission of agent-proposed work
-    all ask it, each with the repository its row or job names bound into the run's plan-time values.
+    The one statement of the rule: the settler and the admission of agent-proposed work both ask it,
+    each with the repository its row or job names bound into the run's plan-time values.
     """
     plan_values = dataclasses.replace(plan_values, repository=repository)
     if not skill:
@@ -619,8 +461,7 @@ def _change_driven_rows(inputs, runs_dir, run_id):
     """The change-driven section, every row pending or carried.
 
     A row whose skill is no check (a hallucinated, stale or reference skill id) is not judged here:
-    `_settle_rows_this_run_cannot_perform`, which plan-build runs over every section, settles it
-    `cannot-perform` with the reason, as it does for any row of any other section.
+    `_settle_rows_this_run_cannot_perform` settles it `cannot-perform` with the reason.
     """
     change_rows = []
     change_analysis = analysis_models_mod.ChangeAnalysis.model_validate(
@@ -667,18 +508,12 @@ def _change_driven_rows(inputs, runs_dir, run_id):
                 origin=plan_models_mod.PlanRowOrigin.CHANGE_ANALYSIS_ENDPOINT,
             )
         )
-    return change_rows, change_analysis
+    return change_rows
 
 
 def _scoped_assets(assets_file, *, runs_dir, run_id):
     """The canonical run-owned surface, or None when this scenario selected no asset list."""
     return scoped_assets_mod.freeze_or_validate(runs_dir=runs_dir, run_id=run_id, source_file=assets_file) or None
-
-
-def _assets_of(inputs, workspace_dir):
-    """The scenario's answer to which asset each prior finding is on, as one callable over all of them."""
-    return lambda findings: inputs.scenario.prior_finding_assets(
-        inputs.target_spec, workspace_dir=workspace_dir, findings=findings)
 
 
 def _budget_worklist(
@@ -711,6 +546,92 @@ def _budget_worklist(
     )
     for row in deferred:
         row.status = PlanRowStatus.DEFERRED_ROTATION
+
+
+class _PlanRefused(Exception):
+    """The run is not ready for the plan it owes."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Worklist:
+    """The rows of one plan build, by the section each belongs to."""
+
+    tracker_status: str
+    floor: list = dataclasses.field(default_factory=list)
+    explore: list = dataclasses.field(default_factory=list)
+    retest: list = dataclasses.field(default_factory=list)
+    change_driven: list = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True)
+class _AssessmentWorklist:
+    """The worklist of a run that looks for defects: its floor, its share of the menu, and what changed."""
+
+    inputs: _PlanInputs
+    layout: layout_mod.ProjectLayout
+    run_id: str
+    run_type: str
+    top_n: int
+    assets: tuple | None
+    check_skill_path: object
+    plan_values: object
+
+    def build(self):
+        tracker_status = self._tracker_status()
+        sections = (
+            _floor_rows(self.inputs, assets=self.assets),
+            _explore_rows(self.inputs, self.run_type, self.top_n),
+            _change_driven_rows(self.inputs, self.layout.runs_dir, self.run_id),
+        )
+        # Settled before the budget is applied: a settled row is not `pending`, so the cap is then spent on
+        # rows the run can actually perform rather than on rows it is about to settle.
+        _settle_rows_this_run_cannot_perform(
+            self.layout.runs_dir, self.run_id, sections,
+            check_skill_path=self.check_skill_path, plan_values=self.plan_values,
+        )
+        _budget_worklist(
+            *sections,
+            target_spec=self.inputs.target_spec,
+            parameters=run_folder.run_parameters(self.layout.runs_dir, self.run_id),
+            org_default=org_config_mod.check_budget_default(
+                org_config_mod.load_org_config(getattr(self.layout, "project_root", ""))
+            ),
+        )
+        floor, explore, change_driven = sections
+        return _Worklist(tracker_status, floor=floor, explore=explore, change_driven=change_driven)
+
+    def _tracker_status(self):
+        """What this run's tracker sync recorded, as the plan states it.
+
+        `workflow.facts.tracker_is_enabled` is the one predicate, and it reads an absent `enabled` the way
+        `cmd_tracker_sync` does — as disabled.
+        """
+        if not artifact_facts_mod.tracker_is_enabled(self.layout.runs_dir, self.run_id):
+            return artifact_models_mod.TrackerSyncStatus.DISABLED.value
+        if not os.path.exists(run_folder.known_issues_file(self.layout.runs_dir, self.run_id)):
+            raise _PlanRefused(f"run {self.run_id!r} requires tracker-sync before its plan is built")
+        recorded = artifact_facts_mod.tracker_status(self.layout.runs_dir, self.run_id)
+        return (recorded or artifact_models_mod.TrackerSyncStatus.FAILED).value
+
+
+@dataclasses.dataclass(frozen=True)
+class _RetestWorklist:
+    """The worklist of a run launched to re-test findings: those findings and nothing else."""
+
+    inputs: _PlanInputs
+    runs_dir: str
+    run_id: str
+
+    def build(self):
+        planner = retest_planning_mod.RetestPlanner.of(
+            self.inputs.target_spec, target_name=self.inputs.target_name, runs_dir=self.runs_dir,
+            history_db=self.inputs.history_db, run_id=self.run_id,
+        )
+        rows = planner.rows(artifact_facts_mod.launch(self.runs_dir, self.run_id).invocation.retest)
+        for row in rows:
+            if row.status == PlanRowStatus.PENDING:
+                row.status = self.inputs.status_of(PlanSection.RETEST, row.id)
+        return _Worklist(artifact_models_mod.TrackerSyncStatus.DISABLED.value, retest=rows)
 
 
 def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
@@ -747,65 +668,32 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
         # floor this run could be held to, so the build stops rather than reach the audit without one.
         print(f"plan-build: {refusal.args[0]}")
         return 2
-    floor_rows = _floor_rows(inputs, assets=assets)
-    explore_rows = _explore_rows(inputs, run_type, a.top)
-    # One record for every asker of the performability question: the planner, which spends the run's
-    # share of re-tests, the settler, which closes what the run cannot perform, and the admission of
-    # agent-proposed work later in the run, wherever its ledger is written.
+    # One record for every asker of the performability question: the settler, which closes what the run
+    # cannot perform, and the admission of agent-proposed work later in the run, wherever its ledger is written.
     bound_values = bind_plan_values(runs_dir, run_id, layout, target_spec)
-    regression_rows = _regression_rows(
-        inputs,
-        assets=assets or (),
-        workspace_dir=layout.operator_workspace_dir,
-        work_of=functools.partial(result_identity_mod.registered_check_sources, runs_dir),
-        performable=_performable(check_skill_path, bound_values),
-    )
-    tracker_rows, tracker_status = _tracker_regression_rows(runs_dir, run_id, previous_status_by_row)
-    # `workflow.facts.tracker_is_enabled` is the one predicate, and it reads an absent `enabled` the way
-    # `cmd_tracker_sync` does — as disabled. Two answers to "does this run have a tracker" left the advisory
-    # here disagreeing with the command that would refuse.
-    tracker_enabled = artifact_facts_mod.tracker_is_enabled(runs_dir, run_id)
-    if tracker_enabled and tracker_status == artifact_models_mod.TrackerSyncStatus.MISSING.value:
-        print(
-            f"plan-build: run {run_id!r} requires tracker-sync before Jira regression rows can be planned",
-            file=sys.stderr,
-        )
+    try:
+        worklist = (
+            _RetestWorklist(inputs, runs_dir, run_id)
+            if artifact_facts_mod.launch(runs_dir, run_id).invocation.retest
+            else _AssessmentWorklist(
+                inputs, layout, run_id, run_type, top_n=a.top, assets=assets,
+                check_skill_path=check_skill_path, plan_values=bound_values,
+            )
+        ).build()
+    except _PlanRefused as refusal:
+        print(f"plan-build: {refusal}", file=sys.stderr)
         return 3
-    if not tracker_enabled:
-        tracker_status = artifact_models_mod.TrackerSyncStatus.DISABLED.value
-    regression_rows.extend(tracker_rows)
-    change_driven_rows, change_analysis = _change_driven_rows(inputs, runs_dir, run_id)
-    org_default = org_config_mod.check_budget_default(
-        org_config_mod.load_org_config(getattr(layout, "project_root", ""))
-    )
-    # Settled before the budget is applied: a settled row is not `pending`, so the cap is then spent on
-    # rows the run can actually perform rather than on rows it is about to settle.
-    unperformable = _settle_rows_this_run_cannot_perform(
-        runs_dir,
-        run_id,
-        (floor_rows, explore_rows, regression_rows, change_driven_rows),
-        check_skill_path=check_skill_path,
-        plan_values=bound_values,
-    )
-    _budget_worklist(
-        floor_rows,
-        explore_rows,
-        change_driven_rows,
-        target_spec=target_spec,
-        parameters=run_folder.run_parameters(runs_dir, run_id),
-        org_default=org_default,
-    )
 
     plan = plan_builder_mod.build_check_plan(
         run_id=run_id,
         target_name=target_name,
         run_type=run_type,
         resolved_target=resolved_target,
-        tracker_status=tracker_status,
-        floor_rows=floor_rows,
-        explore_rows=explore_rows,
-        regression_rows=regression_rows,
-        change_driven_rows=change_driven_rows,
+        tracker_status=worklist.tracker_status,
+        floor_rows=worklist.floor,
+        explore_rows=worklist.explore,
+        retest_rows=worklist.retest,
+        change_driven_rows=worklist.change_driven,
     )
     run_state.target_name = target_name
     # "done" means the change-analysis STEP ran (set-analysis wrote change-analysis.json),
@@ -816,18 +704,14 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
     if os.path.exists(run_folder.change_analysis_file(runs_dir, run_id)):
         run_state.change_analysis_done = True
     run_state.updated_at = kernel_mod.now_iso()
-    # Status reads this pair in the same lifecycle transaction. Publish both through that existing owner;
-    # truncate-writes outside the lock made a concurrent status reader observe torn or mixed generations.
+    # Published together under the lifecycle lock, so a concurrent status reader sees one generation of both.
     plan_persistence_mod.publish(runs_dir, run_id, plan, run_state)
-    # Every settled status, not just the scope one: with a cooldown in play the deferred rows are the
-    # majority, and counting them as work made the line promise rows Phase 5 would never launch.
-    off_scope = sum(1 for row in regression_rows if row.status in plan_models_mod.SETTLED_PLAN_ROW_STATUSES)
+    unperformable = sum(row.status == PlanRowStatus.CANNOT_PERFORM for row in plan.all_rows())
     print(
         f"check plan -> {check_plan_file}  "
-        f"(floor {len(floor_rows)} · explore {len(explore_rows)} · "
-        f"regression {len(regression_rows) - off_scope}"
-        + (f" +{off_scope} settled" if off_scope else "")
-        + f" · change-driven {len(change_driven_rows)} · tracker {tracker_status}"
+        f"(floor {len(worklist.floor)} · explore {len(worklist.explore)} · "
+        f"re-test {len(worklist.retest)} · change-driven {len(worklist.change_driven)} · "
+        f"tracker {worklist.tracker_status}"
         + (f" · {unperformable} settled {PlanRowStatus.CANNOT_PERFORM}" if unperformable else "")
         + ")"
     )

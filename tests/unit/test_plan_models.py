@@ -70,7 +70,7 @@ def test_a_plan_and_a_state_missing_every_key_read_as_their_defaults(isolated_da
     )
     assert (plan.run_id, plan.target_name, plan.run_type, plan.tier, plan.target_host) == ("", "", "", "", "")
     assert (plan.env_rules, plan.generated_at, plan.updated_at) == ("", "", "")
-    assert (plan.floor, plan.explore, plan.regression, plan.change_driven) == ([], [], [], [])
+    assert (plan.floor, plan.explore, plan.retest, plan.change_driven) == ([], [], [], [])
     assert (state.run_id, state.target_name, state.updated_at) == ("", "", "")
     assert (state.version, state.phase, state.wave) == (1, "2", 0)
     assert (state.runbook_done, state.change_analysis_done, state.audit_done) == (False, False, False)
@@ -412,7 +412,7 @@ def test_the_initial_plan_and_state_exclude_queues_owned_by_the_job_ledger(isola
             "generated_at",
             "floor",
             "explore",
-            "regression",
+            "retest",
             "change_driven",
         ]
     )

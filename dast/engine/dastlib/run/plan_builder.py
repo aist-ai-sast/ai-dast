@@ -13,7 +13,7 @@ def build_check_plan(
     tracker_status,
     floor_rows,
     explore_rows,
-    regression_rows,
+    retest_rows,
     change_driven_rows,
 ):
     """Build one plan without reading or writing run state."""
@@ -30,6 +30,6 @@ def build_check_plan(
         tracker_status=tracker_status,
         floor=floor_rows,
         explore=explore_rows,
-        regression=regression_rows,
+        retest=retest_rows,
         change_driven=change_driven_rows,
     )

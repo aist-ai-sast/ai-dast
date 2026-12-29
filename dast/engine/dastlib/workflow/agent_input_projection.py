@@ -29,7 +29,7 @@ from dastlib.run import (
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
-from dastlib.workflow import queue_review, skill_arguments
+from dastlib.workflow import facts as facts_mod, queue_review, skill_arguments
 from dastlib.workflow.agent_input_context import (
     _assert_readable,
     _auth_projection,
@@ -76,10 +76,12 @@ from dastlib.workflow.agent_input_models import (
     QueueReviewContext,
     ReceivedSubjects,
     ReconContext,
+    RecordedFindingEvidence,
     RepairContext,
     ReportContext,
     ReportedProduction,
     ResearchContext,
+    RetestContext,
     ReviewQuestion,
     ReviewVerdict,
     RunbookInstructions,
@@ -88,6 +90,7 @@ from dastlib.workflow.agent_input_models import (
     VerdictEvidence,
     VerifyContext,
 )
+from dastlib.workflow.retested_finding import RetestedFindings, recorded_verdict
 
 
 def project_recon(p, job):
@@ -295,6 +298,30 @@ def project_check(p, job):
     return ProjectionData(prepared, invocation=invocation, context_fields=context_fields)
 
 
+def project_retest(p, job):
+    [row] = select_plan_rows(p.json(run_folder.check_plan_file(p.runs_dir, p.run_id), required=True), job)
+    retested = RetestedFindings(p.runs_dir, p.run_id).of(row.id)
+    verdict = recorded_verdict(p.runs_dir, row)
+    return ProjectionData(
+        RetestContext(
+            source_checkouts=_readable_source_checkouts(p, job_id=job.job_id),
+            prepared_resources=_prepared_for_checks(_runbook(p)),
+            finding=dict(retested.subject.finding) or {"title": row.item},
+            address=row.target,
+            note=retested.subject.note,
+            callback=p.callback,
+            original=_original_evidence(p.of_run(row.source_run), verdict) if verdict else None,
+        )
+    )
+
+
+def _original_evidence(earlier, verdict):
+    """What the finding rested on in the run that recorded it, with those of its cited rows still held."""
+    decision = check_publication.load_decisions(earlier.runs_dir, earlier.run_id).get(verdict.identity)
+    return RecordedFindingEvidence(
+        verdict=PacketVerdict.of(verdict), decision=decision, evidence=_evidence_for(earlier, verdict, required=False))
+
+
 def project_discovery(p, job):
     runbook = _runbook(p)
     plan = p.json(run_folder.check_plan_file(p.runs_dir, p.run_id), required=True)
@@ -487,6 +514,11 @@ def _production(p, verdict):
 def project_close(p, job):
     discovery = p.json(run_folder.discovery_file(p.runs_dir, p.run_id))
     removed = teardown_mod.removed_before(p.runs_dir, p.run_id, job_id=job.job_id, attempt=job.attempt)
+    # A re-test has no findings of its own: its verdicts answer for the ones another run already learned from.
+    findings = (
+        _findings_only(p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[]))
+        if facts_mod.run_work(p.runs_dir, p.run_id).skill_growth else ()
+    )
     return ProjectionData(
         CloseContext(
             # Whatever is left out, the host records itself: what these rules keep, and what is already removed.
@@ -495,7 +527,7 @@ def project_close(p, job):
                 "discovery": discovery,
                 "tool_growth": _tool_growth_projection(p),
             },
-            current_findings=_findings_only(p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])),
+            current_findings=findings,
             skill_proposals=tuple(discovery.get("skill_growth") or ()) if isinstance(discovery, dict) else (),
         )
     )

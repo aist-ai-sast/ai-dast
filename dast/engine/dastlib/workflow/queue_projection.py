@@ -341,9 +341,9 @@ class WorkflowQueueProjectionMixin:
             return []
         if job.status == JobStatus.PENDING:
             editable = not job.attempt and editable_fields(job)
-            return [QueueAction.CANCEL, QueueAction.DELAY, *([QueueAction.EDIT] if editable else [])]
+            return [*self._disposition_actions(job), *([QueueAction.EDIT] if editable else [])]
         if job.status in (JobStatus.RUNNING, JobStatus.WAITING, JobStatus.FAILED) and not job.restart_blocked:
-            return [QueueAction.CANCEL, QueueAction.DELAY]
+            return self._disposition_actions(job)
         return []
 
     @staticmethod

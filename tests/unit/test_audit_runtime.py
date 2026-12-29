@@ -25,7 +25,7 @@ from dastlib.scenarios import registry as scenarios_registry
 from dastlib.scenarios.network import assets as assets_mod
 from dastlib.workflow import launch_authority as launch_authority_mod
 
-from tests.conftest import result_identity
+from tests.conftest import result_identity, write_check_plan, write_sealed_launch
 
 #: The creation stamp `_write_run_fixture` writes by default, which the audit reads as the start of the
 #: run window.
@@ -2549,7 +2549,7 @@ def test_only_a_verdict_naming_the_target_itself_fails_the_run(isolated_dast):
         ("not-tested-row", "estate", "estate", "not-tested"),
         ("single-host", "twostand", "twostand", "safe"),
     ):
-        run_dir = _write_run_fixture(
+        _write_run_fixture(
             isolated_dast,
             run_id,
             target_name=target_name,
@@ -2560,18 +2560,6 @@ def test_only_a_verdict_naming_the_target_itself_fails_the_run(isolated_dast):
             )],
             activity_rows=[],
         )
-        plan_dir = run_dir / "plan"
-        plan_dir.mkdir(parents=True, exist_ok=True)
-        (plan_dir / "check-plan.json").write_text(_json.dumps({"floor": [], "regression": [
-            {"id": "REG-anonymous-upload-abc123", "item": "anonymous upload",
-             "target": "skipped.example.com", "status": "out-of-scope",
-             "rationale": "asset is outside this run's selected scope"},
-            # The other settled state, and after the cooldown landed it is the majority of them: a prior
-            # finding in scope but rested. The summary is the only place a human learns either happened.
-            {"id": "REG-rested-finding-def456", "item": "rested finding",
-             "target": "real.example.com", "status": "deferred-rotation",
-             "rationale": "re-tested 2 day(s) ago; the regression cooldown is 14"},
-        ]}), encoding="utf-8")
         isolated_dast.run("reindex")
         outcomes[run_id] = isolated_dast.run("audit", run_id, check=False)
 
@@ -2587,15 +2575,6 @@ def test_only_a_verdict_naming_the_target_itself_fails_the_run(isolated_dast):
     assert "ASSET" not in outcomes["single-host"].stdout
     assert "ASSET FAIL" not in outcomes["not-tested-row"].stdout
     assert outcomes["not-tested-row"].returncode == 0
-    # A settled prior finding reaches no verdict and no report section, so the run record is where it has to
-    # be named — a count alone leaves a reader unable to see WHICH confirmed findings went untested.
-    assert "REGRESSION SETTLED" in outcomes["asset-named"].stdout
-    assert "REG-anonymous-upload-abc123" in outcomes["asset-named"].stdout
-    assert "skipped.example.com" in outcomes["asset-named"].stdout
-    # Both settled states, each with the reason that applied — a run that deferred a confirmed finding for
-    # a different reason than scope says which, or the record reads as though scope settled everything.
-    assert "REG-rested-finding-def456" in outcomes["asset-named"].stdout
-    assert "cooldown" in outcomes["asset-named"].stdout
 
 
 def test_a_run_whose_target_cannot_be_resolved_fails_instead_of_crashing(isolated_dast):
@@ -2625,3 +2604,24 @@ def test_a_run_whose_target_cannot_be_resolved_fails_instead_of_crashing(isolate
 
     assert "TARGET UNRESOLVED FAIL" in result.stdout
     assert result.returncode == 1
+
+
+@pytest.mark.parametrize(("answered", "passes"), [(("R-1", "R-2"), True), (("R-1",), False)])
+def test_a_re_test_passes_its_audit_on_its_answers_alone_and_fails_on_a_missing_one(isolated_dast, answered, passes):
+    """Its findings were researched, verified and reported by the run that found them; what it owes is an
+    answer to each."""
+    isolated_dast.run("init")
+    run_id = "2026-06-30_retest"
+    run_dir = _write_run_fixture(isolated_dast, run_id, target_name="probe-target", check_results=[
+        {**_check_row(f"Finding {row}", status="inconclusive", reasoning="the stand was down",
+                      evidence_files="evidence/auto/0001.txt"), "check_id": row} for row in answered])
+    write_check_plan(run_dir, retest=[
+        {"id": row, "item": f"Finding {row}", "origin": "retest"} for row in ("R-1", "R-2")])
+    write_sealed_launch(isolated_dast.history_dir / "runs", run_id, target="probe-target",
+                        prepared={"run_type": "retest"})
+    isolated_dast.run("reindex")
+
+    audited = isolated_dast.run("audit", run_id, check=False)
+
+    assert (audited.returncode == 0) is passes, audited.stdout
+    assert ("R-2" in audited.stdout) is not passes

@@ -26,9 +26,8 @@ class TrackerSyncStatus(StrEnum):
     `PARTIAL` and `FAILED` are degraded inputs the run carries, not an absent source — the stage that
     reads them holds either way and names which it was.
 
-    `MISSING` and `DISABLED` are the plan's own answers rather than the sync's: one field carries both,
-    so one vocabulary names both. A plan that found no artifact records `MISSING`; a target whose
-    tracker is switched off records `DISABLED`, and neither is a sync that ran and went wrong.
+    `DISABLED` is the plan's own answer for a target whose tracker is switched off. `MISSING` is recorded by
+    neither.
     """
 
     COMPLETE = "complete"
@@ -46,7 +45,7 @@ class TrackerSyncStatus(StrEnum):
     def recorded_by_sync(cls) -> tuple[TrackerSyncStatus, ...]:
         """The statuses the sync itself writes into the artifact.
 
-        Asked separately from the whole vocabulary because the other two are the plan's answers: a
+        Asked separately from the whole vocabulary because the sync writes neither of the other two: a
         reader that validates a recorded status by membership of the type would accept, from a damaged
         artifact, a word no sync can write, and report it as a degradation the stage may continue on.
         """

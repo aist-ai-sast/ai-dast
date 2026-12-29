@@ -34,7 +34,7 @@ operator; the workflow owns every shared mechanical phase. An agent must not rep
 - Report a refusal by the exclusion codes it carries, which are upper-case: `DESCENDANT` is a stand ahead of the
   requested version, `DIVERGENT` a stand on a line cut off it, `COMMIT_RESOLUTION_FAILED` a stand whose deployed
   version could not be read. A refusal can also carry `MISSING_SAFETY_LABEL`, `EXPLICITLY_DENIED`,
-  `REPOSITORY_MISMATCH` or `UNRESOLVED_COMMIT` — report whichever codes it names.
+  `REPOSITORY_MISMATCH`, `UNRESOLVED_COMMIT` or `OTHER_STAND_REQUESTED` — report whichever codes it names.
 - AWS access gates are resolved by the workflow. An agent records the research consequence of a
   degradation but does not resolve or waive the gate itself.
 - A dependency declared by `depends_on` needs the full build/launch/bind semantics in its runbook job, not only a

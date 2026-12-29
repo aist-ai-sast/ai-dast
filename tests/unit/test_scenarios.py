@@ -218,7 +218,7 @@ def _assert_scenario_members(scenario_type):
 
     # One answer per finding, in order, so the caller can zip them back onto the rows it asked about. A scenario
     # returning a bare string, or one answer for three findings, silently shifts every asset onto the wrong
-    # finding — and the regression set then settles confirmed vulnerabilities against assets they are not on.
+    # finding, and the audit then credits verdicts with probes of another asset.
     placed = scenario.finding_assets(
         _SpecStub(),
         workspace_dir="/nonexistent-workspace",

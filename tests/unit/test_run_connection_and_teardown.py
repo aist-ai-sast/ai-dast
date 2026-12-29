@@ -25,6 +25,7 @@ from tests.conftest import (
     write_activity,
     write_closer_evidence,
     write_closing_run,
+    write_sealed_launch,
     write_unreachable_object_run,
 )
 
@@ -581,6 +582,20 @@ def test_a_cleanup_that_holds_outlives_the_refusal_of_the_proposal_beside_it(tmp
     assert set(teardown_mod.removed_before(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=2)) == {"customer@test"}
     assert teardown_mod.removed_accounts(runs_dir, run_id, job_id=CLOSER["job_id"]) == ("customer@test",)
     assert not Path(run_folder.skill_growth_file(runs_dir, run_id)).exists()
+
+
+def test_a_re_test_closes_without_the_skill_change_its_closer_proposed(tmp_path):
+    """Neither the proposal nor a fault in its draft costs the close another turn, and no audit is owed."""
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": []})
+    write_sealed_launch(runs_dir, run_id, prepared={"run_type": "retest"})
+    context = _closing_context(runs_dir, run_id, "full", tmp_path)
+    payload = ClosePayload.model_validate({"cleanup": {"resources": []}, "skill_growth": {
+        "version": 1, "run_id": run_id,
+        "proposals": [{"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": "Compare three"}]}})
+
+    prepared = teardown_mod.validate_close_result(context, payload, draft_fault="no readable draft of idor.md")
+
+    assert prepared.skill_growth.proposals == []
 
 
 @pytest.mark.parametrize(("session_attempt", "accepted"), [(1, True), (2, False)])

@@ -30,6 +30,7 @@ from dastlib.domain import (
 from dastlib.domain.launch_models import LaunchAuthentication, normalised_resolution
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_control_models import QueuePage
+from dastlib.domain.retest_models import RetestSubject
 from dastlib.domain.workflow_models import EventLevel, LaunchMode, WorkflowOperation
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
@@ -81,6 +82,8 @@ class BootstrapRequest:
     scope_is_file: bool = False
     limit: int = 0
     scenario_inputs: tuple[str, ...] = ()
+    #: The findings to re-test; a launch naming any is a re-test run and looks for nothing else.
+    retest: tuple[RetestSubject, ...] = ()
     objectives: tuple[str, ...] = ()
     validation_requirements: tuple[str, ...] = ()
 
@@ -317,6 +320,17 @@ def _load_launch(runtime, run_id):
 
 
 def _validated_launch_spec(runtime, target, run_id):
+    """The launch's target spec; one the registry does not hold, or holds invalid, refuses the launch."""
+    try:
+        spec = _frozen_launch_spec(runtime, target, run_id)
+    except targets_mod.TargetSpecInvalid as invalid:
+        raise BootstrapRefused(str(invalid), exit_code=3) from invalid
+    if spec is None:
+        raise BootstrapRefused(f"target {target!r} not found", exit_code=3)
+    return spec
+
+
+def _frozen_launch_spec(runtime, target, run_id):
     """The target model frozen for this launch, checked against the current registry but never replaced by it."""
     runtime = runtime.for_run(run_id)
     if not run_id:
@@ -356,7 +370,7 @@ def _validated_launch_spec(runtime, target, run_id):
     return replace(frozen, directory=current.directory, bundle=current.bundle)
 
 
-def _resolve_dynamic_stand(runtime, target, context, run_id, *, spec, recorded=None):
+def _resolve_dynamic_stand(runtime, target, context, run_id, *, spec, recorded=None, stand=""):
     """What this run resolved about its host, or `{}` when it resolved nothing."""
     if isinstance(recorded, dict) and recorded.get("selected_stand"):
         return dict(recorded)
@@ -384,6 +398,7 @@ def _resolve_dynamic_stand(runtime, target, context, run_id, *, spec, recorded=N
             repos=runtime.settings.repos,
             services=scenario_services_mod.build(),
             recorded=recorded,
+            stand=stand,
         )
     except (scenarios_registry_mod.UnknownScenario, scenarios_base.ScenarioLaunchRefused) as refusal:
         raise BootstrapRefused(str(refusal)) from refusal

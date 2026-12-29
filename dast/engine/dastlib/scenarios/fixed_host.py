@@ -171,23 +171,10 @@ def finding_assets(spec, *, workspace_dir, findings):
 
     `agent_attribution.verdict_assets` credits a verdict naming an asset with any probe of that asset, by any
     agent. A fixed-host run's agents all probe the same few hosts, so that would let one agent's traffic
-    back another's unprobed verdict. Where a prior finding is re-tested is answered by the spec's
-    `asset_of`, not here.
+    back another's unprobed verdict.
     """
     del spec, workspace_dir
     return tuple("" for _ in findings)
-
-
-def prior_finding_assets(spec, *, workspace_dir, findings):
-    """The asset each prior finding is on (`TargetSpec.asset_of`), so it is re-tested at that asset's address on
-    the tier a run tests, and settled out of scope where that tier gives it none. An asset id given as a
-    finding's target names that asset."""
-    del workspace_dir
-    ids = {asset.id for asset in spec.asset_rows()}
-    return tuple(
-        finding.recorded_target if finding.recorded_target in ids else spec.asset_of(finding.recorded_target)
-        for finding in findings
-    )
 
 
 #: A URL in a command: its authority and path, up to where shell syntax resumes.

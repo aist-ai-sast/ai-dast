@@ -2862,7 +2862,7 @@
         "type": "string"
       },
       "QueuePage.VerdictStatus": {
-        "description": "What one recorded result claims about its asset.\n\n`NOT_TESTED` makes no claim, so nothing may read it as an answer: the audit holds it to no\nevidence requirement, coverage does not count it as analysed, and the regression cooldown does\nnot let it rest a finding that was never actually re-tested.",
+        "description": "What one recorded result claims about its asset.\n\n`NOT_TESTED` makes no claim, so nothing may read it as an answer: the audit holds it to no\nevidence requirement, and coverage does not count it as analysed.",
         "enum": [
           "safe",
           "vuln",
@@ -3170,6 +3170,144 @@
         },
         "type": "object"
       },
+      "V2PreviewedFindingSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "finding_id": {
+            "type": "string"
+          },
+          "places": {
+            "items": {
+              "$ref": "#/components/schemas/V2RetestPlaceSchema"
+            },
+            "type": "array"
+          },
+          "refusal": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2RetestPlaceSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "stand": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2RetestPreviewRequestSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "parameters": {
+            "additionalProperties": {},
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "retest": {
+            "$ref": "#/components/schemas/V2RetestSchema"
+          },
+          "target_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "retest",
+          "target_id"
+        ],
+        "type": "object"
+      },
+      "V2RetestPreviewSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_rules": {
+            "type": "string"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/V2PreviewedFindingSchema"
+            },
+            "type": "array"
+          },
+          "refusal": {
+            "type": "string"
+          },
+          "stand": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "V2RetestSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/V2RetestSubjectSchema"
+            },
+            "type": "array"
+          },
+          "stand": {
+            "type": "string"
+          },
+          "tier": {
+            "description": "The environment to re-test on. Naming one other than the target's default, such as production, is the permission to test there; its own rules still bind the run.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "findings"
+        ],
+        "type": "object"
+      },
+      "V2RetestSubjectSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "Where to re-test it; blank keeps the address it was found at.",
+            "type": "string"
+          },
+          "finding": {
+            "additionalProperties": {},
+            "description": "The exported finding, which a finding this engine no longer has on record needs.",
+            "type": "object"
+          },
+          "finding_id": {
+            "description": "The `unique_id_from_tool` this engine exported.",
+            "type": "string"
+          },
+          "note": {
+            "description": "What is known about the fix.",
+            "type": "string"
+          },
+          "source_run": {
+            "description": "The run that reported it; blank takes the latest one.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "finding_id"
+        ],
+        "type": "object"
+      },
       "V2RunAcceptedSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3223,6 +3361,16 @@
             "type": [
               "object",
               "null"
+            ]
+          },
+          "retest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/V2RetestSchema"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "target_id": {
@@ -4309,6 +4457,77 @@
           }
         ],
         "summary": "Ping V2"
+      }
+    },
+    "/integrations/v2/retests/preview": {
+      "post": {
+        "operationId": "previewRetestV2",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V2RetestPreviewRequestSchema"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2RetestPreviewSchema"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview Retest V2"
       }
     },
     "/integrations/v2/runs": {

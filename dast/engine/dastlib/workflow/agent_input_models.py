@@ -242,6 +242,24 @@ class CheckContext(AgentContextModel):
     overlap: CheckOverlap = Field(default_factory=CheckOverlap)
 
 
+class RecordedFindingEvidence(DecisionEvidence):
+    """The verdict a finding was recorded by, with what decided it."""
+
+    verdict: PacketVerdict
+
+
+class RetestContext(SourceResearchContext):
+    prepared_resources: PreparedResources
+    #: The finding as reported.
+    finding: dict[str, JsonValue]
+    #: Where it is re-tested, which need not be where it was found.
+    address: str
+    note: str
+    callback: dict[str, JsonValue]
+    #: Absent for a finding this host's run history does not hold.
+    original: RecordedFindingEvidence | None
+
+
 class DiscoveryContext(SourceResearchContext):
     prepared_resources: PreparedResources
     worklist: tuple[dict[str, JsonValue], ...]

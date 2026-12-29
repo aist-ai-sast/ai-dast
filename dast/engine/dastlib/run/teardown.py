@@ -101,9 +101,7 @@ def validate_close_result(context, payload, *, draft_fault="") -> PreparedAgentA
     job = ClosingJob.held_by(context)
     cleanup = _validated_cleanup(job, payload)
     try:
-        if draft_fault:
-            raise ValueError(draft_fault)
-        return PreparedAgentArtifacts(cleanup, _validated_growth(job, payload))
+        return PreparedAgentArtifacts(cleanup, _accepted_growth(job, payload, draft_fault))
     except ValueError:
         _store_cleanup(job, cleanup)
         raise
@@ -128,9 +126,14 @@ def _validated_cleanup(job, payload) -> artifact_models_mod.CleanupArtifact:
     return artifact
 
 
-def _validated_growth(job, payload) -> SkillGrowthArtifact:
+def _accepted_growth(job, payload, draft_fault) -> SkillGrowthArtifact:
+    """The proposals this run takes: none when it owes no skill growth, whatever the closer returned."""
     from dastlib.run import skill_updates as skill_updates_mod
 
+    if not artifact_facts_mod.run_work(job.runs_dir, job.run_id).skill_growth:
+        return SkillGrowthArtifact(run_id=job.run_id)
+    if draft_fault:
+        raise ValueError(draft_fault)
     skill_growth = job.redactor.payload(payload.skill_growth.model_dump(mode="json"))
     skill_updates_mod.validate_proposals(
         runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id, payload=skill_growth,

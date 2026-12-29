@@ -31,6 +31,7 @@ from dastlib.domain.workflow_models import (
 )
 from dastlib.run import (
     access_preflight as access_preflight_mod,
+    artifact_facts as artifact_facts_mod,
     check_backlog,
     host_release as host_release_mod,
     operator_actions as operator_actions_mod,
@@ -101,6 +102,8 @@ class StageCallableBuilder:
         )
 
     def reconcile_backlog(self):
+        if not self.facts.owes_research:
+            return
         database = self.runtime.history_db()
         check_backlog.offer_carried(database, self.event_store, self.run_id)
         check_backlog.accept_carried(database, self.event_store, self.run_id)
@@ -316,7 +319,7 @@ class StageCallableBuilder:
         status = self.commands.tracker_sync(
             self.args(refresh=False, assets_file=""), self.runtime
         )
-        self.facts.tracker_status = workflow_facts_mod.tracker_status(
+        self.facts.tracker_status = artifact_facts_mod.tracker_status(
             self.layout.runs_dir, self.run_id
         )
         return status

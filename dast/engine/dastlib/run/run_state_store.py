@@ -24,7 +24,7 @@ def initial_check_plan(run_id, target="", run_type="", tier="", target_host="", 
         # caller set, so a writer that means "complete and empty" says so.
         floor=[],
         explore=[],
-        regression=[],
+        retest=[],
         change_driven=[],
     ).model_dump(by_alias=True, exclude_unset=True)
 

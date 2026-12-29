@@ -211,13 +211,14 @@ otherwise invisible.
 behind](../architecture/how-a-run-works.md#what-a-run-leaves-behind), published while the run
 executes, so an alert can fire on a run that found a large surface and checked little of it.
 
-It is absent, not zero, in six cases:
+It is absent, not zero, in seven cases:
 
 - no run in flight
 - a run started at a keyboard
 - a run that has not yet reached the step, near its end, that records coverage
 - the spool could not be listed
 - the scenario counts no such surface
+- the run is a re-test, which researches no surface
 - **the gateway is pointed at a different runtime tree than the runs** — a real fault that reads
   exactly like an idle box, because `dast_run_spool_readable` stays at 1 throughout
 

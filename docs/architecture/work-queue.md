@@ -291,7 +291,8 @@ error.
 the run counts it as not covered.
 
 `delay` offers the work to the next run of the same target instead. The check is marked
-`operator-delayed` — never done — and this run counts it as not covered.
+`operator-delayed` — never done — and this run counts it as not covered. A re-test cannot be delayed: the
+next run was not asked about that finding. Cancel it and request it again.
 
 Either way:
 
@@ -319,7 +320,8 @@ context. It expands no scope, environment rule, tool or launch permission.
 
 ## Where deferred work goes
 
-Nothing is launched. The work waits until the *next* run of the same target starts, and that run
+Nothing is launched. The work waits until the *next* run of the same target starts that researches it — a
+re-test run takes up none — and that run
 takes it up only if it matches: same owner, target, scenario, stand, tier, target host and
 environment rules; it
 started after the offer was made; and it has reached the stage the work belongs to.

@@ -25,8 +25,7 @@ class VerdictStatus(StrEnum):
     """What one recorded result claims about its asset.
 
     `NOT_TESTED` makes no claim, so nothing may read it as an answer: the audit holds it to no
-    evidence requirement, coverage does not count it as analysed, and the regression cooldown does
-    not let it rest a finding that was never actually re-tested.
+    evidence requirement, and coverage does not count it as analysed.
     """
 
     SAFE = "safe"
@@ -293,6 +292,12 @@ class RecordedCheckResult(ArtifactModel):
     left_to_report: str | None = Field(
         default=None, description="The defects and leads this verdict still has to report beside its `ceded` "
         "subjects, in words; empty when those are everything it found. Absent until a review stated it.",
+    )
+
+    #: Stated by a re-test alone, whose verdict is then still `vuln`.
+    fixed_part: Text = Field(
+        default="", description="What of the reported defect no longer works, when part of it still does. Blank when "
+        "the fix closed nothing, and on any verdict but `vuln`.",
     )
 
     def matches_record_identity(self, other: RecordedCheckResult) -> bool:

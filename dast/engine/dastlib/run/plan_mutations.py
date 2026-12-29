@@ -27,12 +27,10 @@ from dastlib.workflow import store as workflow_store_mod
 
 
 def mark_row_done_by_check_id(runs_dir, run_id, check_id):
-    """E4: `check --check-id <id>` and its plan row completing are the same event — auto-advance
-    the row instead of requiring a paired `plan-mark` call. Only floor and explore rows ever have
-    an `id` equal to a recorded `check_id` (regression/change-driven rows use their own `REG-`/
-    `CHG-` ids, and a minted `REG-` id carries a digest no agent-chosen `--check-id` reproduces), so
-    searching every section for an exact `id` match is safe: a miss is a no-op, never a wrong-row mark.
-    Silent no-op if there's no plan yet (e.g. a unit test recording a check before plan-build ran)."""
+    """Mark the plan row whose id is `check_id` done, whichever section holds it.
+
+    False when there is no plan or no such row.
+    """
     if not check_id:
         return False
     with lifecycle_mod.transaction(runs_dir, run_id):

@@ -12,6 +12,7 @@ from dastlib.integration_contract import (
     CONTRACT_VERSION,
     ContractErrorCode,
     DastContractError,
+    DastRetestRequest,
     DastRunState,
     DastStartCommand,
     DastTrigger,
@@ -535,6 +536,72 @@ def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_d
     )
     assert published["run_id"] == admitted.accepted.run_id
     assert published["target"] == "acme-backend"
+
+
+def _retest_command(spec, **fields):
+    return dataclasses.replace(_command(spec), retest=DastRetestRequest.from_wire({
+        "findings": [{"finding_id": "f-1", "address": "https://qa.acme.example.test", "note": "fixed in 2.1",
+                      "finding": {"title": "Order read across tenants"}}], **fields}))
+
+
+def test_a_re_test_reaches_the_runner_with_the_findings_it_was_asked_about(isolated_dast, monkeypatch):
+    runtime = isolated_dast.load_runtime()
+    run_supervisor._reset_for_tests()
+    spec = _spec()
+    runtime = dataclasses.replace(runtime, load_spec=lambda name: spec)
+    integrator, _secret = _integrator(runtime)
+    monkeypatch.setattr(admission, "_history_for_spec", lambda *args: _ExactHistory())
+    monkeypatch.setattr(admission, "_start_background", lambda target, args: target(*args))
+
+    command = _retest_command(spec)
+    run_id = admission.admit_run(_runtime(runtime), integrator=integrator, command=command).accepted.run_id
+
+    context = isolated_dast.read_json(run_folder.integration_context_file(runtime.layout.runs_dir, run_id))
+    [subject] = context["retest"]["findings"]
+    assert (subject["finding_id"], subject["note"]) == (command.retest.findings[0].finding_id, "fixed in 2.1")
+    assert context["selected_stand"]["stand_id"] == "qa"
+
+
+def _production_retest(isolated_dast, monkeypatch, **fields):
+    """A request to re-test a finding on production, of a target whose own runs select a test stand."""
+    runtime = isolated_dast.load_runtime()
+    run_supervisor._reset_for_tests()
+    payload = _spec().to_dict()
+    payload["environments"]["prod"] = {
+        "rules": "controlled-write", "addresses": {"api": "https://shop.acme.example.com"}}
+    spec = targets_mod.TargetSpec.from_mapping(payload)
+    runtime = dataclasses.replace(runtime, load_spec=lambda name: spec)
+    integrator, _secret = _integrator(runtime)
+    monkeypatch.setattr(admission, "_start_background", lambda target, args: target(*args))
+    command = dataclasses.replace(_command(spec), retest=DastRetestRequest.from_wire({
+        "findings": [{"finding_id": "f-1", "address": "https://shop.acme.example.com",
+                      "finding": {"title": "Order read"}}], **fields}))
+    return runtime, integrator, command
+
+
+def test_a_re_test_on_production_waits_for_the_requester_to_name_it(isolated_dast, monkeypatch):
+    runtime, integrator, command = _production_retest(isolated_dast, monkeypatch)
+
+    with pytest.raises(DastContractError, match="name `tier` 'prod'"):
+        admission.admit_run(_runtime(runtime), integrator=integrator, command=command)
+    preview = admission.preview_retest(_runtime(runtime), target_id="acme-backend", request=command.retest)
+
+    assert (preview["tier"], "name `tier` 'prod'" in preview["refusal"]) == ("prod", True)
+    assert {place["address"] for place in preview["findings"][0]["places"]} == {
+        "https://qa.acme.example.test", "https://shop.acme.example.com"}
+
+
+def test_a_re_test_the_requester_sent_to_production_runs_there_and_not_on_the_test_stand(isolated_dast, monkeypatch):
+    runtime, integrator, command = _production_retest(isolated_dast, monkeypatch, tier="prod")
+
+    run_id = admission.admit_run(_runtime(runtime), integrator=integrator, command=command).accepted.run_id
+
+    context = isolated_dast.read_json(run_folder.integration_context_file(runtime.layout.runs_dir, run_id))
+    snapshot = admission._run_snapshot(_runtime(runtime), run_id)
+    assert (context["retest"]["tier"], context["selected_stand"]["mode"]) == ("prod", "none")
+    assert snapshot["status"] == "running"
+    assert admission.preview_retest(
+        _runtime(runtime), target_id="acme-backend", request=command.retest)["refusal"] == ""
 
 
 def test_a_run_gets_the_answers_its_integrator_registered_before_the_key_existed(isolated_dast, monkeypatch):

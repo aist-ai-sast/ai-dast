@@ -49,7 +49,7 @@ def authorize(runtime):
         abort(401, message="missing or malformed bearer token")
 
     target = None
-    if request.path.endswith("/runs") and request.method == "POST":
+    if request.path.endswith(("/runs", "/retests/preview")) and request.method == "POST":
         body = request.get_json(silent=True) or {}
         target = body.get("target_id")
 

@@ -209,7 +209,7 @@ class FloorRow:
 
 @dataclass(frozen=True)
 class RecordedFinding:
-    """Recorded target and check id used to place a prior finding on a scenario asset."""
+    """Recorded target and check id used to place a verdict on a scenario asset."""
 
     recorded_target: str = ""
     check_id: str = ""
@@ -478,9 +478,6 @@ class Scenario(Protocol):
     #: Place recorded verdicts on scenario assets for evidence: a verdict naming an asset is backed by any
     #: probe of it, a blank one by its own agent's probes alone.
     def finding_assets(self, spec, *, workspace_dir, findings) -> tuple[str, ...]: ...
-
-    #: Place prior findings on scenario assets for their re-test; blank entries remain eligible for re-test.
-    def prior_finding_assets(self, spec, *, workspace_dir, findings) -> tuple[str, ...]: ...
 
     #: Place command text on scenario assets, preserving input order.
     def command_assets(self, spec, *, workspace_dir, command_texts) -> tuple[tuple[str, ...], ...]: ...

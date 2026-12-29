@@ -75,7 +75,7 @@ def production_surface(spec, tested=None):
     )
 
 
-def _tested_addresses(runs_dir, run_id):
+def tested_addresses(runs_dir, run_id):
     """The asset addresses the run's resolved target froze, `{}` before Phase 2 resolved it."""
     resolved = run_folder.resolved_target_file(runs_dir, run_id)
     payload = kernel_mod.json_file_or_default(resolved, {}) if os.path.exists(resolved) else {}
@@ -148,7 +148,7 @@ def production_surface_for_run(runs_dir, run_id):
     torn spec read as "this run declared no production asset" turns a file nobody could read into a
     statement that nobody owed production a verdict.
     """
-    return production_surface(_armed_for_production(runs_dir, run_id), _tested_addresses(runs_dir, run_id))
+    return production_surface(_armed_for_production(runs_dir, run_id), tested_addresses(runs_dir, run_id))
 
 
 def projected_production_surface(runs_dir, run_id):
@@ -160,7 +160,7 @@ def projected_production_surface(runs_dir, run_id):
     beside it so the two tolerances are one decision in one place rather than a composition each
     caller makes for itself.
     """
-    return production_surface(run_folder.armed_target_spec(runs_dir, run_id) or {}, _tested_addresses(runs_dir, run_id))
+    return production_surface(run_folder.armed_target_spec(runs_dir, run_id) or {}, tested_addresses(runs_dir, run_id))
 
 
 def wider_than_production(env_rules) -> bool:

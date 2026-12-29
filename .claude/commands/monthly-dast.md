@@ -1,6 +1,6 @@
 Run one attended, spec-driven DAST workflow. Usage: `$ARGUMENTS` is
 `<target> [stand] [light|deep] [--objective "..."] [--validation-requirement "..."]`; both free-form options
-may be repeated.
+may be repeated. To check whether reported findings are fixed: `<target> [stand] --retest <file>`.
 
 This command is an interactive adapter, not an implementation of the DAST lifecycle. Python owns Phase 0–9,
 scenario dispatch, gates, mechanical stages, queues, retries, resume, audit, publication and teardown. Do not
@@ -14,8 +14,9 @@ recipe for this adapter to execute:
 - Phase 2 — freeze the immutable snapshot and prove run logging.
 - Phase 3 — resolve product dependencies and populate run-owned fixtures/resources.
 - Phase 4 — analyse change/tracker inputs and materialise the real worklist.
-- Phase 5 — re-test regressions.
-- Phase 6 — execute floor, exploration, discovery and change-driven research in that order.
+- Phase 6 — execute floor, exploration, discovery and change-driven research in that order; a run launched to
+  re-test findings executes only those re-tests, and adds no change analysis, discovery, independent validation,
+  production cross-check, finding report, coverage or skill growth in any phase.
 - Phase 7 / 7b — independently validate candidates and, when applicable, cross-check production.
 - Phase 8 — author reports, calculate coverage, remediate audit failures and publish durably.
 - Phase 9 — clean only resources created by this run, verify cleanup, disconnect and record skill growth.
@@ -30,11 +31,18 @@ Call the whole launch operator once:
 
 ```text
 dast workflow-bootstrap [<run_id>] --target <target> --mode attended [--stand <stand>] [--type light|deep] [--objective <goal>] [--validation-requirement <factor>] --json
+dast workflow-bootstrap --target <target> --mode attended --retest <file> [--stand <stand>] [--tier <tier>] --json
 ```
 
 Carry through only values the operator supplied. Do not invent a stand, connection, tier, scope or depth.
 Pass every additional research goal as its own `--objective` and every explicit validation condition as its own
 `--validation-requirement`; Python gives them stable ids and mandatory work. Never splice either into phase logic.
+
+The second form launches a re-test and takes no objective, validation requirement or depth.
+`<file>` is a JSON list with one object per finding: `finding_id`, the id it was exported under, and when needed
+`source_run`, `address`, `note` and the exported `finding` itself. A finding whose address
+belongs to a tier other than the target's default, such as production, is refused until the launch names it;
+pass `--tier` only when the operator named it.
 
 - `WAIT_GATE` for `stand-selection`: show the complete `preparation.stand_options` table — stand, deployed
   service version and deploy/push date — and mark only its `suggested: true` row as the freshest suggestion.
@@ -165,9 +173,10 @@ engagement boundary.
 
 A job performed in this session runs without the confinement a spawned session gets: no read boundary, and
 this session's tool set rather than the job's agent profile, and the spawned agent's own execution contract
-`.claude/commands/dast-agent-execution.md` never reaches it. Read that file for what the work and the
-result owe — the caveats a result preserves verbatim, the tool-gap protocol, evidence citation, the
-cooperative `.stop-requested` check; `workflow-apply` refuses a result that breaks some of those and
+`.claude/commands/dast-agent-execution.md` never reaches it. Before performing a job, read the rules of its kind in
+`.claude/agents/<identity.agent_profile>.md`, named by `agent_input`: for a re-test they are the only statement of
+what counts as fixed. Read the execution contract for what the work and the result owe — the caveats a result
+preserves verbatim, the tool-gap protocol, evidence citation, the cooperative `.stop-requested` check; `workflow-apply` refuses a result that breaks some of those and
 cannot see the rest. Its lifecycle-command prohibitions and its `StructuredOutput` settlement bind a
 session spawned for one job; this session settles with `workflow-apply` above.
 

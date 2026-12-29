@@ -18,13 +18,13 @@ from dastlib.scenarios import base as scenarios_base_mod
 from dastlib.workflow import gates as workflow_gates_mod
 
 
-def _resolve_dynamic_stand(spec, context, project_root, repos):
+def _resolve_dynamic_stand(spec, context, project_root, repos, stand=""):
     try:
         trigger = integration_contract_mod.DastTrigger.from_wire(context.get("trigger"))
         selection = stand_resolution_mod.resolve_stand_for_trigger(
             spec,
             targets_mod.integration_dynamic_config(spec),
-            targets_mod.integration_eligibility_policy(spec),
+            targets_mod.integration_eligibility_policy(spec, stand=stand),
             trigger,
             project_root=project_root,
             repos=repos,

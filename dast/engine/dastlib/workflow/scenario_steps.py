@@ -116,9 +116,8 @@ def scenario_steps(
     spec = load_spec(status.target_name) if load_spec is not None else None
     steps = [
         step
-        for step in scenario.steps()
+        for step in facts_mod.owed_steps(store.runs_dir, run_id, scenario, spec=spec)
         if step.phase == phase
-        and facts_mod.step_applies(scenario, step, spec=spec)
     ]
     for step in steps:
         if _step_is_settled(store, run_id, step):

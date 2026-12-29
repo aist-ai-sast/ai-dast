@@ -23,9 +23,11 @@ from dastlib.run import (
     scoped_assets as scoped_assets_mod,
     snapshot_runtime as snapshot_runtime_mod,
 )
+from dastlib.run.retest_admission import RetestRefused
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import gates as gates_mod, launch_authority as launch_authority_mod
 from dastlib.workflow.engine_models import BootstrapKind
+from dastlib.workflow.retest_launch import RetestLaunch
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +97,10 @@ class BootstrapCoordinator:
         self.services = services
 
     def bootstrap(self):
-        inputs = self._resolve_inputs()
+        context = self.services.load_context(self.runtime, self.request)
+        existing = WorkflowLaunch.model_validate(self.services.load_launch(self.runtime, self.request.run_id))
+        self.request = self._with_retest_environment(context, existing)
+        inputs = self._resolve_inputs(context, existing)
         run = self._prepare_run(inputs)
         connection = self._connection_for(run)
         if not connection:
@@ -119,9 +124,15 @@ class BootstrapCoordinator:
             return prepared_launch
         return self._seal_ready(run, connection, prepared_launch)
 
-    def _resolve_inputs(self):
-        context = self.services.load_context(self.runtime, self.request)
-        existing = WorkflowLaunch.model_validate(self.services.load_launch(self.runtime, self.request.run_id))
+    def _with_retest_environment(self, context, existing):
+        """The request with what its re-test needs filled in, so the launch proceeds as any other."""
+        launch = RetestLaunch(self.runtime, self.services.validated_launch_spec)
+        try:
+            return launch.complete(self.request, context=context, recorded=existing.invocation)
+        except RetestRefused as refusal:
+            raise self.services.refused(refusal, exit_code=3) from refusal
+
+    def _resolve_inputs(self, context, existing):
         mode = self.request.mode or existing.mode
         if mode not in gates_mod.MODES:
             raise self.services.refused(f"launch mode must be one of {gates_mod.MODES}", exit_code=3)
@@ -152,6 +163,7 @@ class BootstrapCoordinator:
                 "hosts": hosts_override,
                 "env_rules": env_rules_override,
                 "note": note,
+                **({"retest": list(self.request.retest)} if self.request.retest else {}),
             }
         )
         spec = self.services.validated_launch_spec(self.runtime, target, self.request.run_id)
@@ -162,6 +174,7 @@ class BootstrapCoordinator:
             self.request.run_id,
             spec=spec,
             recorded=existing.host_resolution,
+            stand=self.request.stand,
         )
         return LaunchInputs(
             context=context,
@@ -295,6 +308,8 @@ class BootstrapCoordinator:
             launch = launch.model_copy(update={"mode": inputs.mode})
             self._write_launch(run_id, launch)
         self._validate_host_resolution(launch, inputs.host_resolution)
+        if list(launch.invocation.retest) != list(inputs.invocation.retest):
+            raise self.services.refused("the findings to re-test cannot change after run creation", exit_code=3)
         invocation = inputs.invocation.model_dump(by_alias=True, exclude_unset=True)
         if (
             launch.invocation.model_dump(by_alias=True, exclude_unset=True) != invocation

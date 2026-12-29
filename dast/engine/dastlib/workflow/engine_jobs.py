@@ -237,6 +237,7 @@ CORE_JOBS = (
         "methodologies the live surface calls for, and record what was checked",
         phase=RunPhase.DEPTH,
         required_outputs=["artifacts/discovery.json"],
+        applies="owes_research",
     ),
     CoreJobRow(
         job_id=SKILL_GROWTH_JOB,
@@ -278,13 +279,13 @@ def check_outputs(required_outputs):
     return owed
 
 
-def check_job(*, job_id, **business_fields):
+def check_job(*, job_id, agent_contract=AgentContractName.CHECK, **business_fields):
     """Build executable check work while leaving its source in charge of identity and scope decisions."""
     payload = dict(business_fields)
     required_outputs = check_outputs(WorkflowJob(required_outputs=payload.pop("required_outputs", ())).required_outputs)
     payload.update(
         purpose=JobPurpose.CHECK,
-        agent_contract=AgentContractName.CHECK,
+        agent_contract=agent_contract,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         required_outputs=required_outputs,
     )
@@ -319,6 +320,7 @@ def plan_row_job(section, row, authority):
     """One ordinary pending plan row as the job that executes it."""
     return check_job(
         job_id=f"row-{section}-{row.id}",
+        agent_contract=AgentContractName.RETEST if section == PlanSection.RETEST else AgentContractName.CHECK,
         objective=f"Execute plan row {row.id} of the {section} section",
         inputs=[row.id],
         scope=[row.target] if row.target else [],

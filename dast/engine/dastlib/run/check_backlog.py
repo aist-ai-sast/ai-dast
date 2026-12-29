@@ -43,12 +43,11 @@ class LeadOrigin(StrEnum):
     QUESTION = "question"
 
 
-#: The plan sections whose rows count against the per-run budget: the floor and the discretionary work
-#: (exploration, change-driven), but NOT regression, which paces itself through its own cooldown. Named
-#: once here so the two gates that enforce the budget — plan-build's trim and the admission of proposed checks — count
-#: the same categories against it.
+#: The plan sections whose rows count against the per-run budget when the room left for proposed checks is
+#: measured.
 BUDGET_SECTIONS = (
     plan_models_mod.PlanSection.FLOOR, plan_models_mod.PlanSection.EXPLORE, plan_models_mod.PlanSection.CHANGE_DRIVEN,
+    plan_models_mod.PlanSection.RETEST,
 )
 
 #: The verdicts that mean a drained lead was actually TESTED, so its backlog row is reconciled out
@@ -69,8 +68,7 @@ def resolve_budget(target_spec, parameters, *, org_default):
     homes are the namespaced `checks.max_per_run` — same quantity, one under a `checks:` block.
 
     The number lives in exactly one place — `org.yaml` — and this module keeps no copy of it. When
-    nothing configures a cap anywhere the result is None: the run populates its whole worklist, exactly
-    as it did before this feature, still bounded by the endpoint, exploration and regression limits.
+    nothing configures a cap the result is None, and only the endpoint and exploration limits bound the run.
     `org_default` is passed in rather than read here because this module has no project root; the caller
     resolves it through `org_config.check_budget_default`.
     """

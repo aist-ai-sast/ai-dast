@@ -11,6 +11,7 @@ from dastlib.domain import (
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
 )
+from dastlib.run import artifact_facts as artifact_facts_mod
 
 CHANGE_TYPE_ORDER = ("M", "A", "R", "D", "C", "T", "U", "X")
 
@@ -156,8 +157,8 @@ def _previous_same_target_run(runs_dir, run_id, target_name):
     ordered = _ordered_runs_from_history(runs_dir)
     if run_id not in ordered:
         return ""
-    current_index = ordered.index(run_id)
-    for candidate in reversed(ordered[:current_index]):
+    earlier = artifact_facts_mod.assessments(runs_dir, ordered[: ordered.index(run_id)])
+    for candidate in reversed(earlier):
         if _target_name(runs_dir, candidate) == target_name:
             return candidate
     return ""

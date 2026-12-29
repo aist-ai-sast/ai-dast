@@ -187,7 +187,7 @@ def test_the_review_ends_once_everything_was_read(run):
     assert not run.advance()
 
 
-@pytest.mark.parametrize("phase", ["5", "9"])
+@pytest.mark.parametrize("phase", ["4", "9"])
 def test_no_review_runs_before_the_planned_checks_or_during_cleanup(run, phase):
     run.propose("one")
 

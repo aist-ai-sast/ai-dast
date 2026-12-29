@@ -133,7 +133,6 @@ def _read_names(path):
         return tuple(line.strip() for line in names_file if line.strip())
 
 
-
 def phases():
     """Return scenario additions with their authoritative contract sections."""
     return (
@@ -173,7 +172,6 @@ def phases():
             where=f"{contract} § Phase 8 addition — what this scenario's coverage counts",
         ),
     )
-
 
 
 def steps():
@@ -242,7 +240,6 @@ def floor_rows(spec, *, assets=()):
     )
 
 
-
 def accepts_related_asset(spec, *, asset, discovered=()):
     """Accept only normalized hosts in this run's full discovered pool."""
     del spec
@@ -271,11 +268,6 @@ def audit_requirements():
             "Reachability claims cite a worldwide-node report rather than the runner's own observation.",
         ),
     )
-
-
-def prior_finding_assets(spec, *, workspace_dir, findings):
-    """A prior finding is re-tested on the pool asset its verdict was placed on (`finding_assets`)."""
-    return finding_assets(spec, workspace_dir=workspace_dir, findings=findings)
 
 
 def finding_assets(spec, *, workspace_dir, findings):

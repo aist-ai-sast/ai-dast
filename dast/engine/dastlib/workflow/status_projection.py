@@ -181,10 +181,8 @@ class StatusProjector:
             return False
         spec = self.load_spec(state.target_name) if self.load_spec and state.target_name else None
         recorded = check_result_models.RecordedCheckResults.from_list(raw_verdicts)
-        for step in scenario.steps():
+        for step in facts_mod.owed_steps(self.runs_dir, run_id, scenario, spec=spec):
             try:
-                if not facts_mod.step_applies(scenario, step, spec=spec):
-                    continue
                 settled = self._settled(run_id, step, state, recorded, ledger)
             except ValueError as error:
                 raise WorkflowRunInvalid(f"{run_id}: scenario {scenario_type}: {error}") from error

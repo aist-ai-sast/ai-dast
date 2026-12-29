@@ -33,7 +33,7 @@ Auth chain (fail-closed, in this order, logged on every rejection):
      `/ping` readiness probe only; every functional endpoint enforces it.
   2. bearer token (`Authorization: Bearer <public_id>.<secret>`) — constant-time secret compare.
   3. strict payload schema (unknown fields rejected) — enforced by `V2RunRequestSchema` below.
-  4. target allowlist (anti-SSRF: only the integrator's registered `allowed_targets`).
+  4. target allowlist (only the integrator's registered `allowed_targets`).
   5. rate limiting.
 
 Validation-error responses stay HTTP 400 (`app.config["VALIDATION_ERROR_STATUS_CODE"]` below),
@@ -99,6 +99,8 @@ from dastlib.gateway.wire_schemas import (
     V2LogsQuerySchema,
     V2LogsResponseSchema,
     V2PingResponseSchema,
+    V2RetestPreviewRequestSchema,
+    V2RetestPreviewSchema,
     V2RunAcceptedSchema,
     V2RunRequestSchema,
     V2RunStatusSchema,
@@ -111,6 +113,7 @@ from dastlib.integration_contract import (
     CONTRACT_VERSION,
     ONBOARDING_ADDRESSES,
     QUEUE_ADDRESSES,
+    DastRetestRequest,
     DastRunState,
     DastStartCommand,
 )
@@ -144,6 +147,8 @@ app.config["VALIDATION_ERROR_STATUS_CODE"] = 400
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 app.config.update(MAX_CONTENT_LENGTH=None)
 COMMAND_MAX_BYTES = 64 * 1024
+#: The commands a caller may send findings with, which are bounded as the findings a report delivers are.
+_CARRIES_FINDINGS = frozenset({"start_run_v2", "preview_retest_v2"})
 app.security_schemes = {
     "BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "integrator-token"},
 }
@@ -178,7 +183,8 @@ def _authorize():
         ResourceIntakeSettings.model_validate(RUNTIME.settings.org.get("onboarding_resources") or {}).maximum_bytes
         if request.endpoint == "attach_onboarding_resource_v2" or (
             request.endpoint == "create_onboarding_v2" and request.mimetype == "multipart/form-data"
-        ) else COMMAND_MAX_BYTES
+        ) else admission_mod.MAX_REPORT_BYTES if request.endpoint in _CARRIES_FINDINGS
+        else COMMAND_MAX_BYTES
     )
     return responses.authorize(RUNTIME)
 
@@ -360,6 +366,22 @@ def start_run_v2(json_data):
         return result.accepted.to_wire()
 
     return responses.v2_call(start, correlation_id=correlation_id)
+
+
+@app.post("/integrations/v2/retests/preview")
+@app.input(V2RetestPreviewRequestSchema)
+@app.output(V2RetestPreviewSchema)
+@app.doc(operation_id="previewRetestV2", security="BearerAuth")
+@limiter.limit("30 per minute")
+def preview_retest_v2(json_data):
+    return responses.v2_call(
+        lambda: admission_mod.preview_retest(
+            RUNTIME.admission_runtime(),
+            target_id=json_data["target_id"],
+            request=DastRetestRequest.from_wire(json_data["retest"]),
+            parameters=json_data.get("parameters"),
+        ),
+    )
 
 
 @app.get("/integrations/v2/runs/<run_id>")

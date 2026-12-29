@@ -255,7 +255,8 @@ class AgentScopeRelation(_ClosedModel):
 class CheckResultEntry(_ClosedModel):
     verdict: check_result_models.AuthoredCheckResult
     decision: analysis_models.DecisionTrace | None = Field(
-        default=None, description="How the verdict was reached. A `vuln` verdict is refused without it.",
+        default=None, description="How the verdict was reached. A `vuln` verdict is refused without it, and so is a "
+        "re-test's `safe`.",
     )
 
 

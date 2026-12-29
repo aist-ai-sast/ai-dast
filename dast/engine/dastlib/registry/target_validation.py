@@ -57,25 +57,17 @@ def _skill_reference_problems(payload, resolve_check_skill):
     and then settles `cannot-perform` at plan time — which the audit drops from the floor it holds the
     run to. The spec's author is the one who can fix it, so the refusal belongs where they are.
     """
-    # Each section with whether a row of it owes a check at all. A regression tracker query owes one and
-    # a dedup query owes none, which its own model decides, so the tracker section is the one that
-    # tolerates a blank here. The three others declare work, and a blank there would settle the row
-    # `cannot-perform` at plan time and drop it from the floor the audit holds the run to.
     sections = [
-        (name, payload.get(name) or [], True)
+        (name, payload.get(name) or [])
         for name in (*spec_models.SECTION_FIELDS.values(), "network_checks")
     ]
     sections.extend(
-        (f"assets[{asset.get('id')!r}].{name}", asset.get(name) or [], True)
+        (f"assets[{asset.get('id')!r}].{name}", asset.get(name) or [])
         for asset in _declared_assets(payload)
         for name in spec_models.SECTION_FIELDS.values()
     )
-    # A `tracker:` that is not a mapping is a spec defect the model reports; reading it for queries here
-    # would raise instead, and this function runs on the raw payload whether or not the model validated.
-    tracker = payload.get("tracker")
-    sections.append(("tracker.queries", (tracker.get("queries") or []) if isinstance(tracker, dict) else [], False))
     problems = []
-    for section, entries, owes_a_check in sections:
+    for section, entries in sections:
         if not isinstance(entries, list):
             continue
         for entry in entries:
@@ -84,8 +76,7 @@ def _skill_reference_problems(payload, resolve_check_skill):
             skill = entry.get("skill")
             label = entry.get("id") or skill or "(unnamed)"
             if not skill:
-                if owes_a_check:
-                    problems.append(f"{section}: '{label}' names no skill, so no check can perform it")
+                problems.append(f"{section}: '{label}' names no skill, so no check can perform it")
                 continue
             if not resolve_check_skill(skill):
                 problems.append(

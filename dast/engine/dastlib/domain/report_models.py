@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from dastlib.domain import analysis_models as analysis_models_mod
+from dastlib.domain.check_result_models import VerdictStatus
 
 
 class ReportModel(BaseModel):
@@ -55,13 +56,28 @@ class VerdictEntry(ReportModel):
 class FindingDisplayStatus(StrEnum):
     """How the history index shows a finding in one run: a verdict other than these shows as itself."""
 
+    @classmethod
+    def of(cls, status, *, fixed_part="", after=None):
+        """How a verdict shows, given how the finding showed in the run before it."""
+        if status == VerdictStatus.SAFE:
+            return cls.FIXED
+        if status != VerdictStatus.VULN:
+            return status
+        if fixed_part.strip():
+            return cls.PARTLY_FIXED
+        return cls.REGRESSED if after == cls.FIXED else cls.OPEN
+
     OPEN = "open"
     FIXED = "fixed"
     REGRESSED = "regressed"
+    #: A re-test found part of the defect closed and part still working.
+    PARTLY_FIXED = "partly-fixed"
 
 
 #: The display statuses that count a finding as still open in that run.
-OPEN_DISPLAY_STATUSES = (FindingDisplayStatus.OPEN, FindingDisplayStatus.REGRESSED)
+OPEN_DISPLAY_STATUSES = (
+    FindingDisplayStatus.OPEN, FindingDisplayStatus.REGRESSED, FindingDisplayStatus.PARTLY_FIXED,
+)
 
 
 class FindingLink(ReportModel):

@@ -245,6 +245,7 @@ def start_reserved_v2_run(
     trigger,
     trigger_resolution,
     parameters,
+    retest=None,
     selection,
     integrator_name,
     autonomous_policy,
@@ -278,6 +279,7 @@ def start_reserved_v2_run(
         "trigger": trigger,
         "trigger_resolution": trigger_resolution,
         "parameters": parameters,
+        **({"retest": retest} if retest else {}),
         "integrator_name": integrator_name,
         "autonomous_policy": autonomous_policy,
         # Which of those answers the integrator never registered, so the run's authority stays readable.

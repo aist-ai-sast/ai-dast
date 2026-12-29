@@ -104,7 +104,7 @@ if set(_QUEUE_JOBS) != set(DerivedQueueName):
     )
 
 
-def owed_queues(scenario, spec):
+def owed_queues(runs_dir, run_id, scenario, spec):
     """The derived queues this run owes, in the order they are minted.
 
     The one answer for every surface that asks: the engine that mints the work, the operator queue
@@ -112,14 +112,16 @@ def owed_queues(scenario, spec):
     the scenario's steps instead answers a different question — steps name only the queues a scenario
     gates, so `verify` and `report`, which no scenario gates, vanish from the answer.
     """
-    if spec is None:
+    of_this_run = facts_mod.run_work(runs_dir, run_id).queues
+    if scenario is None or spec is None:
         # The target's capabilities are what narrow a gated queue, and they are unavailable here.
         # Minting work the run may not owe is recoverable — it settles as not applicable — while
         # dropping work it does owe is silent, so the unknown resolves toward owing it.
-        return QUEUE_NAMES
+        return tuple(name for name in QUEUE_NAMES if name in of_this_run)
     return tuple(
         name for name, queue in _QUEUE_JOBS.items()
-        if not queue.gated_by or facts_mod.requirement_met(scenario, queue.gated_by, spec=spec)
+        if name in of_this_run
+        and (not queue.gated_by or facts_mod.requirement_met(scenario, queue.gated_by, spec=spec))
     )
 
 

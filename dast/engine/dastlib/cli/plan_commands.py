@@ -39,8 +39,7 @@ def _configure_plan_build(parser):
         help="network-scenario targets only: assets-scoped.json (from `perimeter-select`) to generate the "
         "floor's (asset x network_checks[].skill) rows for the assets THIS run selected. Not the "
         "discovered pool: a floor built from the pool holds rows for assets nobody selected, and `audit` "
-        "fails the run on every one of them. It also bounds the regression set: a prior finding on an asset "
-        "absent from this file is settled in the plan instead of spending a check-runner on it",
+        "fails the run on every one of them",
     )
 
 

@@ -33,6 +33,10 @@ class ArtifactFacts:
     """
 
     has_workflow_launch: bool = False
+    #: What the kind of run asks for, from the one table `domain.run_work` holds.
+    owes_research: bool = True
+    owes_required_checks: bool = True
+    owes_coverage: bool = True
     #: Durable publication is owed unless the host opts out through `DAST_REQUIRE_DURABLE`; with no
     #: answer the stage reports it as owed rather than as nothing lost.
     durability_required: bool = True

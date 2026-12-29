@@ -15,6 +15,7 @@ from typing import Any
 from werkzeug.routing import Map, Rule
 
 from dastlib.domain.git_ref import valid_git_ref
+from dastlib.domain.retest_models import RetestSubject
 
 CONTRACT_VERSION = "2.0"
 
@@ -364,6 +365,37 @@ class DastParameterSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class DastRetestRequest:
+    """The findings one run re-tests instead of looking for new ones, and the environment to do it on.
+
+    A blank `tier` and `stand` leave the environment to the addresses the findings are re-tested at.
+    """
+
+    findings: tuple[RetestSubject, ...]
+    tier: str = ""
+    stand: str = ""
+
+    @classmethod
+    def from_wire(cls, payload: object) -> DastRetestRequest:
+        data = _require_mapping(payload, "retest")
+        _reject_unknown(data, {"findings", "tier", "stand"}, "retest")
+        place = {name: data.get(name) or "" for name in ("tier", "stand")}
+        if not all(isinstance(value, str) for value in place.values()):
+            raise DastContractError(ContractErrorCode.INVALID_REQUEST, "retest tier and stand must be strings")
+        try:
+            return cls(RetestSubject.requested(data.get("findings")), **place)
+        except ValueError as fault:
+            raise DastContractError(ContractErrorCode.INVALID_REQUEST, str(fault)) from fault
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "findings": [subject.model_dump(mode="json") for subject in self.findings],
+            "tier": self.tier,
+            "stand": self.stand,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class DastStartCommand:
     idempotency_key: str
     correlation_id: str
@@ -375,6 +407,8 @@ class DastStartCommand:
     # this layer accepts the wire shape either way and does not ask why.
     trigger: DastTrigger | None = None
     parameters: dict[str, Any] | None = None
+    #: None for a run that looks for defects.
+    retest: DastRetestRequest | None = None
     contract_version: str = CONTRACT_VERSION
 
     def __post_init__(self) -> None:
@@ -404,12 +438,13 @@ class DastStartCommand:
             "capability_revision",
             "trigger",
             "parameters",
+            "retest",
         }
         _reject_unknown(data, allowed, "start request")
         # `trigger` is not in `required`: whether THIS target owes one is a capability question this
         # layer cannot answer, since it has no target loaded yet. A present-but-null or omitted trigger
         # both parse to None here; admission rejects a None trigger against a target that requires one.
-        required = allowed - {"parameters", "trigger"}
+        required = allowed - {"parameters", "trigger", "retest"}
         missing = sorted(required - set(data))
         if missing:
             raise DastContractError(ContractErrorCode.INVALID_REQUEST, f"missing fields: {', '.join(missing)}")
@@ -429,6 +464,7 @@ class DastStartCommand:
             capability_revision=_require_string(data.get("capability_revision"), "capability_revision"),
             trigger=trigger,
             parameters=parameters,
+            retest=DastRetestRequest.from_wire(data["retest"]) if data.get("retest") is not None else None,
         )
 
     def to_wire(self) -> dict[str, Any]:
@@ -440,6 +476,9 @@ class DastStartCommand:
             "capability_revision": self.capability_revision,
             "trigger": optional_trigger_wire(self.trigger),
             "parameters": deepcopy(self.parameters),
+            # Absent rather than null: an accepted request is recognised by a digest of this body, so one naming
+            # no re-test keeps the same body.
+            **({"retest": self.retest.to_wire()} if self.retest else {}),
         }
 
     def canonical_body(self) -> str:

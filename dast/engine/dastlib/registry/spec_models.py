@@ -625,19 +625,6 @@ class Build(OpenSpecModel):
     )
 
 
-class Regression(StrictClosedSpecModel):
-    """How the regression channel paces itself for this target.
-
-    Declared on the base spec because every scenario has a regression channel. Absent, the engine's own
-    default applies — stated once, at the one call site that reads these.
-    """
-
-    #: Days a prior finding rests after ANY run reached a verdict on it.
-    cooldown_days: int | None = Field(default=None, ge=1)
-    #: Rested findings one run takes back, oldest verdict first.
-    max_rows_per_run: int | None = Field(default=None, ge=1)
-
-
 class Checks(StrictClosedSpecModel):
     """How many checks one run of this target populates.
 
@@ -671,12 +658,11 @@ class TrackerAssets(StrictClosedSpecModel):
 class TrackerQueryPurpose(StrEnum):
     """What a run may use one tracker query's issues for.
 
-    Declared once: the spec pins the field, the CLI offers it as a choice, the sync records it per match
-    and the planner reads it back, so a value spelled at any of those is one nothing else can name.
+    Declared once: the spec pins the field, the sync records it per match and the CLI filters by it, so
+    a value spelled at any of those is one nothing else can name.
     """
 
     DEDUP = "dedup"
-    REGRESSION = "regression"
 
 
 class TrackerQuery(StrictClosedSpecModel):
@@ -689,11 +675,6 @@ class TrackerQuery(StrictClosedSpecModel):
     purposes: list[Annotated[TrackerQueryPurpose, Field(strict=False)]]
     require_asset_match: bool = False
     jql: str = Field(min_length=1)
-    #: The check that re-tests an issue this query returns. A re-test is handed to a runner as one
-    #: methodology bound to one asset, and a tracker issue carries no record of the work that found it,
-    #: so the only non-guessed answer is the one its query declares. Required for `regression`, unused
-    #: for `dedup`, which compares text and runs nothing.
-    skill: Annotated[str, check_name("tracker query skill")] = ""
 
     @field_validator("id")
     @classmethod
@@ -708,11 +689,7 @@ class TrackerQuery(StrictClosedSpecModel):
         return _unique(value, label="tracker query purposes")
 
     @model_validator(mode="after")
-    def _regression_is_asset_bounded(self):
-        if TrackerQueryPurpose.REGRESSION in self.purposes and not self.require_asset_match:
-            raise ValueError("a regression tracker query must require an asset match")
-        if TrackerQueryPurpose.REGRESSION in self.purposes and not self.skill.strip():
-            raise ValueError("a regression tracker query must name the check that re-tests its issues")
+    def _asset_bound_query_carries_its_clauses(self):
         if self.require_asset_match and "${asset_clause}" not in self.jql:
             raise ValueError("an asset-bounded tracker query must contain ${asset_clause}")
         if self.require_asset_match and "${key_clause}" not in self.jql:
@@ -768,7 +745,6 @@ class BaseTargetSpec(StrictClosedSpecModel):
     # Scenarios with a static floor require this; dynamic scenarios may leave it empty.
     required_checks: list[RequiredCheck] = Field(default_factory=list)
     history: History = Field(default_factory=History)
-    regression: Regression = Field(default_factory=Regression)
     checks: Checks = Field(default_factory=Checks)
     tracker: TargetTracker | None = None
     explore: list[ExploreCheck] = Field(default_factory=list)

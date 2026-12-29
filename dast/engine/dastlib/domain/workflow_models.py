@@ -205,6 +205,7 @@ class AgentContractName(StrEnum):
     DISCOVERY = "discovery"
     VERIFY = "verify"
     PRODVAL = "prodval"
+    RETEST = "retest"
     REPORT = "report"
     CLOSE = "close"
     SKILL_AUDIT = "skill-audit"
@@ -231,17 +232,22 @@ class DerivedQueueName(StrEnum):
 
 
 #: Contracts whose result publishes a verdict against a registered result slot.
-VERDICT_AUTHORING_CONTRACTS = (AgentContractName.CHECK, AgentContractName.PRODVAL)
+VERDICT_AUTHORING_CONTRACTS = (AgentContractName.CHECK, AgentContractName.PRODVAL, AgentContractName.RETEST)
 
 #: Contracts whose pending work an operator may cancel, delay or edit. Safety gates, setup, cleanup,
 #: repair and finalization are absent: removing one would let a run report coverage it never had.
 OPERATOR_EDITABLE_CONTRACTS = (
     AgentContractName.CHECK,
+    AgentContractName.RETEST,
     AgentContractName.VERIFY,
     AgentContractName.PRODVAL,
     AgentContractName.REPORT,
     AgentContractName.RESEARCH,
 )
+
+#: Those an operator may offer to the target's next run. A re-test answers the request that launched its run,
+#: and no later run raises it.
+DEFERRABLE_CONTRACTS = tuple(name for name in OPERATOR_EDITABLE_CONTRACTS if name is not AgentContractName.RETEST)
 
 
 #: Contracts that act on the world outside the run folder whatever the run's writes are allowed to touch.

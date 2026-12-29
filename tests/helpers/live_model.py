@@ -116,7 +116,8 @@ def run_live_job(runtime, store, run_id, job_id, spec, redactor):
         job = next(row for row in store.ledger(run_id).jobs if row.job_id == job_id)
         if job.status == "completed":
             return job
-        assert job.status == "waiting", (job.status, outcome.detail)
+        failure = Path(run_directory, job.error_ref).read_text(encoding="utf-8") if job.error_ref else outcome.detail
+        assert job.status == "waiting", (job.status, failure)
         assert operations.next_action(store, run_id).job_id == job_id
         runner_operation.execute(store, run_id, job_id, job.claim_token, attempt=job.attempt, layout=layout)
     pytest.fail(f"{job_id} did not settle after its isolated operations")

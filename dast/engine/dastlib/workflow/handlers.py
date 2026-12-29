@@ -242,11 +242,13 @@ def _publication_landed(state, context):
 
 
 def _worklist_built(state, context):
-    """`plan-build` owes this run a floor. Every scenario's floor is non-empty — a static `required_checks`
-    list, or one row per selected asset — so no floor means the run would test nothing while reporting a
-    plan, which is the silent shrink of a check list rather than an honest incomplete."""
+    """`plan-build` owes a floor to a run that owes the required checks, and at least one row to any other.
+
+    Every scenario's floor is non-empty — a static `required_checks` list, or one row per selected asset — so
+    no floor means the run would test nothing while reporting a plan, which is the silent shrink of a check
+    list rather than an honest incomplete."""
     del state
-    if context.floor_rows > 0:
+    if context.floor_rows > 0 or (context.plan_rows > 0 and not context.owes_required_checks):
         return HandlerOutcome(ok=True)
     if context.plan_rows > 0:
         return HandlerOutcome(
@@ -428,7 +430,7 @@ _DECLARED_HANDLERS = (
     Handler(
         "phase-4-plan-build",
         phase=RunPhase.PLAN,
-        objective="Materialise this run's worklist: floor, explore, regression and change-driven rows",
+        objective="Materialise this run's worklist: floor, explore and change-driven rows, or the findings it re-tests",
         callable_name=StageCallable.PLAN_BUILD,
         postcondition=_worklist_built,
     ),
@@ -443,6 +445,7 @@ _DECLARED_HANDLERS = (
         # Measured again only when the check ids the run has analysed differ from those it measured from:
         # the record is replaced, not appended, so a check a later job analyses in this phase is counted.
         stale=lambda facts: not facts.coverage_current,
+        applies=lambda facts: facts.owes_coverage,
     ),
     Handler(
         EXPORT_HANDLER_ID,

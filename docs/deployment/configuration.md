@@ -146,7 +146,7 @@ DAST_ORG_CONFIG=/path/to/org.yaml dast credentials apply < private-update.json
 
 The input wraps each record in its name: `{"updates": {"slack-readonly": {"secret": "xoxp-..."}}}`.
 
-### What a tracker query declares: the two JQL placeholders and the regression obligations
+### What a tracker query declares: the two JQL placeholders
 
 | Placeholder | Expands to |
 |---|---|
@@ -155,11 +155,7 @@ The input wraps each record in its name: `{"updates": {"slack-readonly": {"secre
 
 Place `${key_clause}` explicitly **before** the target's `ORDER BY` — that avoids parsing JQL text.
 
-Every query used for regression must opt into the asset bound and name the check that re-tests its
-issues: target validation rejects one that omits `require_asset_match: true`, `${asset_clause}`,
-`${key_clause}` or `skill`, and one whose `skill` is not the lowercase id of a check that exists. A
-Jira issue records no work this engine performed, so `skill` is the only statement of what a re-test
-runs; a `dedup` query owes no `skill`, though an asset-bounded one still owes both placeholders.
+Target validation rejects a query that sets `require_asset_match: true` without both placeholders.
 Validation **cannot** prove JQL Boolean grouping, so review the query yourself to confirm the
 placeholder is a restrictive condition and not an alternative branch.
 

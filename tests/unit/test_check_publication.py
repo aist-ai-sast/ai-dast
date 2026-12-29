@@ -16,7 +16,7 @@ from dastlib.domain.verdict_queues import queue_candidates
 from dastlib.domain.workflow_models import DerivedQueueName, WorkflowJob
 from dastlib.findings import check_publication, production_gate, run_insights
 from dastlib.secret_scrub import ProjectRedactor
-from dastlib.workflow.result_identity import finding_key, missing_published_results, registered_check_sources
+from dastlib.workflow.result_identity import finding_key, missing_published_results, registered_check_source
 from pydantic import ValidationError
 
 from tests.conftest import completed_check_job, register_plan_rows, result_identity
@@ -103,19 +103,17 @@ def test_the_check_behind_a_verdict_resolves_for_both_kinds_of_registered_work(t
     place that answers which one that is.
 
     A `check_id` names either a plan row or a workflow job, so an answer drawn from the plan alone is
-    blank for every lead an agent raised beyond the plan. Both kinds, asked through the batch the
-    planner uses.
+    blank for every lead an agent raised beyond the plan. Both kinds.
     """
     runs_dir, run_id = _run(tmp_path, check_id="NET-app-cors", skill="cors", target="app.example")
     completed_check_job(
         runs_dir, run_id, check_id="agent-5e2b3be9", asset="app.example", skill="idor", origin="agent",
     )
 
-    resolved = registered_check_sources(runs_dir, [
-        (run_id, "NET-app-cors"),
-        (run_id, "agent-5e2b3be9"),
-        (run_id, "NET-app-gone"),
-    ])
+    resolved = [
+        registered_check_source(runs_dir, run_id, check_id)
+        for check_id in ("NET-app-cors", "agent-5e2b3be9", "NET-app-gone")
+    ]
 
     assert [None if source is None else (source.skill, source.repository) for source in resolved] == [
         ("cors", ""), ("idor", ""), None,
@@ -136,7 +134,7 @@ def test_the_same_question_about_two_repositories_is_two_findings_and_one_naming
             runs, run_id, check_id="agent-5e2b3be9", asset="app.example", item="Object reference",
             skill="idor", origin="agent", repository=repository,
         )
-        (source,) = registered_check_sources(str(runs), [(run_id, "agent-5e2b3be9")])
+        source = registered_check_source(str(runs), run_id, "agent-5e2b3be9")
         keys[repository] = finding_key(source, "app.example")
 
     assert keys["core"] != keys["portal"]

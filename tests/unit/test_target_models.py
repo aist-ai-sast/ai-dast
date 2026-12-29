@@ -234,8 +234,7 @@ def test_target_tracker_accepts_reviewed_asset_bounded_queries():
         "queries": [
             {
                 "id": "open-security-issues",
-                "purposes": ["dedup", "regression"],
-                "skill": "web-vuln-hunter",
+                "purposes": ["dedup"],
                 "require_asset_match": True,
                 "jql": "project = SEC AND ${asset_clause} ${key_clause} AND statusCategory != Done",
             }
@@ -243,50 +242,6 @@ def test_target_tracker_accepts_reviewed_asset_bounded_queries():
     }
 
     assert _problems(_valid_target(tracker=tracker)) == []
-
-
-def test_regression_tracker_query_cannot_be_unbounded():
-    tracker = {
-        "queries": [
-            {
-                "id": "all-open-security-issues",
-                "purposes": ["regression"],
-                "jql": "project = SEC AND statusCategory != Done",
-            }
-        ]
-    }
-
-    problems = _problems(_valid_target(tracker=tracker))
-
-    assert any("must require an asset match" in problem for problem in problems)
-
-
-def test_regression_tracker_query_owes_the_check_that_re_tests_its_issues():
-    """A re-test row reaches a runner as one methodology bound to one asset, and a Jira issue records
-    no work this engine performed — so a regression query that names no check produces a row nothing
-    can run. Refused where the spec's author is, rather than mid-run at packet build.
-
-    A `dedup` query owes nothing: it compares text and runs no check at all.
-    """
-    regression = {
-        "queries": [
-            {
-                "id": "open-security-issues",
-                "purposes": ["regression"],
-                "require_asset_match": True,
-                "jql": "project = SEC AND ${asset_clause} ${key_clause}",
-            }
-        ]
-    }
-
-    problems = _problems(_valid_target(tracker=regression))
-    assert any("must name the check that re-tests its issues" in problem for problem in problems)
-
-    dedup_only = {"queries": [{**regression["queries"][0], "purposes": ["dedup"]}]}
-    # The whole validator answer, not one substring: the tolerance under test lives in the section
-    # walker's own `owes_a_check` flag, whose refusal names no check and would slip past a narrower
-    # assertion while every shipped dedup query stopped validating.
-    assert _problems(_valid_target(tracker=dedup_only)) == []
 
 
 def test_a_declared_check_name_is_refused_when_padding_would_make_it_bind_nowhere():
@@ -299,19 +254,6 @@ def test_a_declared_check_name_is_refused_when_padding_would_make_it_bind_nowher
         _valid_target(assets=[_asset(required_checks=[{"id": "AUTH", "skill": padded}])])))
     assert any("explore skill" in problem for problem in _problems(
         _valid_target(assets=[_asset(explore=[{"id": "XPL-cors", "skill": padded, "scope": "everything"}])])))
-
-    tracker = {
-        "queries": [
-            {
-                "id": "open-security-issues",
-                "purposes": ["regression"],
-                "require_asset_match": True,
-                "jql": "project = SEC AND ${asset_clause} ${key_clause}",
-                "skill": padded,
-            }
-        ]
-    }
-    assert any("tracker query skill" in problem for problem in _problems(_valid_target(tracker=tracker)))
 
     network = _network_target(network_checks=[{"id": "NET-X", "skill": padded}])
     assert any("network_checks skill" in problem for problem in _problems(network))
@@ -392,8 +334,7 @@ def test_enabled_tracker_is_refused_before_arming_when_it_cannot_resolve_any_ass
         "queries": [
             {
                 "id": "active-security-issues",
-                "purposes": ["dedup", "regression"],
-                "skill": "web-vuln-hunter",
+                "purposes": ["dedup"],
                 "require_asset_match": True,
                 "jql": "project = SEC AND ${asset_clause} ${key_clause} AND statusCategory != Done",
             }
@@ -801,14 +742,6 @@ def test_source_identity_requires_exactly_one_real_identity():
                 network_scope={"deep_recheck_after_days": 0},
             ),
             "deep_recheck_after_days",
-        ),
-        (
-            _valid_target(regression={"cooldown_days": 0}),
-            "cooldown_days",
-        ),
-        (
-            _valid_target(regression={"max_rows_per_run": 0}),
-            "max_rows_per_run",
         ),
         (
             _valid_target(regression={"cooldown": 14}),

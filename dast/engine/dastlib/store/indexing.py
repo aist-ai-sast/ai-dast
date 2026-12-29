@@ -16,6 +16,7 @@ from dastlib.domain import (
 )
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.report_models import FindingDisplayStatus
+from dastlib.run import artifact_facts as artifact_facts_mod
 from dastlib.store.index_projections import (
     artifact_records_for_run,
     decision_rows_for_run,
@@ -292,8 +293,8 @@ def _insert_check_result_rows(runs_dir, c, run_id):
         c.execute(
             "INSERT INTO check_results "
             "(run_id,target,item,status,hypothesis,reasoning,evidence_seqs,evidence_files,check_id,audited,"
-            "verdict_id,finding_key) "
-            "VALUES (?,?,?,?,?,?,?,?,?,0,?,?)",
+            "verdict_id,finding_key,fixed_part) "
+            "VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)",
             (
                 run_id,
                 row.target,
@@ -306,6 +307,7 @@ def _insert_check_result_rows(runs_dir, c, run_id):
                 row.check_id,
                 row.identity,
                 row.finding_key,
+                row.fixed_part,
             ),
         )
 
@@ -424,7 +426,8 @@ def _rebuild_delta_tables(runs_dir, c):
     all_run_ids = [row[0] for row in c.execute("SELECT run_id FROM runs ORDER BY run_date, created_at")]
     c.execute("DELETE FROM endpoint_changes")
     c.execute("DELETE FROM mitigation_changes")
-    for previous_run_id, current_run_id in zip(all_run_ids, all_run_ids[1:], strict=False):
+    assessments = artifact_facts_mod.assessments(runs_dir, all_run_ids)
+    for previous_run_id, current_run_id in zip(assessments, assessments[1:], strict=False):
         _insert_endpoint_change_rows(runs_dir, c, current_run_id, previous_run_id)
         _insert_mitigation_change_rows(runs_dir, c, current_run_id, previous_run_id)
     return all_run_ids
@@ -432,24 +435,26 @@ def _rebuild_delta_tables(runs_dir, c):
 
 def _findings_projection_inputs(c):
     verdict_rows = c.execute(
-        "SELECT run_id,item,status,evidence_seqs,finding_key,verdict_id FROM check_results "
+        "SELECT run_id,item,status,evidence_seqs,finding_key,verdict_id,fixed_part FROM check_results "
         f"WHERE {check_result_models_mod.NOT_PRODUCTION_VALIDATION_SQL}"
     ).fetchall()
     statuses_by_finding = {}
     titles_by_finding = {}
     evidence_by_finding_run = {}
-    for run_id, item, status, evidence_seqs, finding_key, verdict_id in verdict_rows:
+    fixed_part_by_finding_run = {}
+    for run_id, item, status, evidence_seqs, finding_key, verdict_id, fixed_part in verdict_rows:
         finding_key = finding_key or verdict_id
         statuses_by_finding.setdefault(finding_key, {})[run_id] = status
         titles_by_finding[finding_key] = item
         evidence_by_finding_run[(finding_key, run_id)] = evidence_seqs or ""
-    return statuses_by_finding, titles_by_finding, evidence_by_finding_run
+        fixed_part_by_finding_run[(finding_key, run_id)] = fixed_part
+    return statuses_by_finding, titles_by_finding, evidence_by_finding_run, fixed_part_by_finding_run
 
 
 def _rebuild_findings_projection(c, all_run_ids):
     c.execute("DELETE FROM findings")
     c.execute("DELETE FROM finding_status")
-    statuses_by_finding, titles_by_finding, evidence_by_finding_run = _findings_projection_inputs(c)
+    statuses_by_finding, titles_by_finding, evidence_by_finding_run, fixed_parts = _findings_projection_inputs(c)
     vulnerable_finding_keys = sorted(
         finding_key
         for finding_key, statuses_by_run in statuses_by_finding.items()
@@ -470,13 +475,8 @@ def _rebuild_findings_projection(c, all_run_ids):
             raw_status = statuses_by_finding[finding_key].get(run_id)
             if raw_status is None:
                 continue
-            display_status = (
-                FindingDisplayStatus.OPEN if raw_status == VerdictStatus.VULN
-                else FindingDisplayStatus.FIXED if raw_status == VerdictStatus.SAFE
-                else raw_status
-            )
-            if raw_status == VerdictStatus.VULN and previous_display_status == FindingDisplayStatus.FIXED:
-                display_status = FindingDisplayStatus.REGRESSED
+            display_status = FindingDisplayStatus.of(
+                raw_status, fixed_part=fixed_parts[(finding_key, run_id)], after=previous_display_status)
             c.execute(
                 "INSERT OR REPLACE INTO finding_status (finding_id, run_id, status, evidence) VALUES (?,?,?,?)",
                 (

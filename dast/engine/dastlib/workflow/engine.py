@@ -446,10 +446,10 @@ def _mint_derived_queue_jobs(store, run_id, phase, facts, *, mode, load_spec, ca
     spec = load_spec(status.target_name) if load_spec is not None and status.target_name else None
     queue_steps = {
         step.requests_queue: step
-        for step in (scenario.steps() if scenario is not None else ())
-        if step.requests_queue and facts_mod.step_applies(scenario, step, spec=spec)
+        for step in facts_mod.owed_steps(store.runs_dir, run_id, scenario, spec=spec)
+        if step.requests_queue
     }
-    owed = queue_updates_mod.owed_queues(scenario, spec) if scenario is not None else queue_updates_mod.QUEUE_NAMES
+    owed = queue_updates_mod.owed_queues(store.runs_dir, run_id, scenario, spec)
     for queue_phase, queue_name in due:
         if queue_name not in owed:
             continue
@@ -844,7 +844,7 @@ def _phase_work(
     if wave is not None:
         return wave
     decision = _dispatch_decision(store, run_id, phase, jobs)
-    if decision is None and not closing and queue_review_mod.advance(store, run_id, phase):
+    if decision is None and not closing and facts.owes_research and queue_review_mod.advance(store, run_id, phase):
         return _phase_work(
             store, run_id, phase, closing=closing, facts=facts, callables=callables, performed=performed, mode=mode,
             load_spec=load_spec,

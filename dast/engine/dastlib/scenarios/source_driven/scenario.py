@@ -70,8 +70,11 @@ def describe_stands(spec, *, prepared, context):
     return fixed_host_mod.describe_stands(spec, prepared=prepared, context=context, gate=_gate("aws-sso-login"))
 
 
-def resolve_dynamic_stand(spec, *, context, project_root, repos, services, recorded=None):
-    """Resolve an integration-triggered stand as this scenario's complete launch operation."""
+def resolve_dynamic_stand(spec, *, context, project_root, repos, services, recorded=None, stand=""):
+    """Resolve an integration-triggered stand as this scenario's complete launch operation.
+
+    `stand` is the only one that may answer, when the launch names it.
+    """
     if isinstance(recorded, dict) and recorded.get("selected_stand"):
         return dict(recorded)
     return services.resolve_dynamic_stand(
@@ -79,6 +82,7 @@ def resolve_dynamic_stand(spec, *, context, project_root, repos, services, recor
         context,
         project_root,
         repos,
+        stand,
     )
 
 
@@ -383,7 +387,6 @@ def audit_requirements():
 
 
 finding_assets = fixed_host_mod.finding_assets
-prior_finding_assets = fixed_host_mod.prior_finding_assets
 
 
 def command_assets(spec, *, workspace_dir, command_texts):

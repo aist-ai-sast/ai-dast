@@ -1550,7 +1550,7 @@ def test_v2_rejects_oversized_body_with_typed_error(isolated_dast, monkeypatch):
     response = client.post(
         "/integrations/v2/runs",
         headers={**_auth(public_id, secret), "Content-Type": "application/json"},
-        data=b'{' + b'"padding":"' + (b"x" * (64 * 1024)) + b'"}',
+        data=b'{' + b'"padding":"' + (b"x" * gateway.admission_mod.MAX_REPORT_BYTES) + b'"}',
     )
 
     assert response.status_code == 413
@@ -1797,7 +1797,11 @@ def test_the_last_line_about_a_run_says_how_it_ended_and_what_it_produced(isolat
     failed = gateway.admission_mod._terminal_message(
         runtime, run_id, gateway.DastRunState.FAILED, {"findings": []}, "validated report is missing")
 
+    re_tested = gateway.admission_mod._terminal_message(
+        runtime, run_id, gateway.DastRunState.SUCCEEDED, {"findings": [], "retests": [{}, {}, {}]}, "")
+
     assert stopped == "run stopped — verdicts 1 safe, 2 vuln — 1 finding reported"
+    assert re_tested == "run succeeded — verdicts 1 safe, 2 vuln — 3 re-tests answered"
     assert failed == (
         "run failed — validated report is missing — verdicts 1 safe, 2 vuln — 0 findings reported"
     )

@@ -57,25 +57,25 @@ def test_the_tracker_status_is_the_one_the_sync_recorded(tmp_path):
     runs_dir, run_id = _run(tmp_path)
     issues = runs_dir / run_id / "artifacts" / "jira-known-issues.json"
 
-    assert facts_mod.tracker_status(str(runs_dir), run_id) is None
+    assert artifact_facts.tracker_status(str(runs_dir), run_id) is None
 
     _write(issues, {"status": "partial", "issues": []})
-    assert facts_mod.tracker_status(str(runs_dir), run_id) is TrackerSyncStatus.PARTIAL
+    assert artifact_facts.tracker_status(str(runs_dir), run_id) is TrackerSyncStatus.PARTIAL
 
     _write(issues, {"status": "complete", "issues": []})
-    assert facts_mod.tracker_status(str(runs_dir), run_id) is TrackerSyncStatus.COMPLETE
+    assert artifact_facts.tracker_status(str(runs_dir), run_id) is TrackerSyncStatus.COMPLETE
 
     # A word the sync never writes is a damaged artifact, not a degradation the run can name, so the
     # stage must read it as no status at all rather than pass on it.
     _write(issues, {"status": "mostly", "issues": []})
-    assert facts_mod.tracker_status(str(runs_dir), run_id) is None
+    assert artifact_facts.tracker_status(str(runs_dir), run_id) is None
 
     # Including the words that ARE in the vocabulary but belong to the plan rather than to the sync:
     # the field carries both, and a reader validating by membership of the whole type would read a
     # damaged artifact as a degradation the tracker stage may continue on.
     for plan_side in (TrackerSyncStatus.MISSING, TrackerSyncStatus.DISABLED):
         _write(issues, {"status": plan_side.value, "issues": []})
-        assert facts_mod.tracker_status(str(runs_dir), run_id) is None
+        assert artifact_facts.tracker_status(str(runs_dir), run_id) is None
 
 
 @pytest.mark.parametrize(("rules", "depends_on", "needed"), [
@@ -116,14 +116,13 @@ def test_missing_accounts_are_read_from_the_immutable_launch_preparation(tmp_pat
 
 def test_the_worklist_counts_separate_the_floor_from_the_rest_of_the_plan(tmp_path):
     """A plan with rows but no floor is a run whose required checks are missing, which the plan-build
-    stage refuses; counting every row together would pass it on regression rows alone."""
+    stage refuses; counting every row together would pass it on change-driven rows alone."""
     runs_dir, run_id = _run(tmp_path)
 
     facts = StageFacts(runs_dir=str(runs_dir), run_id=run_id)
 
-    # Through the suite's writer, which is the product's: a plan spelled here by hand carried `origin`
-    # where the artifact's key is `from`, so the rows this case counts were a shape no run produces.
-    write_check_plan(runs_dir / run_id, regression=[{"id": "REG-1", "status": "pending"}])
+    # Through the product's writer, whose key for `origin` is `from`.
+    write_check_plan(runs_dir / run_id, change_driven=[{"id": "CHG-1", "status": "pending"}])
     facts_mod.record_plan_rows(facts, str(runs_dir), run_id)
     assert (facts.plan_rows, facts.floor_rows) == (1, 0)
 
@@ -143,6 +142,9 @@ _EVERY_FACT_CHANGED = {
     "runs_dir": "/runs",
     "run_id": "2026-08-20_qa_deep_after",
     "has_workflow_launch": True,
+    "owes_research": False,
+    "owes_required_checks": False,
+    "owes_coverage": False,
     "durability_required": False,
     "has_tracker": True,
     "needs_environment_preparation": True,
@@ -186,7 +188,8 @@ def test_a_refresh_takes_the_artifact_facts_again_and_leaves_what_a_stage_record
     assert {name for name in declared if getattr(stale, name) == getattr(fresh, name)} == {
         "has_workflow_launch", "durability_required", "has_tracker",
         "needs_environment_preparation", "needs_envelope", "missing_account_refs",
-        "report_tracker_required", "coverage_current",
+        "report_tracker_required", "coverage_current", "owes_research",
+        "owes_required_checks", "owes_coverage",
     }
 
 

@@ -459,7 +459,7 @@ def register_plan_rows(
     )
 
 
-def write_check_plan(run_dir, rows=(), *, explore=(), regression=(), change_driven=()):
+def write_check_plan(run_dir, rows=(), *, explore=(), retest=(), change_driven=()):
     """Write a run's plan through the product's own writer, in whichever sections the case needs.
 
     The suite's writer of this file, and it is `plan_persistence.store_plan` — the call a run makes — so
@@ -467,9 +467,7 @@ def write_check_plan(run_dir, rows=(), *, explore=(), regression=(), change_driv
     is `from` on disk, which `indexing.iter_plan_rows` reads raw, and a hand-written `origin` leaves the
     row with none.
 
-    Every section, not the floor alone: taking floor rows only, a case needing a `regression` or
-    `explore` row had no owner to call and kept its own `json.dumps` — so the helper that exists to make
-    one spelling of this file left the cases that most needed it writing a second.
+    Takes every section, so no case spells this file by hand.
     """
     from dastlib.domain import plan_models
     from dastlib.run import plan_persistence
@@ -481,7 +479,7 @@ def write_check_plan(run_dir, rows=(), *, explore=(), regression=(), change_driv
         run_id=run_dir.name,
         floor=built(rows),
         explore=built(explore),
-        regression=built(regression),
+        retest=built(retest),
         change_driven=built(change_driven),
     )
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -762,7 +760,7 @@ def instance_layout(root, *, runs_dir=None, target_specs_dir=None, project_root=
 def bind_plan_values(layout, run_id, spec=None):
     """What plan-build binds for a run whose case opens after it, through plan-build's own binding step.
 
-    A run in Phase 5 or later has built its plan, and agent-proposed check work is admitted against what
+    A run past plan-build has built its plan, and agent-proposed check work is admitted against what
     that build bound. A case writing the plan by hand has to bind it the same way, or it states a run
     no route reaches: one past plan-build with nothing to admit work against.
     """
@@ -878,17 +876,11 @@ def workflow_store(runs_dir, **fields):
     )
 
 def write_plan(runs_dir, run_id, sections):
-    """Write this run's plan through the suite's one writer, which is the product's own.
-
-    Spelled here with `json.dumps`, every plan in this file carried `origin` where the artifact's key is
-    `from` — the alias `plan_models.PlanRow` declares and `store_plan` dumps by — so `iter_plan_rows`,
-    which reads that key raw, saw no provenance on any of them. A fixture plan has to be the file a run
-    writes, not one that resembles it.
-    """
+    """Write this run's plan through the suite's one writer, which is the product's own."""
     origins = {
         "floor": "required",
         "explore": "exploration",
-        "regression": "regression",
+        "retest": "retest",
         "change_driven": "change-analysis",
     }
     built = {
@@ -900,7 +892,7 @@ def write_plan(runs_dir, run_id, sections):
         runs_dir / run_id,
         built.get("floor", ()),
         explore=built.get("explore", ()),
-        regression=built.get("regression", ()),
+        retest=built.get("retest", ()),
         change_driven=built.get("change_driven", ()),
     )
 

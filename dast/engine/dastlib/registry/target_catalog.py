@@ -269,8 +269,8 @@ def integration_stand_candidates(spec):
     return candidates
 
 
-def integration_eligibility_policy(spec):
-    """The declared stand-eligibility policy.
+def integration_eligibility_policy(spec, *, stand=""):
+    """The declared stand-eligibility policy, narrowed to `stand` when a request asked for one.
 
     A target that declares a stand pool owes one: an absent or empty policy there admits every
     candidate, which is a safety gate that passes rather than a target without one. A scenario
@@ -283,10 +283,11 @@ def integration_eligibility_policy(spec):
                 "a declared stand inventory needs an autonomous.eligibility policy; without one "
                 "every candidate stand is eligible"
             )
-        return StandEligibilityPolicy(required_labels={}, denied_labels={})
+        return StandEligibilityPolicy(required_labels={}, denied_labels={}, stand_id=stand)
     return StandEligibilityPolicy(
         required_labels=dict(eligibility.required_labels),
         denied_labels={key: set(values) for key, values in eligibility.denied_labels.items()},
+        stand_id=stand,
     )
 
 

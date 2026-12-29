@@ -31,6 +31,7 @@ not a second path-to-reviewer mapping.
 | `POST /integrations/v2/onboarding/tasks/{task_id}/approve` | C7 | approves the exact proposed revision for publication |
 | `POST /integrations/v2/onboarding/tasks/{task_id}/cancel` | C7 | durable cancellation of the task |
 | `POST /integrations/v2/runs` | C7 | idempotently admits one autonomous run |
+| `POST /integrations/v2/retests/preview` | C7 | states where a re-test would check each finding and what it would refuse; starts nothing |
 | `GET /integrations/v2/runs/<id>` | C7 | typed run status |
 | `GET /integrations/v2/runs/<id>/logs` | C7 | bounded cursor-based activity events |
 | `GET /integrations/v2/runs/<id>/results` | C7 | typed terminal result |
@@ -59,7 +60,7 @@ container network and unreachable from outside.
 
 Gateway auth chain, fail-closed, in order: source-IP allowlist (trusting exactly one proxy
 hop) → bearer token `<public_id>.<secret>` with constant-time compare → strict payload schema
-rejecting unknown fields → target allowlist as anti-SSRF → rate limiting. Caddy sits in front
+rejecting unknown fields → target allowlist → rate limiting. Caddy sits in front
 with `Content-Security-Policy: default-src 'none'`; the Swagger UI is deliberately disabled
 rather than loosening it.
 

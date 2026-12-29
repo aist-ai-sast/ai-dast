@@ -13,8 +13,8 @@ from dastlib.domain import (
     workflow_models as workflow_models_mod,
 )
 from dastlib.domain.agent_execution_models import AgentEngagementBoundary
-from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.resolved_target_models import ResolvedTarget
+from dastlib.domain.run_work import RunWork
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import DerivedQueueName, LaunchMode, ScopeRelations
 from dastlib.registry import targets as targets_mod
@@ -63,13 +63,16 @@ def initial(runs_dir, run_id, scenario=None):
     constructor refuses it. A caller seeding a run builds the `StageFacts` and refreshes it from this.
 
     `scenario` defaults to nothing for a run with no armed spec, or one whose spec names a scenario
-    this engine does not have; the run then reads as owing no tracker record, which is what it owed
-    before any scenario said otherwise. Both callers that have one pass it.
+    this engine does not have; the run then reads as owing no tracker record. Both callers that have one pass it.
     """
+    work = run_work(runs_dir, run_id)
     return ArtifactFacts(
         has_workflow_launch=os.path.isfile(run_folder.workflow_launch_file(runs_dir, run_id)),
+        owes_research=work.research,
+        owes_required_checks=work.required_checks,
+        owes_coverage=work.coverage,
         durability_required=sync_runtime_mod.durable_push_required(),
-        has_tracker=tracker_is_enabled(runs_dir, run_id),
+        has_tracker=work.tracker and tracker_is_enabled(runs_dir, run_id),
         needs_environment_preparation=needs_environment_preparation(runs_dir, run_id),
         missing_account_refs=tuple(missing_account_refs(runs_dir, run_id)),
         needs_envelope=needs_envelope(runs_dir, run_id),
@@ -91,7 +94,15 @@ def coverage_current(runs_dir, run_id):
     return counted == check_publication.projected_recorded_results(runs_dir, run_id).analysed_check_ids()
 
 
-def scenario_stage_ids(scenario, spec):
+def run_work(runs_dir, run_id) -> RunWork:
+    """`run/artifact_facts.run_work`, with an unreadable launch as this layer's own refusal."""
+    try:
+        return artifact_facts_mod.run_work(runs_dir, run_id)
+    except artifact_facts_mod.UnreadableLaunch as unreadable:
+        raise UnreadableAuthority(str(unreadable)) from unreadable
+
+
+def scenario_stage_ids(runs_dir, run_id, scenario, spec):
     """The mechanical stages this run's scenario steps require, in declaration order.
 
     Here rather than in the stage builder because two consumers must agree about it: the dispatcher,
@@ -99,13 +110,8 @@ def scenario_stage_ids(scenario, spec):
     run owes. Derived in one of them only, the other silently answers `()` and omits a stage the run
     will perform.
     """
-    if scenario is None:
-        return ()
     return tuple(dict.fromkeys(
-        stage_id
-        for step in scenario.steps()
-        if step_applies(scenario, step, spec=spec)
-        for stage_id in step.requires_stages
+        stage_id for step in owed_steps(runs_dir, run_id, scenario, spec=spec) for stage_id in step.requires_stages
     ))
 
 
@@ -118,7 +124,7 @@ def seeded(runs_dir, run_id, scenario=None, *, spec=None):
     """
     facts = StageFacts(runs_dir=runs_dir, run_id=run_id)
     facts.refresh(initial(runs_dir, run_id, scenario))
-    facts.scenario_stage_ids = scenario_stage_ids(scenario, spec)
+    facts.scenario_stage_ids = scenario_stage_ids(runs_dir, run_id, scenario, spec)
     return facts
 
 
@@ -156,18 +162,6 @@ def report_tracker_required(runs_dir, run_id, scenario):
     )
 
 
-def tracker_status(runs_dir, run_id):
-    """The sync's own recorded status, or `None` when it recorded none this run can use.
-
-    A value outside the vocabulary answers `None` rather than itself: the stage's two non-empty
-    answers are "complete" and "a degradation I can name", and a word the sync never writes is
-    neither.
-    """
-    payload = kernel_mod.jload(run_folder.known_issues_file(runs_dir, run_id), {})
-    recorded = str(payload.get("status") or "") if isinstance(payload, dict) else ""
-    return TrackerSyncStatus(recorded) if recorded in TrackerSyncStatus.recorded_by_sync() else None
-
-
 def record_plan_rows(facts, runs_dir, run_id):
     """Count this run's worklist onto the facts: every row, and the floor rows required checks live in.
 
@@ -203,6 +197,13 @@ def requirement_met(scenario, requirement: AuditRequirement, *, spec):
 def step_applies(scenario, step, *, spec):
     """Whether this run owes the step: always, or when the audit requirement it names is met."""
     return not step.applies_when or requirement_met(scenario, step.applies_when, spec=spec)
+
+
+def owed_steps(runs_dir, run_id, scenario, *, spec):
+    """The scenario steps this run performs, in declaration order."""
+    if scenario is None or not run_work(runs_dir, run_id).scenario_steps:
+        return ()
+    return tuple(step for step in scenario.steps() if step_applies(scenario, step, spec=spec))
 
 
 def authority(runs_dir, run_id, *, validation_asset=""):

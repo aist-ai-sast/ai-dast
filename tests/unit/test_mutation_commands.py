@@ -238,7 +238,7 @@ def test_an_observation_is_kept_whether_or_not_a_flow_step_claims_its_seq(isolat
 
 
 def test_check_with_check_id_auto_marks_matching_plan_row_done(isolated_dast):
-    """E4: recording a verdict for --check-id X auto-advances plan row X to done — no paired
+    """Recording a verdict for --check-id X auto-advances plan row X to done — no paired
     plan-mark call needed. A check_id with no matching row (e.g. a novel extra) is a no-op."""
     run_id = "fixture-run"
     run_dir = isolated_dast.history_dir / "runs" / run_id
