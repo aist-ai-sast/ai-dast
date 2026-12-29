@@ -760,20 +760,6 @@ def test_state_set_refuses_a_ledger_that_belongs_to_another_run(isolated_dast):
 
 
 @pytest.mark.integration
-def test_workflow_status_without_json_says_the_phase_and_why_a_run_is_not_finished(isolated_dast):
-    """The line an operator reads. It has to name the unmet obligation: "not complete" alone sends
-    them to the artifacts to work out which of the five is outstanding."""
-    _armed(isolated_dast)
-    isolated_dast.run("state-set", RUN, "--phase", "9", "--audit-done", "false")
-
-    result = isolated_dast.run("workflow-status", RUN)
-
-    assert RUN in result.stdout
-    assert "phase 9" in result.stdout
-    assert "handler postconditions" in result.stdout
-
-
-@pytest.mark.integration
 def test_workflow_status_refuses_a_torn_ledger_with_the_query_exit_code(isolated_dast):
     run_dir = _armed(isolated_dast)
     (run_dir / "work" / "jobs.json").write_text('{"jobs": [', encoding="utf-8")

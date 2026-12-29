@@ -68,7 +68,7 @@ class Affordance(BaseModel):
 #: field below, so a typo is refused where the entry is built rather than shipped to a consumer.
 ICON_TOKENS = frozenset({
     "clock", "play", "check", "x", "ban", "forward", "pause", "bulb", "pencil", "note", "hourglass",
-    "upload", "alert",
+    "upload", "alert", "server", "list", "search", "shield", "globe", "broom",
 })
 
 #: Advisory emphasis only. It tells a reader where to look and never decides what a caller may do.

@@ -26,7 +26,13 @@ from dastlib.store.history_store import HistoryDatabase, insert_integration_run
 from dastlib.workflow import agent_check_admission
 from dastlib.workflow.store import HostRefusal, JobConflict, JobInvalid, WorkflowStore
 
-from tests.conftest import TEST_SKILL_PROJECT, instance_layout, register_plan_rows, write_check_plan
+from tests.conftest import (
+    TEST_SKILL_PROJECT,
+    instance_layout,
+    register_plan_rows,
+    write_check_plan,
+    write_sealed_launch,
+)
 from tests.helpers.waiting import wait_until
 
 
@@ -1212,7 +1218,7 @@ def test_counts_describe_the_whole_filtered_queue_and_agree_with_a_paged_walk(af
 
 
 def test_the_descriptor_describes_every_vocabulary_member_and_changes_only_with_the_vocabulary():
-    from dastlib.domain import plan_models, queue_control_models
+    from dastlib.domain import queue_control_models
     from dastlib.domain.check_result_models import VerdictStatus
     from dastlib.domain.workflow_models import AgentContractName, JobStatus
     from dastlib.workflow import queue_descriptor
@@ -1240,7 +1246,6 @@ def test_the_descriptor_describes_every_vocabulary_member_and_changes_only_with_
     assert described["status"] >= {str(member) for member in queue_control_models.QueueRowStatus}
     assert described["wait"] >= {str(member) for member in WaitReason}
     assert described["kind"] == {str(member) for member in queue_control_models.QueueRowKind}
-    assert described["phase"] == {str(member) for member in plan_models.RunPhase}
     assert described["run_state"] == {str(member) for member in DastRunState}
     assert described["subject_role"] == {str(member) for member in queue_control_models.SubjectRole}
     assert described["verdict_status"] == {str(member) for member in VerdictStatus}
@@ -1895,6 +1900,28 @@ def test_queue_summary_covers_omitted_pages_and_keeps_retries_in_remaining(queue
     assert item.history[-1].action == "cancel" and item.history_total == 1
 
 
+@pytest.mark.parametrize("queue", ["1"], indirect=True)
+def test_work_that_gets_the_run_ready_is_shown_as_one_phase(queue):
+    store, run_id = queue
+    page = store.queue_snapshot(run_id)
+    shown = page.presentation.phases
+    assert page.presentation.default_phase_id == shown[0].id
+    assert shown[0].label == "Set up environment"
+    assert next(row for row in page.items if row.item_id == "research").phase == shown[0].id
+    assert [phase.id for phase in shown if phase.active] == [shown[0].id]
+
+
+@pytest.mark.parametrize("queue", ["1"], indirect=True)
+def test_a_retest_shows_only_the_phases_it_works_in(queue):
+    store, run_id = queue
+    assessment = {row.id for row in store.queue_snapshot(run_id).presentation.phases}
+    write_sealed_launch(store.runs_dir, run_id, prepared={"run_type": "retest"})
+    retest = {row.id for row in store.queue_snapshot(run_id).presentation.phases}
+    assert {"7", "7b"} <= assessment, "an assessment validates its verdicts"
+    assert not {"7", "7b"} & retest
+    assert {"4", "6", "8", "9"} <= retest, "the checks, their audit and the cleanup are still to come"
+
+
 def _selected(page, phase, measure):
     """The phase's rows a measure's selection names, matched the way a consumer filters: by literal facet values."""
     return {row.item_id for row in page.items if row.phase == phase.id
@@ -1958,6 +1985,47 @@ def test_a_finished_run_whose_phase_settled_everything_reports_neither_remaining
     assert {count.id: count.value for count in phase.counts} == {"completed": 1, "cancelled": 1}
     assert phase.remaining.value == 0
     assert phase.not_run is None
+
+
+@pytest.mark.parametrize(("tested", "listed"), [("https://shop.example", False), ("https://qa.example", True)])
+def test_a_run_on_production_does_not_announce_a_check_on_production(queue, tested, listed):
+    store, run_id = queue
+    snapshot = Path(store.runs_dir) / run_id / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "target-spec.armed.json").write_text(json.dumps({
+        "name": "fixture", "scenario_type": "blackbox", "assets": [{"id": "shop"}],
+        "environments": {"default_tier": "test",
+                         "test": {"rules": "full", "addresses": {"shop": "https://qa.example"}},
+                         "prod": {"rules": "controlled-write", "addresses": {"shop": "https://shop.example"}}}}))
+    (snapshot / "resolved-target.json").write_text(json.dumps({"addresses": {"shop": tested}}))
+
+    phases = [phase.label for phase in store.queue_snapshot(run_id).presentation.phases]
+
+    assert ("Check on prod" in phases) is listed
+    assert "Verify findings" in phases
+
+
+@pytest.mark.parametrize("production", [
+    pytest.param({"prod-eu": {"shop": "https://eu.shop.example"}, "prod-us": {"shop": "https://us.shop.example"}},
+                 id="two-production-tiers"),
+    pytest.param({"prod": {"shop": "https://shop.example", "admin": "https://admin.example"}},
+                 id="assets-sharing-a-tested-host"),
+])
+def test_a_check_on_production_stays_owed_when_the_tested_address_does_not_settle_it(queue, production):
+    store, run_id = queue
+    snapshot = Path(store.runs_dir) / run_id / "snapshot"
+    snapshot.mkdir()
+    tested = {"shop": "qa.example", "admin": "https://qa.example:8443"}
+    (snapshot / "target-spec.armed.json").write_text(json.dumps({
+        "name": "fixture", "scenario_type": "blackbox", "assets": [{"id": "shop"}, {"id": "admin"}],
+        "environments": {"default_tier": "test", "test": {"rules": "full", "addresses": tested},
+                         **{tier: {"rules": "controlled-write", "addresses": addresses}
+                            for tier, addresses in production.items()}}}))
+    (snapshot / "resolved-target.json").write_text(json.dumps({"addresses": tested}))
+
+    phases = [phase.label for phase in store.queue_snapshot(run_id).presentation.phases]
+
+    assert "Check on prod" in phases
 
 
 def _handout(store, run_id, *, session, job_id="research", process_state="running"):
@@ -2150,6 +2218,18 @@ def _sampled_page(store, run_id):
 
 def _row(page, item_id):
     return next(row for row in page.items if row.item_id == item_id)
+
+
+@pytest.mark.parametrize("queue", ["1"], indirect=True)
+def test_a_phase_shows_what_every_phase_within_it_spent(queue):
+    store, run_id = queue
+    held = _handout(store, run_id, session="s1")
+    _spent(store, run_id, held, session="s1", output=100, phase="1")
+    _spent(store, run_id, held, session="s1", agent_id="helper", output=20, phase="3")
+
+    [setup] = [phase for phase in _sampled_page(store, run_id).presentation.phases if phase.active]
+
+    assert (setup.label, setup.spend.total) == ("Set up environment", 120)
 
 
 def test_a_rows_tokens_split_accepted_from_discarded_attempts_and_add_up(queue):

@@ -54,7 +54,7 @@ def store_token_usage(runtime, run_id):
 def run_tokens(args, runtime):
     from dastlib.observability import token_usage as token_usage_mod
 
-    report = token_usage_mod.collect(runtime.layout.runs_dir, args.run_id)
+    report = token_usage_mod.collect(runtime.layout.runs_dir, args.run_id).by_shown_phase()
     if args.format == TokenFormat.JSON:
         print(json.dumps(report.to_payload(), indent=1, sort_keys=True))
         return 0
@@ -68,7 +68,8 @@ def run_tokens(args, runtime):
         f"(thinking {total.thinking:,})   cache-write {total.cache_creation:,}   "
         f"cache-read {total.cache_read:,}"
     )
-    for title, buckets in (("by phase", report.by_phase), ("by agent type", report.by_agent_type)):
+    by_phase = {report.phase_label(phase): usage for phase, usage in report.by_phase.items()}
+    for title, buckets in (("by phase", by_phase), ("by agent type", report.by_agent_type)):
         rows = sorted(buckets.items(), key=lambda row: -row[1].cache_read)
         if not rows:
             continue

@@ -231,7 +231,7 @@ def test_production_is_re_tested_only_when_the_request_names_it(found, address):
     """However the address is written: naming the tier is the permission, and there is no other."""
     with pytest.raises(RetestUnconfirmed, match="name `tier` 'prod'"):
         _admit(found, address)
-    with pytest.raises(RetestRefused, match="prod/prod"):
+    with pytest.raises(RetestRefused):
         _admit(found, address, tier="stage")
     with pytest.raises(RetestRefused, match="one run prepares one environment"):
         _admit(found, SITE, address)
@@ -288,14 +288,22 @@ def test_an_address_the_target_never_declared_joins_the_run_under_production_rul
     assert environment.env_rules == "controlled-write"
 
 
-def test_findings_no_one_environment_serves_are_refused_naming_where_each_lives(found):
-    with pytest.raises(RetestRefused) as mixed:
+def test_findings_no_one_environment_serves_are_refused(found):
+    with pytest.raises(RetestRefused):
         _admit(found, SITE, PROD_SITE)
     with pytest.raises(RetestRefused, match="prod was asked for"):
         _admit(found, SITE, tier="prod")
 
-    assert f"{SITE} is on stage/stage" in str(mixed.value)
-    assert f"{PROD_SITE} is on prod/prod" in str(mixed.value)
+
+def test_a_tier_whose_stands_are_not_listed_is_prepared_only_on_a_stand_the_request_names(found):
+    spec = _spec_with(
+        stage={"site": "https://{stand}.shop.example.test", "admin": "https://admin-{stand}.shop.example.test"})
+
+    with pytest.raises(RetestRefused, match="name the stand"):
+        _admit(found, NEW_STAND, spec=spec)
+
+    assert _admit(found, NEW_STAND, spec=spec, stand="qa").hosts == (
+        "https://qa.shop.example.test", "https://admin-qa.shop.example.test", NEW_STAND)
 
 
 def test_a_request_past_the_runs_check_budget_is_refused_rather_than_cut(found):

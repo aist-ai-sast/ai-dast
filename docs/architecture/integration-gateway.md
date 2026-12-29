@@ -81,7 +81,8 @@ the gateway container's own mount restrictions do not restrict that agent. See
   identifier it was published under; the answers arrive in the report's `retests`, and its `findings` list is
   empty
 - preview such a request without starting it: where each finding would be checked, where else the target
-  declares the same asset, and what would be refused
+  declares the same asset, which environments can be named, which of them the target declares production by
+  its `controlled-write` rule, and what would be refused
 - read a run's typed status
 - read a run's activity as bounded, cursor-paged events rather than an unbounded log dump
 - read a run's typed terminal result
@@ -120,8 +121,8 @@ the capability the operation needs.
 `run_state`, and carries one closed vocabulary per value a row or the page can show, each entry
 with its wording, an optional emphasis and a generic icon name: `status`, `wait`, `kind` and
 `phase` for a row; `run_state` for the run's lifecycle; `subject_role` for what a verdict is to the
-work that names it; `verdict_status` for what that verdict claims; and `contract` for what kind of
-work a row is. It also carries what each action does, in the same sentences
+work that names it; `verdict_status` for what that verdict claims; `attempt_outcome` for how a job's
+attempt ended; and `contract` for what kind of work a row is. It also carries what each action does, in the same sentences
 [the work queue](work-queue.md) uses, and what the run can have in flight at once. Each queue row then carries its own actions, with the address and the
 fields each one takes. A caller renders what it is sent and calls back the addresses it is given,
 so a new status or a new editable field on this side is not a change on its side.
@@ -139,8 +140,9 @@ so a new status or a new editable field on this side is not a change on its side
   asking, so two callers of the same run see the same value.
 - An icon name is a generic token — `clock`, `pause`, `ban` — resolved in the caller's own icon set,
   never a class name or a vendor's. An unknown token falls back to a neutral mark.
-- Adding a value, an action, a field or an icon token is additive. Removing or renaming one bumps
-  the contract version. The published contract states this rule.
+- Adding a value, an action, a field or an icon token is additive. One can also be removed or renamed
+  under the same contract version, because engine and consumer are released together. The published
+  contract states this rule.
 
 ### Reading on a timer
 
@@ -209,9 +211,10 @@ probe calls; the evidence-bearing ones live in the run's activity log.
 
 ### Reading the closing line
 
-- A **failed** run delivers no findings, whatever it stored along the way. A failed re-test still
-  delivers the answers it wrote, in `retests`; the status says the run did not pass, so read them as
-  unconfirmed.
+- A **failed** run (`failed`) delivers no findings, whatever it stored along the way. One that failed with a
+  report already written ends as `failed_with_partial_results` and delivers it: the findings, or for a
+  re-test the answers in `retests`, when a check answered at least one. The run did not pass, so read
+  them as unconfirmed.
 - A **stopped** run delivers its report if it wound down far enough to write one. The report's `audit_state`
   says whether its audit passed. A stop asks the scan to finish its current work; a stop whose grace period
   expires is escalated to a signal that ends the session where it stands, and a run cut that way

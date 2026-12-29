@@ -655,7 +655,7 @@ def _probe_callback_channel(runtime, store, run_id):
             store,
             run_id,
             WorkflowOperation.STAGE_PROGRESS,
-            f"Phase 0 · callback channel reachable: {channel.domain.split('.', 1)[-1]}",
+            f"Callback channel reachable: {channel.domain.split('.', 1)[-1]}",
             level=EventLevel.INFO,
         )
         return
@@ -702,7 +702,7 @@ def _release_failed_bootstrap(store, run_id, connection, reason):
                 store,
                 run_id,
                 WorkflowOperation.BOOTSTRAP_RELEASE_FAILED,
-                f"Phase 0 could not release {connection} after {reason}: {release_error}",
+                f"Preparation could not release {connection} after {reason}: {release_error}",
                 level=EventLevel.ERROR,
             )
 
@@ -749,7 +749,7 @@ def restore_and_prepare(runtime, run_id):
     store = _store(runtime, run_id)
     if restore is None or not restore.ok:
         _event(
-            store, run_id, WorkflowOperation.STAGE_STARTED, "Phase 1 · canonical history restore started",
+            store, run_id, WorkflowOperation.STAGE_STARTED, "Canonical history restore started",
             phase=RunPhase.AUTH,
         )
         restore = run_operator(
@@ -769,7 +769,7 @@ def restore_and_prepare(runtime, run_id):
             store,
             run_id,
             WorkflowOperation.STAGE_DEGRADED if restore.degraded else WorkflowOperation.STAGE_COMPLETED,
-            f"Phase 1 · canonical history restore {restore.status}" + (f": {restore.detail}" if restore.detail else ""),
+            f"Canonical history restore {restore.status}" + (f": {restore.detail}" if restore.detail else ""),
             level=EventLevel.WARN if restore.degraded else EventLevel.INFO,
             phase=RunPhase.AUTH,
         )

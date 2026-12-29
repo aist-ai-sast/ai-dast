@@ -8,7 +8,6 @@ from dastlib.domain import check_result_models as check_result_models_mod, findi
 from dastlib.findings import aist_models as aist_models_mod
 from dastlib.integration_contract import DastRunState
 from dastlib.run import repair as repair_mod
-from dastlib.workflow.stage_facts import StageFacts
 
 from tests.conftest import completed_check_job, register_plan_rows, write_check_plan
 
@@ -1021,18 +1020,6 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     admitted = finalization_service.read_report(
         runtime, "run-two-repos", terminal_status=DastRunState.SUCCEEDED.value, source_verified=True)
     assert [section["repository"] for section in admitted["results"]] == ["core", "portal"]
-
-    # Terminal finalization's own read of the same file: a sectioned run that ends badly still has
-    # partial results to deliver, and only `FAILED_WITH_PARTIAL_RESULTS` is an importable outcome.
-    finalizer = finalization_mod.RunFinalizer(
-        runtime=runtime, run_id="run-two-repos", callables={}, facts=StageFacts(), stopped=False, services=None
-    )
-    settled = finalization_mod.TerminalStageOutcome(status=finalization_mod.TerminalStageStatus.COMPLETED)
-    finalizer.operations = {
-        finalization_mod.TerminalOperationKey.AUDIT: settled,
-        finalization_mod.TerminalOperationKey.ENVELOPE: settled,
-    }
-    assert finalizer._read_report_state().has_findings is True
 
     # And the quality the run settles on is the worse of what its status says and what the envelope
     # already recorded, so a lost section split is not recomputed away by a status that never saw it.

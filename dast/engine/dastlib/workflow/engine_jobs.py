@@ -247,7 +247,7 @@ CORE_JOBS = (
         # performs the final skill-growth judgement in the same context. Python subsequently validates the
         # structured cleanup result and drops the connection; neither side writes the other's artifact.
         purpose=JobPurpose.CUSTOM,
-        objective="Perform Phase 9 as `.claude/agents/dast-closer.md` states it: clean only resources "
+        objective="Finish the run as `.claude/agents/dast-closer.md` states it: clean only resources "
         "the runbook ledger proves were created by this run, return each one's evidenced outcome, and "
         "decide which CONFIRMED techniques merit skill growth",
         phase=RunPhase.TEARDOWN,

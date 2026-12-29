@@ -1936,6 +1936,28 @@ def test_a_run_that_recovered_after_being_finalized_is_refiled_as_what_it_became
     assert len(again["superseded_outcomes"]) == 1
 
 
+@pytest.mark.parametrize(("report", "status"), [
+    ({"findings": [], "retests": [
+        {"finding_id": "f-1", "status": "fixed"}, {"finding_id": "f-2", "status": "not-tested"}]},
+     "failed_with_partial_results"),
+    ({"findings": [], "retests": [{"finding_id": "f-1", "status": "not-tested"}]}, "failed"),
+    ({"results": [{"repository": "core", "findings": [
+        {"title": "Order read across tenants", "severity": "High",
+         "description": "Another tenant's order is returned."},
+    ]}]}, "failed_with_partial_results"),
+])
+def test_a_run_that_fails_still_delivers_what_it_found_or_answered(tmp_path, report, status):
+    runtime = _runtime(tmp_path)
+    run_id = _finalizable_run(runtime)
+    (Path(runtime.layout.runs_dir) / run_id / aist_export.REPORT_FILENAME).write_text(
+        json.dumps({**report, "dast_run_metadata": {"run_id": run_id, "source_commits": {"core": "a" * 40}}}),
+        encoding="utf-8")
+
+    outcome = application.finalize_run(runtime, run_id, callables=_stage_table(), facts=StageFacts())
+
+    assert outcome["status"] == status
+
+
 def test_terminal_export_failure_does_not_leave_unexecutable_repair_work(tmp_path):
     """A stopped run reports the failed export; only the live dispatcher may hand constrained repair out."""
     runtime = _runtime(tmp_path)
@@ -2796,8 +2818,8 @@ def test_a_reachable_callback_channel_is_stated_without_publishing_a_run_payload
     )
 
     ledger = workflow_store.WorkflowStore(runtime.layout.runs_dir).ledger(ready.run_id)
-    reachable = next(event for event in ledger.events if "callback channel reachable" in event.message)
-    assert "oast.example" in reachable.message
+    reachable = next(event for event in ledger.events if "oast.example" in event.message)
+    assert reachable.operation == "stage-progress"
 
 
 def test_a_failing_access_preflight_does_not_silence_the_callback_statement(tmp_path, monkeypatch):
@@ -2829,7 +2851,7 @@ def test_a_failing_access_preflight_does_not_silence_the_callback_statement(tmp_
     ledger = workflow_store.WorkflowStore(runtime.layout.runs_dir).ledger(ready.run_id)
     messages = [event.message for event in ledger.events]
     assert any("declared access preflight did not complete" in message for message in messages)
-    assert any("callback channel reachable" in message for message in messages)
+    assert any("oast.example" in message for message in messages)
 
 
 def test_a_callback_probe_that_raises_is_recorded_and_does_not_end_the_run(tmp_path, monkeypatch):

@@ -397,7 +397,7 @@ _DECLARED_HANDLERS = (
     Handler(
         "phase-2-snapshot",
         phase=RunPhase.SNAPSHOT,
-        objective="Arm the immutable run snapshot after Phase 1 preparation",
+        objective="Arm the immutable run snapshot once the target is prepared",
         callable_name=StageCallable.SNAPSHOT,
         postcondition=_snapshot_armed,
         applies=lambda facts: bool(facts.has_workflow_launch),
@@ -496,7 +496,7 @@ _DECLARED_HANDLERS = (
     Handler(
         TEARDOWN_HANDLER_ID,
         phase=RunPhase.TEARDOWN,
-        objective="Verify the Phase 9 cleanup result, disconnect, and record final teardown",
+        objective="Verify the cleanup result, disconnect, and record final teardown",
         callable_name=StageCallable.TEARDOWN,
         postcondition=_teardown_complete,
     ),

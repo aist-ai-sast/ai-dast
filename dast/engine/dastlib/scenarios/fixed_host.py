@@ -86,7 +86,7 @@ def recon_steps(scenario_type, *, label):
             agent_contract=AgentContractName.RECON,
             concurrency_key="target-recon",
             inputs=("artifacts/recon-collection.json",),
-            objective=f"Judge the {label} Phase 0 passive collection in "
+            objective=f"Judge the {label} passive collection in "
             "`artifacts/recon-collection.json`, add non-mechanical research and hypotheses, and "
             "return the typed recon result for host publication",
             completion=OutputKind.ARTIFACT.of("artifacts/recon.json"),

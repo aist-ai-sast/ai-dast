@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 from dastlib import finding_sidecar, run_folder
-from dastlib.domain import check_result_models, plan_models as plan_models_mod
+from dastlib.domain import check_result_models, plan_models as plan_models_mod, run_phases
 from dastlib.domain.queue_control_models import QueueState
 from dastlib.domain.workflow_models import (
     UNCOVERED_JOB_STATUSES,
@@ -118,7 +118,7 @@ class StatusProjector:
             target_name=target_name,
             scenario_type=scenario_type,
             phase=state.phase,
-            phase_name=plan_models_mod.phase_name(state.phase),
+            phase_name=run_phases.phase_name(state.phase),
             outcome=outcome,
             plan=plan_summary,
             verdicts=verdicts,

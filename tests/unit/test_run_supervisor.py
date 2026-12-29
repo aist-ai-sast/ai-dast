@@ -1428,13 +1428,11 @@ def test_a_working_run_says_so_on_its_own_clock(isolated_dast, monkeypatch, tmp_
 
     heartbeats = [line for line in handle.log_lines if line.startswith("[INFO] still working:")]
     assert heartbeats, "a run that is working published nothing while it worked"
-    # And the closing figures reach the same log, from the transcript rather than a stored artifact —
-    # which is what makes them available for a run that was stopped before it could store one.
+    # And the closing figures reach the same log, from the last usage sample the run stored.
     assert [line for line in handle.log_lines if line.startswith("[INFO] model spend:")]
     assert "min elapsed" in heartbeats[0]
-    # Where the run has got to and what it has decided, both read from its own artifacts: a bare elapsed
+    # What the run has decided, read from its own artifacts: a bare elapsed
     # time says only that the reader is alive, which is not what an operator is asking.
-    assert "phase 6 — checks & discovery" in heartbeats[0]
     assert "verdicts 1 safe, 2 vuln" in heartbeats[0]
 
 
@@ -1715,9 +1713,6 @@ def test_the_reader_gives_each_run_record_to_the_phrase_that_reports_it(isolated
     assert (
         "[INFO] endpoint coverage: 17 discovered, 3 reachable, 2 analysed of 2 planned — b-example-com"
         in handle.log_lines
-    )
-    assert (
-        "[INFO] step 4 done — drift & check plan — 12 model calls, 120k tokens (33% of run so far)" in handle.log_lines
     )
     assert "[INFO] job row-floor-AUTHZ-cross-tenant finished: success" in handle.log_lines
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from dastlib.domain.check_result_models import RecordedCheckResults, VerdictStatus
 from dastlib.domain.production_surface import ProductionSurface
 from dastlib.domain.report_models import FindingDisplayStatus
+from dastlib.domain.retest_models import RetestAnswer
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.workflow.retested_finding import RetestedFinding, recorded_verdict
@@ -31,22 +32,22 @@ class RetestAnswers:
         )
 
     def to_wire(self, findings) -> list[dict]:
-        return [self._answer(finding) for finding in findings]
+        return [self._answer(finding).model_dump(mode="json") for finding in findings]
 
     def _answer(self, finding: RetestedFinding):
         verdict = self._verdict(finding.row)
         status = verdict.status if verdict else VerdictStatus.NOT_TESTED
         fixed_part = verdict.fixed_part if verdict else ""
         found_at = self._found_at(finding)
-        return {
-            "finding_id": finding.subject.finding_id,
-            "address": finding.address,
-            "found_at": found_at,
-            "awaits_production": self._awaits_production(found_at, finding.address),
-            "status": str(FindingDisplayStatus.of(status, fixed_part=fixed_part)),
-            "reasoning": verdict.reasoning if verdict else self._unanswered(finding.row),
-            "fixed_part": fixed_part,
-        }
+        return RetestAnswer(
+            finding_id=finding.subject.finding_id,
+            address=finding.address,
+            found_at=found_at,
+            awaits_production=self._awaits_production(found_at, finding.address),
+            status=str(FindingDisplayStatus.of(status, fixed_part=fixed_part)),
+            reasoning=verdict.reasoning if verdict else self._unanswered(finding.row),
+            fixed_part=fixed_part,
+        )
 
     def _verdict(self, row):
         rows = self.results.source_verdicts().rows if row else ()

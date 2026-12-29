@@ -242,6 +242,15 @@ class TargetSpec:
             pair for place in self.places() for pair in self.tier_addresses(*place).items() if pair[1]
         ))
 
+    @staticmethod
+    def place_label(tier, stand):
+        """A `(tier, stand)` as a person reads it; a tier that is its own stand is said once, a blank half left out."""
+        return " · ".join(dict.fromkeys(filter(None, (tier, stand))))
+
+    def environment_choices(self):
+        """Every `(tier, stand)` a requester can name; the stand is blank where `scannable_stand_ids` has none."""
+        return tuple((tier, stand) for tier in self.tier_names() for stand in self.scannable_stand_ids(tier) or ("",))
+
     def places(self):
         """Every `(tier, declared stand)`, in declaration order."""
         return tuple((tier, stand) for tier in self.environments or {} for stand in self.scannable_stand_ids(tier))

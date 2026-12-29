@@ -421,7 +421,7 @@ class BootstrapCoordinator:
                 run.store,
                 run.run_id,
                 WorkflowOperation.CONNECTION_READY,
-                f"Phase 0 connection ready: {connection}",
+                f"Connection ready: {connection}",
             )
             self.services.record_declared_accesses(self.runtime, run.store, run.run_id)
             self.services.record_unprovisionable_accounts(
@@ -514,7 +514,7 @@ class BootstrapCoordinator:
                 run.store,
                 run.run_id,
                 WorkflowOperation.GATE_WAITING,
-                f"Phase 0 waits for {gate_request.gate_name}: {gate_request.detail}",
+                f"Preparation waits for {gate_request.gate_name}: {gate_request.detail}",
                 level=EventLevel.WARN,
             )
             return self.services.wait(
@@ -529,10 +529,10 @@ class BootstrapCoordinator:
                 run.store,
                 run.run_id,
                 WorkflowOperation.BOOTSTRAP_FAILED,
-                f"Phase 0 could not persist gate {gate_request.gate_name}: {refusal}",
+                f"Preparation could not persist gate {gate_request.gate_name}: {refusal}",
                 level=EventLevel.ERROR,
             )
-            raise self.services.refused(f"Phase 0 gate outcome could not be persisted: {refusal}") from refusal
+            raise self.services.refused(f"Gate outcome could not be persisted: {refusal}") from refusal
         return None
 
     def _prepare_scenario_launch(self, run, connection):
@@ -592,10 +592,10 @@ class BootstrapCoordinator:
                     run.store,
                     run.run_id,
                     WorkflowOperation.BOOTSTRAP_FAILED,
-                    f"Phase 0 preparation failed: {detail}",
+                    f"Preparation failed: {detail}",
                     level=EventLevel.ERROR,
                 )
-                raise self.services.refused(f"scenario Phase 0 preparation failed: {detail}") from refusal
+                raise self.services.refused(f"preparation failed: {detail}") from refusal
 
 
     def _seal_ready(self, run, connection, prepared_launch):
@@ -626,7 +626,7 @@ class BootstrapCoordinator:
                 run.store,
                 run.run_id,
                 WorkflowOperation.BOOTSTRAP_READY,
-                f"Phase 0 deterministic preparation complete: {len(prepared_launch.hosts)} "
+                f"Deterministic preparation complete: {len(prepared_launch.hosts)} "
                 "scoped host(s); research may now be dispatched",
             )
             return self.services.outcome(

@@ -72,8 +72,16 @@ class V2PreviewedFindingSchema(Schema):
     places = List(Nested(V2RetestPlaceSchema))
 
 
+class V2RetestEnvironmentSchema(Schema):
+    tier = String()
+    stand = String()
+    label = String()
+    production = Boolean()
+
+
 class V2RetestPreviewSchema(Schema):
     findings = List(Nested(V2PreviewedFindingSchema))
+    environments = List(Nested(V2RetestEnvironmentSchema))
     tier = String()
     stand = String()
     env_rules = String()

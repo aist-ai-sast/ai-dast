@@ -11,8 +11,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from dastlib import kernel as kernel_mod, message_blocks, run_folder
-from dastlib.domain import workflow_models as workflow_models_mod
-from dastlib.domain.workflow_models import EventLevel, JobStatus
+from dastlib.domain import run_phases, workflow_models as workflow_models_mod
+from dastlib.domain.workflow_models import OPEN_JOB_STATUSES, EventLevel, JobStatus
+from dastlib.ledger_view import projected_ledger
 from dastlib.message_blocks import BlockType
 from dastlib.observability import token_usage as token_usage_mod
 from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
@@ -133,10 +134,7 @@ def _activity_progress(runs_dir, run_id):
 
 
 def _workflow_progress(runs_dir, run_id, phase):
-    payload = kernel_mod.json_file_or_default(run_folder.workflow_jobs_file(runs_dir, run_id), None)
-    if not isinstance(payload, dict):
-        return WorkflowProgress()
-    ledger = workflow_models_mod.JobLedger.model_validate(payload)
+    ledger = projected_ledger(runs_dir, run_id)
     assignments = []
     for job in ledger.jobs:
         if job.status != JobStatus.RUNNING or not (job.objective or job.job_id):
@@ -144,9 +142,8 @@ def _workflow_progress(runs_dir, run_id, phase):
         objective = _one_line(job.objective or job.job_id, _TASK_CHARS)
         surfaces = tuple(_one_line(value, _VALUE_CHARS) for value in job.scope if value)
         assignments.append(f"{objective} @ {', '.join(surfaces[:2])}" if surfaces else objective)
-    phase_jobs = tuple(job for job in ledger.jobs if not phase or job.phase == phase)
-    settled_statuses = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.PUBLICATION_PENDING}
-    settled = sum(job.status in settled_statuses for job in phase_jobs)
+    phase_jobs = tuple(job for job in ledger.jobs if not phase or run_phases.shown_phase(job.phase) == phase)
+    settled = sum(job.status not in OPEN_JOB_STATUSES for job in phase_jobs)
     return WorkflowProgress(assignments=tuple(assignments), settled=settled, total=len(phase_jobs))
 
 
@@ -241,7 +238,7 @@ def _published_phase_cost(token_reader, counter=None):
             return ""
         counter.published_phase_at = at
     return (
-        f"step {phase} done — {plan_models_mod.phase_name(phase)} — "
+        f"{run_phases.phase_name(phase)} done — "
         f"{int(record['calls'])} model calls, {_sized(int(record.get('tokens') or 0))} tokens "
         f"({int(record.get('share_percent') or 0)}% of run so far)"
     )
@@ -725,12 +722,11 @@ def workflow_lines(runs_dir, run_id, counter=None):
 
 def heartbeat_line(counter, runs_dir, run_id, elapsed_seconds):
     """Render liveness plus durable phase, activity, workflow, and verdict progress."""
-    from dastlib.domain import plan_models as plan_models_mod
     from dastlib.findings import check_publication
 
     state = kernel_mod.jload(run_folder.run_state_file(runs_dir, run_id), {}) or {}
-    phase = str(state.get("phase") or "")
-    tally = check_publication.projected_recorded_results(runs_dir, run_id).counts_by_status()
+    phase = str(run_phases.shown_phase(str(state.get("phase") or "")))
+    tally = check_publication.projected_recorded_results(runs_dir, run_id).tally()
     activity = _activity_progress(runs_dir, run_id)
     previous_activity = counter.heartbeat_activity_count
     counter.heartbeat_activity_count = activity.count
@@ -743,14 +739,14 @@ def heartbeat_line(counter, runs_dir, run_id, elapsed_seconds):
     if activity.last_sequence:
         parts.append(f"last evidence seq {activity.last_sequence}")
     if phase:
-        parts.append(f"phase {phase} — {plan_models_mod.phase_name(phase)}")
+        parts.append(f"phase: {run_phases.phase_name(phase)}")
     if workflow.total:
         percentage = round(100 * workflow.settled / workflow.total)
         parts.append(f"phase jobs {workflow.settled}/{workflow.total} settled (~{percentage}%)")
     if workflow.assignments:
         parts.append("active: " + "; ".join(workflow.assignments[:2]))
     if tally:
-        parts.append("verdicts " + ", ".join(f"{count} {status}" for status, count in sorted(tally.items())))
+        parts.append(tally)
     spend = _heartbeat_spend(runs_dir, run_id, counter, float(elapsed_seconds))
     if spend:
         parts.append(spend)
@@ -784,7 +780,7 @@ def _spend_summary(total):
 
 def spend_lines(runs_dir, run_id):
     """Render the canonical host-published spend, including the last sample before a stop."""
-    report = token_usage_mod.read(runs_dir, run_id)
+    report = token_usage_mod.read(runs_dir, run_id).by_shown_phase()
     total = report.total
     if not total.calls:
         return []
@@ -797,9 +793,9 @@ def spend_lines(runs_dir, run_id):
     ]
     for title, buckets, describe in (
         (
-            "spend by step",
+            "spend by phase",
             report.by_phase,
-            lambda name: f"{_one_line(name, _VALUE_CHARS)} {report.phase_label(name)}".strip(),
+            lambda name: _one_line(report.phase_label(name), _VALUE_CHARS),
         ),
         ("spend by agent", report.by_agent_type, lambda name: _one_line(name, _VALUE_CHARS)),
     ):

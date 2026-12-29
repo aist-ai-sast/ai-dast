@@ -68,7 +68,7 @@ A row carries ids, not words: `"phase": "6"`, `"status": "running"`, `"wait_reas
 
 ```
 row            descriptor                       renders as
-"phase": "6"   vocabulary.phase[id="6"]         "depth: floor, explore, discovery"
+"phase": "6"   vocabulary.phase[id="6"]         "Run checks"
 "status": …    vocabulary.status[id=…]          label, help, icon, group, severity
 "wait_reason"  vocabulary.wait[id=…]            label, help, icon, severity
 "type": …      vocabulary.kind[id=…]            label, help, icon
@@ -120,4 +120,5 @@ the rows and the counts are the run's own. `enums.skill` is the check directory,
 today and would differ between deployments.
 
 Adding a vocabulary value, an action, a field or an icon token is additive and needs no change on
-your side; removing or renaming one bumps `contract_version`.
+your side. One can also be removed or renamed under the same `contract_version`: engine and consumer are
+released together.

@@ -8,7 +8,6 @@ import pathlib
 
 import pytest
 from dastlib import aist_export as aist_export_mod, message_blocks, run_folder
-from dastlib.domain import plan_models as plan_models_mod
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import metrics as metrics_mod, token_usage as token_usage_mod
 from dastlib.run import plan_state as plan_state_mod, session_registry as session_registry_mod
@@ -346,7 +345,7 @@ def test_a_finished_run_says_which_step_cost_the_most(tmp_path, monkeypatch):
     # The same answer reaches the operator, who reads this run through the integrator rather than on
     # the host.
     published = aist_export_mod.compute_run_metadata("run-cost", runs_dir=runs_dir).token_usage
-    assert published["by_phase"]["7"]["name"] == plan_models_mod.PHASE_NAMES["7"]
+    assert published["by_phase"]["7"]["name"] == "Verify findings"
     assert published["by_phase"]["7"]["calls"] == 10
     assert published["total"]["calls"] == 17
 
@@ -368,6 +367,15 @@ def test_the_integrator_is_told_what_the_run_spent_without_waiting_for_a_later_s
     assert published["by_phase"]["8"]["calls"] == 6
 
 
+def test_the_phases_a_reader_sees_as_one_end_once_with_what_they_cost_together(tmp_path, monkeypatch):
+    preparing = _run_through_phases(tmp_path, monkeypatch, "run-ready", [("1", 1), ("3", 2)])
+    assert not stream_log_mod.recorded_token_usage(preparing, "run-ready")["last_closed_phase"]
+
+    checking = _run_through_phases(tmp_path, monkeypatch, "run-check", [("1", 1), ("3", 2), ("6", 1)])
+    closed = stream_log_mod.recorded_token_usage(checking, "run-check")["last_closed_phase"]
+    assert (closed["name"], closed["calls"]) == ("Set up environment", 3)
+
+
 def test_a_step_that_ends_reports_its_own_cost_not_the_previous_steps(tmp_path, monkeypatch):
     """What the run log publishes as a step closes is that step's figure.
 
@@ -382,7 +390,7 @@ def test_a_step_that_ends_reports_its_own_cost_not_the_previous_steps(tmp_path, 
     spend = token_usage_mod.collect(runs_dir, "run-close").by_phase
     assert closed["phase"] == "6"
     assert closed["calls"] == 6
-    assert closed["name"] == plan_models_mod.PHASE_NAMES["6"]
+    assert closed["name"] == "Run checks"
     assert closed["tokens"] == token_usage_mod.total_tokens(spend["6"])
     assert closed["tokens"] != token_usage_mod.total_tokens(spend["4"])
     # The share the operator reads is of the run as it stood when the step closed — phases 4 and 6,
@@ -443,7 +451,6 @@ def test_the_run_log_announces_a_closed_step_once(tmp_path, monkeypatch):
     after = _published_line(stream_log_mod.map_stream_line(again_result, counter, None, reader))
 
     assert at_transition is not None
-    assert "step 6" in at_transition and plan_models_mod.PHASE_NAMES["6"] in at_transition
     assert after is None
 
 
@@ -494,7 +501,7 @@ def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path,
 
     The host publishes the canonical sample; the gateway does not open its private transcripts.
     """
-    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-spend", [("6", 1), ("7", 2)])
+    runs_dir = _run_through_phases(tmp_path, monkeypatch, "run-spend", [("1", 1), ("3", 1), ("6", 1), ("7", 2)])
     _subagent(tmp_path, "run-spend", "a1b2c3", [
         _assistant("s0", "2026-08-16T09:35:00.000Z", output=700, attribution="dast-check-runner"),
     ])
@@ -516,10 +523,11 @@ def test_a_finished_run_publishes_what_it_spent_per_step_and_per_agent(tmp_path,
         f"{round(token_usage_mod.total_tokens(total) / 1e3):,}k tokens "
         f"(output {total.output:,}, thinking {total.thinking:,})"
     )
-    by_step, by_agent = lines[1], lines[2]
-    assert by_step.startswith("[INFO] spend by step: ")
-    assert "7 verify" in by_step, "a bare phase id names nothing to a reader"
-    assert "6 checks & discovery" in by_step
+    exported = aist_export_mod.published_token_usage(runs_dir, "run-spend")["by_phase"]
+    spent = token_usage_mod.collect(runs_dir, "run-spend").by_phase
+    assert exported["3"]["calls"] == spent["1"].calls + spent["3"].calls
+    assert "1" not in exported
+    by_agent = lines[2]
     assert by_agent.startswith("[INFO] spend by agent: ")
     assert "dast-check-runner" in by_agent and "orchestrator" in by_agent
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass
 
 from dastlib import (
     kernel as kernel_mod,
@@ -14,6 +15,7 @@ from dastlib import (
 from dastlib.domain import (
     plan_models as plan_models_mod,
     policy as policy_mod,
+    run_phases,
 )
 from dastlib.domain.workflow_models import JobStatus, LaunchMode
 from dastlib.observability import token_usage as token_usage_mod
@@ -222,19 +224,13 @@ def record_coverage(run_id, *, runs_dir, load_spec, operator_workspace_dir):
         lifecycle_mod.load_json(run_folder.check_plan_file(runs_dir, run_id), {})
     )
     record = scenario.coverage(target_spec, workspace_dir=operator_workspace_dir, check_ids=check_ids, plan=plan)
-    state_path = run_folder.run_state_file(runs_dir, run_id)
-    with lifecycle_mod.transaction(runs_dir, run_id):
-        run_state = load_run_state(
-            runs_dir,
-            run_id,
-            target_name=target_name,
-            state=lifecycle_mod.load_json(state_path, initial_run_state(run_id, target=target_name)),
-        )
+
+    def change(run_state):
         if record is not None:
             run_state.coverage = record
         run_state.coverage_counted = list(check_ids)
-        run_state.updated_at = kernel_mod.now_iso()
-        lifecycle_mod.atomic_store(state_path, run_state.model_dump(by_alias=True, exclude_unset=True))
+
+    _change_run_state(runs_dir, run_id, change)
     return COUNTS_NO_SURFACE if record is None else record
 
 
@@ -294,6 +290,38 @@ def cmd_record_coverage(a, *, runs_dir, load_spec, operator_workspace_dir):
     return 0
 
 
+@dataclass(frozen=True)
+class PhaseTransition:
+    """One announcement of a phase, as the run's spend is told of it."""
+
+    #: The phase a reader sees end; blank while the run stays within one shown phase.
+    closed: str
+    #: When the timeline recorded it, or blank when it could not.
+    at: str
+
+    @classmethod
+    def between(cls, left, entered, *, at):
+        shown = run_phases.shown_phase(left)
+        return cls("" if shown == run_phases.shown_phase(entered) else str(shown), at)
+
+
+def _change_run_state(runs_dir, run_id, change):
+    """Apply `change` to the run's state under the lifecycle lock and store it; returns the state."""
+    target_name = run_folder.meta(runs_dir, run_id).get("target") or ""
+    changed = None
+
+    def update(stored):
+        nonlocal changed
+        changed = load_run_state(runs_dir, run_id, target_name=target_name, state=stored)
+        change(changed)
+        changed.updated_at = kernel_mod.now_iso()
+        return changed.model_dump(by_alias=True, exclude_unset=True)
+
+    lifecycle_mod.mutate_json(runs_dir, run_id, run_folder.run_state_file(runs_dir, run_id),
+                              initial_run_state(run_id, target=target_name), update)
+    return changed
+
+
 def cmd_state_set(a, *, runs_dir, project_root, database_path):
     run_state_path = run_folder.run_state_file(runs_dir, a.run_id)
     # The redactor because settling a queue job writes a result carrying the caller's queue item, and
@@ -319,21 +347,16 @@ def cmd_state_set(a, *, runs_dir, project_root, database_path):
     except (workflow_store_mod.WorkflowRunNotFound, workflow_store_mod.WorkflowRunInvalid) as error:
         print(f"state-set: {error}", file=sys.stderr)
         return 3
-    target_name = run_folder.meta(runs_dir, a.run_id).get("target") or ""
-    left_phase, closed_at = None, ""
-    with lifecycle_mod.transaction(runs_dir, a.run_id):
-        run_state = load_run_state(
-            runs_dir,
-            a.run_id,
-            target_name=target_name,
-            state=lifecycle_mod.load_json(run_state_path, initial_run_state(a.run_id, target=target_name)),
-        )
+    transition = None
+
+    def change(run_state):
+        nonlocal transition
         if a.phase is not None:
-            moved = str(a.phase) != str(run_state.phase)
-            if moved or not token_usage_mod.has_timeline(runs_dir, a.run_id):
-                left_phase = str(run_state.phase) if moved else ""
-                closed_at = token_usage_mod.record_phase(runs_dir, a.run_id, str(a.phase))
-            run_state.phase = str(a.phase)
+            left, entered = str(run_state.phase), str(a.phase)
+            if entered != left or not token_usage_mod.has_timeline(runs_dir, a.run_id):
+                transition = PhaseTransition.between(
+                    left, entered, at=token_usage_mod.record_phase(runs_dir, a.run_id, entered))
+            run_state.phase = entered
         if a.wave is not None:
             run_state.wave = a.wave
         for field_name, value in (
@@ -343,13 +366,13 @@ def cmd_state_set(a, *, runs_dir, project_root, database_path):
         ):
             if value is not None:
                 setattr(run_state, field_name, value)
-        run_state.updated_at = kernel_mod.now_iso()
-        lifecycle_mod.atomic_store(run_state_path, run_state.model_dump(by_alias=True, exclude_unset=True))
-    if left_phase is not None:
+
+    run_state = _change_run_state(runs_dir, a.run_id, change)
+    if transition is not None:
         # At the transition the closed phase has its final figure. A failed read costs a log line,
         # never the state change.
         try:
-            token_usage_mod.write(runs_dir, a.run_id, closed_phase=left_phase, closed_at=closed_at)
+            token_usage_mod.write(runs_dir, a.run_id, closed_phase=transition.closed, closed_at=transition.at)
         except Exception as exc:
             print(f"token usage not refreshed at the phase change: {type(exc).__name__}: {exc}")
     print(f"run state -> {run_state_path}  (phase {run_state.phase} wave {run_state.wave})")

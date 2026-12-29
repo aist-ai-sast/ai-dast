@@ -620,7 +620,7 @@ def _wave_repair(store, run_id, wave, missing):
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         purpose=JobPurpose.TROUBLESHOOT,
         objective=(
-            f"Before Phase 6 wave {wave + 1}, record an adequate authored decision trace for each "
+            f"Before wave {wave + 1} of the checks, record an adequate authored decision trace for each "
             "confirmed finding produced so far. Preserve the verdicts and use their real evidence. "
             "Missing traces: " + "; ".join(row.item for row in missing)
         ),
@@ -763,7 +763,7 @@ def _prepare_wave_barrier(store, run_id, current_wave):
             job_id=barrier_id,
             executor=JobExecutor.ENGINE,
             purpose=JobPurpose.MECHANICAL,
-            objective=f"Validate and durably sync Phase 6 wave {current_wave}",
+            objective=f"Validate and durably sync wave {current_wave} of the checks",
             origin=JobOrigin.ENGINE,
             required=True,
             phase=RunPhase.DEPTH,

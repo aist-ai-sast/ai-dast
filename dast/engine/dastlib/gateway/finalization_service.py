@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from dastlib import aist_export as aist_export_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod
+from dastlib.domain.retest_models import RetestAnswer
 from dastlib.findings import check_publication
 from dastlib.gateway import run_records as run_records_mod, supervisor as supervisor_mod
 from dastlib.gateway.stand_resolution import StandResolution, UnselectedStand
@@ -108,18 +109,19 @@ def _refuse_missing_audit_state(path):
 
 def terminal_message(runtime, run_id, state, report, failure):
     """Render terminal outcome, failure, verdict tally, and how many findings or re-test answers were delivered."""
-    tally = check_publication.projected_recorded_results(runtime.layout.runs_dir, run_id).counts_by_status()
+    tally = check_publication.projected_recorded_results(runtime.layout.runs_dir, run_id).tally()
     parts = [f"run {state.value}"]
     if failure:
         parts.append(failure)
     if tally:
-        parts.append("verdicts " + ", ".join(f"{count} {status}" for status, count in sorted(tally.items())))
+        parts.append(tally)
     delivered = len(aist_export_mod.envelope_findings(report) or ())
-    answered = report.get("retests")
-    if answered is None:
+    retests = report.get("retests")
+    if retests is None:
         parts.append(f"{delivered} finding{'' if delivered == 1 else 's'} reported")
     else:
-        parts.append(f"{len(answered)} re-test{'' if len(answered) == 1 else 's'} answered")
+        answered = sum(RetestAnswer.model_validate(row).answered for row in retests)
+        parts.append(f"{answered} of {len(retests)} re-test{'' if len(retests) == 1 else 's'} answered")
     return " — ".join(parts)
 
 

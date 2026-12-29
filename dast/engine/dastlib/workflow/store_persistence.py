@@ -11,6 +11,7 @@ from dastlib.domain import (
     plan_models as plan_models_mod,
     workflow_models as workflow_models_mod,
 )
+from dastlib.domain.run_phases import phase_name
 from dastlib.domain.workflow_models import (
     OPEN_JOB_STATUSES,
     JobLedger,
@@ -220,7 +221,7 @@ class WorkflowPersistenceMixin:
 
     def _job_line(self, action, job, **fields):
         """The operator's one line about `job`, opening with what `action` says happened to it."""
-        phase = f"Phase {job.phase}" if job.phase else "Workflow"
+        phase = phase_name(job.phase) if job.phase else "Workflow"
         parts = [f"{phase} · {job.purpose} {action}: {self._short(job.objective)}"]
         if job.scope:
             scope = ", ".join(self._short(value, 80) for value in job.scope[:3])

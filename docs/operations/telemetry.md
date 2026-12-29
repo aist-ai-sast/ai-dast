@@ -48,7 +48,7 @@ into `message` for a run this gateway process is supervising; it is not reduced 
 stay in the ledger and do not reach the log page. For example:
 
 ```text
-Phase 7 · validate work queued (not started): Independently validate queued check <item>; expected:
+Verify findings · validate work queued (not started): Independently validate queued check <item>; expected:
 verification:inputs; job: queue-verify-<16 hex>; attempt: 0.
 ```
 

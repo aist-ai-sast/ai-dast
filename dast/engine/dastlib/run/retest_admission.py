@@ -131,16 +131,18 @@ class RetestAdmission:
         if not declared:
             tier = tier or self.spec.default_tier()
             stands = self.spec.scannable_stand_ids(tier)
-            if not stand and len(stands) > 1:
-                raise RetestRefused(f"name the stand to prepare on tier {tier}: {', '.join(stands)}")
+            unlisted = not stands and self.spec.tier_addresses(tier)
+            if not stand and (len(stands) > 1 or unlisted):
+                known = f": {', '.join(stands)}" if stands else ""
+                raise RetestRefused(f"name the stand to prepare on tier {tier}{known}")
             return tier, stand or next(iter(stands), "")
         common = [place for place in next(iter(declared.values()))
                   if all(place in places for places in declared.values())
                   and tier in ("", place[0]) and stand in ("", place[1])]
         if not common:
-            where = "; ".join(f"{target} is on {', '.join('/'.join(place) for place in places)}"
+            where = "; ".join(f"{target} is on {', '.join(self.spec.place_label(*place) for place in places)}"
                               for target, places in declared.items())
-            asked = f" and {'/'.join(filter(None, (tier, stand)))} was asked for" if tier or stand else ""
+            asked = f" and {self.spec.place_label(tier, stand)} was asked for" if tier or stand else ""
             raise RetestRefused(f"one run prepares one environment: {where}{asked}; launch one re-test for each")
         return min(common, key=lambda place: place[0] != self.spec.default_tier())
 

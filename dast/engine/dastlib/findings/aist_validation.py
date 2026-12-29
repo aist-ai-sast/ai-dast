@@ -10,6 +10,7 @@ from dastlib.domain import (
     analysis_models as analysis_models_mod,
     plan_models as plan_models_mod,
 )
+from dastlib.domain.retest_models import RetestAnswer
 from dastlib.findings.aist_models import (
     GENERIC_FINDING_FIELDS,
     PUBLISHED_WIDTHS,
@@ -56,6 +57,13 @@ def envelope_findings(report):
         ]
     flat = report.get("findings")
     return list(flat) if isinstance(flat, list) else None
+
+
+def carries_results(report):
+    """Whether an envelope has anything to deliver: a finding, or what a check said about a re-tested one."""
+    retests = report.get("retests") if isinstance(report, dict) else None
+    return bool(envelope_findings(report)) or any(
+        RetestAnswer.model_validate(answer).answered for answer in retests or ())
 
 
 def _is_choice(value, choices):

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import pydantic
 
 from dastlib.domain.agent_execution_models import AgentNewJob, AgentOutcome
+from dastlib.domain.run_phases import phase_name
 from dastlib.domain.workflow_models import (
     SESSION_OPEN_JOB_STATUSES,
     FailureCause,
@@ -187,7 +188,7 @@ def run_workflow_job(args, runtime, *, services):
     if args.json:
         print(json.dumps(payload, sort_keys=True))
     else:
-        print(f"{row.job_id}: {row.status} (phase {row.phase}, attempt {row.attempt})")
+        print(f"{row.job_id}: {row.status} ({phase_name(row.phase)}, attempt {row.attempt})")
     return 0
 
 

@@ -111,7 +111,7 @@ def _admitted_trigger(context):
         return integration_contract_mod.DastTrigger.from_wire(row)
     except integration_contract_mod.DastContractError as refused:
         context.emit(
-            WorkflowOperation.STAGE_DEGRADED, f"Phase 1 · admitted trigger refused: {refused}",
+            WorkflowOperation.STAGE_DEGRADED, f"Admitted trigger refused: {refused}",
             EventLevel.WARN,
         )
         return None
@@ -148,13 +148,13 @@ def _synchronise_declared_sources(spec, *, context, services, trigger):
         if not ref:
             context.emit(
                 WorkflowOperation.STAGE_STARTED,
-                f"Phase 1 · reading the default branch of {repository} from its mirror",
+                f"Reading the default branch of {repository} from its mirror",
             )
             services.repair_mirror_head(repository_path)
             ref = services.default_branch(repository, repository_path)
         context.emit(
             WorkflowOperation.STAGE_STARTED,
-            f"Phase 1 · source synchronisation started: {repository} {ref or '(no ref)'}",
+            f"Source synchronisation started: {repository} {ref or '(no ref)'}",
         )
         if not ref:
             _degrade_or_raise(
@@ -178,7 +178,7 @@ def _synchronise_declared_sources(spec, *, context, services, trigger):
             continue
         context.emit(
             WorkflowOperation.STAGE_COMPLETED,
-            f"Phase 1 · source synchronisation completed: {repository} {ref}",
+            f"Source synchronisation completed: {repository} {ref}",
         )
 
 def _pin_declared_entries(spec, *, context, services, trigger, addresses, token_file):
@@ -188,11 +188,11 @@ def _pin_declared_entries(spec, *, context, services, trigger, addresses, token_
     nothing read. A version endpoint asks the stand, a branch tip asks the mirror; an entry pinning
     from a committed file names a commit the snapshot reads, so nothing is checked out for it.
     """
-    context.emit(WorkflowOperation.STAGE_STARTED, "Phase 1 · deployed source pin started")
+    context.emit(WorkflowOperation.STAGE_STARTED, "Deployed source pin started")
     repositories = spec.deployed_pin_repository_names()
     if not repositories:
         if spec.source_archives() and not spec.source_repository_names() and not spec.pinned_repository_names():
-            context.emit(WorkflowOperation.STAGE_COMPLETED, "Phase 1 · source identified by archive SHA-256; "
+            context.emit(WorkflowOperation.STAGE_COMPLETED, "Source identified by archive SHA-256; "
                    "correspondence to the deployed build is not established by a Git pin")
             return
         if spec.pinned_repository_names():
@@ -200,7 +200,7 @@ def _pin_declared_entries(spec, *, context, services, trigger, addresses, token_
             # attributed to a commit; none of it is checked out here.
             context.emit(
                 WorkflowOperation.STAGE_COMPLETED,
-                "Phase 1 · deployed source pin completed: every entry pins from a committed file",
+                "Deployed source pin completed: every entry pins from a committed file",
             )
             return
         # Its own outcome, not a nameless repository in the loop: this target states no commit to
@@ -232,7 +232,7 @@ def _pin_declared_entries(spec, *, context, services, trigger, addresses, token_
             continue
         context.emit(
             WorkflowOperation.STAGE_COMPLETED,
-            f"Phase 1 · deployed source pin completed: {result.repo} {result.commit}",
+            f"Deployed source pin completed: {result.repo} {result.commit}",
         )
 
 

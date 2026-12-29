@@ -17,6 +17,24 @@ class RetestPlace:
 
 
 @dataclass(frozen=True)
+class RetestEnvironmentChoice:
+    """One environment the target declares, as a requester chooses between them."""
+
+    tier: str
+    stand: str
+    label: str
+    #: Whether the target declares it production, which it does by its `controlled-write` rule. A tier under any
+    #: other rule reads false whatever it is called, a read-only live one included.
+    production: bool
+
+    @classmethod
+    def declared(cls, spec) -> tuple[RetestEnvironmentChoice, ...]:
+        production = spec.controlled_write_tiers()
+        return tuple(cls(tier, stand, spec.place_label(tier, stand), tier in production)
+                     for tier, stand in spec.environment_choices())
+
+
+@dataclass(frozen=True)
 class PreviewedFinding:
     finding_id: str
     title: str
@@ -32,6 +50,8 @@ class RetestPreview:
     """The answer to a request that has not been launched."""
 
     findings: tuple[PreviewedFinding, ...]
+    #: The environments the target declares, one per tier and stand; a tier without stands is one.
+    environments: tuple[RetestEnvironmentChoice, ...]
     tier: str = ""
     stand: str = ""
     #: The rules the run would keep to when an address is not declared; blank keeps the environment's own.
@@ -46,11 +66,12 @@ class RetestPreview:
             PreviewedFinding(subject.finding_id, row.item, row.target, row.rationale, cls._places(admission.spec, row))
             for subject, row in zip(subjects, rows, strict=True)
         )
+        environments = RetestEnvironmentChoice.declared(admission.spec)
         try:
             environment = admission.environment(subjects, tier=tier, stand=stand)
         except RetestRefused as refused:
-            return cls(findings, refusal=str(refused))
-        return cls(findings, environment.tier, environment.stand, environment.env_rules,
+            return cls(findings, environments, refusal=str(refused))
+        return cls(findings, environments, environment.tier, environment.stand, environment.env_rules,
                    refusal=admission.unnamed_tier(environment, tier=tier))
 
     @staticmethod

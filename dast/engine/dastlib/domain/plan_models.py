@@ -63,8 +63,8 @@ class RunType(StrEnum):
 class RunPhase(StrEnum):
     """The ordered phases a run moves through.
 
-    The member's value is the id stored in artifacts and matched by the engine; `phase_name` gives
-    the reader-facing wording, from `monthly-dast`'s own headings. `PROD_VALIDATION` sits between
+    The member's value is the id stored in artifacts and matched by the engine; `run_phases.phase_name`
+    gives the reader-facing wording. `PROD_VALIDATION` sits between
     verify and audit, which is why its id is not a whole number.
     """
 
@@ -123,25 +123,6 @@ class PlanRowOrigin(StrEnum):
     CHANGE_ANALYSIS = "change-analysis"
     CHANGE_ANALYSIS_ENDPOINT = "change-analysis-endpoint"
     BACKLOG = "backlog"
-
-
-PHASE_NAMES = {
-    RunPhase.SPEC: "spec & environment",
-    RunPhase.AUTH: "auth & history",
-    RunPhase.SNAPSHOT: "snapshot & logging canary",
-    RunPhase.PRECONDITIONS: "preconditions",
-    RunPhase.PLAN: "drift & check plan",
-    RunPhase.DEPTH: "checks & discovery",
-    RunPhase.VERIFY: "verify",
-    RunPhase.PROD_VALIDATION: "prod cross-validation",
-    RunPhase.AUDIT: "audit, report, durability",
-    RunPhase.TEARDOWN: "teardown",
-}
-
-
-def phase_name(phase):
-    """`phase` as a reader-facing name, or the bare id when the phase has none."""
-    return PHASE_NAMES.get(str(phase), str(phase))
 
 
 #: Accepted verdict statuses for `dast check --status`, and the label values a run's verdict counts are

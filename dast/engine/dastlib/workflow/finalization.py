@@ -28,6 +28,7 @@ from dastlib.domain.workflow_models import (
     UnrecoverablePolicy,
     WorkflowOperation,
 )
+from dastlib.findings.aist_models import ReportValidation
 from dastlib.observability import token_usage as token_usage_mod
 from dastlib.run import (
     host_release as host_release_mod,
@@ -58,11 +59,11 @@ class ReportState:
     """Facts derived from the terminal report and run artifacts."""
 
     report: dict[str, Any] | None
-    validation: Any
+    validation: ReportValidation
     audit_done: bool
-    audit_state: str
+    audit_state: plan_models_mod.AuditState
     teardown_complete: bool
-    has_findings: bool
+    has_results: bool
     findings_complete: bool
 
 
@@ -323,8 +324,7 @@ class RunFinalizer:
         preliminary_status = self._terminal_status(
             report_state,
             issues=preliminary_issues,
-            durability_complete=False,
-            include_durability=False,
+            durability_complete=True,  # not performed yet; the final status judges it
         )
         self._write_terminal_metadata(report_state, preliminary_status, preliminary_summary)
         self._publish()
@@ -343,7 +343,6 @@ class RunFinalizer:
             report_state,
             issues=final_issues,
             durability_complete=self.operations[TerminalOperationKey.DURABILITY].ok,
-            include_durability=True,
         )
         self._write_terminal_metadata(report_state, final_status, final_summary)
         return self._settle(report_state, final_status, final_issues)
@@ -520,9 +519,11 @@ class RunFinalizer:
         audit_done = isinstance(state_payload, dict) and state_payload.get("audit_done") is True
         audit = self.operations[TerminalOperationKey.AUDIT]
         # `attempted`, not `ok`: a stage the finalizer was refused did not fail, and "incomplete" is the
-        # value this field already has for work that did not happen. Published in the terminal outcome and
+        # state this field already has for work that did not happen. Published in the terminal outcome and
         # in the AIST envelope, so saying "failed" here reinstates the invented failure through the report.
-        audit_state = "complete" if audit_done else ("failed" if audit.attempted and not audit.ok else "incomplete")
+        states = plan_models_mod.AuditState
+        audit_state = (states.COMPLETE if audit_done
+                       else states.FAILED if audit.attempted and not audit.ok else states.INCOMPLETE)
         # The teardown artifact owns this question. `self.facts.teardown_complete` only mirrors it when
         # the stage ran on this pass, and defaults to False when it did not — so the two are not
         # interchangeable and the artifact is the one that answers for the run.
@@ -530,7 +531,7 @@ class RunFinalizer:
         report_path = run_folder.run_file(self.runs_dir, self.run_id, aist_export_mod.REPORT_FILENAME)
         report = kernel_mod.json_file_or_default(report_path, None)
         validation = aist_export_mod.validate_report(report)
-        has_findings = bool(aist_export_mod.envelope_findings(report)) and validation.schema_valid
+        has_results = aist_export_mod.carries_results(report) and validation.schema_valid
         findings_complete = validation.findings_complete and self.operations[TerminalOperationKey.ENVELOPE].ok
         return ReportState(
             report=report if isinstance(report, dict) else None,
@@ -538,7 +539,7 @@ class RunFinalizer:
             audit_done=audit_done,
             audit_state=audit_state,
             teardown_complete=teardown_complete,
-            has_findings=has_findings,
+            has_results=has_results,
             findings_complete=findings_complete,
         )
 
@@ -563,19 +564,19 @@ class RunFinalizer:
             )
         )
 
-    def _terminal_status(self, state, *, issues, durability_complete, include_durability):
+    def _terminal_status(self, state, *, issues, durability_complete):
         terminal_postconditions_complete = (
             state.validation.schema_valid
             and state.findings_complete
             and state.audit_done
             and state.teardown_complete
             and self.operator_actions_persisted
-            and (durability_complete if include_durability else True)
+            and durability_complete
         )
         return completion_mod.terminal_state(
             self.store.status(self.run_id).completion,
             stopped=self.stopped,
-            has_partial_results=state.has_findings,
+            has_partial_results=state.has_results,
             degraded=bool(issues),
             terminal_postconditions_complete=terminal_postconditions_complete,
         ).value

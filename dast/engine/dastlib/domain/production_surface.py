@@ -80,6 +80,16 @@ class ProductionSurface:
         there to validate, so its finding is prod-not-validated rather than owed."""
         return bool(self) and not self.holds(target) and bool(self.counterpart(target))
 
+    def may_owe_validation(self) -> bool:
+        """Whether any finding of this run could owe one: false once every asset it tested has been tested on
+        production, or has no production address.
+
+        Decided by asset: a tested address two assets share names neither, while a finding below it may name one.
+        """
+        on_production = self._tested_on_production()
+        return bool(self) and (not self.tested or any(
+            self.addresses.get(asset) and asset not in on_production for asset in self.tested))
+
     def _untested_sole_address(self) -> str:
         """The one production address of a run that recorded no tested asset, which answers for everything."""
         return next(iter(self.addresses.values())) if len(self.addresses) == 1 and not self.tested else ""

@@ -21,6 +21,7 @@ from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, messag
 from dastlib.domain import (
     plan_models as plan_models_mod,
     queue_control_models as queue_control_models_mod,
+    run_phases,
     spend_models as spend_models_mod,
     workflow_models as workflow_models_mod,
 )
@@ -410,7 +411,24 @@ class TokenUsageReport(BaseModel):
     @staticmethod
     def phase_label(phase):
         """The name a `by_phase` key is published under."""
-        return plan_models_mod.phase_name(phase) if phase != UNATTRIBUTED_PHASE else UNATTRIBUTED_PHASE
+        return run_phases.phase_name(phase) if phase != UNATTRIBUTED_PHASE else UNATTRIBUTED_PHASE
+
+    def by_shown_phase(self):
+        """This report with its phases added up as a reader sees them."""
+        def grouped(split):
+            merged = {}
+            for phase, spent in split.items():
+                shown = str(run_phases.shown_phase(phase))
+                merged[shown] = merged[shown].plus(spent) if shown in merged else spent
+            return merged
+
+        return self.model_copy(update={
+            "by_phase": grouped(self.by_phase), "by_phase_tokens": grouped(self.by_phase_tokens),
+            "by_job": {
+                job_id: spend.model_copy(update={"phase": str(run_phases.shown_phase(spend.phase))})
+                for job_id, spend in self.by_job.items()
+            },
+        })
 
     def run_tokens(self):
         """The run's tokens split by bucket: every phase's split added up, `unattributed` included."""
@@ -719,7 +737,7 @@ def closed_phase_summary(report, phase, *, at=""):
     so_far = total_tokens(report.total)
     return {
         "phase": str(phase),
-        "name": plan_models_mod.phase_name(phase),
+        "name": run_phases.phase_name(phase),
         "at": str(at),
         "calls": usage.calls,
         "tokens": spent,
@@ -737,8 +755,9 @@ def read(runs_dir, run_id):
 def write(runs_dir, run_id, *, closed_phase=None, closed_at="", include_economy=True):
     """Store this run's spend as `token-usage.json` and return the payload.
 
-    `closed_phase` is the phase just left and `closed_at` the stamp of the transition that left it;
-    together they become `last_closed_phase`, which a reader publishes once per `closed_at`.
+    `closed_phase` is the shown phase just left and `closed_at` the stamp of the transition that left it;
+    together they become `last_closed_phase`, which a reader publishes once per `closed_at`. A blank
+    `closed_phase` clears it, for a move within one shown phase, and None keeps the stored one.
     """
     collected = collect(runs_dir, run_id, include_economy=include_economy)
     path = run_folder.token_usage_file(runs_dir, run_id)
@@ -751,7 +770,8 @@ def write(runs_dir, run_id, *, closed_phase=None, closed_at="", include_economy=
             if not include_economy:
                 payload["economy"] = previous.economy.model_dump(by_alias=True, exclude_unset=True)
             if closed_phase is not None:
-                payload["last_closed_phase"] = closed_phase_summary(current, closed_phase, at=closed_at)
+                payload["last_closed_phase"] = closed_phase_summary(
+                    current.by_shown_phase(), closed_phase, at=closed_at)
             elif isinstance(stored, dict) and stored.get("last_closed_phase"):
                 # A refresh must not discard a transition the gateway has yet to publish.
                 payload["last_closed_phase"] = stored["last_closed_phase"]

@@ -8,7 +8,7 @@ import hashlib
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.plan_models import RunPhase
-from dastlib.domain.verdict_queues import owes_work, related_subjects
+from dastlib.domain.verdict_queues import may_owe, owes_work, related_subjects
 from dastlib.domain.workflow_models import (
     OPEN_JOB_STATUSES,
     UNCOVERED_JOB_STATUSES,
@@ -118,9 +118,10 @@ def owed_queues(runs_dir, run_id, scenario, spec):
         # Minting work the run may not owe is recoverable — it settles as not applicable — while
         # dropping work it does owe is silent, so the unknown resolves toward owing it.
         return tuple(name for name in QUEUE_NAMES if name in of_this_run)
+    production = targets_mod.production_surface(spec, targets_mod.tested_addresses(runs_dir, run_id))
     return tuple(
         name for name, queue in _QUEUE_JOBS.items()
-        if name in of_this_run
+        if name in of_this_run and may_owe(name, production=production)
         and (not queue.gated_by or facts_mod.requirement_met(scenario, queue.gated_by, spec=spec))
     )
 

@@ -1,9 +1,10 @@
 """What the queue is, said in data: its vocabulary, its affordances and their addresses.
 
-Every vocabulary list is built by walking the engine's own enum and reading this module's table for
-each member, so a member added without an entry raises here rather than reaching a consumer as a
-bare id it cannot render. The same tables name the icon and the operator-facing consequence of each
-action, which is why the reader documentation quotes them instead of wording them again.
+Every vocabulary list is built by walking the engine's own enum — for phases, the ones a reader is
+shown — and reading this module's table for each member, so a member added without an entry raises
+here rather than reaching a consumer as a bare id it cannot render. The same tables name the icon
+and the operator-facing consequence of each action, which is why the reader documentation
+quotes them instead of wording them again.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 from dastlib import kernel as kernel_mod
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import field_constraint
-from dastlib.domain.plan_models import PHASE_NAMES, RunPhase
+from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_control_models import (
     DISPOSITION_ACTIONS,
     QueueAction,
@@ -38,6 +39,7 @@ from dastlib.domain.queue_descriptor_models import (
 )
 from dastlib.domain.queue_edit_fields import COMMENT, REASON, EditField, editable_fields
 from dastlib.domain.queue_review_models import QuestionGrounds, ReviewOutcome
+from dastlib.domain.run_phases import PHASE_NAMES, SHOWN_PHASES
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     NON_INVESTIGATING_CONTRACTS,
@@ -412,9 +414,37 @@ _ATTEMPT_OUTCOME = {
     ),
 }
 
-#: Phases are a sequence a reader follows rather than states to tell apart at a glance, so they
-#: share one mark. The label is the run's own heading for the phase.
-_PHASE_ICON = "forward"
+#: What a reader sees of each shown phase; its name is `run_phases.PHASE_NAMES`.
+_PHASE = {
+    RunPhase.PRECONDITIONS: VocabularyEntry(
+        label=PHASE_NAMES[RunPhase.PRECONDITIONS], icon="server",
+        help="Gets the code, the test accounts and the services ready, and makes sure DAST itself works.",
+    ),
+    RunPhase.PLAN: VocabularyEntry(
+        label=PHASE_NAMES[RunPhase.PLAN], icon="list",
+        help="Decides what this run checks.",
+    ),
+    RunPhase.DEPTH: VocabularyEntry(
+        label=PHASE_NAMES[RunPhase.DEPTH], icon="search",
+        help="Carries out the checks.",
+    ),
+    RunPhase.VERIFY: VocabularyEntry(
+        label=PHASE_NAMES[RunPhase.VERIFY], icon="shield",
+        help="A second, independent look at each vulnerability found.",
+    ),
+    RunPhase.PROD_VALIDATION: VocabularyEntry(
+        label=PHASE_NAMES[RunPhase.PROD_VALIDATION], icon="globe",
+        help="Checks whether a vulnerability found on a test environment is on production too.",
+    ),
+    RunPhase.AUDIT: VocabularyEntry(
+        label=PHASE_NAMES[RunPhase.AUDIT], icon="note",
+        help="Writes the findings up and stores the results.",
+    ),
+    RunPhase.TEARDOWN: VocabularyEntry(
+        label=PHASE_NAMES[RunPhase.TEARDOWN], icon="broom",
+        help="Removes what the run created.",
+    ),
+}
 
 _CATALOG = {
     QueueAction.CANCEL: ActionCatalogEntry(
@@ -506,16 +536,6 @@ def _settled(state):
     return SETTLED if state.terminal else OPEN
 
 
-def _phase_entries():
-    return [
-        VocabularyEntry(
-            id=str(phase), label=PHASE_NAMES[phase], icon=_PHASE_ICON,
-            help=f"Work belonging to phase {phase} of the run: {PHASE_NAMES[phase]}.",
-        )
-        for phase in RunPhase
-    ]
-
-
 def review_outcomes() -> dict[ReviewOutcome, VocabularyEntry]:
     """What became of each subject a queue review decided, in the order its card lists them."""
     return {ReviewOutcome(entry.id): entry for entry in _entries(ReviewOutcome, _REVIEW_OUTCOME)}
@@ -527,7 +547,7 @@ def vocabulary() -> QueueVocabulary:
         status=[*_entries(JobStatus, _JOB_STATUS, _owed), *_entries(QueueRowStatus, _ROW_STATUS)],
         wait=[*_entries(WaitReason, _WAIT), *_entries(DISPOSITION_ACTIONS, _WAIT_DISPOSITION)],
         kind=_entries(QueueRowKind, _KIND),
-        phase=_phase_entries(),
+        phase=_entries(SHOWN_PHASES, _PHASE),
         run_state=_entries(DastRunState, _RUN_STATE, _settled),
         subject_role=_entries(SubjectRole, _SUBJECT_ROLE),
         verdict_status=_entries(VerdictStatus, _VERDICT_STATUS),

@@ -45,6 +45,7 @@ from dastlib.findings.aist_validation import (
     AUDIT_STATES as AUDIT_STATES,
     DELIVERY_QUALITIES as DELIVERY_QUALITIES,
     SEVERITY_CHOICES as SEVERITY_CHOICES,
+    carries_results as carries_results,
     envelope_findings as envelope_findings,
     validate_generic_finding,
     validate_report,
@@ -343,20 +344,12 @@ def published_token_usage(runs_dir, run_id, *, run_over=None):
     report = token_usage_mod.collect(runs_dir, run_id, run_over=run_over)
     if not report.total.calls:
         return {}
+    report = report.by_shown_phase()
+    stored = report.to_payload()
     published = {
-        "total": report.total.model_dump(mode="json"),
-        "by_phase": {
-            phase: {**usage.model_dump(mode="json"), **(
-                {"name": report.phase_label(phase)} if publishable_label(report.phase_label(phase)) else {}
-            )}
-            for phase, usage in report.by_phase.items()
-            if publishable_label(phase)
-        },
-        "by_agent_type": {
-            agent_type: {**usage.model_dump(mode="json"), "agents": report.agents_of_type(agent_type)}
-            for agent_type, usage in report.by_agent_type.items()
-            if publishable_label(agent_type)
-        },
+        "total": stored["total"],
+        **{split: {key: row for key, row in stored[split].items() if publishable_label(key)}
+           for split in ("by_phase", "by_agent_type")},
         "by_job": {job_id: _published_job_spend(spend) for job_id, spend in report.by_job.items()
                    if publishable_label(job_id)},
     }

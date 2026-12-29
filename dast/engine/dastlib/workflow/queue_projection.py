@@ -16,6 +16,7 @@ import collections
 import dataclasses
 
 from dastlib.domain import queue_edit_fields
+from dastlib.domain.plan_models import SECTION_PHASE
 from dastlib.domain.queue_control_models import (
     QueueAction,
     QueueCounts,
@@ -31,6 +32,7 @@ from dastlib.domain.queue_control_models import (
 )
 from dastlib.domain.queue_edit_fields import editable_fields
 from dastlib.domain.queue_presentation_models import QueueTokenSplit
+from dastlib.domain.run_phases import shown_phase
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     UNCOVERED_JOB_STATUSES,
@@ -47,6 +49,7 @@ from dastlib.workflow import (
     queue_descriptor,
     queue_presentation,
     queue_subjects,
+    queue_updates,
     skill_arguments,
 )
 from dastlib.workflow.engine_models import WaitReason
@@ -210,7 +213,7 @@ class WorkflowQueueProjectionMixin:
         planned = self._planned_queue_jobs(run_id, ledger, results=results)
         subjects = queue_subjects.SubjectResolver(self.runs_dir, run_id, results=results)
         # The token collector's published sample: the one source of every token figure on the page.
-        report = token_usage.read(self.runs_dir, run_id)
+        report = token_usage.read(self.runs_dir, run_id).by_shown_phase()
         work_subjects = {job.job_id: subjects.for_job(job) for job in (*ledger.jobs, *planned)}
         decisions = queue_decisions.ReviewDecisions(ledger, results, {
             **{row.proposal.job_id: row.proposal.objective for row in ledger.rejected_proposals if not row.resolved_at},
@@ -228,15 +231,16 @@ class WorkflowQueueProjectionMixin:
             history[receipt.item_id].append(
                 QueueReceiptView.model_validate(receipt.model_dump(exclude={"fingerprint"})),
             )
+        position = queue_presentation.RunPosition(
+            current=shown_phase(state.phase), terminal=frozen,
+            arising=frozenset() if frozen else self._phases_work_arises_in(run_id))
         entries = [row.model_copy(update={
+            "phase": shown_phase(row.phase),
             "history": history[row.item_id][-MAX_ROW_HISTORY:],
             "history_total": len(history[row.item_id]),
             "presentation": row.presentation.model_copy(update={
-                "facets": {**row.presentation.facets, queue_presentation.Facet.KIND: [
-                    row.type, queue_presentation.Collection.ALL,
-                    *([queue_presentation.Collection.WORK]
-                      if row.type in (QueueRowKind.JOB, QueueRowKind.PLANNED) else []),
-                ]},
+                "facets": {**row.presentation.facets,
+                           queue_presentation.Facet.KIND: queue_presentation.collections_of(row.type)},
             }),
         }) for row in entries]
         selected = [
@@ -252,21 +256,23 @@ class WorkflowQueueProjectionMixin:
             state=queue_state(ledger),
             run_state=run_state,
             mutations_frozen=frozen,
-            presentation=queue_presentation.build(entries, current=state.phase, terminal=frozen,
-                                                  vocabulary=vocabulary, report=report),
+            presentation=queue_presentation.build(entries, position=position, vocabulary=vocabulary, report=report),
             items=selected[offset : offset + limit if limit is not None else None],
             total=len(selected),
             counts=_counts(selected),
             next_offset=offset + limit if limit is not None and offset + limit < len(selected) else None,
             context_revision=len(ledger.annotations),
-            history=[
-                QueueReceiptView.model_validate(row.model_dump(exclude={"fingerprint"}))
-                for row in ledger.operator_requests
-                if item_id and row.item_id == item_id
-            ][-(limit or MAX_ROW_HISTORY):],
+            history=history[item_id][-(limit or MAX_ROW_HISTORY):] if item_id else [],
             uncovered=sum(row.status in UNCOVERED_JOB_STATUSES for row in ledger.jobs),
         )
 
+
+    def _phases_work_arises_in(self, run_id):
+        """The shown phases whose work the run derives as it goes: checks from its plan, queues from its verdicts."""
+        spec, scenario = self._armed_target(run_id)
+        owed = queue_updates.owed_queues(self.runs_dir, run_id, scenario, spec)
+        queues = (phase for phase, queue in queue_updates.QUEUE_PHASES.items() if queue in owed)
+        return frozenset(shown_phase(phase) for phase in (*SECTION_PHASE.values(), *queues))
 
     def _job_rows(self, run_id, ledger, planned, *, work_subjects, decisions, terminal, report):
         execution = session_registry.execution_by_job(self.runs_dir, run_id)

@@ -571,20 +571,20 @@ def _record(layout, run_id, result, event):
     if event:
         if result.fault:
             event(WorkflowOperation.STAGE_DEGRADED,
-                  f"Phase 9 · skill growth could not be settled: {result.fault}",
+                  f"Skill growth could not be settled: {result.fault}",
                   level=EventLevel.ERROR)
         elif result.skipped_reason:
             event(WorkflowOperation.STAGE_DEGRADED,
-                  f"Phase 9 · skill growth preserved but not applied: {result.skipped_reason}",
+                  f"Skill growth preserved but not applied: {result.skipped_reason}",
                   level=EventLevel.WARN)
         elif result.applied:
             event(WorkflowOperation.STAGE_COMPLETED,
-                  f"Phase 9 · landed {len(result.applied)} skill update(s)"
+                  f"Landed {len(result.applied)} skill update(s)"
                   + (f"; {len(result.held)} held back by the audit" if result.held else ""))
         else:
             event(WorkflowOperation.STAGE_COMPLETED,
-                  f"Phase 9 · no audited skill growth to land; {len(result.held)} held back"
-                  if result.held else "Phase 9 · no confirmed skill growth to land")
+                  f"No audited skill growth to land; {len(result.held)} held back"
+                  if result.held else "No confirmed skill growth to land")
     return result
 
 
@@ -655,7 +655,7 @@ def _land(layout, run_id, event):
 
     if event:
         event(WorkflowOperation.STAGE_STARTED,
-              f"Phase 9 · validating {len(expected)} skill-growth proposal(s)")
+              f"Validating {len(expected)} skill-growth proposal(s)")
     relatives = sorted(expected)
     with Repo(repository_root) as repository:
         originals = {relative: _head_bytes(repository, relative) for relative in relatives}

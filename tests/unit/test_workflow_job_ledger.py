@@ -1226,7 +1226,6 @@ def test_durable_operator_log_is_complete_without_a_duplicate_process_log(tmp_pa
     counter = stream_log_mod.StreamCounters()
     first = stream_log_mod.workflow_lines(str(runs_dir), run_id, counter)
     assert len(first) == 2
-    assert "Phase 7 · validate work started" in first[-1]
     assert "scope: api.example.test /partners/*" in first[-1]
     assert "expected: verdict, evidence" in first[-1]
     assert "validation factors: 5" in first[-1]

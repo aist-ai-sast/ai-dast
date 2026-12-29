@@ -112,7 +112,7 @@ def run_workflow_status(args, runtime):
         print(json.dumps(payload, sort_keys=True))
     else:
         completion = "complete" if status.completion.complete else "; ".join(status.completion.reasons)
-        print(f"{status.run_id}: phase {status.phase} ({status.phase_name}) — {completion}")
+        print(f"{status.run_id}: {status.phase_name} — {completion}")
     return None
 
 

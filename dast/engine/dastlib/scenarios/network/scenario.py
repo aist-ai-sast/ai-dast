@@ -76,34 +76,34 @@ def prepare_launch(spec, *, context, prepared, invocation):
         # excluded one is refused, as every scenario refuses it, before anything is measured.
         spec.refuse_excluded_names(resolution.hosts or _read_names(names_files[0]), {})
     else:
-        context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · perimeter asset discovery started")
+        context.emit(WorkflowOperation.STAGE_STARTED, "Perimeter asset discovery started")
         commands_mod.cmd_perimeter_discover(argparse.Namespace(), context)
         pool = kernel_mod.jload(assets_mod.pool_file(context.operator_workspace_dir), {}) or {}
         context.emit(
             WorkflowOperation.STAGE_COMPLETED,
-            f"Phase 0 · perimeter asset discovery completed: {len(pool.get('all') or [])} assets",
+            f"Perimeter asset discovery completed: {len(pool.get('all') or [])} assets",
         )
 
-    context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · external exposure measurement started")
+    context.emit(WorkflowOperation.STAGE_STARTED, "External exposure measurement started")
     commands_mod.cmd_perimeter_external_view(
         argparse.Namespace(names_file=names_files, workers=25, out=""), context)
     view = kernel_mod.jload(assets_mod.external_view_file(context.operator_workspace_dir), {}) or {}
     context.emit(
         WorkflowOperation.STAGE_COMPLETED,
-        f"Phase 0 · external exposure measurement completed: {len(view.get('endpoints') or [])} endpoints",
+        f"External exposure measurement completed: {len(view.get('endpoints') or [])} endpoints",
     )
     if invocation_scope:
         scoped = assets_mod.merge_assets(resolution.hosts if resolution.hosts else _read_names(names_files[0]))
         kernel_mod.jdump(resolution.scoped_assets_path, scoped)
         engagement_assets = _hosts_of(scoped)
     else:
-        context.emit(WorkflowOperation.STAGE_STARTED, "Phase 0 · coverage-aware asset selection started")
+        context.emit(WorkflowOperation.STAGE_STARTED, "Coverage-aware asset selection started")
         commands_mod.cmd_perimeter_select(
             argparse.Namespace(target=spec.name, limit=limit or None, external_view="", out=""), context)
         scoped = kernel_mod.jload(resolution.scoped_assets_path, {}) or {}
         context.emit(
             WorkflowOperation.STAGE_COMPLETED,
-            f"Phase 0 · run asset slice selected: {len(scoped.get('all') or [])} assets",
+            f"Run asset slice selected: {len(scoped.get('all') or [])} assets",
         )
         # The discovered pool is the engagement, less what the target excludes: the selection already left
         # those hosts out of the slice, and a related asset that is one of them is never accepted.

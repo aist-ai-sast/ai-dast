@@ -133,7 +133,7 @@ def _answered(source, *, status, items, detail="", event=None):
     """One source's collected result, reported with the number of items it bounded."""
     return _reported(
         SourceCollection(source, status, tuple(items), detail),
-        f"Phase 0 · {source} {status}: {len(items)} bounded item(s)" + (f"; {detail}" if detail else ""),
+        f"Passive source {source} {status}: {len(items)} bounded item(s)" + (f"; {detail}" if detail else ""),
         event,
     )
 
@@ -147,7 +147,7 @@ def _internet_view(host, *, event=None):
     """
     source = f"shodan-internetdb:{host}"
     if event:
-        event(WorkflowOperation.STAGE_PROGRESS, f"Phase 0 · collecting passive source {source}", EventLevel.INFO)
+        event(WorkflowOperation.STAGE_PROGRESS, f"Collecting passive source {source}", EventLevel.INFO)
     _cnames, addresses = internet_view_mod.resolve_public(host)
     if addresses is None:
         return _answered(source, status=SourceStatus.FAILED, items=[],
@@ -196,9 +196,9 @@ def _run(source, command, *, stdin="", timeout=kernel_mod.HANG_BACKSTOP_SECONDS,
     if binary is None:
         detail = f"{command[0]} is not installed"
         return _reported(SourceCollection(source, SourceStatus.UNAVAILABLE, detail=detail),
-                         f"Phase 0 · {source} unavailable: {detail}", event)
+                         f"Passive source {source} unavailable: {detail}", event)
     if event:
-        event(WorkflowOperation.STAGE_PROGRESS, f"Phase 0 · collecting passive source {source}", EventLevel.INFO)
+        event(WorkflowOperation.STAGE_PROGRESS, f"Collecting passive source {source}", EventLevel.INFO)
     try:
         completed = subprocess.run(
             [binary, *command[1:]], input=stdin, capture_output=True, text=True, check=False,
@@ -207,7 +207,7 @@ def _run(source, command, *, stdin="", timeout=kernel_mod.HANG_BACKSTOP_SECONDS,
     except (OSError, subprocess.SubprocessError) as error:
         detail = f"{type(error).__name__}: {error}"
         return _reported(SourceCollection(source, SourceStatus.FAILED, detail=detail),
-                         f"Phase 0 · {source} failed: {detail}", event)
+                         f"Passive source {source} failed: {detail}", event)
     stdout = completed.stdout[:MAX_OUTPUT_BYTES]
     items = parser(stdout) if parser else _lines(stdout, kind=kind)
     status = SourceStatus.COMPLETE if completed.returncode == 0 else SourceStatus.FAILED
@@ -272,7 +272,7 @@ def collect(*, runs_dir, run_id, target, scenario_type, hosts, redactor, event=N
         complete = sum(row.status == SourceStatus.COMPLETE for row in sources)
         event(
             WorkflowOperation.STAGE_COMPLETED,
-            f"Phase 0 · passive recon collection stored: {complete}/{len(sources)} sources complete",
+            f"Passive recon collection stored: {complete}/{len(sources)} sources complete",
             EventLevel.INFO,
         )
     return payload

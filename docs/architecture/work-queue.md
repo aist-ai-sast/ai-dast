@@ -66,9 +66,11 @@ because withdrawing the rest of the work is exactly what an operator wants there
 ## Live phase summaries and complete reads
 
 `presentation` is projected from the complete queue, before any page or status filter. It publishes
-ordered phases, the selected phase, current job identities, work collections, result badges and
-absolute metric series. A consumer renders these values; it does not infer them from job identifiers
-or logs. Each selection names literal memberships in a row's `presentation.facets`.
+ordered phases, each with a name and an icon, and only those that hold work, can still get some or are the
+one the run is in; the selected phase, current job identities, work collections, result badges and
+absolute metric series. The phases that get a run ready are shown as one, "Set up environment", and a
+row's `phase` is the shown one. A consumer renders these values; it does not infer them from job
+identifiers or logs. Each selection names literal memberships in a row's `presentation.facets`.
 
 Jobs can be discovered throughout the run. Phase totals and remaining counts are observations of
 currently known work, not a fixed denominator or a completion estimate. Remaining work includes
@@ -191,7 +193,8 @@ cache read and cache write together.
   sessions, not only the 20 listed: `accepted` and `running` by the ledger's answer, `discarded` for every
   other answer or none, `outside_jobs` always zero. `total` is always the sum of the parts. A row that is
   not a job, or a job nothing was spent on, carries zeros.
-- A phase's and the run's `spend` is the collector's own split for that phase and for the run, so its
+- A phase's and the run's `spend` is the collector's own split for that phase and for the run, so what was
+  spent in a phase the page does not list is still in the run's figure, and its
   `total` equals the phase metrics' tokens and the run's collected total; `outside_jobs` is what sessions
   that serve no job spent — the orchestrator's own turns. It also carries `retried_jobs` (jobs the ledger
   handed out more than once), `unaccepted_jobs` (jobs that spent and that the ledger shows with no accepted

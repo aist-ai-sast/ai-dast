@@ -424,17 +424,22 @@ class WorkflowControlMixin:
         candidate.updated_at = self.now()
         ledger.jobs[ledger.jobs.index(job)] = candidate
 
-    def _planned_queue_jobs(self, run_id, ledger, *, results=None):
+    def _armed_target(self, run_id):
+        """The target the run was armed for and its scenario; both None while no readable armed target spec exists."""
         from dastlib.registry.targets import TargetSpec
         from dastlib.scenarios import registry
+
+        armed = self._armed_spec(run_id)
+        spec = TargetSpec.from_mapping(armed) if armed else None
+        return spec, registry.scenario_for(spec) if spec else None
+
+    def _planned_queue_jobs(self, run_id, ledger, *, results=None):
         from dastlib.workflow import handlers, scenario_steps, stage_execution
 
         plan = plan_persistence_mod.load_plan(self.runs_dir, run_id)
         declared = {row.job_id for row in ledger.jobs}
         authority = facts.authority(self.runs_dir, run_id)
-        armed = self._armed_spec(run_id)
-        spec = TargetSpec.from_mapping(armed) if armed else None
-        scenario = registry.scenario_for(spec) if spec else None
+        spec, scenario = self._armed_target(run_id)
         # Seeded through the one owner, so this projection answers every question the dispatcher
         # answers: a stage's `applies` may read any fact, and a half-filled structure does not fail —
         # the predicate reads a default, answers no, and the stage is simply missing from the queue.
@@ -442,7 +447,7 @@ class WorkflowControlMixin:
         jobs = [*engine_jobs.planned_jobs(plan, authority), *engine_jobs.core_jobs(authority, run_facts)]
         jobs.extend(stage_execution.stage_job(handler) for handler in (*handlers.STAGES, *handlers.TERMINAL_HANDLERS)
                     if handler.applies_to(run_facts))
-        if armed:
+        if spec:
             jobs.extend(
                 scenario_steps.agent_job_for_step(step, authority)
                 for step in facts.owed_steps(self.runs_dir, run_id, scenario, spec=spec)

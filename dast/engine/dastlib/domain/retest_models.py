@@ -1,8 +1,9 @@
-"""What a re-test is asked about."""
+"""What a re-test is asked about, and what it answers."""
 
 from __future__ import annotations
 
-from dastlib.domain.domain_base import ArtifactModel, Mapping, Text
+from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.domain_base import ArtifactModel, Flag, Mapping, Text
 
 
 class RetestSubject(ArtifactModel):
@@ -45,3 +46,24 @@ class RetestSubject(ArtifactModel):
                     isinstance(address, str) for address in endpoints):
                 raise ValueError("a finding's `title` is text and its `endpoints` are a list of addresses")
         return tuple(cls.model_validate(row) for row in rows)
+
+
+class RetestAnswer(ArtifactModel):
+    """What the run says about one finding it was asked about, as its report carries it in `retests`."""
+
+    finding_id: Text = ""
+    #: Where it was re-tested.
+    address: Text = ""
+    #: Where it was found.
+    found_at: Text = ""
+    #: Whether it was found on production and re-tested elsewhere, so production is still unanswered.
+    awaits_production: Flag = False
+    #: What `FindingDisplayStatus.of` returns: a display status, or the verdict's own status where it has none.
+    status: Text = ""
+    reasoning: Text = ""
+    fixed_part: Text = ""
+
+    @property
+    def answered(self) -> bool:
+        """Whether a check looked at the finding, whatever it found."""
+        return self.status not in ("", VerdictStatus.NOT_TESTED)

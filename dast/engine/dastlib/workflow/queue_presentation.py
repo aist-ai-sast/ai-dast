@@ -1,5 +1,6 @@
 """Queue summaries and literal filters over the projection's complete, unsliced rows."""
 
+import dataclasses
 from collections import Counter
 from enum import StrEnum
 
@@ -24,6 +25,10 @@ class Collection(StrEnum):
     ALL = "all"
     WORK = "work"
     TECHNICAL = "technical"
+
+
+#: The rows that are the run's work: a job, and one planned but not declared yet.
+WORK_KINDS = (QueueRowKind.JOB, QueueRowKind.PLANNED)
 
 
 class Facet(StrEnum):
@@ -200,22 +205,43 @@ def _phase(entry, rows, current, vocabulary, report):
     )
 
 
-def build(rows, *, current, terminal, vocabulary, report):
+@dataclasses.dataclass(frozen=True)
+class RunPosition:
+    """Where the run stands among the shown phases."""
+
+    #: The phase the run is in.
+    current: str
+    #: Whether the run is over.
+    terminal: bool
+    #: The phases where work can still arise that no row holds yet.
+    arising: frozenset[str] = frozenset()
+
+
+def collections_of(kind):
+    """The kind collections a row belongs to: its own, all, and the run's work when it is a job or will be one."""
+    return [kind, Collection.ALL, *([Collection.WORK] if kind in WORK_KINDS else [])]
+
+
+def _listed_phases(rows, position, vocabulary):
+    """The phases to show, in order: those holding recorded or planned work, those where work can still arise,
+    and the one the run stands in; then any a row records that the vocabulary does not know."""
+    held = dict.fromkeys(row.phase for row in rows if row.phase)
+    known = [entry for entry in vocabulary.phase if entry.id in {position.current, *position.arising, *held}]
+    unknown = held.keys() - {entry.id for entry in known}
+    return known + [VocabularyEntry(id=phase, label=phase, icon="forward", help="Recorded phase")
+                    for phase in held if phase in unknown]
+
+
+def build(rows, *, position, vocabulary, report):
     """The entire run, regardless of pagination or an individual-item read."""
     kind_entries = [
         VocabularyEntry(id=Collection.WORK, label="Jobs", icon="play",
                         help="Declared jobs and work the run has planned but not declared yet."),
-        *(entry for entry in vocabulary.kind if entry.id not in (QueueRowKind.JOB, QueueRowKind.PLANNED)),
+        *(entry for entry in vocabulary.kind if entry.id not in WORK_KINDS),
         VocabularyEntry(id=Collection.ALL, label="All items", icon="note", help="The complete run queue."),
     ]
-    phases = list(vocabulary.phase)
-    known = {entry.id for entry in phases}
-    for row in rows:
-        if row.phase and row.phase not in known:
-            phases.append(VocabularyEntry(id=row.phase, label=row.phase, icon="forward", help="Recorded phase"))
-            known.add(row.phase)
     return _with_usage(QueuePresentation(
-        default_phase_id=current,
+        default_phase_id=position.current,
         default_collection_id=Collection.WORK,
         active_item_ids=[row.item_id for row in rows if row.status in HELD_JOB_STATUSES],
         control_item_ids=[row.item_id for row in rows if row.type == QueueRowKind.HOLD and row.actions],
@@ -225,7 +251,8 @@ def build(rows, *, current, terminal, vocabulary, report):
         spend=_spend(rows, report.run_tokens(), report.sampled_at),
         # A phase sums up its jobs; a check that is not one yet is listed under its kind.
         phases=[_phase(entry, [row for row in rows if row.phase == entry.id and row.type != QueueRowKind.PROPOSAL],
-                       "" if terminal else current, vocabulary, report) for entry in phases],
+                       "" if position.terminal else position.current, vocabulary, report)
+                for entry in _listed_phases(rows, position, vocabulary)],
     ), report)
 
 

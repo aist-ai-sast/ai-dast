@@ -584,6 +584,7 @@ def _production_retest(isolated_dast, monkeypatch, **fields):
     payload = _spec().to_dict()
     payload["environments"]["prod"] = {
         "rules": "controlled-write", "addresses": {"api": "https://shop.acme.example.com"}}
+    payload["environments"]["live"] = {"rules": "read-only"}
     spec = targets_mod.TargetSpec.from_mapping(payload)
     runtime = dataclasses.replace(runtime, load_spec=lambda name: spec)
     integrator, _secret = _integrator(runtime)
@@ -604,6 +605,8 @@ def test_a_re_test_on_production_waits_for_the_requester_to_name_it(isolated_das
     assert (preview["tier"], "name `tier` 'prod'" in preview["refusal"]) == ("prod", True)
     assert {place["address"] for place in preview["findings"][0]["places"]} == {
         "https://qa.acme.example.test", "https://shop.acme.example.com"}
+    assert {(row["label"], row["tier"], row["stand"], row["production"]) for row in preview["environments"]} == {
+        ("test · qa", "test", "qa", False), ("prod", "prod", "prod", True), ("live", "live", "", False)}
 
 
 def test_a_re_test_the_requester_sent_to_production_runs_there_and_not_on_the_test_stand(isolated_dast, monkeypatch):

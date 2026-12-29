@@ -46,6 +46,14 @@ _QUEUE_RULES = {
 }
 
 
+def may_owe(queue_name, *, production):
+    """Whether any verdict of a run with this production surface could owe the named queue work.
+
+    An empty surface answers as it does for one verdict: the work is owed, and minting it says what is missing.
+    """
+    return queue_name != DerivedQueueName.PRODVAL or not production or production.may_owe_validation()
+
+
 def owes_work(queue_name, results, row, *, production=None):
     """Whether one recorded verdict owes the named derived queue work."""
     return bool(str(row.check_id or "").strip() and row.item and _QUEUE_RULES[queue_name](results, row, production))

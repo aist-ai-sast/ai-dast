@@ -458,6 +458,11 @@ class RecordedCheckResults:
         """How many verdicts the run recorded under each status. A blank status counts as none."""
         return dict(collections.Counter(row.status for row in self.rows if row.status))
 
+    def tally(self) -> str:
+        """The verdicts by status as one phrase, blank when there are none."""
+        counts = ", ".join(f"{count} {status}" for status, count in sorted(self.counts_by_status().items()))
+        return f"verdicts {counts}" if counts else ""
+
     def analysed_check_ids(self) -> tuple[str, ...]:
         """The distinct check ids these verdicts count as analysed, sorted.
 

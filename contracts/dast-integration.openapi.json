@@ -3194,6 +3194,24 @@
         },
         "type": "object"
       },
+      "V2RetestEnvironmentSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "production": {
+            "type": "boolean"
+          },
+          "stand": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "V2RetestPlaceSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3237,6 +3255,12 @@
         "properties": {
           "env_rules": {
             "type": "string"
+          },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/V2RetestEnvironmentSchema"
+            },
+            "type": "array"
           },
           "findings": {
             "items": {
@@ -3652,7 +3676,7 @@
     }
   },
   "info": {
-    "description": "Adding a vocabulary value, an action, a field or an icon token is additive and requires no consumer change: a consumer renders what it is sent and falls back to a neutral mark for an icon token it lacks and to read-only for a field type it does not know. Removing or renaming any of them bumps contract_version. The queue descriptor at GET /integrations/v2/runs/{run_id}/queue/descriptor carries the whole vocabulary, so a client holds none of it: cache it against descriptor_digest and re-fetch when the queue page reports a different one. The check-skill enum an edit advertises is capped; a longer directory is truncated rather than streamed.",
+    "description": "Adding a vocabulary value, an action, a field or an icon token is additive and requires no consumer change: a consumer renders what it is sent and falls back to a neutral mark for an icon token it lacks and to read-only for a field type it does not know. A value can also be removed or renamed under the same contract_version, because engine and consumer are released together. The queue descriptor at GET /integrations/v2/runs/{run_id}/queue/descriptor carries the whole vocabulary, so a client holds none of it: cache it against descriptor_digest and re-fetch when the queue page reports a different one. The check-skill enum an edit advertises is capped; a longer directory is truncated rather than streamed.",
     "title": "DAST integration gateway",
     "version": "2.0"
   },
