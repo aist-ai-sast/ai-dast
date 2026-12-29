@@ -186,7 +186,7 @@ def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment,
     """
     from dastlib import kernel as kernel_mod, run_folder
     from dastlib.domain.plan_models import CheckPlan, PlanRow
-    from dastlib.run import plan_state as plan_state_mod, resolved_target as resolved_target_mod
+    from dastlib.run import plan_values as plan_values_mod, resolved_target as resolved_target_mod
     from dastlib.scenarios import registry as scenarios_registry
 
     runs, host, tier = str(runs_dir), environment.host, environment.tier
@@ -224,7 +224,7 @@ def _arm(runs_dir: Path, run_id: str, *, runtime, spec, stand: str, environment,
                      ))
     # Bound by plan-build's own owner, from the resolved target above: every agent-authored lead the
     # queue holds is admitted against these, as a real run's is.
-    plan_state_mod.bind_plan_values(runs, run_id, runtime.layout, spec)
+    plan_values_mod.bind_plan_values(runs, run_id, runtime.layout, spec)
 
 
 def _populate(store, run_id, *, host, moment, rows):

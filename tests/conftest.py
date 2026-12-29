@@ -765,9 +765,9 @@ def bind_plan_values(layout, run_id, spec=None):
     no route reaches: one past plan-build with nothing to admit work against.
     """
     from dastlib.registry.targets import TargetSpec
-    from dastlib.run import plan_state
+    from dastlib.run import plan_values as plan_values_mod
 
-    return plan_state.bind_plan_values(
+    return plan_values_mod.bind_plan_values(
         str(layout.runs_dir), run_id, layout, spec or TargetSpec.from_mapping({"name": "fixture"}),
     )
 

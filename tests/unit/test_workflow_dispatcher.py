@@ -4764,7 +4764,7 @@ def test_a_repos_value_pointing_outside_the_sources_root_kills_one_job_not_the_r
     every other check on the target dies for one target's typo. Converted, one job fails and the rest run.
     """
     from dastlib import layout as layout_mod
-    from dastlib.run import plan_state as plan_state_mod
+    from dastlib.run import plan_values as plan_values_mod
 
     spec = TargetSpec.from_mapping(
         {"name": "t", "repos": {"product": "../elsewhere"},
@@ -4782,7 +4782,7 @@ def test_a_repos_value_pointing_outside_the_sources_root_kills_one_job_not_the_r
     # read source instead of ending the plan for every row on the target.
     runs_dir = str(tmp_path / "runs")
     (tmp_path / "runs" / "run-repos-defect").mkdir(parents=True)
-    values = plan_state_mod._plan_time_values(
+    values = plan_values_mod.plan_time_values(
         runs_dir, "run-repos-defect",
         types.SimpleNamespace(project_root=str(tmp_path), instance_root=str(tmp_path)), spec
     )
@@ -4996,7 +4996,7 @@ def test_the_plan_settles_rows_this_run_cannot_perform_and_still_tests_the_rest(
     """
     from dastlib import oob as oob_mod
     from dastlib.domain import plan_models as plan_models_mod
-    from dastlib.run import plan_state as plan_state_mod
+    from dastlib.run import plan_state as plan_state_mod, plan_values as plan_values_mod
 
     runs_dir = str(tmp_path / "project" / "runs")
     _channel_for(
@@ -5063,7 +5063,7 @@ def test_the_plan_settles_rows_this_run_cannot_perform_and_still_tests_the_rest(
         "run-prepared-check",
         groups,
         check_skill_path=lambda skill: str(skills[skill]) if skill in skills else "",
-        plan_values=plan_state_mod._plan_time_values(
+        plan_values=plan_values_mod.plan_time_values(
             runs_dir,
             "run-prepared-check",
             types.SimpleNamespace(project_root=str(tmp_path), instance_root=str(tmp_path)),
@@ -5170,7 +5170,7 @@ def _settle_then_mint(tmp_path, runs_dir, rows, *, check_skill_path):
     minting path over the plan those rows were settled into, which is what shows a settled row costs its
     work unit nothing.
     """
-    from dastlib.run import plan_state as plan_state_mod
+    from dastlib.run import plan_state as plan_state_mod, plan_values as plan_values_mod
 
     groups = [rows]
     settled = plan_state_mod._settle_rows_this_run_cannot_perform(
@@ -5178,7 +5178,7 @@ def _settle_then_mint(tmp_path, runs_dir, rows, *, check_skill_path):
         "run-prepared-check",
         groups,
         check_skill_path=check_skill_path,
-        plan_values=plan_state_mod._plan_time_values(
+        plan_values=plan_values_mod.plan_time_values(
             runs_dir,
             "run-prepared-check",
             types.SimpleNamespace(project_root=str(tmp_path), instance_root=str(tmp_path)),

@@ -171,7 +171,7 @@ def _prepared_relations(
     from dastlib.domain.agent_execution_models import AgentNewJob, AgentScopeRelation
     from dastlib.domain.workflow_models import WorkflowJob
     from dastlib.registry import targets as targets_mod
-    from dastlib.run import plan_state as plan_state_mod
+    from dastlib.run import plan_values as plan_values_mod
     from dastlib.workflow import agent_result_publication as result_publication_mod
 
     runs_dir, run_id = _run(tmp_path, engagement=list(engagement), scoped=["qa.example"], run_id=run_id)
@@ -183,12 +183,12 @@ def _prepared_relations(
     layout = instance_layout(project_root or tmp_path, runs_dir=runs_dir)
     if project_root:
         # What plan-build binds before any proposal can arrive, by plan-build's own owner.
-        plan_state_mod.bind_plan_values(
+        plan_values_mod.bind_plan_values(
             str(runs_dir), run_id, layout, targets_mod.launch_spec(str(runs_dir), run_id),
         )
     store = WorkflowStore(
         str(runs_dir), project_root=project_root, redactor=ProjectRedactor((), ()),
-        performability=plan_state_mod.performability_judge(layout) if project_root else None,
+        performability=plan_values_mod.performability_judge(layout) if project_root else None,
     )
     job = store.add_job(
         run_id,

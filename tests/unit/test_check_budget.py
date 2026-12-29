@@ -14,7 +14,11 @@ from types import SimpleNamespace
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.findings import run_insights as run_insights_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import check_backlog as check_backlog_mod, plan_state as plan_state_mod
+from dastlib.run import (
+    check_backlog as check_backlog_mod,
+    plan_state as plan_state_mod,
+    plan_values as plan_values_mod,
+)
 from dastlib.store import db_schema as db_schema_mod, history_store as history_store_mod
 from dastlib.workflow import (
     agent_result_evidence as agent_result_evidence_mod,
@@ -299,7 +303,7 @@ def test_an_admitted_discovery_lead_is_minted_reading_the_repository_it_names(tm
         "---\nname: source-review\narguments: [target_url, source_root]\n---\nrg -n x \"$source_root\"\n",
         encoding="utf-8",
     )
-    plan_state_mod.bind_plan_values(layout.runs_dir, run_id, layout, targets_mod.TargetSpec.from_mapping({
+    plan_values_mod.bind_plan_values(layout.runs_dir, run_id, layout, targets_mod.TargetSpec.from_mapping({
         "name": "source", "sources": [{"repo": "compute", "path": "handler"}, {"repo": "shared", "path": "nx"}],
     }))
     store = application_mod.workflow_store(

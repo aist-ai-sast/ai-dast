@@ -38,6 +38,7 @@ from dastlib.run import (
     connection as connection_mod,
     lifecycle as lifecycle_mod,
     plan_state as plan_state_mod,
+    plan_values as plan_values_mod,
     snapshot_runtime as snapshot_runtime_mod,
     teardown as teardown_mod,
 )
@@ -143,7 +144,7 @@ def workflow_store(layout, *, load_spec, redactor, validate_authority=True):
     One composition for every route that admits work — an operator command, the CLI's job rows, the
     gateway and the application of an agent's result — so none of them can leave a service out. The
     admission of agent-proposed check work reads the run's plan-time values and the check catalog
-    (`plan_state.performability_judge`), both of which every one of those processes can read.
+    (`plan_values.performability_judge`), both of which every one of those processes can read.
     `validate_authority` is off where the caller addresses a run without holding its launch: an
     operator's queue command, or a read.
     """
@@ -160,7 +161,7 @@ def workflow_store(layout, *, load_spec, redactor, validate_authority=True):
             if validate_authority
             else None
         ),
-        performability=plan_state_mod.performability_judge(layout),
+        performability=plan_values_mod.performability_judge(layout),
     )
 
 

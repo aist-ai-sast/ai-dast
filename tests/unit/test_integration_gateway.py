@@ -509,7 +509,7 @@ def test_a_conditional_queue_read_is_304_only_while_the_body_it_would_serve_is_u
 def test_admitting_a_lead_past_the_check_budget_is_its_own_refusal(isolated_dast, monkeypatch):
     """A spent budget is terminal for that lead; INVALID_REQUEST would read as "try again"."""
     from dastlib.registry.targets import TargetSpec
-    from dastlib.run import plan_state
+    from dastlib.run import plan_values as plan_values_mod
     from dastlib.workflow import agent_check_admission
 
     gateway, client = _gateway(isolated_dast, monkeypatch)
@@ -528,7 +528,7 @@ def test_admitting_a_lead_past_the_check_budget_is_its_own_refusal(isolated_dast
     }))
     (snapshot / "resolved-target.json").write_text(json.dumps({"target_host": "https://asset.example"}))
     # What the gateway's store judges the edited lead against: the values plan-build binds.
-    plan_state.bind_plan_values(store.runs_dir, run_id, gateway.RUNTIME.layout,
+    plan_values_mod.bind_plan_values(store.runs_dir, run_id, gateway.RUNTIME.layout,
                                 TargetSpec.from_mapping({"name": "acme-backend"}))
     leads = [agent_check_admission.proposed_check(
         store, parent_job_id="research", objective=objective, skill="idor",
