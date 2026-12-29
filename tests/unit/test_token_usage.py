@@ -10,7 +10,7 @@ import pytest
 from dastlib import aist_export as aist_export_mod, message_blocks, run_folder
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import metrics as metrics_mod, token_usage as token_usage_mod
-from dastlib.run import plan_state as plan_state_mod, session_registry as session_registry_mod
+from dastlib.run import run_state_mutations, session_registry as session_registry_mod
 
 
 def _published_line(published):
@@ -260,7 +260,7 @@ def test_readable_transcript_wins_over_stored_terminal_usage(tmp_path):
 def _state_set(args, runs_dir):
     """`state-set` as the CLI row calls it: the redactor's two locations come from the layout, and this
     command settles queue jobs whose result carries the caller's own text."""
-    return plan_state_mod.cmd_state_set(
+    return run_state_mutations.cmd_state_set(
         args, runs_dir=runs_dir,
         project_root=str(pathlib.Path(runs_dir).parent.parent),
         database_path=str(pathlib.Path(runs_dir).parent / "history.db"),

@@ -12,6 +12,7 @@ from dastlib import (
     stand_selection as stand_selection_mod,
 )
 from dastlib.domain.integration_context import IntegrationContext
+from dastlib.domain.launch_models import HostResolution
 from dastlib.recon import collector as recon_collector_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import snapshot_runtime as snapshot_runtime_mod
@@ -43,12 +44,12 @@ def _resolve_dynamic_stand(spec, context, project_root, repos, stand=""):
         targets_mod.TargetCapabilityError,
     ) as refusal:
         raise scenarios_base_mod.ScenarioLaunchRefused(f"live stand resolution failed: {refusal}") from refusal
-    return {
-        "selected_stand": selection.to_wire(),
-        "trigger_resolution": (selection.trigger_resolution.to_wire() if selection.trigger_resolution else None),
-        "source_commits": dict(selection.winner.source_commits),
-        "excluded_stands": stand_selection_mod.exclusions_to_wire(selection.exclusions),
-    }
+    return HostResolution(
+        selected_stand=selection.to_wire(),
+        trigger_resolution=selection.trigger_resolution.to_wire() if selection.trigger_resolution else None,
+        source_commits=dict(selection.winner.source_commits),
+        excluded_stands=stand_selection_mod.exclusions_to_wire(selection.exclusions),
+    )
 
 
 def _default_branch(repository, repository_path):

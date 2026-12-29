@@ -195,11 +195,7 @@ def _targets_capabilities(args, runtime):
         by_alias=True, exclude_unset=True
     )
     capabilities["tier"] = tier
-    # Transport/credentials are organisation-wide; which queries apply is a reviewed target fact.
-    capabilities["has_tracker"] = bool(
-        runtime.settings.org.get("tracker")
-        and spec.has_tracker_queries
-    )
+    capabilities["has_tracker"] = spec.consults_tracker(runtime.settings.org)
     # Both launch modes consume the same scenario dispatch declaration.
     try:
         capabilities["dispatch"] = for_scenario(scenario_type).to_dict()

@@ -162,7 +162,7 @@ def admit_run(runtime, *, integrator, command):
         existing = conn.execute(
             "SELECT run_id, correlation_id, request_digest FROM integration_runs "
             "WHERE integrator_id=? AND idempotency_key=?",
-            (integrator["id"], command.idempotency_key),
+            (integrator.id, command.idempotency_key),
         ).fetchone()
         if existing:
             conn.rollback()
@@ -182,7 +182,7 @@ def admit_run(runtime, *, integrator, command):
         try:
             reservation = supervisor_mod.reserve_v2_run(
                 run_id,
-                integrator_public_id=integrator["token_public_id"],
+                integrator_public_id=integrator.token_public_id,
                 target=command.target_id,
                 history_dir=runtime.layout.history_dir,
                 source_mirrors=source_mirrors_for_spec(runtime, spec),
@@ -193,8 +193,8 @@ def admit_run(runtime, *, integrator, command):
         history_store_mod.insert_integration_run(
             conn,
             run_id,
-            integrator_public_id=integrator["token_public_id"],
-            integrator_id=integrator["id"],
+            integrator_public_id=integrator.token_public_id,
+            integrator_id=integrator.id,
             target=command.target_id,
             # Denormalized operator columns; JSON payloads remain authoritative.
             tier=environment.tier if environment else tier,
@@ -227,7 +227,7 @@ def admit_run(runtime, *, integrator, command):
             f"run.{DastRunState.ACCEPTED.value}",
             code=RunEventCode.RUN_ACCEPTED.value,
             target=command.target_id,
-            integrator=integrator["token_public_id"],
+            integrator=integrator.token_public_id,
             correlation_id=command.correlation_id,
         )
     except Exception:

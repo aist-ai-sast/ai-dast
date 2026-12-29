@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 from dastlib import run_folder
-from dastlib.domain.plan_models import PHASES
 from dastlib.domain.queue_control_models import QueueAction
 from dastlib.domain.queue_review_models import QuestionRuling
+from dastlib.domain.run_phases import PHASES
 from dastlib.domain.workflow_models import ExecutionFailure, FailureCause, ScopePublication, WorkflowJob
 from dastlib.integration_contract import DastRunState
 from dastlib.observability import token_usage

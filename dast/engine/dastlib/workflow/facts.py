@@ -33,10 +33,7 @@ from dastlib.workflow.stage_facts import ArtifactFacts, StageFacts
 def execution_capacity(runs_dir, run_id):
     """Read the operator's model-session ceiling; absent or invalid policy is serial."""
     policy = IntegrationContext.load(runs_dir, run_id).execution_policy
-    try:
-        return max(int(policy.get("session_capacity") or runner_host_mod.SERIAL_CAPACITY), 1)
-    except (TypeError, ValueError):
-        return runner_host_mod.SERIAL_CAPACITY
+    return max(policy.session_capacity, runner_host_mod.SERIAL_CAPACITY)
 
 
 class UnreadableAuthority(ValueError):

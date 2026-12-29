@@ -1,0 +1,276 @@
+"""Commands that change what a run records about itself: its phase, its coverage and the gates it degraded."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass
+
+from dastlib import (
+    kernel as kernel_mod,
+    observability,
+    run_folder,
+    secret_scrub as secret_scrub_mod,
+)
+from dastlib.domain import (
+    plan_models as plan_models_mod,
+    policy as policy_mod,
+    run_phases,
+)
+from dastlib.domain.workflow_models import LaunchMode
+from dastlib.findings import check_publication
+from dastlib.observability import token_usage as token_usage_mod
+from dastlib.run import lifecycle as lifecycle_mod, run_state_store as run_state_store_mod
+from dastlib.run.run_state_store import (
+    initial_run_state,
+    load_run_state,
+)
+from dastlib.scenarios import registry as scenarios_registry
+from dastlib.workflow import store as workflow_store_mod
+from dastlib.workflow.queue_updates import QueueDelta
+
+
+def _bool_arg_or_none(value):
+    if value is None:
+        return None
+    return value == "true"
+
+
+def cmd_gate_degraded(a, *, runs_dir, project_root, database_path):
+    """Record that a gate was passed by degrading, and what the run lost by it.
+
+    The caller names only the gate. Its policy setting and the answer that authorises the degrade come
+    from the scenario's own declaration, and for an unattended run the answer is checked against the
+    run's policy — one that degrades a gate its policy answers `abort`/`fail` has no authority to do so,
+    and recording it would launder that into a warning. An attended run has no policy to check: the
+    operator at the keyboard is the authority, which is what the gate's own refusal sends them here for.
+
+    Refusals differ in status, not only in message: `3` is a gate this run cannot degrade — one its
+    scenario does not declare, or one declaring no degrade value; `4` is a gate it may not degrade —
+    no launch mode on record, or a policy answering something other than the degrade value. `2` stays
+    argparse's, so a malformed call is never read as a refusal.
+    """
+    # Resolve through this run's scenario so shared short names cannot cross scenario boundaries.
+    from dastlib.workflow import facts as workflow_facts_mod, gates as workflow_gates_mod
+
+    declared = workflow_gates_mod.for_run(runs_dir, a.run_id)
+    gate = workflow_gates_mod.declared_gate(declared, a.gate)
+    if gate is None:
+        print(f"unknown gate {a.gate!r}; this run declares {tuple(sorted(declared))}", file=sys.stderr)
+        return 3
+    if not gate.degrades_to:
+        print(f"gate {gate.name!r} declares no degrade value: it cannot be passed by degrading", file=sys.stderr)
+        return 3
+
+    mode = workflow_facts_mod.launch_mode(runs_dir, a.run_id)
+    if mode is None:
+        print(
+            f"this run's launch record names no mode, so nothing says whether a policy or an operator "
+            f"authorises degrading {gate.name!r}",
+            file=sys.stderr,
+        )
+        return 4
+
+    # An attended run's gates are settled by the person the gate's own refusal sent here, so its policy
+    # is not consulted; an unattended run's is the only authority there is.
+    policy = policy_mod.run_policy(runs_dir, a.run_id)
+    attended = mode is LaunchMode.ATTENDED
+    if not attended:
+        registered, answered = policy.answer(gate)
+        if not answered:
+            print(
+                f"this run registered no policy, so nothing authorises degrading {gate.name!r}",
+                file=sys.stderr,
+            )
+            return 4
+        if registered != gate.degrades_to:
+            print(
+                f"gate {gate.name!r} degrades only on {gate.policy_path}={gate.degrades_to!r}, and this "
+                f"run is registered {registered!r}",
+                file=sys.stderr,
+            )
+            return 4
+
+    target_name = run_folder.meta(runs_dir, a.run_id).get("target") or ""
+    state_path = run_folder.run_state_file(runs_dir, a.run_id)
+    with lifecycle_mod.transaction(runs_dir, a.run_id):
+        run_state = load_run_state(
+            runs_dir,
+            a.run_id,
+            target_name=target_name,
+            state=lifecycle_mod.load_json(state_path, initial_run_state(a.run_id, target=target_name)),
+        )
+        if any(row.gate == gate.name for row in run_state.degradations):
+            return 0
+        run_state.degradations = [
+            *run_state.degradations,
+            plan_models_mod.GateDegradation(
+                gate=gate.name,
+                policy_path=gate.policy_path,
+                answer=gate.degrades_to,
+                answer_source=policy_mod.answer_source(policy, gate, attended=attended),
+                detail=secret_scrub_mod.project_redactor(project_root, database_path)(a.detail),
+                recorded_at=kernel_mod.now_iso(),
+            ),
+        ]
+        run_state.updated_at = kernel_mod.now_iso()
+        lifecycle_mod.atomic_store(state_path, run_state.model_dump(by_alias=True, exclude_unset=True))
+    print(f"gate degraded: {gate.name} ({gate.policy_path}={gate.degrades_to})")
+    return 0
+
+#: What `record_coverage` answers when the run's scenario counts no enumerable surface: the step ran and
+#: there was nothing to record. A caller that needs to tell that from "the step did not run" reads this,
+#: because both leave the run state without a coverage record.
+COUNTS_NO_SURFACE = "counts-no-surface"
+
+
+def record_coverage(run_id, *, runs_dir, load_spec, operator_workspace_dir):
+    """Record this run's surface coverage and return it, `COUNTS_NO_SURFACE`, or `None` for a bad target.
+
+    Separate from the command so a caller checking a postcondition learns which of the two zero-record
+    outcomes it got, which no exit status and no artifact distinguishes. Either way the analysed check ids
+    it measured from are recorded, which is what tells a later dispatch whether the answer still holds.
+    """
+    target_name = run_folder.meta(runs_dir, run_id).get("target") or ""
+    target_spec = load_spec(target_name)
+    if target_spec is None:
+        return None
+    scenario = scenarios_registry.scenario_for(target_spec)
+    # Refusing: what is measured here is written into the run state as this run's coverage.
+    check_ids = check_publication.recorded_results(runs_dir, run_id).analysed_check_ids()
+    plan = plan_models_mod.CheckPlan.model_validate(
+        lifecycle_mod.load_json(run_folder.check_plan_file(runs_dir, run_id), {})
+    )
+    record = scenario.coverage(target_spec, workspace_dir=operator_workspace_dir, check_ids=check_ids, plan=plan)
+
+    def change(run_state):
+        if record is not None:
+            run_state.coverage = record
+        run_state.coverage_counted = list(check_ids)
+
+    run_state_store_mod.change_run_state(runs_dir, run_id, change)
+    return COUNTS_NO_SURFACE if record is None else record
+
+
+def cmd_record_coverage(a, *, runs_dir, load_spec, operator_workspace_dir):
+    """Record how much of its surface this run analysed, out of how much it found.
+
+    Assembled from the scenario, which owns what a unit is and where its numbers already sit; this command
+    only decides WHEN, and hands the scenario the ids this run recorded so `analysed` is this run's and not
+    the coverage ledger's history.
+
+    Run late — `analysed` is only known once the waves finish — and safe to run more than once: the record
+    is replaced, not appended, and `initialise_run_state` carries an earlier partial one forward, so a run
+    that dies after recon still reports the pool it found.
+
+    A scenario that counts no surface records nothing and succeeds. Refusing there would make the step
+    conditional on which scenario is running, and every caller would have to know which.
+    """
+    target_name = run_folder.meta(runs_dir, a.run_id).get("target") or ""
+    record = record_coverage(
+        a.run_id,
+        runs_dir=runs_dir,
+        load_spec=load_spec,
+        operator_workspace_dir=operator_workspace_dir,
+    )
+    if record is None:
+        print(f"record-coverage: target {target_name!r} not found/invalid", file=sys.stderr)
+        return 3
+    if record == COUNTS_NO_SURFACE:
+        print("record-coverage: this run's scenario counts no surface")
+        return 0
+
+    # journald, with the names. This process runs on the host with the credential store, so its logging path
+    # applies the project redactor; the gateway's stream carries the same names through its own narrower
+    # composition and its shape admission. This is the log where an operator looks up what was checked.
+    observability.get_logger().bind(run_id=a.run_id).info(
+        "run.coverage",
+        code="RUN_COVERAGE",
+        target=target_name,
+        unit=record.unit,
+        discovered=record.discovered,
+        reachable=record.reachable,
+        analysed=record.analysed,
+        planned=record.planned,
+        analysed_names=sorted(record.analysed_names),
+        beyond_plan_names=sorted(record.beyond_plan_names),
+    )
+
+    # The names go to stdout, which is where an operator looks up what was checked. The counts alone answer
+    # "how much"; the question this exists for is "which ones", including any the agent added.
+    print(
+        f"coverage [{target_name}] — {record.unit}s: {record.discovered} discovered, "
+        f"{record.reachable} reachable, {record.analysed} analysed of {record.planned} planned"
+    )
+    print(f"  analysed: {', '.join(sorted(record.analysed_names)) or '(none)'}")
+    if record.beyond_plan_names:
+        print(f"  beyond the plan: {', '.join(sorted(record.beyond_plan_names))}")
+    return 0
+
+
+@dataclass(frozen=True)
+class PhaseTransition:
+    """One announcement of a phase, as the run's spend is told of it."""
+
+    #: The phase a reader sees end; blank while the run stays within one shown phase.
+    closed: str
+    #: When the timeline recorded it, or blank when it could not.
+    at: str
+
+    @classmethod
+    def between(cls, left, entered, *, at):
+        shown = run_phases.shown_phase(left)
+        return cls("" if shown == run_phases.shown_phase(entered) else str(shown), at)
+
+
+def cmd_state_set(a, *, runs_dir, project_root, database_path):
+    run_state_path = run_folder.run_state_file(runs_dir, a.run_id)
+    # The redactor because settling a queue job writes a result carrying the caller's queue item, and
+    # that file leaves the box with the run tree.
+    workflow = workflow_store_mod.WorkflowStore(
+        runs_dir,
+        project_root=project_root,
+        redactor=secret_scrub_mod.project_redactor(project_root, database_path),
+    )
+    queue_updates = {
+        queue_name: QueueDelta.requested(
+            add=getattr(a, f"{queue_name}_add"), remove=getattr(a, f"{queue_name}_remove"))
+        for queue_name in workflow_store_mod.QUEUE_NAMES
+    }
+    try:
+        workflow.require_run(a.run_id)
+        # Opened only for a call that carries a queue flag: a phase announcement is every phase's first
+        # engine call, and an unreadable ledger must not be what stops a run from announcing one.
+        if any(queue_updates.values()):
+            workflow.update_queues(a.run_id, queue_updates)
+    except (workflow_store_mod.WorkflowRunNotFound, workflow_store_mod.WorkflowRunInvalid) as error:
+        print(f"state-set: {error}", file=sys.stderr)
+        return 3
+    transition = None
+
+    def change(run_state):
+        nonlocal transition
+        if a.phase is not None:
+            left, entered = str(run_state.phase), str(a.phase)
+            if entered != left or not token_usage_mod.has_timeline(runs_dir, a.run_id):
+                transition = PhaseTransition.between(
+                    left, entered, at=token_usage_mod.record_phase(runs_dir, a.run_id, entered))
+            run_state.phase = entered
+        if a.wave is not None:
+            run_state.wave = a.wave
+        for field_name, value in (
+            ("runbook_done", _bool_arg_or_none(a.runbook_done)),
+            ("change_analysis_done", _bool_arg_or_none(a.change_analysis_done)),
+            ("audit_done", _bool_arg_or_none(a.audit_done)),
+        ):
+            if value is not None:
+                setattr(run_state, field_name, value)
+
+    run_state = run_state_store_mod.change_run_state(runs_dir, a.run_id, change)
+    if transition is not None:
+        # At the transition the closed phase has its final figure. A failed read costs a log line,
+        # never the state change.
+        try:
+            token_usage_mod.write(runs_dir, a.run_id, closed_phase=transition.closed, closed_at=transition.at)
+        except Exception as exc:
+            print(f"token usage not refreshed at the phase change: {type(exc).__name__}: {exc}")
+    print(f"run state -> {run_state_path}  (phase {run_state.phase} wave {run_state.wave})")

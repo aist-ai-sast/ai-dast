@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 from dastlib import run_folder
-from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_review_models import QuestionRuling
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import ScopePublication, WorkflowJob
 from dastlib.findings import check_publication, run_insights
 from dastlib.workflow import (

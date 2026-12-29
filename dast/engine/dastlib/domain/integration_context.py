@@ -6,7 +6,14 @@ import json
 from typing import Any, Self
 
 from dastlib import kernel as kernel_mod, run_folder
-from dastlib.domain.domain_base import ArtifactModel, Loose, Mapping, OmitWhenBlank, Text
+from dastlib.domain.domain_base import ArtifactModel, Count, Loose, Mapping, OmitWhenBlank, Text
+
+
+class ExecutionPolicy(ArtifactModel):
+    """What the operator's host allows a run, whatever its request asks for."""
+
+    #: How many model sessions may run at once; zero when nothing stated one.
+    session_capacity: Count = 0
 
 
 class IntegrationContext(ArtifactModel):
@@ -28,8 +35,8 @@ class IntegrationContext(ArtifactModel):
     autonomous_policy_assumed: Loose = []
     aws_session_state: Text = ""
     created_at: Text = ""
-    #: The operator's session ceiling, which the host runner adds.
-    execution_policy: Mapping = {}
+    #: Added by the host runner. One this engine cannot read states nothing.
+    execution_policy: ExecutionPolicy = ExecutionPolicy()
     source_commits: Mapping = {}
 
     @classmethod

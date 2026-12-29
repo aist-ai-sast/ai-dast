@@ -10,7 +10,7 @@ from dastlib.domain.plan_models import PlanRowStatus, RunType
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.registry import targets as targets_mod
 from dastlib.registry.target_spec import TargetSpec
-from dastlib.run import check_backlog as check_backlog_mod
+from dastlib.run import check_budget
 from dastlib.run.retest_planning import RetestPlanner
 
 
@@ -46,12 +46,12 @@ class RetestAdmission:
     """Judges a re-test request before a run exists for it."""
 
     planner: RetestPlanner
-    #: The most checks one run of this target populates (`check_backlog.resolve_budget`).
+    #: The most checks one run of this target populates (`check_budget.resolve_budget`).
     budget: int | None = None
 
     @classmethod
     def of(cls, planner, *, parameters, org_default):
-        return cls(planner, check_backlog_mod.resolve_budget(planner.spec, parameters, org_default=org_default))
+        return cls(planner, check_budget.resolve_budget(planner.spec, parameters, org_default=org_default))
 
     @property
     def spec(self) -> TargetSpec:

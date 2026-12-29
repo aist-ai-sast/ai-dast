@@ -211,14 +211,14 @@ class RequiredOutputVerifier:
         return bool(job.inputs) and all(matches(item) for item in job.inputs)
 
     def _tracker_records_hold(self, run_id, job, results):
-        from dastlib import tracker
+        from dastlib import tracker_publication
 
         payload = kernel_mod.json_file_or_default(run_folder.tracker_created_file(self.runs_dir, run_id), {})
         records = payload.get("records") if isinstance(payload, dict) else []
         return bool(job.inputs) and all(
             any(
                 isinstance(record, dict) and record.get("finding") == item and record.get("key") and record.get("url")
-                and tracker.record_matches(results, record, job.source_verdict_id)
+                and tracker_publication.record_matches(results, record, job.source_verdict_id)
                 for record in (records or [])
             )
             for item in job.inputs

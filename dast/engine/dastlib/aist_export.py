@@ -27,6 +27,7 @@ from dastlib.domain import (
     spend_models as spend_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.launch_models import HostResolution
 from dastlib.domain.report_models import FindingDisplayStatus
 from dastlib.domain.workflow_models import DerivedQueueName
 from dastlib.findings import (
@@ -401,9 +402,8 @@ def compute_run_metadata(run_id, *, runs_dir, redactor=None):
 def _ranked_stand_selection(launch):
     """The run's own stand ranking from its launch record, or None when it ranked no stand. Where the
     record sits is this reader's only concern; `ranked_selection` owns what travels."""
-    resolution = launch.get("host_resolution") if isinstance(launch, dict) else None
-    selected = resolution.get("selected_stand") if isinstance(resolution, dict) else None
-    return stand_selection_mod.ranked_selection(selected) or None
+    resolution = HostResolution.recorded(launch.get("host_resolution") if isinstance(launch, dict) else None)
+    return stand_selection_mod.ranked_selection(resolution.selected_stand if resolution else None) or None
 
 
 def _validation_code(error):

@@ -1069,15 +1069,15 @@ def test_an_account_the_run_s_own_stand_lacks_is_reported_missing_for_provisioni
             settings=settings,
             history_db=runtime.history_db(),
             load_valid_spec=runtime.load_valid_spec,
-        )["auth"]
+        ).auth
 
     on_qa, on_qa2 = prepared("qa"), prepared("qa2")
 
-    assert on_qa["credentials_store"] == "read"
-    assert on_qa["missing_account_refs"] == []
-    assert on_qa2["missing_account_refs"] == ["secondary@qa2"]
+    assert on_qa.credentials_store == "read"
+    assert on_qa.missing_account_refs == []
+    assert on_qa2.missing_account_refs == ["secondary@qa2"]
     # The prod account belongs to the prod tier, so a test run neither needs it nor reports it missing.
-    assert "prod-primary@qa2" not in on_qa2["missing_account_refs"]
+    assert "prod-primary@qa2" not in on_qa2.missing_account_refs
 
 
 def test_phase_zero_names_every_credentials_field_the_run_will_not_redact(isolated_dast, tmp_path):
@@ -1109,10 +1109,10 @@ def test_phase_zero_names_every_credentials_field_the_run_will_not_redact(isolat
         settings=settings,
         history_db=runtime.history_db(),
         load_valid_spec=runtime.load_valid_spec,
-    )["auth"]
+    ).auth
 
-    assert auth["credential_redaction"]["redacted_fields"] == ["secret"]
-    assert auth["credential_redaction"]["unprotected_fields"] == ["held-admin@test.session_blob"]
+    assert auth.credential_redaction["redacted_fields"] == ["secret"]
+    assert auth.credential_redaction["unprotected_fields"] == ["held-admin@test.session_blob"]
 
 
 def test_an_operator_supplied_account_is_recorded_unprovisionable_not_missing(isolated_dast, tmp_path):
@@ -1137,18 +1137,18 @@ def test_an_operator_supplied_account_is_recorded_unprovisionable_not_missing(is
             settings=settings,
             history_db=runtime.history_db(),
             load_valid_spec=runtime.load_valid_spec,
-        )["auth"]
+        ).auth
 
     # Both test accounts are declared `provisioning: operator-supplied`.
     held = auth("handheld")
-    assert "held-admin@test" not in held["missing_account_refs"]
-    assert "held-user@test" not in held["missing_account_refs"]
-    assert set(held["unprovisionable_account_refs"]) == {"held-admin@test", "held-user@test"}
+    assert "held-admin@test" not in held.missing_account_refs
+    assert "held-user@test" not in held.missing_account_refs
+    assert set(held.unprovisionable_account_refs) == {"held-admin@test", "held-user@test"}
 
     # The self-service control: the same accounts with no `provisioning` marker stay provision-or-die.
     served = auth("selfserve")
-    assert set(served["missing_account_refs"]) == {"serve-admin@test", "serve-reporter@test"}
-    assert served["unprovisionable_account_refs"] == []
+    assert set(served.missing_account_refs) == {"serve-admin@test", "serve-reporter@test"}
+    assert served.unprovisionable_account_refs == []
 
     # Store UNREADABLE (no creds file placed yet) — the commonest real case for an operator-supplied
     # account. The operator-supplied keys must still route to unprovisionable, never back into
@@ -1162,10 +1162,10 @@ def test_an_operator_supplied_account_is_recorded_unprovisionable_not_missing(is
         settings=no_store,
         history_db=runtime.history_db(),
         load_valid_spec=runtime.load_valid_spec,
-    )["auth"]
-    assert unreadable["credentials_store"] == "unreadable"
-    assert "held-admin@test" not in unreadable["missing_account_refs"]
-    assert set(unreadable["unprovisionable_account_refs"]) == {"held-admin@test", "held-user@test"}
+    ).auth
+    assert unreadable.credentials_store == "unreadable"
+    assert "held-admin@test" not in unreadable.missing_account_refs
+    assert set(unreadable.unprovisionable_account_refs) == {"held-admin@test", "held-user@test"}
 
 
 def test_a_single_instance_tier_keys_its_own_accounts_without_a_stand_being_supplied(isolated_dast, tmp_path):
@@ -1189,11 +1189,11 @@ def test_a_single_instance_tier_keys_its_own_accounts_without_a_stand_being_supp
         load_valid_spec=runtime.load_valid_spec,
     )
     payload = plan_state_mod.resolved_target_mod.resolved_target_payload(
-        "selfserve", "fixture-run", prepared["stand"], load_spec=runtime.load_spec, run_type="light"
+        "selfserve", "fixture-run", prepared.stand, load_spec=runtime.load_spec, run_type="light"
     )
 
-    assert prepared["stand"] == "test"
-    assert "serve-admin@test" in prepared["auth"]["missing_account_refs"]
+    assert prepared.stand == "test"
+    assert "serve-admin@test" in prepared.auth.missing_account_refs
     assert "serve-admin@test" in payload["account_refs"]
 
 
@@ -1212,9 +1212,9 @@ def test_a_run_reuses_explicit_external_credentials_without_reprovisioning(isola
         history_db=runtime.history_db(), load_valid_spec=runtime.load_valid_spec,
     )
     resolved = plan_state_mod.resolved_target_mod.resolved_target_payload(
-        "selfserve", "fixture-run", prepared["stand"], load_spec=runtime.load_spec, run_type="light",
+        "selfserve", "fixture-run", prepared.stand, load_spec=runtime.load_spec, run_type="light",
     )
-    assert prepared["auth"]["missing_account_refs"] == []
+    assert prepared.auth.missing_account_refs == []
     assert resolved["account_refs"] == ["prepared-registration.customer"]
     assert resolved["accounts"] == [
         {"key": "prepared-registration.customer", "privilege": "low", "role": "", "primary": False}
@@ -1247,7 +1247,7 @@ def test_required_operator_access_blocks_launch_until_credentials_are_supplied(i
 
     credentials.write_text("{}")
     apply_credentials(credentials, CredentialChanges(updates={"admin@test": {"password": "test-password"}}))
-    assert prepare()["auth"]["unprovisionable_account_refs"] == []
+    assert prepare().auth.unprovisionable_account_refs == []
 
 
 def test_a_run_whose_stand_is_not_chosen_yet_demands_no_account_key(isolated_dast, tmp_path):
@@ -1270,8 +1270,8 @@ def test_a_run_whose_stand_is_not_chosen_yet_demands_no_account_key(isolated_das
         load_valid_spec=runtime.load_valid_spec,
     )
 
-    assert unresolved["stand"] == ""
-    assert unresolved["auth"]["missing_account_refs"] == []
+    assert unresolved.stand == ""
+    assert unresolved.auth.missing_account_refs == []
 
 
 RESOLVED_TARGET_SPEC = """\

@@ -7,7 +7,7 @@ import os
 
 from dastlib import kernel as kernel_mod
 from dastlib.domain import host_scope as host_scope_mod, plan_models as plan_models_mod
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import WorkflowOperation
 from dastlib.scenarios import base
 from dastlib.scenarios.base import (

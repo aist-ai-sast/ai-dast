@@ -20,6 +20,7 @@ from dastlib.domain.workflow_models import (
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import metrics as metrics_mod
 from dastlib.secret_scrub import ProjectRedactor
+from dastlib.workflow.queue_updates import QueueDelta
 from dastlib.workflow.store import JobConflict, JobInvalid, WorkflowRunNotFound, WorkflowStore
 
 from tests.conftest import workflow_store as _store, write_check_plan
@@ -505,7 +506,7 @@ def test_prodval_minting_refuses_an_unreadable_armed_spec_instead_of_stamping_no
     (runs_dir / run_id / "snapshot" / "target-spec.armed.json").write_text("[]", encoding="utf-8")
 
     with pytest.raises(JobInvalid, match="target-spec.armed.json"):
-        store.update_queues(run_id, {"prodval": {"add": [item]}}, target="https://qa.example.test")
+        store.update_queues(run_id, {"prodval": QueueDelta.requested(add=[item])}, target="https://qa.example.test")
 
     assert not [job for job in store.ledger(run_id).jobs if job.queue_name == "prodval"], \
         "a prodval job was minted from a production standing the run could not read"
@@ -529,9 +530,9 @@ def test_queue_jobs_close_only_after_their_owned_durable_result_exists(tmp_path,
     store.update_queues(
         run_id,
         {
-            "verify": {"add": [item]},
-            "prodval": {"add": [item]},
-            "report": {"add": [item]},
+            "verify": QueueDelta.requested(add=[item]),
+            "prodval": QueueDelta.requested(add=[item]),
+            "report": QueueDelta.requested(add=[item]),
         },
         target=source_asset,
     )
@@ -618,7 +619,7 @@ def test_a_queue_update_dedups_and_lets_a_removal_beat_an_add_in_the_same_call(t
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
 
-    store.update_queues(run_id, {"verify": {"add": ["keep", "keep", "drop"], "remove": ["drop"]}})
+    store.update_queues(run_id, {"verify": QueueDelta.requested(add=["keep", "keep", "drop"], remove=["drop"])})
 
     assert [(job.queue_item, job.status) for job in store.ledger(run_id).jobs] == [("keep", "pending")]
 
@@ -627,9 +628,9 @@ def test_queue_items_preserve_the_exact_verdict_item(tmp_path):
     """Derived queues address verdicts by exact item, so normalization must not silently redirect work."""
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
-    store.update_queues(run_id, {"report": {"add": [" finding-a ", "finding-a"]}})
+    store.update_queues(run_id, {"report": QueueDelta.requested(add=[" finding-a ", "finding-a"])})
 
-    store.update_queues(run_id, {"report": {"remove": ["finding-a"]}})
+    store.update_queues(run_id, {"report": QueueDelta.requested(remove=["finding-a"])})
 
     assert [(job.queue_item, job.status) for job in store.ledger(run_id).jobs] == [
         (" finding-a ", "pending"),
@@ -642,10 +643,10 @@ def test_an_explicitly_removed_item_cannot_be_regenerated_as_new_work(tmp_path):
     """A tombstone preserves the operator's cancellation when a source repeats the same obligation."""
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
-    store.update_queues(run_id, {"verify": {"add": ["candidate"]}})
-    store.update_queues(run_id, {"verify": {"remove": ["candidate"]}})
+    store.update_queues(run_id, {"verify": QueueDelta.requested(add=["candidate"])})
+    store.update_queues(run_id, {"verify": QueueDelta.requested(remove=["candidate"])})
 
-    store.update_queues(run_id, {"verify": {"add": ["candidate"]}})
+    store.update_queues(run_id, {"verify": QueueDelta.requested(add=["candidate"])})
 
     jobs = store.ledger(run_id).jobs
     assert [job.status for job in jobs] == ["cancelled"]
@@ -671,9 +672,9 @@ def test_a_settled_queue_job_stays_a_row_and_stops_counting_as_outstanding(tmp_p
     """Removal retains a cancelled row without inventing a completed result."""
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
-    store.update_queues(run_id, {"report": {"add": ["finding-a", "finding-b"]}})
+    store.update_queues(run_id, {"report": QueueDelta.requested(add=["finding-a", "finding-b"])})
 
-    store.update_queues(run_id, {"report": {"remove": ["finding-a"]}})
+    store.update_queues(run_id, {"report": QueueDelta.requested(remove=["finding-a"])})
 
     assert store.required_jobs_open(run_id) == 1
     assert sorted((job.queue_item, job.status) for job in store.ledger(run_id).jobs) == [
@@ -1020,8 +1021,8 @@ def test_state_set_queue_update_is_one_atomic_ledger_transaction(tmp_path):
     store.update_queues(
         run_id,
         {
-            "verify": {"add": ["candidate-a"]},
-            "report": {"add": ["candidate-b"]},
+            "verify": QueueDelta.requested(add=["candidate-a"]),
+            "report": QueueDelta.requested(add=["candidate-b"]),
         },
     )
     report_job = next(job for job in store.ledger(run_id).jobs if job.queue_name == "report")
@@ -1031,8 +1032,8 @@ def test_state_set_queue_update_is_one_atomic_ledger_transaction(tmp_path):
         store.update_queues(
             run_id,
             {
-                "verify": {"remove": ["candidate-a"]},
-                "report": {"remove": ["candidate-b"]},
+                "verify": QueueDelta.requested(remove=["candidate-a"]),
+                "report": QueueDelta.requested(remove=["candidate-b"]),
             },
         )
 
@@ -1049,7 +1050,7 @@ def test_same_exact_item_on_two_assets_keeps_two_item_owned_queue_jobs(tmp_path)
     for target in ("api.example.test", "admin.example.test"):
         store.update_queues(
             run_id,
-            {"verify": {"add": ["Forged role header reaches an admin action"]}},
+            {"verify": QueueDelta.requested(add=["Forged role header reaches an admin action"])},
             target=target,
         )
 
@@ -1074,7 +1075,7 @@ def test_same_item_verification_requires_target_only_for_the_ambiguous_assets(tm
         ]),
         encoding="utf-8",
     )
-    store.update_queues(run_id, {"verify": {"add": [item]}}, target="api.example.test")
+    store.update_queues(run_id, {"verify": QueueDelta.requested(add=[item])}, target="api.example.test")
     job = next(job for job in store.ledger(run_id).jobs if job.queue_name == "verify")
     claim = store.claim(run_id, "verifier", job_id=job.job_id)
     verify_dir = runs_dir / run_id / "artifacts" / "verify"
@@ -1100,7 +1101,7 @@ def test_report_job_is_satisfied_only_by_its_items_report_on_its_asset(tmp_path)
     program_dir.mkdir(parents=True)
     store = _store(runs_dir, reports_dir=str(reports_dir))
     item = "Forged role header reaches an admin action"
-    store.update_queues(run_id, {"report": {"add": [item]}}, target="api.example.test")
+    store.update_queues(run_id, {"report": QueueDelta.requested(add=[item])}, target="api.example.test")
     job = next(job for job in store.ledger(run_id).jobs if job.queue_name == "report")
     claim = store.claim(run_id, "report-writer", job_id=job.job_id)
 
@@ -1128,7 +1129,7 @@ def test_an_integrator_report_job_owes_only_the_curated_finding(tmp_path):
     program_dir.mkdir(parents=True)
     store = _store(runs_dir, reports_dir=str(reports_dir))
     item = "Anonymous caller reaches the maintenance API"
-    store.update_queues(run_id, {"report": {"add": [item]}}, target="api.example.test")
+    store.update_queues(run_id, {"report": QueueDelta.requested(add=[item])}, target="api.example.test")
     job = next(job for job in store.ledger(run_id).jobs if job.queue_name == "report")
     assert job.required_outputs == ["findings:inputs"]
     claim = store.claim(run_id, "report-writer", job_id=job.job_id)
@@ -1152,7 +1153,7 @@ def test_report_job_outputs_do_not_depend_on_whether_an_integrator_is_waiting(tm
     program_dir.mkdir(parents=True)
     store = _store(runs_dir, reports_dir=str(reports_dir))
     item = "Anonymous caller reaches the maintenance API"
-    store.update_queues(run_id, {"report": {"add": [item]}}, target="api.example.test")
+    store.update_queues(run_id, {"report": QueueDelta.requested(add=[item])}, target="api.example.test")
     job = next(job for job in store.ledger(run_id).jobs if job.queue_name == "report")
     assert job.required_outputs == ["findings:inputs"]
     claim = store.claim(run_id, "report-writer", job_id=job.job_id)

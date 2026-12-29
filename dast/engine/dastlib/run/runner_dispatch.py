@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import LaunchMode, OperatorClassification, OperatorImpact
 from dastlib.observability import token_usage
 from dastlib.run.runner_models import (

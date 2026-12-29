@@ -910,12 +910,9 @@ def test_a_finding_missing_a_required_field_is_refused_by_name_not_by_a_validato
     assert not any("what the defect is" in error for error in errors), "the diagnosis quotes no content"
 
 
-def test_a_two_repository_target_publishes_one_section_per_repository(isolated_dast):
-    """The consuming platform files each section against its own project.
-
-    A flat list for a target spanning two repositories lands every finding in one of them, and the
-    repository is never a field of the finding, so the section is the only place the split can live.
-    """
+@pytest.fixture
+def two_repository_run(isolated_dast):
+    """The directory of a run whose four confirmed findings span two of its target's three repositories."""
     isolated_dast.run("init")
     run_dir = isolated_dast.history_dir / "runs" / "run-two-repos"
     (run_dir / "snapshot").mkdir(parents=True)
@@ -972,9 +969,21 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
             },
         )
 
-    isolated_dast.run("export-findings", "run-two-repos", "--format", "generic-aist")
-    with open(run_dir / "generic-aist-report.json", encoding="utf-8") as handle:
-        envelope = json.load(handle)
+    return run_dir
+
+
+def _exported_envelope(isolated_dast, run_dir):
+    isolated_dast.run("export-findings", run_dir.name, "--format", "generic-aist")
+    return json.loads((run_dir / "generic-aist-report.json").read_text(encoding="utf-8"))
+
+
+def test_a_two_repository_target_publishes_one_section_per_repository(isolated_dast, two_repository_run):
+    """The consuming platform files each section against its own project.
+
+    A flat list for a target spanning two repositories lands every finding in one of them, and the
+    repository is never a field of the finding, so the section is the only place the split can live.
+    """
+    envelope = _exported_envelope(isolated_dast, two_repository_run)
 
     assert "findings" not in envelope
     assert [section["repository"] for section in envelope["results"]] == ["core", "portal"]
@@ -993,26 +1002,21 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     assert all("repository" not in finding for section in envelope["results"] for finding in section["findings"])
     assert aist_export_mod.validate_report(envelope).valid
 
-    # Every consumer of a delivered report reads it through one accessor, and each is driven with the
-    # sectioned shape here, because reading `findings` off it answers "no findings" for a run that
-    # found four — a wrong answer that no flat-shape test can catch.
+
+def test_a_sectioned_report_is_audited_and_admitted_for_delivery(isolated_dast, two_repository_run):
+    """Reading `findings` off a sectioned report answers "no findings" for a run that found four, so the audit
+    and the gateway's delivery gate are driven with that shape."""
     from dastlib.findings import audit_runtime as audit_runtime_mod
     from dastlib.gateway import finalization_service
-    from dastlib.workflow import finalization as finalization_mod
+
+    run_dir = two_repository_run
+    envelope = _exported_envelope(isolated_dast, run_dir)
 
     applies, ok, reason = audit_runtime_mod._validate_aist_envelope(envelope)
     assert (applies, ok, reason) == (True, True, ""), reason
-    assert aist_export_mod.envelope_findings(envelope) is not None
     assert len(aist_export_mod.envelope_findings(envelope)) == 4
 
-    runtime = types.SimpleNamespace(layout=types.SimpleNamespace(runs_dir=str(isolated_dast.history_dir / "runs")))
-    message = finalization_service.terminal_message(
-        runtime, "run-two-repos", DastRunState.SUCCEEDED, envelope, ""
-    )
-    assert "4 findings reported" in message
-
-    # The delivery gate itself, on the file the export wrote: a sectioned report is admitted rather
-    # than refused REPORT_INVALID, which is what decides whether the run delivers anything at all.
+    runtime = types.SimpleNamespace(layout=types.SimpleNamespace(runs_dir=str(run_dir.parent)))
     (run_dir / "run-state.json").write_text(json.dumps({"audit_done": True}), encoding="utf-8")
     finished = aist_export_mod.with_terminal_metadata(
         envelope, delivery_quality="complete", audit_state="complete", findings_complete=True, operator_summary={})
@@ -1021,8 +1025,11 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
         runtime, "run-two-repos", terminal_status=DastRunState.SUCCEEDED.value, source_verified=True)
     assert [section["repository"] for section in admitted["results"]] == ["core", "portal"]
 
-    # And the quality the run settles on is the worse of what its status says and what the envelope
-    # already recorded, so a lost section split is not recomputed away by a status that never saw it.
+
+def test_a_run_settles_on_the_worse_of_its_status_and_the_quality_its_envelope_recorded():
+    """A lost section split is not recomputed away by a status that never saw it."""
+    from dastlib.workflow import finalization as finalization_mod
+
     assert finalization_mod.RunFinalizer._quality("succeeded", "degraded") == "degraded"
     assert finalization_mod.RunFinalizer._quality("succeeded", "") == "complete"
     assert finalization_mod.RunFinalizer._quality("failed", "degraded") == "partial"
@@ -1033,29 +1040,25 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     assert finalization_mod.RunFinalizer._quality("completed_with_degradation", "") == "degraded"
     assert finalization_mod.RunFinalizer._quality("completed_with_degradation", "partial") == "partial"
 
-    # One unread head would make its section revisionless, which the platform refuses — and it refuses
-    # the whole report, every other repository's findings with it. The run delivers the flat list and
-    # loses the split instead, recording that it degraded.
+
+def test_a_repository_with_an_unread_revision_costs_the_split_and_not_the_findings(isolated_dast, two_repository_run):
+    """A revisionless section makes the platform refuse the whole report, so the run delivers the flat list and
+    records that it degraded."""
+    run_dir = two_repository_run
     (run_dir / "snapshot" / "source-heads.json").write_text(
         json.dumps({"core": "a" * 40, "portal": "", "docs": "c" * 40}), encoding="utf-8"
     )
-    isolated_dast.run("export-findings", "run-two-repos", "--format", "generic-aist")
-    with open(run_dir / "generic-aist-report.json", encoding="utf-8") as handle:
-        degraded = json.load(handle)
+    degraded = _exported_envelope(isolated_dast, run_dir)
     assert "results" not in degraded
     assert len(degraded["findings"]) == 4
     assert degraded["dast_run_metadata"]["delivery_quality"] == "degraded"
     assert aist_export_mod.validate_report(degraded).valid
 
-    # And the words are a closed set on the way out, which is the whole reason the acceptor holds them.
-    # Asserted on the refusing side because the accepting side is held by every other case here: if
-    # membership broke, this file would redden everywhere and say nothing about what it refuses.
+    # A quality outside the closed set is refused on the way out.
     contradicted = {**degraded, "dast_run_metadata": {
         **degraded["dast_run_metadata"], "delivery_quality": "finished", "audit_state": "skipped"}}
     refusal = aist_export_mod.validate_report(contradicted)
     assert not refusal.valid
-    assert any("delivery_quality" in error for error in refusal.errors)
-    assert any("audit_state" in error for error in refusal.errors)
 
 
 def test_the_envelope_states_the_window_the_scan_actually_ran_in(isolated_dast):

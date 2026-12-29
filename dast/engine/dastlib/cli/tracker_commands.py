@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dastlib import secret_scrub as secret_scrub_mod, tracker as tracker_mod
+from dastlib import secret_scrub as secret_scrub_mod, tracker as tracker_mod, tracker_publication
 from dastlib.cli.arguments import positive_int
 from dastlib.registry import spec_models
 
@@ -54,7 +54,7 @@ def run_tracker_issues(args, runtime):
 
 
 def run_tracker_record(args, runtime):
-    return tracker_mod.cmd_tracker_record(
+    return tracker_publication.cmd_tracker_record(
         args,
         runs_dir=runtime.layout.runs_dir,
         org=runtime.settings.org,

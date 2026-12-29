@@ -12,7 +12,6 @@ from __future__ import annotations
 from dastlib import kernel as kernel_mod
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import field_constraint
-from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_control_models import (
     DISPOSITION_ACTIONS,
     QueueAction,
@@ -39,7 +38,7 @@ from dastlib.domain.queue_descriptor_models import (
 )
 from dastlib.domain.queue_edit_fields import COMMENT, REASON, EditField, editable_fields
 from dastlib.domain.queue_review_models import QuestionGrounds, ReviewOutcome
-from dastlib.domain.run_phases import PHASE_NAMES, SHOWN_PHASES
+from dastlib.domain.run_phases import PHASE_NAMES, SHOWN_PHASES, RunPhase
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     NON_INVESTIGATING_CONTRACTS,

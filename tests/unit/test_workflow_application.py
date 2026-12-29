@@ -9,13 +9,32 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from dastlib import aist_export, kernel, run_folder, secret_scrub, source_pin, stand_selection
+from dastlib import (
+    aist_export,
+    kernel,
+    oob as oob_mod,
+    org_config as org_config_mod,
+    run_folder,
+    secret_scrub,
+    source_pin,
+    stand_selection,
+)
 from dastlib.cli import stage_callables
 from dastlib.domain import plan_models, workflow_models
 from dastlib.domain.integration_context import IntegrationContext
+from dastlib.domain.launch_models import HostResolution, RunPreparation
 from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.registry import targets as targets_mod
 from dastlib.registry.target_spec import TargetSpec
-from dastlib.run import host_release as host_release_mod, snapshot_runtime, snapshot_sources
+from dastlib.run import (
+    access_preflight as access_preflight_mod,
+    connection as connection_mod,
+    host_release as host_release_mod,
+    run_prep as run_prep_mod,
+    scoped_assets as scoped_assets_mod,
+    snapshot_runtime,
+    snapshot_sources,
+)
 from dastlib.run.connection import ConnectionChange
 from dastlib.scenarios import base as scenario_base, fixed_host
 from dastlib.stand_selection import CandidateExclusion, CandidateExclusionCode
@@ -26,10 +45,13 @@ from dastlib.workflow import (
     facts,
     gates,
     handlers,
+    launch_document,
+    run_operations,
     stage_execution,
     store as workflow_store,
 )
-from dastlib.workflow.engine_models import ENGINE_CLAIMANT, WaitReason
+from dastlib.workflow.engine_models import ENGINE_CLAIMANT, BootstrapOutcome, WaitReason
+from dastlib.workflow.queue_updates import QueueDelta
 from dastlib.workflow.stage_facts import SkillGrowthOutcome, StageFacts
 
 from tests.conftest import instance_layout, write_closer_evidence, write_closing_run
@@ -112,8 +134,8 @@ def _runtime(tmp_path):
     return runtime
 
 
-def _prepared():
-    return {
+def _prepared(**changes):
+    return RunPreparation.model_validate({
         "target": "fixed",
         "scenario_type": "fourth",
         "capabilities": {},
@@ -130,7 +152,8 @@ def _prepared():
         "explore": {"count": 0, "ids": []},
         "auth": {"methods": [], "credentials_store": "read", "missing_account_refs": []},
         "operator_gates": [],
-    }
+        **changes,
+    })
 
 
 def test_attended_stand_menu_recommends_the_freshest_deployed_candidate(monkeypatch):
@@ -187,18 +210,14 @@ def test_aws_backed_blackbox_waits_for_its_session_gate_before_showing_stands(tm
     )
     runtime.load_spec = lambda _name: spec
     runtime.load_valid_spec = lambda _name: spec
-    prepared = _prepared() | {
-        "scenario_type": "blackbox",
-        "aws_profile": "probe-test",
-        "stands": ["qa", "qa2"],
-    }
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: prepared)
+    prepared = _prepared(scenario_type="blackbox", aws_profile="probe-test", stands=["qa", "qa2"])
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: prepared)
     monkeypatch.setattr(snapshot_aws, "discover_aws_account_id", lambda _profile: "")
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
-        application.connection_mod, "drop_connection", _dropped
+        connection_mod, "drop_connection", _dropped
     )
 
     waiting = application.bootstrap(
@@ -238,15 +257,15 @@ def test_an_attended_run_s_connection_answer_is_credited_to_its_operator_not_its
     runtime.load_spec = lambda _name: spec
     runtime.load_valid_spec = lambda _name: spec
     monkeypatch.setattr(
-        application.run_prep_mod, "prepare",
-        lambda *args, **kwargs: _prepared() | {"scenario_type": "blackbox", "stands": ["qa"]},
+        run_prep_mod, "prepare",
+        lambda *args, **kwargs: _prepared(scenario_type="blackbox", stands=["qa"]),
     )
     monkeypatch.setattr(snapshot_aws, "discover_aws_account_id", lambda _profile: "")
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
-        application.connection_mod, "drop_connection", _dropped
+        connection_mod, "drop_connection", _dropped
     )
 
     application.bootstrap(
@@ -299,19 +318,19 @@ def test_dynamic_stand_resolution_admits_the_branch_trigger_aist_sends_and_persi
         trigger={"repository_key": "source", "type": "GIT_BRANCH", "ref": "develop"},
     )
 
-    result = application._resolve_dynamic_stand(runtime, "fixed", context, "run-1", spec=spec)
+    result = launch_document.resolve_dynamic_stand(runtime, context, spec=spec)
 
-    assert result["selected_stand"]["stand_id"] == "qa-2"
-    assert result["selected_stand"]["relation"] == "ancestor"
+    assert result.selected_stand["stand_id"] == "qa-2"
+    assert result.selected_stand["relation"] == "ancestor"
     # Why the other stand lost travels with the resolution: the contract promises a reader that reason.
-    assert result["excluded_stands"] == [
+    assert result.excluded_stands == [
         {"stand_id": "qa-1", "code": "DIVERGENT", "detail": "git relation is divergent"}]
-    assert result["source_commits"] == {"source": "a" * 40}
-    assert result["trigger_resolution"]["resolved_commit"] == "a" * 40
+    assert result.source_commits == {"source": "a" * 40}
+    assert result.trigger_resolution["resolved_commit"] == "a" * 40
     assert len(calls) == 1
 
-    resumed = application._resolve_dynamic_stand(
-        runtime, "fixed", context, "run-1", spec=spec, recorded=result)
+    resumed = launch_document.resolve_dynamic_stand(
+        runtime, context, spec=spec, recorded=result)
 
     assert resumed == result
     assert len(calls) == 1, "resume must reuse the frozen live resolution without querying inventory"
@@ -333,9 +352,9 @@ def test_the_exporter_reads_the_stand_selection_where_the_launcher_writes_it(tmp
         "excluded_stands": [],
     }
 
-    application._initialise_run(
+    launch_document.initialise_run(
         runtime, "run-span", _prepared(), _Spec(),
-        mode="unattended", host_resolution=resolution,
+        mode="unattended", host_resolution=HostResolution.recorded(resolution),
     )
     launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, "run-span"), {})
 
@@ -369,16 +388,16 @@ def test_dynamic_stand_resolver_refusal_is_a_named_bootstrap_failure(tmp_path, m
     )
 
     with pytest.raises(application.BootstrapRefused, match="live stand resolution failed"):
-        application._resolve_dynamic_stand(runtime, "fixed", context, "run-1", spec=spec)
+        launch_document.resolve_dynamic_stand(runtime, context, spec=spec)
 
 
 def test_attended_bootstrap_returns_a_real_gate_and_resumes_the_same_prearmed_run(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
 
     waiting = application.bootstrap(runtime, application.BootstrapRequest(target="fixed", mode="attended"))
@@ -626,9 +645,8 @@ def test_a_launch_document_with_no_host_resolution_refuses_by_naming_what_is_obs
     a host, and the action either way is to relaunch rather than resume.
     """
     monkeypatch.setattr(
-        application, "_resolve_dynamic_stand",
-        lambda *_a, **_k: {"selected_stand": {"mode": "none"}, "trigger_resolution": None,
-                           "source_commits": {}},
+        launch_document, "resolve_dynamic_stand",
+        lambda *_a, **_k: HostResolution(selected_stand={"mode": "none"}),
     )
     runtime, waiting = _armed_launch(tmp_path, monkeypatch)
     launch_path = run_folder.workflow_launch_file(runtime.layout.runs_dir, waiting.run_id)
@@ -708,21 +726,21 @@ def test_phase_zero_dynamic_gate_is_waited_and_resumed_in_the_same_launch_mode(t
         return scenario_base.LaunchPreparation(hosts=("fixed.example",))
 
     scenario.prepare_launch = gated_prepare
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod,
+        connection_mod,
         "raise_connection",
         _raised,
     )
     dropped = []
     monkeypatch.setattr(
-        application.connection_mod,
+        connection_mod,
         "drop_connection",
         lambda mode: dropped.append(mode) or _dropped(mode),
     )
     monkeypatch.setattr(
-        application.gates_mod,
+        gates,
         "resolve",
         lambda *args, **kwargs: (_ for _ in ()).throw(gates.GateUnanswerable("gate needs the operator")),
     )
@@ -737,7 +755,7 @@ def test_phase_zero_dynamic_gate_is_waited_and_resumed_in_the_same_launch_mode(t
     assert dropped == ["direct"]
 
     preparations.clear()
-    monkeypatch.setattr(application.gates_mod, "resolve", lambda *args, **kwargs: (dynamic_gate, "skip-source"))
+    monkeypatch.setattr(gates, "resolve", lambda *args, **kwargs: (dynamic_gate, "skip-source"))
     ready = application.bootstrap(
         runtime,
         application.BootstrapRequest(
@@ -759,20 +777,20 @@ def test_every_fault_after_connection_raise_releases_the_bootstrap_lease(tmp_pat
         with monkeypatch.context() as case_patch:
             runtime = _runtime(tmp_path / fault)
             scenario = _Scenario()
-            case_patch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+            case_patch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
             case_patch.setattr(
                 application.scenarios_registry_mod,
                 "resolve",
                 lambda _kind, _scenario=scenario: _scenario,
             )
             case_patch.setattr(
-                application.connection_mod,
+                connection_mod,
                 "raise_connection",
                 _raised,
             )
             dropped = []
             case_patch.setattr(
-                application.connection_mod,
+                connection_mod,
                 "drop_connection",
                 lambda mode, _log=dropped: _log.append(mode) or _dropped(mode),
             )
@@ -783,7 +801,7 @@ def test_every_fault_after_connection_raise_releases_the_bootstrap_lease(tmp_pat
                     hosts=("fixed.example",), scoped_assets_path="/unreadable/scope.json"
                 )
                 case_patch.setattr(
-                    application.scoped_assets_mod,
+                    scoped_assets_mod,
                     "freeze_or_validate",
                     lambda **kwargs: (_ for _ in ()).throw(RuntimeError("freeze fault")),
                 )
@@ -818,18 +836,18 @@ def test_repeated_already_answered_phase_zero_gate_releases_the_connection(tmp_p
     scenario.prepare_launch = lambda *args, **kwargs: (_ for _ in ()).throw(
         gates.GateRequest("phase-zero-source", detail="still unavailable")
     )
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     dropped = []
     monkeypatch.setattr(
-        application.connection_mod,
+        connection_mod,
         "drop_connection",
         lambda mode: dropped.append(mode) or _dropped(mode),
     )
-    monkeypatch.setattr(application.gates_mod, "resolve", lambda *args, **kwargs: (dynamic_gate, "skip-source"))
+    monkeypatch.setattr(gates, "resolve", lambda *args, **kwargs: (dynamic_gate, "skip-source"))
 
     with pytest.raises(application.BootstrapRefused, match="repeatedly requested"):
         application.bootstrap(
@@ -842,7 +860,7 @@ def test_repeated_already_answered_phase_zero_gate_releases_the_connection(tmp_p
 
 def test_bootstrap_refuses_to_change_the_run_launch_mode_after_a_gate(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
 
     waiting = application.bootstrap(
@@ -864,10 +882,10 @@ def test_bootstrap_refuses_to_change_the_run_launch_mode_after_a_gate(tmp_path, 
 def test_attended_free_form_intent_survives_a_gate_and_becomes_mandatory_work(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
 
     waiting = application.bootstrap(
@@ -899,7 +917,7 @@ def test_attended_free_form_intent_survives_a_gate_and_becomes_mandatory_work(tm
     # the launch record that preceded the snapshot — `_mint_operator_objective_jobs` owns that.
     assert [job for job in workflow.ledger(ready.run_id).jobs if job.origin == "operator"] == []
 
-    workflow.update_queues(ready.run_id, {"verify": {"add": ["finding-1"]}})
+    workflow.update_queues(ready.run_id, {"verify": QueueDelta.requested(add=["finding-1"])})
     verify = next(job for job in workflow.ledger(ready.run_id).jobs if job.queue_name == "verify")
     assert [row.objective for row in verify.validation_requirements] == [
         "Confirm with a second account",
@@ -921,10 +939,10 @@ def test_an_attended_run_still_admits_when_the_driver_reattaches_after_the_snaps
     """
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     waiting = application.bootstrap(
         runtime,
@@ -953,13 +971,13 @@ def test_an_attended_run_still_admits_when_the_driver_reattaches_after_the_snaps
     # silently. Compared against `_intent_row` rather than a literal, which is what pins the two together.
     launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, waiting.run_id), {})
     assert launch["operator_objectives"] == [
-        application._intent_row("operator-objective", "Reach the findings export"),
+        launch_document.intent_row("operator-objective", "Reach the findings export"),
     ]
 
 
 def test_unattended_adapter_cannot_inject_a_free_form_agent_prompt(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
 
     with pytest.raises(application.BootstrapRefused, match="cannot supply free-form"):
@@ -982,11 +1000,11 @@ def _seeded_facts(runs_dir, run_id, **recorded):
 def test_phase_zero_finishes_before_restore_and_snapshot_are_engine_stages(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(engine.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     ready = application.bootstrap(
         runtime,
@@ -1070,10 +1088,10 @@ def test_interactive_resume_keeps_every_invocation_fact_supplied_before_the_conn
         return scenario_base.LaunchPreparation(hosts=tuple(kwargs["prepared"].addresses.values()))
 
     scenario.prepare_launch = prepare_launch
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
 
     waiting = application.bootstrap(
@@ -1127,12 +1145,12 @@ def _armed_launch(tmp_path, monkeypatch, *, hosts=()):
     cases about what a sealed document may hold edit it in between.
     """
     runtime = _runtime(tmp_path)
-    spec = application.targets_mod.TargetSpec.from_mapping(_REGISTERED_SCENARIO_SPEC)
+    spec = targets_mod.TargetSpec.from_mapping(_REGISTERED_SCENARIO_SPEC)
     runtime.load_spec = lambda _name: spec
     runtime.load_valid_spec = lambda _name: spec
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     waiting = application.bootstrap(
         runtime,
@@ -1218,7 +1236,7 @@ def test_a_run_recorded_with_its_hosts_as_one_string_resumes_on_those_hosts(tmp_
 
 def test_bootstrap_refuses_to_change_durable_invocation_scope_on_resume(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
 
     waiting = application.bootstrap(
@@ -1235,7 +1253,7 @@ def test_bootstrap_refuses_to_change_durable_invocation_scope_on_resume(tmp_path
 
 def test_bootstrap_refuses_to_reinterpret_inline_scope_as_a_file_on_resume(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
 
     waiting = application.bootstrap(
@@ -1267,10 +1285,10 @@ def test_legacy_mechanical_output_is_preserved_in_the_durable_operator_log_not_s
         return scenario_base.LaunchPreparation(hosts=("fixed.example",))
 
     scenario.prepare_launch = noisy_prepare
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
 
     ready = application.bootstrap(
@@ -1299,10 +1317,10 @@ def test_bootstrap_cli_stdout_is_exactly_one_machine_response(tmp_path, monkeypa
     scenario.prepare_launch = lambda spec, **kwargs: (
         print("legacy detail that belongs only in AIST") or scenario_base.LaunchPreparation(hosts=("fixed.example",))
     )
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     args = SimpleNamespace(
         run_id="",
@@ -1344,7 +1362,7 @@ def test_a_connection_whose_command_is_not_installed_refuses_the_launch_before_a
 
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
     rows = registry.subcommands()
@@ -1370,7 +1388,7 @@ def test_real_bootstrap_cli_adapter_preserves_wait_and_refusal_protocol(tmp_path
 
     runtime = _runtime(tmp_path)
     rows = registry.subcommands()
-    waiting = application.BootstrapOutcome(
+    waiting = BootstrapOutcome(
         kind="WAIT_GATE",
         run_id="run-1",
         target="fixed",
@@ -1414,17 +1432,17 @@ def test_a_preparation_held_at_a_gate_publishes_against_the_run_it_created(tmp_p
 
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     # A real run, created by a real bootstrap, so its ledger exists to be written to.
     created = application.bootstrap(
         runtime,
         application.BootstrapRequest(target="fixed", mode="attended", connection="direct"),
     ).run_id
-    held = application.BootstrapOutcome(
+    held = BootstrapOutcome(
         kind="WAIT_GATE",
         run_id=created,
         target="fixed",
@@ -1456,7 +1474,7 @@ def test_a_publication_that_reaches_no_ledger_says_so_instead_of_discarding_it(t
     from dastlib.cli import registry
 
     runtime = _runtime(tmp_path)
-    waiting = application.BootstrapOutcome(
+    waiting = BootstrapOutcome(
         kind="WAIT_GATE",
         run_id="no-such-run",
         target="fixed",
@@ -1510,10 +1528,10 @@ def test_real_finalizer_cli_adapter_returns_the_application_outcome(tmp_path, mo
 def test_phase_one_checkpoint_requires_a_structured_restore_postcondition(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
     scenario = _Scenario()
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     ready = application.bootstrap(
         runtime,
@@ -1570,11 +1588,11 @@ def test_phase_one_synchronises_the_sources_of_the_spec_that_actually_crosses_th
     building whatever revision its mirror happened to be on.
     """
     runtime = _runtime(tmp_path)
-    spec = application.targets_mod.TargetSpec.from_mapping(_SOURCE_DRIVEN_SPEC)
+    spec = targets_mod.TargetSpec.from_mapping(_SOURCE_DRIVEN_SPEC)
     runtime.load_spec = lambda _name: spec
     runtime.load_valid_spec = lambda _name: spec
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
         application.sync_runtime_mod, "cmd_restore",
@@ -1632,10 +1650,10 @@ def test_phase_one_does_not_repeat_restore_while_waiting_for_a_scenario_gate(tmp
         return kwargs["launch"]
 
     scenario.prepare_restored = prepare_restored
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: scenario)
     monkeypatch.setattr(
-        application.connection_mod,
+        connection_mod,
         "raise_connection",
         _raised,
     )
@@ -1830,7 +1848,7 @@ def test_filing_a_run_samples_its_tokens_again_as_a_run_that_is_over(tmp_path, m
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     store.add_job(run_id, WorkflowJob(job_id="held", agent_contract="research", agent_execution_version=1,
                                       phase="8", objective="An investigation the run never finished"))
     held = store.claim(run_id, "worker", job_id="held")
@@ -1874,7 +1892,7 @@ def test_spend_that_cannot_be_read_never_stops_a_run_being_filed(tmp_path, monke
 
     state = json.loads((Path(runtime.layout.runs_dir) / run_id / "run-state.json").read_text(encoding="utf-8"))
     assert state["lifecycle"] == record["status"] and plan_models.DastRunState(state["lifecycle"]).terminal
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     assert any(event.operation == "run-filed" for event in store.ledger(run_id).events)
     assert "token usage not" in capsys.readouterr().err
 
@@ -1906,7 +1924,7 @@ def test_a_run_that_recovered_after_being_finalized_is_refiled_as_what_it_became
     state = json.loads((run_dir / "run-state.json").read_text(encoding="utf-8"))
     state.update({"phase": "9", "audit_done": True})
     (run_dir / "run-state.json").write_text(json.dumps(state), encoding="utf-8")
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     for failed in [job for job in store.ledger(run_id).jobs if job.status == "failed"]:
         store.requeue(run_id, failed.job_id)
         claim = store.claim(run_id, "engine", job_id=failed.job_id)
@@ -1962,7 +1980,7 @@ def test_terminal_export_failure_does_not_leave_unexecutable_repair_work(tmp_pat
     """A stopped run reports the failed export; only the live dispatcher may hand constrained repair out."""
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
 
     outcome = application._terminal_stage(
         store,
@@ -1987,7 +2005,7 @@ def test_a_stage_inside_its_retry_delay_still_gets_its_one_terminal_attempt(tmp_
     """
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
 
     first = application._terminal_stage(store, run_id, "phase-8-audit", lambda: 4, StageFacts())
     assert first.status == "failed"
@@ -2016,7 +2034,7 @@ def test_a_terminal_stage_the_finalizer_could_not_attempt_is_not_logged_as_a_sta
     """
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
 
     # The stage reaches the terminal pass already abandoned at its retry bound and with its session
     # lost — the one state the finalizer must report rather than resolve.
@@ -2110,7 +2128,7 @@ def test_the_teardown_callable_records_whether_phase_nine_closed(tmp_path):
     """
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     closer = engine.SKILL_GROWTH_JOB
 
     # The teardown callable reaches only the ledger and the run folder, so the command table the
@@ -2145,9 +2163,9 @@ def test_an_audit_the_finalizer_could_not_attempt_publishes_incomplete_not_faile
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
     audit = handlers.HANDLERS_BY_ID["phase-8-audit"]
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     store.add_job(run_id, stage_execution.stage_job(audit))
-    later = application._store(runtime, run_id, validate_authority=False)
+    later = run_operations.open_store(runtime, run_id, validate_authority=False)
     later.now = lambda: (datetime.datetime.now().astimezone() + datetime.timedelta(hours=1)).isoformat()
     later.claim(run_id, "another-worker", job_id=audit.handler_id)
 
@@ -2171,7 +2189,7 @@ def test_a_terminal_stage_that_succeeded_is_logged_as_completed(tmp_path):
         facts=StageFacts(scenario_counts_surface=False))
 
     assert outcome["operations"]["coverage"]["status"] == "completed"
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     stage_events = [
         row for row in store.ledger(run_id).events
         if "record coverage" in row.message and row.operation.startswith("stage-")
@@ -2194,7 +2212,7 @@ def test_a_terminal_stage_that_really_failed_is_logged_as_a_stage_failure(tmp_pa
         runtime, run_id, callables=_stage_table(reindex_and_audit=lambda: 4), facts=StageFacts())
 
     assert outcome["operations"]["audit"]["status"] == "failed"
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     stage_events = [
         row for row in store.ledger(run_id).events
         if "audit accumulated evidence" in row.message and row.operation.startswith("stage-")
@@ -2222,9 +2240,9 @@ def test_a_stage_held_short_of_its_restart_policy_is_reported_held_not_uncertain
     # whose claim predates this pass, so the row stays RUNNING and the finalizer cannot have it. The
     # second store exists only to date that claim after the finalizer's own clock.
     audit = handlers.HANDLERS_BY_ID["phase-8-audit"]
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     store.add_job(run_id, stage_execution.stage_job(audit))
-    later = application._store(runtime, run_id, validate_authority=False)
+    later = run_operations.open_store(runtime, run_id, validate_authority=False)
     later.now = lambda: (datetime.datetime.now().astimezone() + datetime.timedelta(hours=1)).isoformat()
     later.claim(run_id, "another-worker", job_id=audit.handler_id)
 
@@ -2236,7 +2254,7 @@ def test_a_stage_held_short_of_its_restart_policy_is_reported_held_not_uncertain
     assert attempts == []
     assert outcome["operations"]["audit"]["status"] == "held"
     assert outcome["operations"]["audit"]["detail"].startswith("not attempted:")
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     stage_events = [
         row for row in store.ledger(run_id).events
         if "audit accumulated evidence" in row.message and row.operation.startswith("stage-")
@@ -2253,7 +2271,7 @@ def test_ordinary_dispatch_still_holds_a_failed_stage_inside_its_retry_delay(tmp
     """
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     handler = handlers.HANDLERS_BY_ID["phase-8-audit"]
 
     performed = []
@@ -2283,7 +2301,7 @@ def test_a_held_publish_is_reported_as_uncertain_rather_than_re_driven(tmp_path)
     """
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     store.add_job(run_id, stage_execution.stage_job(handlers.HANDLERS_BY_ID["phase-8-publish"]))
     store.claim(run_id, ENGINE_CLAIMANT, job_id="phase-8-publish")
 
@@ -2378,7 +2396,7 @@ def test_the_teardown_stage_verifies_the_closing_attempt_that_actually_closed_th
                  {"target_id": "fixed", "env_rules": "full"})
 
     # The closer settled on its SECOND attempt, and its evidence says so.
-    store = application.workflow_store_mod.WorkflowStore(
+    store = workflow_store.WorkflowStore(
         str(runs_dir), redactor=ProjectRedactor((), ()), project_root=str(runtime.layout.project_root))
     store.add_job(run_id, WorkflowJob(
         job_id=closer, agent_contract="close", agent_execution_version=1,
@@ -2438,7 +2456,7 @@ def test_a_run_whose_closer_never_settled_does_not_report_its_cleanup_as_verifie
     run_id = _finalizable_run(runtime)
     runs_dir = Path(runtime.layout.runs_dir)
     (runs_dir / run_id / "snapshot").mkdir(parents=True, exist_ok=True)
-    store = application.workflow_store_mod.WorkflowStore(
+    store = workflow_store.WorkflowStore(
         str(runs_dir), redactor=ProjectRedactor((), ()), project_root=str(runtime.layout.project_root))
     store.add_job(run_id, WorkflowJob(
         job_id=engine.SKILL_GROWTH_JOB, agent_contract="close", agent_execution_version=1,
@@ -2478,7 +2496,7 @@ def test_a_terminal_stage_is_judged_by_what_it_established_not_by_an_empty_slate
 def test_finalization_never_repeats_an_interrupted_durability_effect(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
     run_id = _finalizable_run(runtime)
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     handler = application.handlers_mod.HANDLERS_BY_ID["phase-8-publish"]
     store.add_job(run_id, WorkflowJob(
         job_id=handler.handler_id,
@@ -2503,7 +2521,7 @@ def test_finalization_never_repeats_an_interrupted_durability_effect(tmp_path, m
 
 
 def _publish_intent(runtime, run_id):
-    store = application._store(runtime, run_id, validate_authority=False)
+    store = run_operations.open_store(runtime, run_id, validate_authority=False)
     handler = application.handlers_mod.HANDLERS_BY_ID["phase-8-publish"]
     store.add_job(run_id, WorkflowJob(
         job_id=handler.handler_id,
@@ -2710,10 +2728,10 @@ def test_a_credential_the_run_depends_on_is_reported_before_the_run_depends_on_i
         "aws": {"profiles": {"probe-prod": {"source": "sso"}}},
         "atlassian": {"site_url": "https://tracker.example", "jira_credential_ref": "jira-ro"},
     }
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     # The profile's session has expired and the credential store holds nothing for the ref: exactly the
     # state the failing run was in, and the state that produced no log line at all.
@@ -2747,14 +2765,14 @@ def test_a_run_whose_callback_channel_cannot_be_registered_says_so_at_the_start(
     nothing was tested — so the run states it before the checks run, rather than leaving the reason to be
     reconstructed from a run whose blind checks all reported nothing."""
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
-        application.oob_mod, "probe",
-        lambda _runs_dir, _run_id, **_kwargs: application.oob_mod.Channel(
+        oob_mod, "probe",
+        lambda _runs_dir, _run_id, **_kwargs: oob_mod.Channel(
             "", "", "2026-09-10T09:00:00", "unavailable", "the client printed no payload domain"),
     )
 
@@ -2779,18 +2797,18 @@ def test_a_run_whose_callback_channel_cannot_be_registered_says_so_at_the_start(
 def test_a_run_whose_callback_token_cannot_be_read_has_no_channel_and_goes_on(tmp_path, monkeypatch):
     """The plan settles its blind rows on the recorded channel, so the reason has to reach that record."""
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
-    monkeypatch.setattr(application.connection_mod, "raise_connection", _raised)
-    declared = application.org_config_mod.load_org_config
+    monkeypatch.setattr(connection_mod, "raise_connection", _raised)
+    declared = org_config_mod.load_org_config
     monkeypatch.setattr(
-        application.org_config_mod, "load_org_config",
+        org_config_mod, "load_org_config",
         lambda root: {**declared(root), "oob": {"token_ref": "oob"}, "creds_path": str(tmp_path / "absent.json")})
 
     ready = application.bootstrap(
         runtime, application.BootstrapRequest(target="fixed", mode="attended", connection="direct"))
 
-    assert application.oob_mod.run_has_no_channel(runtime.layout.runs_dir, ready.run_id)
+    assert oob_mod.run_has_no_channel(runtime.layout.runs_dir, ready.run_id)
     ledger = workflow_store.WorkflowStore(runtime.layout.runs_dir).ledger(ready.run_id)
     assert any(event.operation == "stage-degraded" and "credentials store cannot be read" in event.message
                for event in ledger.events)
@@ -2800,14 +2818,14 @@ def test_a_reachable_callback_channel_is_stated_without_publishing_a_run_payload
     """The other half. The probe's own domain is not a channel any check uses, so the log names the
     server it reached rather than a host that would read as this run's."""
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
     monkeypatch.setattr(
-        application.oob_mod, "probe",
-        lambda _runs_dir, _run_id, **_kwargs: application.oob_mod.Channel(
+        oob_mod, "probe",
+        lambda _runs_dir, _run_id, **_kwargs: oob_mod.Channel(
             "abc123def456ghi789jkl.oast.example", "abc123def456ghi789jk",
             "2026-09-10T09:00:00", "bound", "registered"),
     )
@@ -2826,19 +2844,19 @@ def test_a_failing_access_preflight_does_not_silence_the_callback_statement(tmp_
     """Two unrelated Phase-0 diagnostics may not share a failure path: an AWS probe that raises would
     otherwise take the callback statement with it, in the run where it matters most."""
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
 
     def exploded(_org, **_kwargs):
         raise RuntimeError("the credentials store is unreadable")
 
-    monkeypatch.setattr(application.access_preflight_mod, "check", exploded)
+    monkeypatch.setattr(access_preflight_mod, "check", exploded)
     monkeypatch.setattr(
-        application.oob_mod, "probe",
-        lambda _runs_dir, _run_id, **_kwargs: application.oob_mod.Channel(
+        oob_mod, "probe",
+        lambda _runs_dir, _run_id, **_kwargs: oob_mod.Channel(
             "abc123def456ghi789jkl.oast.example", "abc123def456ghi789jk",
             "2026-09-10T09:00:00", "bound", "registered"),
     )
@@ -2858,16 +2876,16 @@ def test_a_callback_probe_that_raises_is_recorded_and_does_not_end_the_run(tmp_p
     """A diagnostic that fails proves nothing about the channel, and a run refused by its own diagnostic
     tests nothing at all."""
     runtime = _runtime(tmp_path)
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *args, **kwargs: _prepared())
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised
+        connection_mod, "raise_connection", _raised
     )
 
     def exploded(_runs_dir, _run_id, **_kwargs):
         raise RuntimeError("the artifact tree is read-only")
 
-    monkeypatch.setattr(application.oob_mod, "probe", exploded)
+    monkeypatch.setattr(oob_mod, "probe", exploded)
 
     ready = application.bootstrap(
         runtime,
@@ -2884,14 +2902,14 @@ def test_a_callback_probe_that_raises_is_recorded_and_does_not_end_the_run(tmp_p
 def _bootstrap_clean(runtime, monkeypatch, prepared):
     """Bootstrap with the Phase-0 diagnostics stubbed to a clean, deterministic state, so only the
     account statement under test can produce a `stage-degraded` event."""
-    monkeypatch.setattr(application.run_prep_mod, "prepare", lambda *a, **k: prepared)
+    monkeypatch.setattr(run_prep_mod, "prepare", lambda *a, **k: prepared)
     monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
     monkeypatch.setattr(
-        application.connection_mod, "raise_connection", _raised)
-    monkeypatch.setattr(application.access_preflight_mod, "check", lambda _org, **_k: [])
+        connection_mod, "raise_connection", _raised)
+    monkeypatch.setattr(access_preflight_mod, "check", lambda _org, **_k: [])
     monkeypatch.setattr(
-        application.oob_mod, "probe",
-        lambda _runs_dir, _run_id, **_k: application.oob_mod.Channel(
+        oob_mod, "probe",
+        lambda _runs_dir, _run_id, **_k: oob_mod.Channel(
             "abc123def456ghi789jkl.oast.example", "abc123def456ghi789jk",
             "2026-09-10T09:00:00", "bound", "registered"))
     ready = application.bootstrap(
@@ -2903,9 +2921,8 @@ def test_a_run_states_the_operator_supplied_accounts_it_will_not_provision(tmp_p
     """An operator-supplied account whose key is absent is not provisioning work, so the run proceeds —
     but the gap is stated once at the start, named, rather than left to reconstruct from the scatter of
     inconclusive checks that need it. This is the whole point of the event, so it is protected."""
-    prepared = _prepared()
-    prepared["auth"] = {**prepared["auth"],
-                        "unprovisionable_account_refs": ["lic-admin@test", "lic-user@test"]}
+    prepared = _prepared(auth={
+        "credentials_store": "read", "unprovisionable_account_refs": ["lic-admin@test", "lic-user@test"]})
 
     ledger = _bootstrap_clean(_runtime(tmp_path), monkeypatch, prepared)
 

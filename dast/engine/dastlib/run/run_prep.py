@@ -73,7 +73,7 @@ def _operator_gates(scenario_type):
 
 def prepare(
     target_name, *, tier="", run_type="", stand="", scope_hosts=(), settings, history_db, load_valid_spec
-):
+) -> RunPreparation:
     """Resolve launch facts or raise ``RunPrepRefused`` for an invalid target.
 
     `scope_hosts` are the hosts the operator named. They resolve THROUGH the spec rather than beside
@@ -97,10 +97,7 @@ def prepare(
     capabilities = spec.capabilities(resolved.tier, scenario_type=scenario_type).model_dump(
         by_alias=True, exclude_unset=True
     )
-    capabilities["has_tracker"] = bool(
-        settings.org.get("tracker")
-        and spec.has_tracker_queries
-    )
+    capabilities["has_tracker"] = spec.consults_tracker(settings.org)
     decided_type, type_basis = snapshot_runtime_mod.decide_run_type(run_type, history_db=history_db)
     stands = spec.scannable_stand_ids(resolved.tier)
     # The stand this run prepared, resolved once: the account keys and the payload must name the same one.
@@ -123,7 +120,7 @@ def prepare(
     floor_ids = [planned.id for planned in scenario.declared_floor(spec, environment=resolved)]
     explore_ids = [planned.id for planned in scenario.declared_menu(spec, environment=resolved)]
 
-    payload = RunPreparation.model_validate(
+    return RunPreparation.model_validate(
         {
             "target": target_name,
             "scenario_type": scenario_type,
@@ -163,4 +160,3 @@ def prepare(
             "operator_gates": _operator_gates(scenario_type),
         }
     )
-    return payload.model_dump(by_alias=True, exclude_unset=True)

@@ -1,6 +1,30 @@
-"""How a run's phases are shown to a reader: which ones, and under which name."""
+"""The phases a run moves through, and how they are shown to a reader."""
 
-from dastlib.domain.plan_models import RunPhase
+from enum import StrEnum
+
+
+class RunPhase(StrEnum):
+    """The ordered phases a run moves through.
+
+    The member's value is the id stored in artifacts and matched by the engine; `run_phases.phase_name`
+    gives the reader-facing wording. `PROD_VALIDATION` sits between
+    verify and audit, which is why its id is not a whole number.
+    """
+
+    SPEC = "0"
+    AUTH = "1"
+    SNAPSHOT = "2"
+    PRECONDITIONS = "3"
+    PLAN = "4"
+    DEPTH = "6"
+    VERIFY = "7"
+    PROD_VALIDATION = "7b"
+    AUDIT = "8"
+    TEARDOWN = "9"
+
+#: Accepted phase values for state updates, in order. Stored state remains permissive on read.
+#: Values, not members: this is also argparse `choices`, whose refusal prints each one with `repr`.
+PHASES = tuple(phase.value for phase in RunPhase)
 
 #: The phases a reader sees as part of a later one: together they get the run ready to check anything.
 _SHOWN_WITHIN = {

@@ -8,8 +8,9 @@ import re
 
 from pydantic import ConfigDict, field_validator
 
-from dastlib.domain import plan_models as plan_models_mod, workflow_models as workflow_models_mod
-from dastlib.domain.plan_models import PlanSection, RunPhase
+from dastlib.domain import plan_models as plan_models_mod, run_phases, workflow_models as workflow_models_mod
+from dastlib.domain.plan_models import PlanSection
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import (
     AgentContractName,
     CoreJob,
@@ -100,7 +101,7 @@ def agent_jobs(ledger, phase):
     queued there, and work nobody hands out is work the run reports done without doing. Handing out in
     phase order also means the oldest open wave drains before a later phase's does.
     """
-    reached = plan_models_mod.PHASES.index(phase)
+    reached = run_phases.PHASES.index(phase)
 
     def priority(job):
         # Phase 6's business order is semantic, not the accident of which minting function appended a
@@ -115,15 +116,15 @@ def agent_jobs(ledger, phase):
         }.get(getattr(job, "plan_section", ""), 2)
         if job.job_id == CoreJob.DISCOVERY:
             channel = 2
-        return plan_models_mod.PHASES.index(job.phase), channel
+        return run_phases.PHASES.index(job.phase), channel
 
     return sorted(
         (
             job
             for job in ledger.jobs
             if job.executor != JobExecutor.ENGINE
-            and job.phase in plan_models_mod.PHASES
-            and plan_models_mod.PHASES.index(job.phase) <= reached
+            and job.phase in run_phases.PHASES
+            and run_phases.PHASES.index(job.phase) <= reached
         ),
         key=priority,
     )

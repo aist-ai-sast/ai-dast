@@ -321,11 +321,7 @@ def with_terminal_metadata(report, *, delivery_quality, audit_state, findings_co
     the envelope assembled before the run's last sessions spent."""
     if not isinstance(report, dict):
         raise ValueError("terminal report must be an object")
-    existing = report.get("dast_run_metadata")
-    if not isinstance(existing, dict):
-        raise ValueError("terminal report metadata must be an object")
-    known = set(RunMetadata.model_fields)
-    metadata = RunMetadata(**{key: value for key, value in existing.items() if key in known})
+    metadata = RunMetadata.of_report(report)
     metadata.delivery_quality = delivery_quality
     metadata.audit_state = audit_state
     metadata.findings_complete = bool(findings_complete)
@@ -338,7 +334,7 @@ def with_terminal_metadata(report, *, delivery_quality, audit_state, findings_co
         "operator_actions_truncated",
     ):
         setattr(metadata, key, operator_summary.get(key))
-    merged = dict(existing)
+    merged = dict(report["dast_run_metadata"])
     for key in (
         "operator_actions_persisted",
         "operator_actions",

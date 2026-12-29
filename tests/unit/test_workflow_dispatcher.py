@@ -12,8 +12,9 @@ import pytest
 from dastlib import finding_sidecar, kernel as kernel_mod, run_folder
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import RecordedCheckResults
-from dastlib.domain.plan_models import PHASES, PlanRow, RunPhase, RunState
+from dastlib.domain.plan_models import PlanRow, RunState
 from dastlib.domain.queue_review_models import QuestionRuling
+from dastlib.domain.run_phases import PHASES, RunPhase
 from dastlib.domain.workflow_models import (
     REPAIR_SCOPE,
     FailureCause,
@@ -39,17 +40,18 @@ from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import (
     agent_input_context as agent_input_context_mod,
     agent_input_projection as agent_input_projection_mod,
-    application as application_mod,
     engine as engine_mod,
     engine_jobs as engine_jobs_mod,
     engine_review as engine_review_mod,
     facts as facts_mod,
     gates as gates_mod,
     handlers as handlers_mod,
+    launch_document,
     scenario_steps as scenario_steps_mod,
 )
 from dastlib.workflow.engine_models import DecisionTraceNeed, WaitReason
 from dastlib.workflow.errors import JobInvalid
+from dastlib.workflow.queue_updates import QueueDelta
 from dastlib.workflow.report_withdrawal import withdraw_replaced
 from dastlib.workflow.stage_facts import SkillGrowthOutcome, StageFacts
 from dastlib.workflow.store import WorkflowRunInvalid
@@ -1345,7 +1347,7 @@ def test_an_objective_is_not_declared_by_a_run_that_never_works_its_phase(tmp_pa
         {
             "hosts": ["https://prod.example.test"],
             "operator_objectives": [
-                application_mod._intent_row("operator-objective", "Reach the findings export"),
+                launch_document.intent_row("operator-objective", "Reach the findings export"),
             ],
         }
     )
@@ -1389,7 +1391,7 @@ def test_an_operator_objective_becomes_handed_out_research_scoped_to_the_sealed_
     """
     runs_dir, run_id = _runs(tmp_path)
     run_dir = runs_dir / run_id
-    objective = application_mod._intent_row("operator-objective", "Reach the findings export")
+    objective = launch_document.intent_row("operator-objective", "Reach the findings export")
     launch = json.loads((run_dir / "work" / "launch.json").read_text(encoding="utf-8"))
     launch.update(
         {
@@ -1899,7 +1901,7 @@ def test_a_queue_job_of_a_later_phase_waits_for_the_phase_it_belongs_to(tmp_path
         },
     )
     store = _store(runs_dir)
-    store.update_queues(run_id, {"report": {"add": ["CORS-1"]}})
+    store.update_queues(run_id, {"report": QueueDelta.requested(add=["CORS-1"])})
 
     decision = _drive(store, run_id, _Stages(runs_dir, run_id))
 
@@ -3080,7 +3082,7 @@ def test_a_report_is_not_asked_for_a_finding_another_report_carries(tmp_path):
     (runs_dir / run_id / "check_results.json").write_text(json.dumps([left, keeper]), encoding="utf-8")
 
     with pytest.raises(JobInvalid, match="written up in the report on origin"):
-        _store(runs_dir).update_queues(run_id, {"report": {"add": ["alias"]}})
+        _store(runs_dir).update_queues(run_id, {"report": QueueDelta.requested(add=["alias"])})
 
 
 def _settle_without_output(store, run_id, claim):
@@ -3904,8 +3906,8 @@ def test_phase_eight_records_coverage_before_it_hands_out_the_first_report(tmp_p
     store = _store(runs_dir)
     _settled_stage(store, run_id, "phase-2-selftest", phase="2")
     for queue in ("verify", "prodval"):
-        store.update_queues(run_id, {queue: {"add": ["confirmed issue"], "remove": ()}}, origin="engine")
-        store.update_queues(run_id, {queue: {"add": (), "remove": ["confirmed issue"]}}, origin="engine")
+        store.update_queues(run_id, {queue: QueueDelta.requested(add=["confirmed issue"], remove=())}, origin="engine")
+        store.update_queues(run_id, {queue: QueueDelta.requested(add=(), remove=["confirmed issue"])}, origin="engine")
     stages = _Stages(runs_dir, run_id)
 
     decision = _advance(store, run_id, stages)

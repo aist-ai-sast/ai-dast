@@ -6,7 +6,8 @@ import re
 
 from dastlib import kernel as kernel_mod
 from dastlib.domain import host_scope as host_scope_mod
-from dastlib.domain.plan_models import SETTLED_PLAN_ROW_STATUSES, CoverageUnit, RunPhase, SurfaceCoverage
+from dastlib.domain.plan_models import SETTLED_PLAN_ROW_STATUSES, CoverageUnit, SurfaceCoverage
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.stand_models import StandOption
 from dastlib.domain.workflow_models import AgentContractName, DerivedQueueName, JobPurpose, OutputKind
 from dastlib.scenarios.base import (
@@ -41,10 +42,10 @@ def describe_stands(spec, *, prepared, context, gate):
     as declared, without their AWS facts."""
     services = context.runtime_services()
     try:
-        return services.describe_aws_stands(spec, prepared.get("stands") or ())
+        return services.describe_aws_stands(spec, prepared.stands)
     except services.aws_session_unavailable as unavailable:
         if gate.name in services.answered_gates(context.runs_dir, context.run_id):
-            return [StandOption.of(stand) for stand in prepared.get("stands") or ()]
+            return [StandOption.of(stand) for stand in prepared.stands]
         raise GateRequest(gate.name, detail=str(unavailable)) from unavailable
 
 

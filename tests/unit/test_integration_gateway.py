@@ -21,7 +21,7 @@ from dastlib.gateway import (
     supervisor as run_supervisor,
 )
 from dastlib.gateway.finalization_service import RunFinalization
-from dastlib.gateway.stand_resolution import UnselectedStand
+from dastlib.gateway.stand_resolution import NoStand
 from dastlib.observability import logs as logs_mod, token_usage
 from dastlib.onboarding import runtime as onboarding_runtime
 from dastlib.onboarding.resources import ResourceStore
@@ -252,18 +252,18 @@ def test_a_redeploy_grants_the_queue_capability_it_declares_and_withdraws_the_on
 
     record, _token, _changed = integrators_mod.ensure(conn, **common, capabilities=["queue:read"])
     assert integrators_mod.target_allowed(record, "acme-backend")
-    assert "queue:read" in record["capabilities"], "a declared capability reaches the deployed integrator"
-    assert "queue:control" not in record["capabilities"], "and one never declared is never granted"
+    assert "queue:read" in record.capabilities, "a declared capability reaches the deployed integrator"
+    assert "queue:control" not in record.capabilities, "and one never declared is never granted"
 
     record, _token, changed = integrators_mod.ensure(
         conn, **common, capabilities=["queue:read", "queue:control"],
     )
-    assert changed and set(record["capabilities"]) == {"queue:read", "queue:control"}
+    assert changed and set(record.capabilities) == {"queue:read", "queue:control"}
 
     record, _token, changed = integrators_mod.ensure(conn, **common, capabilities=["queue:read"])
     conn.close()
     assert changed, "withdrawing one is a change the redeploy must apply"
-    assert record["capabilities"] == ["queue:read"], "a capability the deployment stopped declaring is gone"
+    assert record.capabilities == ["queue:read"], "a capability the deployment stopped declaring is gone"
 
 
 def _auth(public_id, secret):
@@ -275,7 +275,7 @@ def _queue_run(gateway, public_id):
     connection = gateway.RUNTIME.open_connection()
     owner = integrators_mod.get_by_public_id(connection, public_id)
     history_store.insert_integration_run(
-        connection, run_id, integrator_id=owner["id"], integrator_public_id=public_id,
+        connection, run_id, integrator_id=owner.id, integrator_public_id=public_id,
         target="acme-backend", tier="test", depth="light", status="running",
         created_at="2026-10-16T00:00:00Z",
     )
@@ -1807,7 +1807,7 @@ def test_the_last_line_about_a_run_says_how_it_ended_and_what_it_produced(isolat
 
     # And it reaches the event an integrator reads, for the commonest failure of all: a session that ended
     # without producing what a terminal result needs.
-    RunFinalization(runtime, run_id, "correlation-1", "acme-backend", UnselectedStand.none()).finalize("error")
+    RunFinalization(runtime, run_id, "correlation-1", "acme-backend", NoStand()).finalize("error")
     conn = runtime.history_db.connect()
     try:
         recorded = conn.execute(

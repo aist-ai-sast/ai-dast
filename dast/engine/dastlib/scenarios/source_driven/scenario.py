@@ -8,7 +8,7 @@ from dastlib import (
     integration_contract as integration_contract_mod,
     layout as layout_mod,
 )
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import (
     AgentContractName,
     EventLevel,
@@ -73,8 +73,8 @@ def resolve_dynamic_stand(spec, *, context, project_root, repos, services, recor
 
     `stand` is the only one that may answer, when the launch names it.
     """
-    if isinstance(recorded, dict) and recorded.get("selected_stand"):
-        return dict(recorded)
+    if recorded is not None and recorded.selected_stand:
+        return recorded
     return services.resolve_dynamic_stand(
         spec,
         context,

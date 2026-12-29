@@ -59,6 +59,19 @@ class ArtifactRead(ArtifactModel):
     reads: Count = 0
 
 
+class ClosedPhase(ArtifactModel):
+    """What the phase a run last left cost, as `token-usage.json` keeps it under `last_closed_phase`."""
+
+    phase: Text = ""
+    name: Text = ""
+    #: The transition that closed the phase; a reader publishes one record per value.
+    at: Text = ""
+    calls: Count = 0
+    tokens: Count = 0
+    #: Of everything the run had spent by then.
+    share_percent: Count = 0
+
+
 class RunEconomy(ArtifactModel):
     """What one check cost a run, and the harness overheads that inflate that figure.
 

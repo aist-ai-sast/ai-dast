@@ -8,7 +8,7 @@ import sqlite3
 from dastlib import (
     prepared_runbook,
     run_folder,
-    tracker as tracker_mod,
+    tracker_publication,
 )
 from dastlib.domain import (
     agent_execution_models,
@@ -434,7 +434,7 @@ def _apply_report_result(context, payload, _prepared):
     finding = published.finding
     # After the local report exists and before the job claims `tracker-record:inputs`: the host owns
     # this write so a lost response cannot create the issue twice.
-    tracker_mod.publish_report_issue(
+    tracker_publication.publish_report_issue(
         context.layout, context.run_id, context.job, finding.model_dump(mode="json", exclude_unset=True),
     )
     # The finding says which of its fields carries the grade. The production status is named because whether

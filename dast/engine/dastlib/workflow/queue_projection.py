@@ -5,9 +5,7 @@ queue and what each command does to the ledger. The two halves share the run's l
 and nothing else, and they change for different reasons: this one when a consumer needs to see
 something more about a row, that one when an operator is given something more to do.
 
-`_planned_queue_jobs` is read by both and belongs to neither — it answers what work the run owes —
-so it stays on the store beside its public sibling, and this mixin reaches it the way every mixin
-in this store reaches the others.
+What work the run owes is read by both and belongs to neither; it is `store_owed`'s.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ import collections
 import dataclasses
 
 from dastlib.domain import queue_edit_fields
-from dastlib.domain.plan_models import SECTION_PHASE
 from dastlib.domain.queue_control_models import (
     QueueAction,
     QueueCounts,
@@ -49,7 +46,6 @@ from dastlib.workflow import (
     queue_descriptor,
     queue_presentation,
     queue_subjects,
-    queue_updates,
     skill_arguments,
 )
 from dastlib.workflow.engine_models import WaitReason
@@ -210,7 +206,7 @@ class WorkflowQueueProjectionMixin:
         # One parse of this run's verdicts for the whole page: the planned rows and the subjects on
         # the rows that survive are then two readings of one artifact rather than of two moments.
         results = check_publication.projected_recorded_results(self.runs_dir, run_id)
-        planned = self._planned_queue_jobs(run_id, ledger, results=results)
+        planned = self._owed_jobs(run_id, ledger, results=results)
         subjects = queue_subjects.SubjectResolver(self.runs_dir, run_id, results=results)
         # The token collector's published sample: the one source of every token figure on the page.
         report = token_usage.read(self.runs_dir, run_id).by_shown_phase()
@@ -266,13 +262,6 @@ class WorkflowQueueProjectionMixin:
             uncovered=sum(row.status in UNCOVERED_JOB_STATUSES for row in ledger.jobs),
         )
 
-
-    def _phases_work_arises_in(self, run_id):
-        """The shown phases whose work the run derives as it goes: checks from its plan, queues from its verdicts."""
-        spec, scenario = self._armed_target(run_id)
-        owed = queue_updates.owed_queues(self.runs_dir, run_id, scenario, spec)
-        queues = (phase for phase, queue in queue_updates.QUEUE_PHASES.items() if queue in owed)
-        return frozenset(shown_phase(phase) for phase in (*SECTION_PHASE.values(), *queues))
 
     def _job_rows(self, run_id, ledger, planned, *, work_subjects, decisions, terminal, report):
         execution = session_registry.execution_by_job(self.runs_dir, run_id)

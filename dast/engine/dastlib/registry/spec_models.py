@@ -682,6 +682,12 @@ class TrackerQuery(StrictClosedSpecModel):
     require_asset_match: bool = False
     jql: str = Field(min_length=1)
 
+    @classmethod
+    def armed(cls, stored) -> TrackerQuery:
+        """A query as a run's armed spec holds it: admitted at its launch, so not judged by today's rules."""
+        return cls.model_construct(id=str(stored.get("id") or ""), purposes=list(stored.get("purposes") or ()),
+                                   jql=str(stored.get("jql") or ""))
+
     @field_validator("id")
     @classmethod
     def _valid_id(cls, value: str) -> str:

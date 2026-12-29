@@ -9,7 +9,7 @@ from typing import Any
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import OperatorClassification, OperatorImpact
 from dastlib.run import lifecycle as lifecycle_mod
 from dastlib.workflow import handlers as handlers_mod

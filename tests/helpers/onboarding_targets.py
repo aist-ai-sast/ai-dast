@@ -29,12 +29,13 @@ def onboarding_integrator(runtime, *, name="research", targets=()) -> str:
             connection, name=name, cidrs=[], targets=list(targets), policy=integrators.merge_policy({}),
             expires_at=None, now=runtime.now(), capabilities=["targets:onboard"],
         )
-    return str(owner["id"])
+    return str(owner.id)
 
 
 def onboarding_document(runtime, task) -> dict:
     """The document the gateway serves the task's owner."""
-    owner = {"id": int(task.owner), "capabilities": ["targets:onboard"]}
+    with runtime.open_connection() as connection:
+        owner = next(row for row in integrators.list_integrators(connection) if row.id == int(task.owner))
     return onboarding_service.read(runtime, owner, task.id)["document"]
 
 

@@ -16,12 +16,14 @@ from dastlib.findings import run_insights as run_insights_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     check_backlog as check_backlog_mod,
+    check_budget,
     plan_state as plan_state_mod,
     plan_values as plan_values_mod,
 )
 from dastlib.store import db_schema as db_schema_mod, history_store as history_store_mod
 from dastlib.workflow import (
     agent_result_evidence as agent_result_evidence_mod,
+    run_operations,
 )
 
 from tests.conftest import instance_layout
@@ -62,21 +64,21 @@ def test_resolve_budget_prefers_launch_param_then_spec_then_org_then_engine():
     without_spec = targets_mod.TargetSpec.from_mapping({})
 
     # 1. a positive launch parameter wins over everything.
-    assert check_backlog_mod.resolve_budget(with_spec, {"max_checks_per_run": 3}, org_default=50) == 3
+    assert check_budget.resolve_budget(with_spec, {"max_checks_per_run": 3}, org_default=50) == 3
     # 2. no parameter -> the target's own ceiling.
-    assert check_backlog_mod.resolve_budget(with_spec, {}, org_default=50) == 7
+    assert check_budget.resolve_budget(with_spec, {}, org_default=50) == 7
     # 3. no target ceiling -> the org default (from org.yaml, the single home of the number).
-    assert check_backlog_mod.resolve_budget(without_spec, {}, org_default=50) == 50
+    assert check_budget.resolve_budget(without_spec, {}, org_default=50) == 50
     # 4. nothing declared anywhere -> None, meaning no cap (the pre-feature behavior). The engine keeps
     #    no copy of the default; there is no built-in number to fall back to.
-    assert check_backlog_mod.resolve_budget(without_spec, {}, org_default=None) is None
+    assert check_budget.resolve_budget(without_spec, {}, org_default=None) is None
     # a null/zero parameter is "unset", not a zero ceiling.
-    assert check_backlog_mod.resolve_budget(with_spec, {"max_checks_per_run": None}, org_default=50) == 7
+    assert check_budget.resolve_budget(with_spec, {"max_checks_per_run": None}, org_default=50) == 7
 
 
 def test_no_configured_budget_keeps_the_whole_worklist(tmp_path):
     # None (nothing set the cap) means no deferral — the run populates everything.
-    kept, deferred = check_backlog_mod.apply_budget(budget=None, already_populated=0, ordered_pending=list(range(50)))
+    kept, deferred = check_budget.apply_budget(budget=None, already_populated=0, ordered_pending=list(range(50)))
     assert kept == list(range(50))
     assert deferred == []
 
@@ -85,14 +87,14 @@ def test_no_configured_budget_keeps_the_whole_worklist(tmp_path):
 
 
 def test_apply_budget_caps_the_total_and_defers_the_rest():
-    kept, deferred = check_backlog_mod.apply_budget(budget=5, already_populated=0, ordered_pending=list(range(8)))
+    kept, deferred = check_budget.apply_budget(budget=5, already_populated=0, ordered_pending=list(range(8)))
     assert kept == [0, 1, 2, 3, 4]
     assert deferred == [5, 6, 7]
 
 
 def test_apply_budget_counts_work_already_populated_this_run():
     # Two checks already ran this run, so a budget of 5 leaves room for three more.
-    kept, deferred = check_backlog_mod.apply_budget(budget=5, already_populated=2, ordered_pending=list(range(6)))
+    kept, deferred = check_budget.apply_budget(budget=5, already_populated=2, ordered_pending=list(range(6)))
     assert kept == [0, 1, 2]
     assert deferred == [3, 4, 5]
 
@@ -241,7 +243,7 @@ def test_the_room_for_proposed_checks_counts_the_floor_and_what_was_already_admi
 
     def room(limit):
         spec = targets_mod.TargetSpec.from_mapping({"checks": {"max_per_run": limit}})
-        return check_backlog_mod.remaining_capacity(str(tmp_path), "run-1", ledger, spec=spec, plan=plan)
+        return check_budget.remaining_capacity(str(tmp_path), "run-1", ledger, spec=spec, plan=plan)
 
     assert room(5) == 0
     assert room(8) == 3
@@ -288,7 +290,6 @@ def test_an_admitted_discovery_lead_is_minted_reading_the_repository_it_names(tm
     from dastlib.domain import artifact_models
     from dastlib.domain.workflow_models import WorkflowJob
     from dastlib.secret_scrub import ProjectRedactor
-    from dastlib.workflow import application as application_mod
 
     run_id = "2026-09-05_qa_deep_source"
     (tmp_path / "runs" / run_id / "plan").mkdir(parents=True)
@@ -306,7 +307,7 @@ def test_an_admitted_discovery_lead_is_minted_reading_the_repository_it_names(tm
     plan_values_mod.bind_plan_values(layout.runs_dir, run_id, layout, targets_mod.TargetSpec.from_mapping({
         "name": "source", "sources": [{"repo": "compute", "path": "handler"}, {"repo": "shared", "path": "nx"}],
     }))
-    store = application_mod.workflow_store(
+    store = run_operations.workflow_store(
         layout, load_spec=lambda _name: None, redactor=ProjectRedactor((), ()), validate_authority=False,
     )
     store.ensure_ledger(run_id)

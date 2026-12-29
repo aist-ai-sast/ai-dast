@@ -580,7 +580,7 @@ def test_operator_change_or_revocation_stops_the_old_research_turn(isolated_dast
         else:
             with worker.runtime.open_connection() as connection:
                 owner = integrators.get_by_name(connection, "research")
-                integrators.update(connection, owner["token_public_id"], capabilities=[], now=worker.runtime.now())
+                integrators.update(connection, owner.token_public_id, capabilities=[], now=worker.runtime.now())
 
     session.during = during
     result = worker.run_once()

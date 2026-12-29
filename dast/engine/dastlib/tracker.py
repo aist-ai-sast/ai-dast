@@ -8,24 +8,19 @@ import os
 import re
 import sys
 from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
 
 from dastlib import (
     atlassian as atlassian_mod,
-    finding_sidecar,
     kernel as kernel_mod,
-    org_config,
     run_folder,
     secret_scrub as secret_scrub_mod,
 )
 from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.artifact_models import TrackerSyncStatus as _SYNC
-from dastlib.domain.check_result_models import ResultAddress, VerdictStatus
 from dastlib.domain.resolved_target_models import ResolvedTarget
-from dastlib.domain.workflow_models import RequiredOutput
-from dastlib.findings import check_publication as check_publication_mod
-from dastlib.registry.spec_models import TrackerAssets, TrackerPublication
-from dastlib.run import lifecycle, scoped_assets as scoped_assets_mod
-from dastlib.scenarios import registry as scenarios_registry_mod
+from dastlib.registry.spec_models import TrackerAssets, TrackerQuery
+from dastlib.run import scoped_assets as scoped_assets_mod
 
 #: Issue-tracker paging, used when the organisation states none. Named rather than written at the use
 #: site so an organisation file and a test read the engine's number instead of restating it.
@@ -35,27 +30,6 @@ DEFAULT_MAX_ISSUES_PER_QUERY = 1000
 ASSET_CLAUSE = "${asset_clause}"
 KEY_CLAUSE = "${key_clause}"
 JIRA_FIELDS = ["summary", "description", "status", "priority", "updated", "issuetype", "project", "labels"]
-
-
-class TrackerRecordConflict(ValueError):
-    """The finding was already bound to a different external issue."""
-
-
-@dataclass(frozen=True)
-class TrackerRecord:
-    finding: str
-    key: str
-    url: str
-    recorded_at: str
-    source_verdict_id: str = ""
-
-
-@dataclass(frozen=True)
-class TrackerRecordPublication:
-    record: TrackerRecord
-    path: str
-    rows: tuple[dict, ...]
-    already_present: bool
 
 
 @dataclass(frozen=True)
@@ -229,358 +203,129 @@ def _request_groups(asset_bindings: list[tuple[str, str]]) -> list[tuple[str, li
     ]
 
 
-def _run_tracker_query(
-    query,
-    *,
-    client,
-    client_failure,
-    asset_terms,
-    asset_bindings,
-    page_size,
-    issue_limit,
-) -> TrackerQueryOutcome:
-    query_id = str(query.get("id") or "")
-    match = TrackerMatch("", query_id, tuple(query.get("purposes") or ()))
-    request_records = []
-    issues = _IssueLedger()
-    failures = []
-    groups = (
-        _request_groups(asset_bindings)
-        if ASSET_CLAUSE in str(query.get("jql") or "")
-        else [("", asset_terms)]
-    )
-    if not groups:
-        groups = [("", [])]
-    selected_keys = []
-    try:
-        if client is None:
-            raise atlassian_mod.AtlassianError(client_failure)
-        combined_jql = render_jql(str(query.get("jql") or ""), asset_terms)
-        raw_issues = client.jira_search(
-            combined_jql,
-            fields=JIRA_FIELDS,
-            page_size=page_size,
-            limit=issue_limit + 1,
+class TrackerRequestKind(StrEnum):
+    """What one Jira request of a query was asked for."""
+
+    #: Which issues the query returns at all.
+    SELECTION = "selection"
+    #: Which of those issues are about one asset.
+    ATTRIBUTION = "attribution"
+
+
+@dataclass(frozen=True)
+class TrackerRequest:
+    """One Jira request, as the run's artifact records it."""
+
+    kind: TrackerRequestKind
+    asset: str = ""
+    issue_count: int = 0
+    truncated: bool = False
+    jql: str = ""
+    error: str | None = None
+
+    @property
+    def status(self) -> _SYNC:
+        if self.error is not None:
+            return _SYNC.FAILED
+        return _SYNC.PARTIAL if self.truncated else _SYNC.COMPLETE
+
+    def to_wire(self) -> dict:
+        record = {"kind": self.kind.value, "asset": self.asset, "status": self.status.value,
+                  "issue_count": self.issue_count}
+        if self.error is not None:
+            return record | {"error": self.error}
+        return record | {"jql_sha256": hashlib.sha256(self.jql.encode()).hexdigest(), "truncated": self.truncated}
+
+
+class _TrackerQueryRun:
+    """One reviewed query against Jira: the issues it selects, then which asset each of them is about."""
+
+    def __init__(self, query: TrackerQuery, *, client, client_failure, asset_terms, asset_bindings, page_size,
+                 issue_limit):
+        self.query = query
+        self.client = client
+        self.client_failure = client_failure
+        self.asset_terms = asset_terms
+        self.groups = _request_groups(asset_bindings) if ASSET_CLAUSE in query.jql else [("", asset_terms)]
+        self.page_size = page_size
+        self.issue_limit = issue_limit
+        self.match = TrackerMatch("", query.id, tuple(str(purpose) for purpose in query.purposes))
+        self.issues = _IssueLedger()
+        self.requests: list[TrackerRequest] = []
+        self.failures: list[str] = []
+
+    def outcome(self) -> TrackerQueryOutcome:
+        self._select()
+        selected = list(self.issues)
+        for asset, terms in (self.groups or [("", [])]) if selected else ():
+            self._attribute(asset, terms, selected)
+        statuses = [request.status for request in self.requests]
+        usable = any(status.value in _SYNC.usable() for status in statuses)
+        incomplete = any(status is not _SYNC.COMPLETE for status in statuses)
+        status = _SYNC.COMPLETE if not incomplete else _SYNC.PARTIAL if usable else _SYNC.FAILED
+        return TrackerQueryOutcome(
+            record={
+                "id": self.query.id,
+                "purposes": list(self.match.purposes),
+                "status": status.value,
+                "issue_count": len(self.issues),
+                "truncated": any(request.truncated for request in self.requests),
+                "requests": [request.to_wire() for request in self.requests],
+            },
+            issues=tuple(self.issues.values()),
+            failures=tuple(self.failures),
         )
-        selection_truncated = len(raw_issues) > issue_limit
-        raw_issues = raw_issues[:issue_limit]
-        for raw in raw_issues:
-            issue = TrackerIssue.from_jira(raw, site_url=client.site_url, match=match)
-            if issue.key:
-                issues.add(issue)
-        selected_keys = list(issues)
-        request_records.append({
-            "kind": "selection",
-            "asset": "",
-            "jql_sha256": hashlib.sha256(combined_jql.encode()).hexdigest(),
-            "status": _SYNC.PARTIAL.value if selection_truncated else _SYNC.COMPLETE.value,
-            "issue_count": len(selected_keys),
-            "truncated": selection_truncated,
-        })
-        if selection_truncated:
-            failures.append(
-                f"{query_id}: ordered result exceeded the configured {issue_limit}-issue limit"
-            )
-    except (atlassian_mod.AtlassianError, ValueError) as error:
-        failures.append(f"{query_id}/selection: {error}")
-        request_records.append({
-            "kind": "selection",
-            "asset": "",
-            "status": _SYNC.FAILED.value,
-            "error": str(error),
-            "issue_count": 0,
-        })
 
-    for matched_identity, request_terms in (groups if selected_keys else []):
+    def _select(self):
         try:
-            jql = render_jql(
-                str(query.get("jql") or ""), request_terms, keys=selected_keys
-            )
-            raw_issues = client.jira_search(
-                jql,
-                fields=JIRA_FIELDS,
-                page_size=page_size,
-                limit=issue_limit + 1,
-            )
-            asset_match = replace(match, asset=matched_identity)
-            attributed = [
-                issue
-                for raw in raw_issues
-                if (issue := TrackerIssue.from_jira(raw, site_url=client.site_url, match=asset_match)).key in issues
-            ]
-            for issue in attributed:
-                issues.add(issue)
-            request_records.append({
-                "kind": "attribution",
-                "asset": matched_identity,
-                "jql_sha256": hashlib.sha256(jql.encode()).hexdigest(),
-                "status": _SYNC.COMPLETE.value,
-                "issue_count": len(attributed),
-                "truncated": False,
-            })
+            if self.client is None:
+                raise atlassian_mod.AtlassianError(self.client_failure)
+            jql = render_jql(self.query.jql, self.asset_terms)
+            found = self._search(jql)
         except (atlassian_mod.AtlassianError, ValueError) as error:
-            failures.append(f"{query_id}/{matched_identity or 'unbound'}: {error}")
-            request_records.append({
-                "kind": "attribution",
-                "asset": matched_identity,
-                "status": _SYNC.FAILED.value,
-                "error": str(error),
-                "issue_count": 0,
-            })
+            self._failed(TrackerRequestKind.SELECTION, "", error, source="selection")
+            return
+        for raw in found[: self.issue_limit]:
+            issue = self._issue(raw, self.match)
+            if issue.key:
+                self.issues.add(issue)
+        truncated = len(found) > self.issue_limit
+        self.requests.append(TrackerRequest(
+            TrackerRequestKind.SELECTION, issue_count=len(self.issues), truncated=truncated, jql=jql))
+        if truncated:
+            self.failures.append(
+                f"{self.query.id}: ordered result exceeded the configured {self.issue_limit}-issue limit")
 
-    successful_requests = sum(
-        record["status"] in _SYNC.usable() for record in request_records
-    )
-    query_failed = any(record["status"] != _SYNC.COMPLETE.value for record in request_records)
-    return TrackerQueryOutcome(
-        record={
-            "id": query_id,
-            "purposes": list(query.get("purposes") or []),
-            "status": _SYNC.PARTIAL.value if query_failed and successful_requests else (
-                _SYNC.FAILED.value if query_failed else _SYNC.COMPLETE.value
-            ),
-            "issue_count": len(issues),
-            "truncated": any(record.get("truncated") for record in request_records),
-            "requests": request_records,
-        },
-        issues=tuple(issues.values()),
-        failures=tuple(failures),
-    )
+    def _attribute(self, asset, terms, selected):
+        """Record which of the `selected` issues Jira returns for this asset's own terms."""
+        try:
+            jql = render_jql(self.query.jql, terms, keys=selected)
+            found = self._search(jql)
+        except (atlassian_mod.AtlassianError, ValueError) as error:
+            self._failed(TrackerRequestKind.ATTRIBUTION, asset, error, source=asset or "unbound")
+            return
+        match = replace(self.match, asset=asset)
+        attributed = [issue for raw in found if (issue := self._issue(raw, match)).key in self.issues]
+        for issue in attributed:
+            self.issues.add(issue)
+        self.requests.append(TrackerRequest(
+            TrackerRequestKind.ATTRIBUTION, asset=asset, issue_count=len(attributed), jql=jql))
+
+    def _search(self, jql):
+        """One more than the limit is asked for, which is how a longer result is told from a full one."""
+        return self.client.jira_search(
+            jql, fields=JIRA_FIELDS, page_size=self.page_size, limit=self.issue_limit + 1)
+
+    def _issue(self, raw, match):
+        return TrackerIssue.from_jira(raw, site_url=self.client.site_url, match=match)
+
+    def _failed(self, kind, asset, error, *, source):
+        self.failures.append(f"{self.query.id}/{source}: {error}")
+        self.requests.append(TrackerRequest(kind, asset=asset, error=str(error)))
 
 
 def known_issues_path(runs_dir: str, run_id: str) -> str:
     return run_folder.known_issues_file(runs_dir, run_id)
-
-
-def cmd_tracker_record(args, *, runs_dir: str, org: dict, redactor):
-    """Record the external issue created for one confirmed perimeter finding."""
-    try:
-        record = store_tracker_record(
-            runs_dir, args.run_id, finding=args.finding, key=args.key, url=args.url,
-            org=org, redactor=redactor)
-    except TrackerRecordConflict as error:
-        print(f"tracker-record: {error}", file=sys.stderr)
-        return 4
-    except ValueError as error:
-        print(f"tracker-record: {error}", file=sys.stderr)
-        return 3
-    print(f"tracker record -> {record.key}")
-    return 0
-
-
-def store_tracker_record(runs_dir, run_id, *, finding, key, url, org, redactor, source_verdict_id=""):
-    """Validate and idempotently persist an already-created external issue identity."""
-    with lifecycle.transaction(runs_dir, run_id):
-        publication = validate_tracker_record(
-            runs_dir, run_id, finding=finding, key=key, url=url, org=org, redactor=redactor,
-            source_verdict_id=source_verdict_id)
-        rows = list(publication.rows)
-        if not publication.already_present:
-            rows.append(asdict(publication.record))
-        payload = kernel_mod.json_file_or_default(publication.path, {})
-        payload.update(version=1, run_id=run_id, records=rows)
-        lifecycle.atomic_store(publication.path, payload)
-        return publication.record
-
-
-def record_matches(results, record, source_verdict_id):
-    """Whether a stored tracker record is the external issue for the assigned source verdict among `results`."""
-    return results.same_result(
-        ResultAddress(verdict_id=source_verdict_id, item=record.get("finding", "")),
-        ResultAddress(verdict_id=record.get("source_verdict_id", ""), item=record.get("finding", "")),
-    )
-
-
-def recorded_issues(runs_dir, run_id, source_verdict_id, results):
-    """The keys of the external issues this run created for one verdict."""
-    recorded = kernel_mod.json_file_or_default(run_folder.tracker_created_file(runs_dir, run_id), {})
-    return tuple(
-        row["key"] for row in recorded.get("records", [])
-        if row.get("key") and record_matches(results, row, source_verdict_id)
-    )
-
-
-def _publication_source(runs_dir, run_id, finding, source_verdict_id):
-    """The confirmed verdict an external issue is published for, and the run's verdicts it was read from.
-
-    Read through the refusing reader, once, and handed to every later step: what follows writes an
-    external issue, and a torn verdicts file must stop that rather than read as some other answer.
-    """
-    armed = run_folder.armed_target_spec(runs_dir, run_id) or {}
-    tracker = armed.get("tracker") if isinstance(armed, dict) else None
-    try:
-        scenario = scenarios_registry_mod.resolve(
-            scenarios_registry_mod.scenario_type_for(armed))
-        tracker_owned = bool(scenario.audit_requirements().tracker_record)
-    except (scenarios_registry_mod.UnknownScenario, ValueError):
-        tracker_owned = False
-    if not tracker_owned or not isinstance(tracker, dict) or not tracker.get("enabled"):
-        raise ValueError("this scenario does not declare an enabled tracker workflow")
-    results = check_publication_mod.recorded_results(runs_dir, run_id)
-    source = results.select(verdict_id=source_verdict_id, item=finding)
-    if source is None or source.status != VerdictStatus.VULN or source.item != finding:
-        raise ValueError("finding is not a current confirmed vuln")
-    return source, results
-
-
-def validate_tracker_record(runs_dir, run_id, *, finding, key, url, org, redactor, source_verdict_id=""):
-    """Validate one tracker binding without publishing it."""
-    source, recorded = _publication_source(runs_dir, run_id, finding, source_verdict_id)
-    if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key):
-        raise ValueError("issue key is invalid")
-    site = atlassian_mod.site_url(org or {})
-    if not site or url != atlassian_mod.issue_url(site, key):
-        raise ValueError("issue URL is outside the configured tracker")
-    path = run_folder.tracker_created_file(runs_dir, run_id)
-    payload = kernel_mod.json_file_or_default(path, {})
-    rows = payload.get("records") if isinstance(payload, dict) else []
-    rows = [row for row in (rows or []) if isinstance(row, dict)]
-    assigned = ResultAddress(verdict_id=source.identity, item=finding)
-    current = next(
-        (
-            row
-            for row in rows
-            if recorded.same_result(
-                assigned, ResultAddress(verdict_id=row.get("source_verdict_id", ""), item=row.get("finding", ""))
-            )
-        ),
-        None,
-    )
-    record = TrackerRecord(
-        finding=redactor(str(finding)),
-        key=redactor(str(key)),
-        url=redactor(str(url)),
-        recorded_at=kernel_mod.now_iso(),
-        source_verdict_id=source.identity,
-    )
-    if current is not None and (
-        current.get("key") != record.key or current.get("url") != record.url
-    ):
-        raise TrackerRecordConflict("finding already has a different tracker record")
-    return TrackerRecordPublication(
-        record=record,
-        path=path,
-        rows=tuple(rows),
-        already_present=current is not None,
-    )
-
-
-def publish_report_issue(layout, run_id, job, finding, *, client_factory=atlassian_mod.client_from_org):
-    """Create at most once; after an uncertain POST, reconcile its exact remote publication marker."""
-    path = run_folder.tracker_created_file(layout.runs_dir, run_id)
-    if not _publication_is_owed(layout, run_id, job, path):
-        return
-    org = org_config.load_org_config(layout.project_root)
-    redactor = secret_scrub_mod.project_redactor(layout.project_root, layout.database_path)
-    identity = hashlib.sha256(f"{run_id}:{job.source_verdict_id}".encode()).hexdigest()
-    label = "dast-" + identity
-    body = _issue_body(layout, run_id, finding, redactor=redactor, label=label)
-    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-    marker = {"id": identity, "digest": digest}
-    body["properties"] = [{"key": "dast-publication", "value": marker}]
-    try:
-        client = client_factory(org, "jira_write")
-    except atlassian_mod.AtlassianError as error:
-        raise ValueError(f"tracker publication credentials unavailable: {error}") from error
-    intent = _record_publication_intent(layout, run_id, job, path, identity=identity, digest=digest)
-    if intent.already_published:
-        return
-    key = _create_or_reconcile(client, prior=intent.prior, body=body, label=label, marker=marker)
-    store_tracker_record(layout.runs_dir, run_id, finding=job.queue_item, source_verdict_id=job.source_verdict_id,
-                         key=key, url=atlassian_mod.issue_url(client.site_url, key), org=org, redactor=redactor)
-
-
-@dataclass(frozen=True)
-class _PublicationIntent:
-    """What this run's own intent ledger says about one external issue.
-
-    `prior` is the intent an earlier attempt recorded and could not confirm — its presence is what
-    sends the next attempt to reconcile the remote issue instead of creating a second one.
-    """
-
-    already_published: bool
-    prior: dict | None = None
-
-
-def _publication_is_owed(layout, run_id, job, path):
-    """Whether this job still owes an external issue, and may ask for one."""
-    if RequiredOutput.TRACKER_RECORD_INPUTS not in job.required_outputs:
-        return False
-    if not job.source_verdict_id:
-        raise ValueError("tracker publication requires an engine-assigned source verdict ID")
-    _source, results = _publication_source(layout.runs_dir, run_id, job.queue_item, job.source_verdict_id)
-    with lifecycle.transaction(layout.runs_dir, run_id):
-        recorded = kernel_mod.json_file_or_default(path, {})
-        if _has_record_for(recorded, job.source_verdict_id):
-            return False
-    matches = finding_sidecar.for_result_identity(
-        finding_sidecar.for_run(layout.reports_dir, run_id), item=job.queue_item,
-        target=job.scope[0], verdict_id=job.source_verdict_id,
-        results=results,
-    )
-    # The applicator must publish the validated local report before requesting an external write.
-    return len(matches) == 1
-
-
-def _has_record_for(payload, source_verdict_id):
-    return any(row.get("source_verdict_id") == source_verdict_id for row in payload.get("records", []))
-
-
-def _issue_body(layout, run_id, finding, *, redactor, label):
-    armed = run_folder.armed_target_spec(layout.runs_dir, run_id) or {}
-    publication = (armed.get("tracker") or {}).get("publication")
-    if not isinstance(publication, dict):
-        raise ValueError("tracker.publication needs an explicit project_key and issue_type_id")
-    policy = TrackerPublication.model_validate(publication)
-    return redactor.payload({
-        "fields": {
-            "project": {"key": policy.project_key}, "issuetype": {"id": policy.issue_type_id},
-            "summary": str(finding["title"])[:255], "labels": [label],
-            "description": {"type": "doc", "version": 1, "content": [{
-                "type": "codeBlock", "content": [{"type": "text", "text": json.dumps(finding, ensure_ascii=False)}],
-            }]},
-        },
-    })
-
-
-def _record_publication_intent(layout, run_id, job, path, *, identity, digest):
-    """Write down what is about to be created, so an uncertain POST is reconciled rather than repeated."""
-    with lifecycle.transaction(layout.runs_dir, run_id):
-        payload = kernel_mod.json_file_or_default(path, {})
-        if _has_record_for(payload, job.source_verdict_id):
-            return _PublicationIntent(already_published=True)
-        intents = payload.setdefault("publications", {})
-        prior = intents.get(identity)
-        if prior is not None and prior["digest"] != digest:
-            raise TrackerRecordConflict("tracker publication content changed after its intent was recorded")
-        if prior is None:
-            intents[identity] = {"digest": digest, "source_verdict_id": job.source_verdict_id,
-                                 "requested_at": kernel_mod.now_iso()}
-            lifecycle.atomic_store(path, payload)
-    return _PublicationIntent(already_published=False, prior=prior)
-
-
-def _create_or_reconcile(client, *, prior, body, label, marker):
-    """Create the issue, or find the one a previous uncertain attempt may already have created."""
-    try:
-        if prior is None:
-            created = client.request_json("/rest/api/3/issue", method="POST", payload=body, idempotent=False)
-            key = str(created.get("key") or "")
-        else:
-            found = client.jira_search(f'labels = "{label}"', fields=["key"], page_size=2, limit=2)
-            if len(found) != 1:
-                raise TrackerRecordConflict(
-                    "uncertain tracker create; reconcile by exact publication marker before retry"
-                )
-            key = str(found[0].get("key") or "")
-        if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key):
-            raise TrackerRecordConflict("tracker did not return one valid issue key")
-        proof = client.request_json(f"/rest/api/3/issue/{key}/properties/dast-publication")
-        if proof.get("value") != marker:
-            raise TrackerRecordConflict("remote issue does not prove the accepted publication identity")
-    except atlassian_mod.AtlassianError as error:
-        raise ValueError(f"tracker publication unconfirmed: {error}") from error
-    return key
 
 
 def cmd_tracker_sync(
@@ -633,15 +378,15 @@ def cmd_tracker_sync(
         failures.append(str(error))
 
     for query in tracker.get("queries") or []:
-        outcome = _run_tracker_query(
-            query,
+        outcome = _TrackerQueryRun(
+            TrackerQuery.armed(query),
             client=client,
             client_failure=failures[0] if client is None else "",
             asset_terms=asset_terms,
             asset_bindings=asset_bindings,
             page_size=page_size,
             issue_limit=issue_limit,
-        )
+        ).outcome()
         failures.extend(outcome.failures)
         for issue in outcome.issues:
             issues.add(issue)

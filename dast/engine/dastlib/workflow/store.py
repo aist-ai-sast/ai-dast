@@ -51,6 +51,7 @@ from dastlib.workflow.store_core import (
     _json_if_present as _json_if_present,
     _lifecycle_state as _lifecycle_state,
 )
+from dastlib.workflow.store_owed import WorkflowOwedWorkMixin
 from dastlib.workflow.store_persistence import WorkflowPersistenceMixin
 from dastlib.workflow.store_scope import WorkflowScopeMixin
 from dastlib.workflow.store_transitions import WorkflowTransitionsMixin
@@ -66,7 +67,8 @@ def record_operator_issue(runs_dir, run_id, action, *, redactor):
 
 
 class WorkflowStore(WorkflowPersistenceMixin, WorkflowTransitionsMixin, WorkflowScopeMixin,
-                    WorkflowControlMixin, WorkflowQueueProjectionMixin, WorkflowOperationMixin):
+                    WorkflowControlMixin, WorkflowOwedWorkMixin, WorkflowQueueProjectionMixin,
+                    WorkflowOperationMixin):
     """The sole writer of the job ledger, and the reader that projects a run's status."""
 
     def __init__(
@@ -108,7 +110,7 @@ class WorkflowStore(WorkflowPersistenceMixin, WorkflowTransitionsMixin, Workflow
         self._authority_validator = authority_validator
         # Whether the run could ever perform check work an agent proposed. Injected rather than built here
         # so the ledger stays independent of planning. Every route that admits such work composes its
-        # store through `application.workflow_store`, which always injects it.
+        # store through `run_operations.workflow_store`, which always injects it.
         self._performability = performability
         self._queue_updater = QueueUpdater(
             self.runs_dir,

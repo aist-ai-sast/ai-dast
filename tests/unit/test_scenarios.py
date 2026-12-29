@@ -15,7 +15,7 @@ from dastlib import layout as layout_mod, scenario_services
 from dastlib.domain import plan_models
 from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.launch_models import LaunchInvocation, RunPreparation
-from dastlib.domain.plan_models import PHASES
+from dastlib.domain.run_phases import PHASES
 from dastlib.registry import targets as targets_mod
 from dastlib.run import snapshot_sources
 from dastlib.scenarios import base, registry

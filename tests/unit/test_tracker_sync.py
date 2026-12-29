@@ -2,7 +2,7 @@ import json
 from argparse import Namespace
 
 import pytest
-from dastlib import tracker as tracker_mod
+from dastlib import tracker as tracker_mod, tracker_publication
 from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.secret_scrub import ProjectRedactor
@@ -71,7 +71,7 @@ def test_host_tracker_reconciles_a_lost_create_response_without_reposting(isolat
                                           source_verdict_id=source.identity)
     monkeypatch.setattr(finding_sidecar, "for_run", lambda *_args: (stored,))
     org = {"atlassian": {"site_url": "https://tracker.example"}}
-    monkeypatch.setattr(tracker_mod.org_config, "load_org_config", lambda *_args: org)
+    monkeypatch.setattr(tracker_publication.org_config, "load_org_config", lambda *_args: org)
     calls, marker = [], {}
 
     def transport(request, **_kwargs):
@@ -92,13 +92,13 @@ def test_host_tracker_reconciles_a_lost_create_response_without_reposting(isolat
 
     finding = {"title": "Finding", "source_item": row["item"], "asset": row["target"]}
     with pytest.raises(ValueError, match="unconfirmed"):
-        tracker_mod.publish_report_issue(layout, run_id, job, finding, client_factory=factory)
-    tracker_mod.publish_report_issue(layout, run_id, job, finding, client_factory=factory)
+        tracker_publication.publish_report_issue(layout, run_id, job, finding, client_factory=factory)
+    tracker_publication.publish_report_issue(layout, run_id, job, finding, client_factory=factory)
 
     def unavailable(_org, _service):
         raise AssertionError("a durable binding must not require fresh credentials or network access")
 
-    tracker_mod.publish_report_issue(layout, run_id, job, finding, client_factory=unavailable)
+    tracker_publication.publish_report_issue(layout, run_id, job, finding, client_factory=unavailable)
     assert sum(url.endswith("/rest/api/3/issue") for _method, url in calls) == 1
     assert len(calls) == 3
     records = json.loads((run / "artifacts/tracker-created.json").read_text())["records"]
@@ -127,7 +127,7 @@ def test_confirmed_estate_finding_records_the_exact_created_tracker_identity(iso
     site = "https://tracker.example.test"
     org = {"atlassian": {"site_url": site}}
 
-    status = tracker_mod.cmd_tracker_record(
+    status = tracker_publication.cmd_tracker_record(
         Namespace(run_id=run_id, finding=finding, key="SEC-4242", url=f"{site}/browse/SEC-4242"),
         runs_dir=str(isolated_dast.history_dir / "runs"),
         org=org,
@@ -185,7 +185,7 @@ def test_tracker_record_refuses_noncanonical_or_conflicting_identity(isolated_da
             args.url = "https://other.example/browse/SEC-4242"
         elif refusal == "conflict":
             assert (
-                tracker_mod.cmd_tracker_record(
+                tracker_publication.cmd_tracker_record(
                     args,
                     runs_dir=str(isolated_dast.history_dir / "runs"),
                     org=org,
@@ -196,7 +196,7 @@ def test_tracker_record_refuses_noncanonical_or_conflicting_identity(isolated_da
             args.key = "SEC-9999"
             args.url = f"{site}/browse/SEC-9999"
 
-        status = tracker_mod.cmd_tracker_record(
+        status = tracker_publication.cmd_tracker_record(
             args,
             runs_dir=str(isolated_dast.history_dir / "runs"),
             org=org,
@@ -360,6 +360,26 @@ def test_tracker_sync_renders_assets_normalises_and_stores_once(monkeypatch, iso
 
     assert command(Namespace(run_id="tracker-run", refresh=False)) == 0
     assert len(calls) == 2, "an ordinary resume must use the run's immutable tracker snapshot"
+
+
+def test_a_run_armed_under_an_earlier_query_format_still_syncs(monkeypatch, isolated_dast):
+    run = _arm_tracker_run(isolated_dast)
+    armed_path = run / "snapshot" / "target-spec.armed.json"
+    armed = json.loads(armed_path.read_text())
+    armed["tracker"]["queries"][0] |= {"purposes": ["dedup", "regression"], "skill": "idor"}
+    armed_path.write_text(json.dumps(armed))
+
+    class FakeJira:
+        site_url = "https://tracker.example"
+
+        def jira_search(self, _jql, **_kwargs):
+            return [{"key": "SEC-42", "fields": {"summary": "api.demo.example leaks an order"}}]
+
+    monkeypatch.setattr(tracker_mod.atlassian_mod, "client_from_org", lambda org, service: FakeJira())
+
+    assert isolated_dast.load_command("tracker-sync")(Namespace(run_id="tracker-run", refresh=False)) == 0
+    artifact = json.loads((run / "artifacts" / "jira-known-issues.json").read_text())
+    assert (artifact["status"], [issue["key"] for issue in artifact["issues"]]) == ("complete", ["SEC-42"])
 
 
 def test_a_run_of_several_assets_matches_issues_on_every_assets_host(monkeypatch, isolated_dast):

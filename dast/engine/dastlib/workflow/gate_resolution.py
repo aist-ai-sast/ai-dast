@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dastlib.domain import plan_models as plan_models_mod
+from dastlib.domain import run_phases
 from dastlib.domain.workflow_models import EventLevel
 from dastlib.workflow import gates as gates_mod
 from dastlib.workflow.engine_models import Decision, DecisionKind
@@ -13,8 +13,8 @@ def universal_gates(store, run_id, phase, *, mode, load_spec):
     for gate in gates_mod.UNIVERSAL_GATES:
         if (
             gate.before_phase
-            and plan_models_mod.PHASES.index(phase)
-            < plan_models_mod.PHASES.index(gate.before_phase)
+            and run_phases.PHASES.index(phase)
+            < run_phases.PHASES.index(gate.before_phase)
         ):
             continue
         if gates_mod.answer_for(store.runs_dir, run_id, gate.name):

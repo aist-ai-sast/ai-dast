@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import plan_state as plan_state_mod
+from dastlib.run import plan_queries, plan_state as plan_state_mod
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 
 from tests.conftest import (
@@ -283,7 +283,7 @@ def test_a_plan_row_is_addressed_by_its_current_plan_id(tmp_path):
     layout = instance_layout(tmp_path, runs_dir=runs_dir)
 
     def ask(row_id="", skill="", scope=""):
-        return plan_state_mod.cmd_plan_row(
+        return plan_queries.cmd_plan_row(
             SimpleNamespace(run_id="r1", section="retest", id=row_id, skill=skill, scope=scope), layout=layout
         )
 

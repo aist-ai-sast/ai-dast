@@ -29,7 +29,7 @@ def _ensure_onboarding_integrator(connection, name="aist", targets=("existing",)
 
 def _publish_grant(connection, owner, target="created"):
     integrators_mod.grant_published_target(
-        connection, integrator_id=owner["id"], target=target,
+        connection, integrator_id=owner.id, target=target,
         publication_id="publication-one", now="2026-11-27T10:01:00Z",
     )
 
@@ -40,40 +40,40 @@ def test_published_access_survives_redeployment_restart_and_token_rotation(acces
     _publish_grant(access_database, owner)
     reconciled, token, changed = _ensure_onboarding_integrator(access_database)
     assert changed is False and token is None
-    assert reconciled["allowed_targets"] == ["existing", "created"]
-    assert reconciled["configured_targets"] == ["existing"]
-    public_id, secret = integrators_mod.rotate(access_database, owner["token_public_id"], now="2026-11-27T10:02:00Z")
+    assert reconciled.allowed_targets == ["existing", "created"]
+    assert reconciled.configured_targets == ["existing"]
+    public_id, secret = integrators_mod.rotate(access_database, owner.token_public_id, now="2026-11-27T10:02:00Z")
     database = access_database.execute("PRAGMA database_list").fetchone()[2]
     with sqlite3.connect(database) as restarted:
         authorized, refusal = integrators_mod.resolve_authorized_integrator(
             restarted, public_id=public_id, secret=secret, client_ip="127.0.0.1", target="created",
             now="2026-11-27T10:03:00Z",
         )
-        assert refusal is None and authorized["id"] == owner["id"]
+        assert refusal is None and authorized.id == owner.id
         assert restarted.execute("SELECT COUNT(*) FROM integrator_target_access").fetchone()[0] == 1
 
 
 def test_explicit_revocation_wins_over_redeployment_and_late_publication_retry(access_database):
     owner, _token, _changed = _ensure_onboarding_integrator(access_database)
     _publish_grant(access_database, owner)
-    integrators_mod.update(access_database, owner["token_public_id"], targets=[], now="2026-11-27T10:02:00Z")
+    integrators_mod.update(access_database, owner.token_public_id, targets=[], now="2026-11-27T10:02:00Z")
     reconciled, _token, _changed = _ensure_onboarding_integrator(access_database)
-    assert reconciled["allowed_targets"] == []
+    assert reconciled.allowed_targets == []
     for target in ("existing", "created"):
         with pytest.raises(ValueError, match="explicitly revoked"):
             _publish_grant(access_database, owner, target)
-    integrators_mod.update(access_database, owner["token_public_id"], targets=["created"], now="2026-11-27T10:03:00Z")
+    integrators_mod.update(access_database, owner.token_public_id, targets=["created"], now="2026-11-27T10:03:00Z")
     restored, _token, _changed = _ensure_onboarding_integrator(access_database)
-    assert restored["allowed_targets"] == ["created"]
+    assert restored.allowed_targets == ["created"]
 
 
 def test_editing_other_integrator_properties_does_not_promote_dynamic_grants_into_config(access_database):
     owner, _token, _changed = _ensure_onboarding_integrator(access_database)
     _publish_grant(access_database, owner)
-    integrators_mod.update(access_database, owner["token_public_id"], cidrs=["10.0.0.0/8"], now="2026-11-27T10:02:00Z")
-    updated = integrators_mod.get_by_public_id(access_database, owner["token_public_id"])
-    assert updated["configured_targets"] == ["existing"]
-    assert updated["allowed_targets"] == ["existing", "created"]
+    integrators_mod.update(access_database, owner.token_public_id, cidrs=["10.0.0.0/8"], now="2026-11-27T10:02:00Z")
+    updated = integrators_mod.get_by_public_id(access_database, owner.token_public_id)
+    assert updated.configured_targets == ["existing"]
+    assert updated.allowed_targets == ["existing", "created"]
 
 
 def test_published_access_belongs_to_one_integrator_and_requires_live_authorization(access_database):
@@ -81,12 +81,12 @@ def test_published_access_belongs_to_one_integrator_and_requires_live_authorizat
     other, _token, _changed = _ensure_onboarding_integrator(access_database, name="other")
     _publish_grant(access_database, owner)
     assert not integrators_mod.target_allowed(
-        integrators_mod.get_by_public_id(access_database, other["token_public_id"]), "created",
+        integrators_mod.get_by_public_id(access_database, other.token_public_id), "created",
     )
-    integrators_mod.update(access_database, owner["token_public_id"], capabilities=[], now="2026-11-27T10:02:00Z")
+    integrators_mod.update(access_database, owner.token_public_id, capabilities=[], now="2026-11-27T10:02:00Z")
     with pytest.raises(ValueError, match="not authorized"):
         _publish_grant(access_database, owner, "another")
-    integrators_mod.revoke(access_database, other["token_public_id"], now="2026-11-27T10:02:00Z")
+    integrators_mod.revoke(access_database, other.token_public_id, now="2026-11-27T10:02:00Z")
     with pytest.raises(ValueError, match="not authorized"):
         _publish_grant(access_database, other)
 
@@ -96,10 +96,10 @@ def test_failed_operator_edit_rolls_back_target_revocation(access_database):
     _publish_grant(access_database, owner)
     with pytest.raises(ValueError, match="capabilities"):
         integrators_mod.update(
-            access_database, owner["token_public_id"], targets=[], capabilities=["unknown"],
+            access_database, owner.token_public_id, targets=[], capabilities=["unknown"],
             now="2026-11-27T10:02:00Z",
         )
-    assert integrators_mod.get_by_public_id(access_database, owner["token_public_id"])["allowed_targets"] == [
+    assert integrators_mod.get_by_public_id(access_database, owner.token_public_id).allowed_targets == [
         "existing", "created",
     ]
 
@@ -123,7 +123,7 @@ def test_deployment_can_initialize_an_empty_integrator_without_rotating_it_on_re
     assert json.loads(first.stdout)["changed"] is True
     assert json.loads(second.stdout)["changed"] is False
     assert credential_file.read_bytes() == credentials
-    assert integrators_mod.get_by_name(access_database, "empty")["allowed_targets"] == []
+    assert integrators_mod.get_by_name(access_database, "empty").allowed_targets == []
 
 
 def test_a_run_may_assume_only_the_answers_that_cost_it_coverage():

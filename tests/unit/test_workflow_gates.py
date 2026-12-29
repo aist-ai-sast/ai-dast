@@ -7,7 +7,7 @@ from argparse import Namespace
 import pytest
 from dastlib.domain import policy
 from dastlib.domain.integration_context import IntegrationContext
-from dastlib.run import plan_state
+from dastlib.run import run_state_mutations
 from dastlib.scenarios import registry as scenarios_registry
 from dastlib.workflow import gates as gates_mod
 
@@ -38,6 +38,12 @@ def _run(tmp_path, *, scenario, run_id="2026-08-20_qa_deep_gates", policy=None, 
     return str(runs_dir), run_id
 
 
+def _degrade(args, runs_dir):
+    root = pathlib.Path(runs_dir).parent
+    return run_state_mutations.cmd_gate_degraded(
+        args, runs_dir=runs_dir, project_root=str(root), database_path=str(root / "history.db"))
+
+
 def test_a_gate_is_resolved_against_the_scenario_the_run_was_armed_with(tmp_path):
     """`aws-sso-login` is declared by two scenarios, so a name-only lookup answers with whichever the
     registry iterates first. The run's own scenario is what decides, and a gate another scenario declares
@@ -60,14 +66,27 @@ def test_a_gate_is_resolved_against_the_scenario_the_run_was_armed_with(tmp_path
 def test_gate_degraded_records_the_armed_scenario_namespace_not_a_global_first_match(tmp_path):
     runs_dir, run_id = _run(tmp_path, scenario="blackbox")
 
-    status = plan_state.cmd_gate_degraded(
+    status = _degrade(
         Namespace(run_id=run_id, gate="blackbox:aws-sso-login", detail="operator accepted loss"),
-        runs_dir=runs_dir,
+        runs_dir,
     )
 
     assert status == 0
     state = json.loads(pathlib.Path(runs_dir, run_id, "run-state.json").read_text())
     assert state["degradations"][-1]["gate"] == "blackbox:aws-sso-login"
+
+
+def test_a_degradation_is_recorded_without_the_credential_its_detail_quotes(tmp_path, monkeypatch):
+    (tmp_path / "creds.json").write_text(json.dumps({"admin@test": {"password": "Synthetic-gate-password-41"}}))
+    (tmp_path / "org.yaml").write_text(f"creds_path: {tmp_path / 'creds.json'}\n")
+    monkeypatch.setenv("DAST_ORG_CONFIG", str(tmp_path / "org.yaml"))
+    runs_dir, run_id = _run(tmp_path, scenario="blackbox")
+
+    _degrade(Namespace(run_id=run_id, gate="blackbox:aws-sso-login",
+                       detail="sign-in with Synthetic-gate-password-41 was refused"), runs_dir)
+
+    recorded = json.loads(pathlib.Path(runs_dir, run_id, "run-state.json").read_text())["degradations"][-1]["detail"]
+    assert "Synthetic-gate-password-41" not in recorded and recorded.endswith("was refused")
 
 
 def test_who_authorised_a_gate_answer_is_decided_by_the_mode_not_by_a_file(tmp_path):
@@ -113,13 +132,13 @@ def test_an_attended_run_degrades_a_gate_its_own_policy_block_would_refuse(tmp_p
         policy={"source_pin": {"on_failure": "abort"}},
     )
 
-    status = plan_state.cmd_gate_degraded(
+    status = _degrade(
         Namespace(
             run_id=run_id,
             gate="source-driven:source-pin",
             detail="operator accepted the loss",
         ),
-        runs_dir=runs_dir,
+        runs_dir,
     )
 
     assert status == 0
@@ -134,13 +153,13 @@ def test_a_launch_record_this_engine_cannot_read_refuses_rather_than_raising(tmp
     runs_dir, run_id = _run(tmp_path, scenario="source-driven")
     pathlib.Path(runs_dir, run_id, "work", "launch.json").write_text(json.dumps(["attended"]))
 
-    status = plan_state.cmd_gate_degraded(
+    status = _degrade(
         Namespace(
             run_id=run_id,
             gate="source-driven:source-pin",
             detail="torn launch record",
         ),
-        runs_dir=runs_dir,
+        runs_dir,
     )
 
     assert status == 4
@@ -153,13 +172,13 @@ def test_an_unattended_run_that_registered_no_policy_is_told_that_is_why(tmp_pat
     that does not exist."""
     runs_dir, run_id = _run(tmp_path, scenario="source-driven", mode="unattended")
 
-    status = plan_state.cmd_gate_degraded(
+    status = _degrade(
         Namespace(
             run_id=run_id,
             gate="source-driven:source-pin",
             detail="no policy on record",
         ),
-        runs_dir=runs_dir,
+        runs_dir,
     )
 
     assert status == 4
@@ -177,13 +196,13 @@ def test_a_run_whose_launch_record_names_no_mode_cannot_degrade_a_gate(tmp_path,
     runs_dir, run_id = _run(tmp_path, scenario="source-driven")
     pathlib.Path(runs_dir, run_id, "work", "launch.json").write_text(json.dumps({"run_id": run_id}))
 
-    status = plan_state.cmd_gate_degraded(
+    status = _degrade(
         Namespace(
             run_id=run_id,
             gate="source-driven:source-pin",
             detail="no mode on record",
         ),
-        runs_dir=runs_dir,
+        runs_dir,
     )
 
     assert status == 4

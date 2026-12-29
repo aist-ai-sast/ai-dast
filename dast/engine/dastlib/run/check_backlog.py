@@ -1,10 +1,8 @@
-"""The per-run check budget and the durable backlog that carries its overflow to the next run.
+"""The durable backlog that carries the checks a run had no room for (`check_budget`) to the next run.
 
-The budget caps the checks one run populates in total — floor, exploration, change-driven work and
-discovery leads counted together — so the limit outranks the floor: a run whose floor alone exceeds
-the limit completes that floor across several runs, oldest floor work first. Overflow a stateless
-rotation cannot carry — the checks agents proposed, which nothing re-materialises — is kept in the
-`check_backlog` table and joins the waiting questions of the next run with the same authority.
+A stateless rotation re-derives the floor and exploration rows it deferred, but not the checks agents
+proposed. Those are kept in the `check_backlog` table and join the waiting questions of the next run with
+the same authority.
 
 This module is the sole writer of `check_backlog` (`store.history_store.TABLE_OWNERS`). Every value
 it stores is supplied already redacted by the caller, because the leads it holds are agent-authored
@@ -17,8 +15,8 @@ from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import StrEnum
 
-from dastlib import kernel, org_config, run_folder
-from dastlib.domain import plan_models as plan_models_mod
+from dastlib import kernel, run_folder
+from dastlib.domain import run_phases
 from dastlib.domain.check_result_models import VERDICT_STATUSES
 from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.queue_control_models import HandoffState, QueueHandoff
@@ -44,69 +42,10 @@ class LeadOrigin(StrEnum):
     QUESTION = "question"
 
 
-#: The plan sections whose rows count against the per-run budget when the room left for proposed checks is
-#: measured.
-BUDGET_SECTIONS = (
-    plan_models_mod.PlanSection.FLOOR, plan_models_mod.PlanSection.EXPLORE, plan_models_mod.PlanSection.CHANGE_DRIVEN,
-    plan_models_mod.PlanSection.RETEST,
-)
-
 #: The verdicts that mean a drained lead was actually TESTED, so its backlog row is reconciled out
 #: rather than carried again: the statuses that are a verdict. A lead that came back `not-tested` was not
 #: tested, so the backlog keeps it for a later run — which is the carry-forward this table exists for.
 _SETTLED_VERDICTS = VERDICT_STATUSES
-
-
-def resolve_budget(target_spec, parameters, *, org_default):
-    """The run's ceiling on the checks it populates, or None when nothing configures one.
-
-    Precedence, highest first — the first that is set wins:
-    1. the launch parameter `max_checks_per_run`, when the request set a positive one;
-    2. else the target's own `checks.max_per_run`, when its spec sets one;
-    3. else the organisation default `checks.max_per_run`, read from `org.yaml`.
-
-    The launch parameter is the flat, self-describing form the integrator sends; the spec and org
-    homes are the namespaced `checks.max_per_run` — same quantity, one under a `checks:` block.
-
-    The number lives in exactly one place — `org.yaml` — and this module keeps no copy of it. When
-    nothing configures a cap the result is None, and only the endpoint and exploration limits bound the run.
-    `org_default` is passed in rather than read here because this module has no project root; the caller
-    resolves it through `org_config.check_budget_default`.
-    """
-    override = 0
-    if isinstance(parameters, dict):
-        try:
-            override = int(parameters.get("max_checks_per_run") or 0)
-        except (TypeError, ValueError):
-            override = 0
-    if override > 0:
-        return override
-    spec_value = int(target_spec.checks_setting("max_per_run", 0) or 0)
-    if spec_value > 0:
-        return spec_value
-    if org_default and int(org_default) > 0:
-        return int(org_default)
-    return None
-
-
-def remaining_capacity(runs_dir, run_id, ledger, *, project_root="", spec=None, plan=None):
-    """The single count of the room left for checks beyond the plan."""
-    from dastlib.registry.targets import TargetSpec
-
-    if spec is None:
-        spec = TargetSpec.from_mapping(run_folder.armed_target_spec(runs_dir, run_id) or {})
-    budget = resolve_budget(
-        spec, IntegrationContext.load(runs_dir, run_id).parameters,
-        org_default=org_config.check_budget_default(org_config.load_org_config(project_root)) if project_root else None,
-    )
-    if not budget:
-        return None
-    if plan is None:
-        plan = plan_persistence_mod.load_plan(runs_dir, run_id)
-    populated = sum(row.status in (plan_models_mod.PlanRowStatus.PENDING, plan_models_mod.PlanRowStatus.DONE)
-                    for section in BUDGET_SECTIONS for row in plan.section_rows(section))
-    populated += sum(is_agent_proposed_check(job) for job in ledger.jobs)
-    return max(budget - populated, 0)
 
 
 @dataclass(frozen=True)
@@ -230,7 +169,7 @@ def _carriable(store, run_id):
     for job in ledger.jobs:
         if job.status == JobStatus.DELAYED:
             yield job, job.disposition_reason, LeadOrigin.OPERATOR_DELAY, None
-    if store.strict_state(run_id).phase != plan_models_mod.PHASES[-1]:
+    if store.strict_state(run_id).phase != run_phases.PHASES[-1]:
         return
     planned = plan_persistence_mod.load_built_plan(store.runs_dir, run_id) is not None
     unplanned = (row for row in ledger.rejected_proposals
@@ -362,7 +301,7 @@ def _can_place(store, run_id, phase):
 
     A run stopped early goes straight to its last phase, where taking work up would only keep it from others.
     """
-    current, phases = store.strict_state(run_id).phase, plan_models_mod.PHASES
+    current, phases = store.strict_state(run_id).phase, run_phases.PHASES
     if current not in phases or phase not in phases or phases.index(current) < phases.index(phase):
         return False
     return current != phases[-1] or phase == phases[-1]
@@ -586,20 +525,3 @@ def handoffs_for_source(history_db, run_id):
         ]
     finally:
         conn.close()
-
-
-def apply_budget(*, budget, already_populated, ordered_pending):
-    """Split priority-ordered pending rows into the ones this run populates and the ones it defers.
-
-    `budget` is the ceiling on the TOTAL checks a run populates — floor and discretionary work counted
-    together, so the limit outranks the floor. None (nothing configured a cap) keeps the whole
-    worklist. `already_populated` is how many checks this run has already put in play (rows it resumed
-    as done, leads it already handed out), so the room left is `budget - already_populated`, never
-    negative. `ordered_pending` must already be in priority order (floor first, oldest floor work
-    leading, then this run's drift and rotation); everything past the room is returned as
-    the deferred set for the caller to settle as `deferred-rotation`; the next run's plan derives them again.
-    """
-    if not budget or int(budget) <= 0:
-        return list(ordered_pending), []
-    room = max(int(budget) - int(already_populated), 0)
-    return list(ordered_pending[:room]), list(ordered_pending[room:])

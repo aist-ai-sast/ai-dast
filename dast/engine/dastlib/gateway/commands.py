@@ -79,15 +79,15 @@ def _list(db_connection):
     # Column widths come from the rows, not from constants: a fixed width is this module's copy of how long
     # an id or a name happens to be, and it overflows silently the moment either grows — on the listing an
     # operator reads to choose which credential to revoke.
-    id_width = max(len(str(row["token_public_id"])) for row in rows)
-    name_width = max(len(str(row["name"])) for row in rows)
+    id_width = max(len(str(row.token_public_id)) for row in rows)
+    name_width = max(len(str(row.name)) for row in rows)
     for row in rows:
-        status = "enabled" if row["enabled"] else "REVOKED"
+        status = "enabled" if row.enabled else "REVOKED"
         # Capabilities are printed because `--capability` replaces the whole set rather than adding to
         # it, exactly as `--targets` does. Without a readback the complete set cannot be re-sent.
         print(
-            f"  {row['token_public_id']:{id_width}} {row['name']:{name_width}} "
-            f"{status:8} targets={row['allowed_targets']} capabilities={row['capabilities']}"
+            f"  {row.token_public_id:{id_width}} {row.name:{name_width}} "
+            f"{status:8} targets={row.allowed_targets} capabilities={row.capabilities}"
         )
 
 
@@ -96,8 +96,8 @@ def _show_policy(db_connection, args):
     if not integrator:
         print(f"unknown integrator {args.public_id!r}", file=sys.stderr)
         sys.exit(2)
-    print(f"{integrator['name']} ({integrator['token_public_id']}):")
-    _print_policy(integrator["autonomous_policy"])
+    print(f"{integrator.name} ({integrator.token_public_id}):")
+    _print_policy(integrator.autonomous_policy)
 
 
 def _update(db_connection, args, *, now):

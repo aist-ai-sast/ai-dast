@@ -10,6 +10,7 @@ from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import engine as engine_mod, facts as facts_mod, gates as gates_mod, store as workflow_store
+from dastlib.workflow.queue_updates import QueueDelta
 from dastlib.workflow.stage_facts import StageFacts
 from dastlib.workflow.store import WorkflowStore
 
@@ -368,7 +369,7 @@ def test_a_queue_step_is_settled_by_every_verdict_owing_it_not_by_their_item(tmp
 
     def settle_one():
         store.add_job(run_id, store.planned_queue_jobs(run_id, "report")[0])
-        store.update_queues(run_id, {"report": {"add": (), "remove": ["login"]}}, origin="engine")
+        store.update_queues(run_id, {"report": QueueDelta.requested(remove=["login"])}, origin="engine")
         return store.status(run_id).completion.scenario_postconditions_complete
 
     assert len(store.planned_queue_jobs(run_id, "report")) == 2

@@ -58,7 +58,7 @@ elif action == 'consume':
     bundles = TargetBundleStore(root / 'bundles', validate=lambda _payload: [])
     with open_database(layout) as connection:
         owner = integrators.get_by_name(connection, 'integrator')
-        with integrators.publication_access(connection, integrator_id=owner['id'], target='example',
+        with integrators.publication_access(connection, integrator_id=owner.id, target='example',
                 publication_id=task.id, now='2026-11-28T00:00:00+00:00'):
             bundles.activate(bundles.prepare(draft), expected_revision=None)
 elif action == 'read':

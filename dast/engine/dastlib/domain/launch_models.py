@@ -74,6 +74,33 @@ class RunPreparation(ArtifactModel):
     stand_options: Rows[StandOption] = []
 
 
+class HostResolution(ArtifactModel):
+    """What a run resolved about the host it tests; every value blank when it resolved nothing.
+
+    Its values are kept as recorded, so a corrupted one stays different from what the run resolves.
+    """
+
+    selected_stand: Any = {}
+    trigger_resolution: Any = None
+    source_commits: Any = {}
+
+    @classmethod
+    def recorded(cls, value: Any) -> HostResolution | None:
+        """A launch document's resolution, or None for a value no producer writes."""
+        return cls.model_validate(value) if isinstance(value, dict) else None
+
+    @property
+    def resolved(self) -> bool:
+        return any(self.model_dump().values())
+
+    def to_wire(self) -> dict:
+        return self.model_dump(exclude_unset=True) if self.resolved else {}
+
+    def agrees_with(self, other: HostResolution) -> bool:
+        """Whether both say the same, "nothing resolved" being one answer however it was written down."""
+        return self.to_wire() == other.to_wire()
+
+
 class LaunchInvocation(ArtifactModel):
     """Invocation values that become immutable once a run is created."""
 
@@ -91,7 +118,7 @@ class WorkflowLaunch(ArtifactModel):
 
     Tolerant per field, not per document: every field coerces or falls back to its own default, so a
     value this engine cannot read costs that value and nothing else. One writer still builds the file
-    by hand (`workflow/application.initialise_run`), and the seal hashes whatever Phase 0 wrote — so a
+    by hand (`workflow/launch_document.initialise_run`), and the seal hashes whatever Phase 0 wrote — so a
     document written wrong seals and validates cleanly, and a reader that discarded the whole record
     over one field would lose the credential refs a run was told it lacks.
     """
@@ -107,6 +134,7 @@ class WorkflowLaunch(ArtifactModel):
     prepared: RunPreparation = RunPreparation()
     connection: Text = ""
     invocation: LaunchInvocation = LaunchInvocation()
+    #: Kept as stored: `HostResolution.recorded` reads it, and a value it refuses has to survive a rewrite.
     host_resolution: Any = {}
     note: Text = ""
     hosts: Texts = []
@@ -121,18 +149,3 @@ class WorkflowLaunch(ArtifactModel):
     stand_options: Rows[StandOption] = []
     operator_objectives: Loose = []
     operator_validation_requirements: Loose = []
-
-
-def normalised_resolution(resolution):
-    """A host resolution with "nothing resolved" reduced to its one spelling, `{}`.
-
-    Applied to what a run computes AND to what its launch document already records, because the two are
-    compared and the document may have been written by an engine that spelled nothing-resolved as a
-    mapping of empty values. Comparing the spellings directly reads an unchanged resolution as drift.
-
-    A value that is not a mapping is returned unchanged, so it stays unequal to nothing-resolved: no
-    producer writes one, and reducing it here would spend the only signal that the field was corrupted.
-    """
-    if isinstance(resolution, dict) and not any(resolution.values()):
-        return {}
-    return resolution

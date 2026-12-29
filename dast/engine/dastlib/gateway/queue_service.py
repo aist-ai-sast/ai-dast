@@ -31,10 +31,10 @@ _ACTION_CAPABILITY = {
 
 
 def _authorize(runtime, integrator, run_id, capability):
-    row = query_service.owned_row(runtime.history_db(), integrator_id=integrator["id"], run_id=run_id)
+    row = query_service.owned_row(runtime.history_db(), integrator_id=integrator.id, run_id=run_id)
     if row is None:
         raise DastContractError(ContractErrorCode.UNKNOWN_RUN, "unknown run")
-    if not integrators.target_allowed(integrator, row[6]) or capability not in integrator.get("capabilities", ()):
+    if not integrators.target_allowed(integrator, row[6]) or capability not in integrator.capabilities:
         raise DastContractError(ContractErrorCode.POLICY_DENIED, "queue operation is not authorized")
 
 
@@ -69,7 +69,7 @@ def query(runtime, integrator, run_id, *, item_id="", **filters):
     _authorize(runtime, integrator, run_id, "queue:read")
     query = QueueQuery.model_validate(filters)
     if query.read_id:
-        page = queue_reads.restore(runtime.history_db(), owner=integrator["id"], run_id=run_id, read_id=query.read_id)
+        page = queue_reads.restore(runtime.history_db(), owner=integrator.id, run_id=run_id, read_id=query.read_id)
         read_id = query.read_id
     else:
         page = _call(
@@ -78,10 +78,10 @@ def query(runtime, integrator, run_id, *, item_id="", **filters):
                 status=query.status, include_planned=query.include_planned,
             ), runtime,
         )
-        read_id = queue_reads.retain(runtime.history_db(), owner=integrator["id"], page=page) \
+        read_id = queue_reads.retain(runtime.history_db(), owner=integrator.id, page=page) \
             if len(page.items) > query.offset + query.limit else ""
     page = queue_reads.slice_page(page, query, read_id=read_id)
-    return _withhold_unauthorized(page, integrator.get("capabilities", ())).model_dump(mode="json")
+    return _withhold_unauthorized(page, integrator.capabilities).model_dump(mode="json")
 
 
 def descriptor(runtime, integrator, run_id):
@@ -91,7 +91,7 @@ def descriptor(runtime, integrator, run_id):
     is the engine's answer, and who may do it is this boundary's.
     """
     _authorize(runtime, integrator, run_id, "queue:read")
-    held = sorted(set(integrator.get("capabilities", ())) & set(integrators.QUEUE_CAPABILITIES))
+    held = sorted(set(integrator.capabilities) & set(integrators.QUEUE_CAPABILITIES))
     scrub = _redactor(runtime)
     # `enums.scope` carries this run's armed surface and the relations an agent recorded
     # mid-engagement, so the payload passes the export seam; the redactor handed to the store
@@ -117,7 +117,7 @@ def control(runtime, integrator, run_id, payload):
     def apply():
         command = QueueCommand.model_validate(payload)
         receipt = application.control_queue(
-            runtime, run_id, command, actor=f"integrator:{integrator['id']}",
+            runtime, run_id, command, actor=f"integrator:{integrator.id}",
             redactor=_redactor(runtime),
         )
         return receipt.model_dump(mode="json", exclude={"fingerprint"})

@@ -93,7 +93,7 @@ class StatusProjector:
                     ledger,
                 )
             ),
-            checkpoint_recorded=state.phase == plan_models_mod.PHASES[-1],
+            checkpoint_recorded=state.phase == run_phases.PHASES[-1],
             required_jobs_failed=self.required_jobs_failed(ledger),
             blocked_recoveries=self.blocked_recoveries(run_id, ledger),
             required_jobs_uncovered=sum(job.required and job.status in UNCOVERED_JOB_STATUSES for job in ledger.jobs),

@@ -10,9 +10,9 @@ from dataclasses import dataclass
 
 from dastlib.cli.job_query import load_job
 from dastlib.domain import host_scope as host_scope_mod
-from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.policy import CONNECTION_MODES
 from dastlib.domain.retest_models import RetestSubject
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import EventLevel, WorkflowOperation
 from dastlib.registry import targets as targets_mod

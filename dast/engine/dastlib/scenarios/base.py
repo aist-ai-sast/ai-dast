@@ -13,7 +13,8 @@ from pydantic import BaseModel
 
 from dastlib.domain import host_scope as host_scope_mod, launch_models as launch_models_mod
 from dastlib.domain.integration_context import IntegrationContext
-from dastlib.domain.plan_models import PHASES, RunPhase, SurfaceCoverage
+from dastlib.domain.plan_models import SurfaceCoverage
+from dastlib.domain.run_phases import PHASES, RunPhase
 from dastlib.domain.workflow_models import AgentContractName, DerivedQueueName, EventLevel, JobPurpose
 
 

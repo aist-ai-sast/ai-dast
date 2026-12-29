@@ -31,7 +31,8 @@ DEFAULT_OUTPUT = REPOSITORY / "contracts" / "examples" / "queue"
 sys.path.insert(0, str(REPOSITORY / "dast" / "engine"))
 
 from dastlib.domain.agent_execution_models import AgentOutcome  # noqa: E402
-from dastlib.domain.plan_models import PlanRowOrigin, PlanRowStatus, RunPhase, RunType  # noqa: E402
+from dastlib.domain.plan_models import PlanRowOrigin, PlanRowStatus, RunType  # noqa: E402
+from dastlib.domain.run_phases import RunPhase  # noqa: E402
 from dastlib.domain.target_context_models import EnvRules  # noqa: E402
 from dastlib.domain.workflow_models import (  # noqa: E402
     AgentContractName,
@@ -41,6 +42,7 @@ from dastlib.domain.workflow_models import (  # noqa: E402
     ScopePublication,
 )
 from dastlib.integration_contract import DastRunState  # noqa: E402
+from dastlib.workflow import run_operations  # noqa: E402
 
 #: The caller every example is rendered for: an integrator holding every queue capability, so the
 #: examples show the full affordance set. A caller granted less is served a subset — the descriptor
@@ -600,7 +602,6 @@ def _example(runtime, runs_dir, target, moment):
     from dastlib.gateway import queue_service
     from dastlib.secret_scrub import ProjectRedactor
     from dastlib.store.history_store import insert_integration_run
-    from dastlib.workflow import application
 
     target_id = target["id"]
     run_id = f"2026-10-23_{target_id}_autonomous"
@@ -613,8 +614,8 @@ def _example(runtime, runs_dir, target, moment):
     connection = runtime.open_connection()
     try:
         insert_integration_run(
-            connection, run_id, integrator_id=integrator["id"],
-            integrator_public_id=integrator["token_public_id"], target=target_id, tier=tier,
+            connection, run_id, integrator_id=integrator.id,
+            integrator_public_id=integrator.token_public_id, target=target_id, tier=tier,
             depth=RunType.DEEP, status=DastRunState.RUNNING, created_at="2026-10-23T00:00:00Z",
         )
         connection.commit()
@@ -623,7 +624,7 @@ def _example(runtime, runs_dir, target, moment):
 
     # The engine's own composition, judge of agent-authored work included. The run was never launched,
     # so there is no sealed launch for the store to hold its commands to.
-    store = application.workflow_store(
+    store = run_operations.workflow_store(
         runtime.layout, load_spec=runtime.load_spec, redactor=ProjectRedactor((), ()), validate_authority=False,
     )
     store.ensure_ledger(run_id)

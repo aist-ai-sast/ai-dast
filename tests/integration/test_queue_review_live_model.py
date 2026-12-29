@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from dastlib import run_folder
 from dastlib.cli import registry as cli_registry
-from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_review_models import QuestionDecision
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import AgentContractName, ScopePublication
 from dastlib.findings import check_publication
 from dastlib.workflow import agent_check_admission, queue_review

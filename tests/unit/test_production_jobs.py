@@ -184,7 +184,7 @@ def test_a_launch_names_the_production_accounts_it_has_no_credential_for(run, ti
         load_valid_spec=lambda _name: run.spec,
     )
 
-    assert prepared["auth"]["absent_production_account_refs"] == absent
+    assert prepared.auth.absent_production_account_refs == absent
 
 
 def test_a_registration_that_still_names_the_retired_abort_keeps_working_without_it():

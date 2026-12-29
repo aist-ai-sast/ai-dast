@@ -8,7 +8,7 @@ import sys
 from dastlib.domain import schemas as schemas_mod
 from dastlib.domain.plan_models import CHECK_STATUSES, PLAN_SECTIONS, PlanRowStatus
 from dastlib.findings import audit_runtime as audit_runtime_mod
-from dastlib.run import inventory as inventory_mod, plan_state as plan_state_mod
+from dastlib.run import inventory as inventory_mod, plan_queries
 
 
 def configure_schema(parser):
@@ -64,14 +64,14 @@ def configure_plan_rows(parser):
 
 
 def run_plan_rows(args, runtime):
-    return plan_state_mod.cmd_plan_rows(args, layout=runtime.layout)
+    return plan_queries.cmd_plan_rows(args, layout=runtime.layout)
 
 
 def run_plan_row(args, runtime):
     if not (args.id or args.skill):
         print("plan-row: pass --id or --skill", file=sys.stderr)
         return 3
-    return plan_state_mod.cmd_plan_row(args, layout=runtime.layout)
+    return plan_queries.cmd_plan_row(args, layout=runtime.layout)
 
 
 def configure_decision(parser):

@@ -16,8 +16,8 @@ from dastlib.domain import artifact_models as artifact_models_mod
 from dastlib.domain.agent_execution_models import SkillGrowthArtifact
 from dastlib.domain.artifact_models import CleanupDisposition
 from dastlib.domain.execution_state import OperationState
-from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.resource_vocabulary import ResourceKind
+from dastlib.domain.run_phases import RunPhase
 from dastlib.run import (
     activity_evidence as activity_evidence_mod,
     artifact_facts as artifact_facts_mod,

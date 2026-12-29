@@ -13,7 +13,7 @@ from dastlib.domain import plan_models as plan_models_mod
 from dastlib.domain.retest_models import RetestAnswer
 from dastlib.findings import check_publication
 from dastlib.gateway import run_records as run_records_mod, supervisor as supervisor_mod
-from dastlib.gateway.stand_resolution import StandResolution, UnselectedStand
+from dastlib.gateway.stand_resolution import LiveStand, UnselectedStand, unselected_stand
 from dastlib.gateway.supervisor_stream import ProcessExit
 from dastlib.integration_contract import (
     ContractErrorCode,
@@ -83,6 +83,13 @@ def _load_envelope(path):
     return report
 
 
+def _run_metadata(report) -> aist_export_mod.RunMetadata:
+    try:
+        return aist_export_mod.RunMetadata.of_report(report)
+    except ValueError as error:
+        raise DastContractError(ContractErrorCode.REPORT_INVALID, "report run metadata is invalid") from error
+
+
 def _refuse_other_commits(report, selected, *, runs_dir, run_id):
     """Refuse a report about other commits than the selected stand runs.
 
@@ -95,7 +102,8 @@ def _refuse_other_commits(report, selected, *, runs_dir, run_id):
         if declared
         else selected
     )
-    if report["dast_run_metadata"].get("source_commits") != expected:
+    metadata = _run_metadata(report)
+    if "source_commits" not in metadata.model_fields_set or metadata.source_commits != expected:
         raise DastContractError(ContractErrorCode.SOURCE_DRIFT, "report source commits do not match selected stand")
 
 
@@ -143,7 +151,7 @@ class RunFinalization:
         if run is None or not run.selection_json:
             return None
         record = run.selection
-        selection = UnselectedStand.from_wire(record) or StandSelection.from_wire(
+        selection = unselected_stand(record) or StandSelection.from_wire(
             record,
             source_commits=run.source_commits_before,
             trigger_resolution=run.trigger_resolution,
@@ -245,10 +253,9 @@ class RunFinalization:
             source_verified=outcome.source_verified,
         )
         # Both halves read the group from its one declaration, so a field added to it is compared by
-        # both sides. The envelope's half stays a mapping read: an older envelope would fail model
-        # validation with a `ValidationError`, which `_projection` does not catch.
-        metadata = report.get("dast_run_metadata") or {}
-        published = tuple(metadata.get(field) for field in plan_models_mod.QUALITY_FIELDS)
+        # both sides.
+        metadata = _run_metadata(report)
+        published = tuple(getattr(metadata, field) for field in plan_models_mod.QUALITY_FIELDS)
         if published != outcome.quality():
             raise DastContractError(
                 ContractErrorCode.INTERNAL_ERROR,
@@ -261,19 +268,18 @@ class RunFinalization:
         selection = self.selection.to_wire()
         if self._ranked:
             return self._ranked.winner.source_commits, selection
-        if self.selection.resolution is StandResolution.NONE:
+        if not isinstance(self.selection, LiveStand):
             return {}, selection
-        metadata = report.get("dast_run_metadata") or {}
-        reported = metadata.get("source_commits")
-        if source_verified and not isinstance(reported, dict):
+        # A run that ended without a report has no metadata either.
+        metadata = _run_metadata(report) if "dast_run_metadata" in report else None
+        if source_verified and (metadata is None or "source_commits" not in metadata.model_fields_set):
             raise DastContractError(
                 ContractErrorCode.INTERNAL_ERROR,
                 "verified live-source outcome has no source commits",
             )
-        return (
-            reported if isinstance(reported, dict) else {},
-            {**selection, **ranked_selection(metadata.get("stand_selection"))},
-        )
+        if metadata is None:
+            return {}, selection
+        return metadata.source_commits, {**selection, **ranked_selection(metadata.stand_selection)}
 
     def _refuse_drift(self, ranked):
         drift = ranked.drift(

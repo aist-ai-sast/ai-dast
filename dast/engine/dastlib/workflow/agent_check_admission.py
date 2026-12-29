@@ -4,7 +4,7 @@ Every route that adds check work beyond its run's plan — a check's follow-up, 
 attended `workflow-add-job` — builds the job here, so each carries one shape and the store's
 content-derived id. Whether the run admits it is the store's to judge when the job is added, and an
 operator's edit of a retained proposal is judged again before it is admitted; every store a process
-writes through is composed with the same judge (`application.workflow_store`).
+writes through is composed with the same judge (`run_operations.workflow_store`).
 """
 
 from __future__ import annotations

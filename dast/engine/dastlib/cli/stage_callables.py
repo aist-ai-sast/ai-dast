@@ -24,7 +24,7 @@ from dastlib.credentials_store import (
     retire_credentials,
 )
 from dastlib.domain.integration_context import IntegrationContext
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import (
     EventLevel,
     JobStatus,
@@ -36,7 +36,7 @@ from dastlib.run import (
     check_backlog,
     host_release as host_release_mod,
     operator_actions as operator_actions_mod,
-    plan_state as plan_state_mod,
+    run_state_mutations,
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
@@ -47,6 +47,7 @@ from dastlib.workflow import (
     facts as workflow_facts_mod,
     handlers as handlers_mod,
     report_withdrawal as report_withdrawal_mod,
+    run_operations,
     store as workflow_store_mod,
 )
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
@@ -187,7 +188,7 @@ class StageCallableBuilder:
         ).strict_state(self.run_id).phase
 
     def record_coverage(self):
-        record = plan_state_mod.record_coverage(
+        record = run_state_mutations.record_coverage(
             self.run_id,
             runs_dir=self.layout.runs_dir,
             load_spec=self.runtime.load_spec,
@@ -199,7 +200,7 @@ class StageCallableBuilder:
                 file=sys.stderr,
             )
             return 3
-        self.facts.scenario_counts_surface = record != plan_state_mod.COUNTS_NO_SURFACE
+        self.facts.scenario_counts_surface = record != run_state_mutations.COUNTS_NO_SURFACE
         return 0
 
     def account_preconditions(self):
@@ -497,7 +498,7 @@ class StageCallableBuilder:
         for name, operation in callables.items():
             if name == workflow_engine_mod.ANNOUNCE_PHASE:
                 wrapped[name] = (
-                    lambda phase, function=operation: workflow_application_mod.run_operator(
+                    lambda phase, function=operation: run_operations.run_operator(
                         self.event_store,
                         self.run_id,
                         self.current_phase(),
@@ -507,7 +508,7 @@ class StageCallableBuilder:
                 )
             else:
                 wrapped[name] = (
-                    lambda function=operation, operator_name=name: workflow_application_mod.run_operator(
+                    lambda function=operation, operator_name=name: run_operations.run_operator(
                         self.event_store,
                         self.run_id,
                         self.current_phase(),

@@ -368,7 +368,7 @@ class WorkflowPersistenceMixin:
                 raise JobInvalid(f"this run can never perform the proposed check: {reason}")
         if (enforce_budget and workflow_models_mod.is_agent_proposed_check(job)
                 and not any(row.job_id == job.job_id for row in ledger.jobs)):
-            from dastlib.run.check_backlog import remaining_capacity
+            from dastlib.run.check_budget import remaining_capacity
             from dastlib.workflow.errors import JobBudgetExceeded
 
             if remaining_capacity(self.runs_dir, ledger.run_id, ledger, project_root=self.project_root) == 0:

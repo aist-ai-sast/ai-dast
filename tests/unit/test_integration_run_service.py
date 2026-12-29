@@ -19,7 +19,7 @@ from dastlib.gateway import (
 )
 from dastlib.gateway.execution_service import ExecutionRequest, execute
 from dastlib.gateway.finalization_service import RunFinalization
-from dastlib.gateway.stand_resolution import UnselectedStand
+from dastlib.gateway.stand_resolution import LiveStand, NoStand
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
     ContractErrorCode,
@@ -106,7 +106,7 @@ def _write_terminal_outcome(
     if report and os.path.exists(report_path):
         with open(report_path, encoding="utf-8") as handle:
             envelope = json.load(handle)
-        metadata = envelope.setdefault("dast_run_metadata", {})
+        metadata = envelope.setdefault("dast_run_metadata", {"run_id": run_id})
         metadata.update({
             "delivery_quality": quality,
             "audit_state": audit_state,
@@ -489,7 +489,7 @@ def test_unsafe_stand_fails_before_history_or_scan_process(isolated_dast, monkey
     )
     status = query_service.get_run_status(
         runtime.history_db(),
-        integrator_id=integrator["id"],
+        integrator_id=integrator.id,
         run_id=admitted.accepted.run_id,
     )
 
@@ -527,7 +527,7 @@ def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_d
     )
     status = query_service.get_run_status(
         runtime.history_db(),
-        integrator_id=integrator["id"],
+        integrator_id=integrator.id,
         run_id=admitted.accepted.run_id,
     )
     context_path = run_folder.integration_context_file(runtime.layout.runs_dir, admitted.accepted.run_id)
@@ -630,9 +630,9 @@ def test_a_run_gets_the_answers_its_integrator_registered_before_the_key_existed
     spec = _spec()
     runtime = dataclasses.replace(runtime, load_spec=lambda name: spec)
     integrator, _secret = _integrator(runtime)
-    stale = {**integrator, "autonomous_policy": {
-        key: fields for key, fields in integrator["autonomous_policy"].items()
-        if key not in ("aws_asset_source", "stand_confirmation")}}
+    stale = dataclasses.replace(integrator, autonomous_policy={
+        key: fields for key, fields in integrator.autonomous_policy.items()
+        if key not in ("aws_asset_source", "stand_confirmation")})
     monkeypatch.setattr(source_mirrors, "history_for_spec", lambda *args: _ExactHistory())
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("the gateway must not start a process"))
     monkeypatch.setattr(
@@ -668,7 +668,7 @@ def test_admission_count_respects_the_configurable_concurrency_cap(isolated_dast
     conn = runtime.open_connection()
     for existing in ("existing-1", "existing-2"):
         history_store.insert_integration_run(
-            conn, existing, integrator_public_id=integrator["token_public_id"],
+            conn, existing, integrator_public_id=integrator.token_public_id,
             target="acme-backend", tier="test", depth="light", status="running",
             created_at=runtime.now(), updated_at=runtime.now(),
         )
@@ -770,7 +770,7 @@ def test_a_stand_selecting_target_with_no_repository_is_admitted_and_runs_on_its
 
     admitted = admission.admit_run(_runtime(runtime), integrator=integrator, command=command)
     status = query_service.get_run_status(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=admitted.accepted.run_id,
+        runtime.history_db(), integrator_id=integrator.id, run_id=admitted.accepted.run_id,
     )
     context_path = run_folder.integration_context_file(runtime.layout.runs_dir, admitted.accepted.run_id)
     with open(context_path, encoding="utf-8") as handle:
@@ -814,7 +814,7 @@ def test_a_priority_selected_run_delivers_its_sourceless_report_after_a_gateway_
     with open(run_folder.resolved_target_file(runs_dir, run_id), "w", encoding="utf-8") as handle:
         json.dump({"target_name": "blackbox-app", "repository_keys": []}, handle)
     with open(run_folder.run_file(runs_dir, run_id, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
-        json.dump({"findings": [], "dast_run_metadata": {"source_commits": {}}}, handle)
+        json.dump({"findings": [], "dast_run_metadata": {"run_id": run_id, "source_commits": {}}}, handle)
     _write_terminal_outcome(runtime, run_id)
     spool.write_exit_status(runs_dir, run_id, 0)
     run_supervisor._reset_for_tests()
@@ -822,7 +822,7 @@ def test_a_priority_selected_run_delivers_its_sourceless_report_after_a_gateway_
     finalization_service.reconcile_on_startup(admission_runtime)
 
     result = query_service.get_terminal_result(
-        admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+        admission_runtime.history_db, integrator_id=integrator.id, run_id=run_id)
     assert result["status"] == "succeeded", result
     assert result["selection"] == {
         "stand_id": "qa", "relation": None, "distance": None, "fallback": "", "rule": "declared-priority",
@@ -862,7 +862,7 @@ def test_clean_audited_report_is_success_and_source_drift_is_failure(isolated_da
                 "name": "DAST",
                 "type": "DAST Autonomous Scan",
                 "findings": [],
-                "dast_run_metadata": {"source_commits": {"acme-backend": SHA}},
+                "dast_run_metadata": {"run_id": run_id, "source_commits": {"acme-backend": SHA}},
             },
             handle,
         )
@@ -874,7 +874,7 @@ def test_clean_audited_report_is_success_and_source_drift_is_failure(isolated_da
     assert final == "succeeded"
     result = query_service.get_terminal_result(
         runtime.history_db(),
-        integrator_id=integrator["id"],
+        integrator_id=integrator.id,
         run_id=run_id,
     )
     assert result["status"] == "succeeded"
@@ -890,7 +890,7 @@ def test_clean_audited_report_is_success_and_source_drift_is_failure(isolated_da
     assert failed == "failed"
     status = query_service.get_run_status(
         runtime.history_db(),
-        integrator_id=integrator["id"],
+        integrator_id=integrator.id,
         run_id=run_id,
     )
     assert status.error_code.value == "SOURCE_DRIFT"
@@ -970,6 +970,7 @@ def test_dynamic_finalize_records_the_report_commits_and_the_stand_the_session_r
         json.dump(
             {"name": "DAST", "type": "DAST Autonomous Scan", "findings": [],
              "dast_run_metadata": {
+                 "run_id": run_id,
                  "source_commits": {"core": "c" * 40},
                  # `mode` and `note` are the gateway's own; a report may not rewrite them.
                  "stand_selection": {
@@ -981,7 +982,7 @@ def test_dynamic_finalize_records_the_report_commits_and_the_stand_the_session_r
             handle,
         )
     _write_terminal_outcome(runtime, run_id)
-    marker = UnselectedStand.live(
+    marker = LiveStand.declared(
         targets_mod.integration_dynamic_config(spec)
     )
 
@@ -990,7 +991,7 @@ def test_dynamic_finalize_records_the_report_commits_and_the_stand_the_session_r
     ).finalize("finished")
     assert final == "succeeded"
     result = query_service.get_terminal_result(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id,
     )
     assert result["status"] == "succeeded"
     # The recorded commit is the one the report actually ran against (live), not a spec-frozen pin.
@@ -1016,7 +1017,7 @@ def test_a_stopped_dynamic_run_carries_the_commits_its_report_names(isolated_das
     capability = targets_mod.target_capability(
         spec, requires_repository=True, requires_stands=True,
     )
-    marker = UnselectedStand.live(targets_mod.integration_dynamic_config(spec))
+    marker = LiveStand.declared(targets_mod.integration_dynamic_config(spec))
     delivered = {}
     for key, commits in (("with-commits", {"core": "d" * 40}), ("without-commits", None)):
         run_supervisor._reset_for_tests()
@@ -1032,7 +1033,7 @@ def test_a_stopped_dynamic_run_carries_the_commits_its_report_names(isolated_das
         os.makedirs(run_folder.run_dir(runtime.layout.runs_dir, run_id), exist_ok=True)
         with open(run_folder.run_state_file(runtime.layout.runs_dir, run_id), "w", encoding="utf-8") as handle:
             json.dump({"audit_done": True}, handle)
-        metadata = {"source_commits": commits} if commits else {}
+        metadata = {"run_id": run_id, **({"source_commits": commits} if commits else {})}
         with open(run_folder.run_file(runtime.layout.runs_dir, run_id, aist_export.REPORT_FILENAME), "w",
                   encoding="utf-8") as handle:
             json.dump(
@@ -1048,7 +1049,7 @@ def test_a_stopped_dynamic_run_carries_the_commits_its_report_names(isolated_das
             _runtime(runtime), run_id, "pipeline-dyn", "acme-backend", marker,
         ).finalize("stopped") == "stopped"
         delivered[key] = query_service.get_terminal_result(
-            runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
+            runtime.history_db(), integrator_id=integrator.id, run_id=run_id,
         )
 
     # Either way the work the run did reaches the caller — that is what a cooperative stop is for.
@@ -1108,15 +1109,15 @@ def test_dynamic_worker_records_live_resolution_before_launching_exactly_one_sca
     # without the redactor a bearer this system minted publishes verbatim to the integrator's page.
     assert launches[0]["reports_dir"] == runtime.layout.reports_dir
     launches[0]["event_callback"](
-        f"[WARN] tool refused: Bash — curl -H 'Bearer {integrator['token_public_id']}.{secret}'")
+        f"[WARN] tool refused: Bash — curl -H 'Bearer {integrator.token_public_id}.{secret}'")
     recorded = query_service.get_log_page(
-        runtime.history_db, integrator_id=integrator["id"], run_id=admitted.accepted.run_id,
+        runtime.history_db, integrator_id=integrator.id, run_id=admitted.accepted.run_id,
         cursor=0, limit=50,
     )
     published = [event.message for event in recorded.events]
     assert not any(secret in message for message in published)
     assert any(
-        f"{integrator['token_public_id']}…«token-truncated»" in message for message in published
+        f"{integrator.token_public_id}…«token-truncated»" in message for message in published
     )
 
 
@@ -1182,7 +1183,7 @@ def test_a_standless_scenario_launches_instead_of_reporting_an_internal_error(is
     run_dir = run_folder.run_dir(runtime.layout.runs_dir, admitted.accepted.run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
-        json.dump({"findings": [], "dast_run_metadata": {}}, handle)
+        json.dump({"findings": [], "dast_run_metadata": {"run_id": admitted.accepted.run_id}}, handle)
     with open(run_folder.run_state_file(runtime.layout.runs_dir, admitted.accepted.run_id),
               "w", encoding="utf-8") as handle:
         json.dump({"audit_done": True}, handle)
@@ -1320,20 +1321,20 @@ def test_a_standless_run_finalizes_without_demanding_source_commits(isolated_das
     run_dir = run_folder.run_dir(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
-        json.dump({"findings": [], "dast_run_metadata": {}}, handle)
+        json.dump({"findings": [], "dast_run_metadata": {"run_id": run_id}}, handle)
     with open(run_folder.run_state_file(runtime.layout.runs_dir, run_id), "w", encoding="utf-8") as handle:
         json.dump({"audit_done": True}, handle)
     _write_terminal_outcome(runtime, run_id)
 
     status = RunFinalization(
-        runtime, run_id, "pipeline-standless-finalize", "perimeter", UnselectedStand.none(),
+        runtime, run_id, "pipeline-standless-finalize", "perimeter", NoStand(),
     ).finalize("finished")
 
     assert status == "succeeded", f"a clean stand-less run did not succeed: {status}"
     assert run_records.stored_run(runtime, run_id).error_code is None
     # The report carried an empty `dast_run_metadata`, which is what the live-resolution branch fails on.
     terminal = query_service.get_terminal_result(
-        runtime.history_db, integrator_id=integrator["id"], run_id=run_id
+        runtime.history_db, integrator_id=integrator.id, run_id=run_id
     )
     assert terminal["dast_run_metadata"]["source_commits"] == {}
     assert terminal["selection"]["mode"] == "none"
@@ -1367,7 +1368,8 @@ def test_a_run_that_finished_while_the_gateway_was_down_delivers_its_result_afte
     with open(run_folder.resolved_target_file(runs_dir, run_id), "w", encoding="utf-8") as handle:
         json.dump({"target_name": "acme-backend", "repository_keys": ["acme-backend"]}, handle)
     with open(run_folder.run_file(runs_dir, run_id, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
-        json.dump({"findings": [], "dast_run_metadata": {"source_commits": {"acme-backend": SHA}}}, handle)
+        json.dump({"findings": [], "dast_run_metadata": {
+            "run_id": run_id, "source_commits": {"acme-backend": SHA}}}, handle)
     _write_terminal_outcome(runtime, run_id)
     spool.write_exit_status(runs_dir, run_id, 0)
     run_supervisor._reset_for_tests()
@@ -1375,7 +1377,7 @@ def test_a_run_that_finished_while_the_gateway_was_down_delivers_its_result_afte
     finalization_service.reconcile_on_startup(admission_runtime)
 
     result = query_service.get_terminal_result(
-        admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+        admission_runtime.history_db, integrator_id=integrator.id, run_id=run_id)
     assert result["status"] == "succeeded"
     assert result["selection"]["stand_id"] == selection.winner.stand_id
     assert result["trigger_resolution"] == selection.trigger_resolution.to_wire()
@@ -1396,7 +1398,7 @@ def test_a_stored_run_the_restart_cannot_read_fails_alone_and_the_rest_are_recon
     readable = "d" * 32
     conn = runtime.open_connection()
     history_store.insert_integration_run(
-        conn, readable, integrator_public_id=integrator["token_public_id"], integrator_id=integrator["id"],
+        conn, readable, integrator_public_id=integrator.token_public_id, integrator_id=integrator.id,
         target="acme-backend", tier="test", depth="light", status="accepted", contract_version=CONTRACT_VERSION,
         correlation_id="pipeline-2", created_at="2026-07-25T00:00:00Z", updated_at="2026-07-25T00:00:00Z",
     )
@@ -1407,7 +1409,8 @@ def test_a_stored_run_the_restart_cannot_read_fails_alone_and_the_rest_are_recon
     with open(run_folder.resolved_target_file(runs_dir, readable), "w", encoding="utf-8") as handle:
         json.dump({"target_name": "acme-backend", "repository_keys": ["acme-backend"]}, handle)
     with open(run_folder.run_file(runs_dir, readable, aist_export.REPORT_FILENAME), "w", encoding="utf-8") as handle:
-        json.dump({"findings": [], "dast_run_metadata": {"source_commits": {"acme-backend": SHA}}}, handle)
+        json.dump({"findings": [], "dast_run_metadata": {
+            "run_id": readable, "source_commits": {"acme-backend": SHA}}}, handle)
     _write_terminal_outcome(runtime, readable)
     spool.write_exit_status(runs_dir, readable, 0)
     run_supervisor._reset_for_tests()
@@ -1415,11 +1418,11 @@ def test_a_stored_run_the_restart_cannot_read_fails_alone_and_the_rest_are_recon
     finalization_service.reconcile_on_startup(admission_runtime)
 
     failed = query_service.get_run_status(
-        admission_runtime.history_db, integrator_id=integrator["id"], run_id=unreadable)
+        admission_runtime.history_db, integrator_id=integrator.id, run_id=unreadable)
     assert failed.status is DastRunState.FAILED and failed.result_ready
     assert failed.error_code is ContractErrorCode.INTERNAL_ERROR
     delivered = query_service.get_terminal_result(
-        admission_runtime.history_db, integrator_id=integrator["id"], run_id=readable,
+        admission_runtime.history_db, integrator_id=integrator.id, run_id=readable,
     )
     assert delivered["status"] == "succeeded"
 
@@ -1433,7 +1436,7 @@ def test_a_restart_leaves_no_run_holding_capacity_it_can_never_give_back(isolate
     stopped = "c" * 32
     conn = runtime.open_connection()
     history_store.insert_integration_run(
-        conn, stopped, integrator_public_id=integrator["token_public_id"], integrator_id=integrator["id"],
+        conn, stopped, integrator_public_id=integrator.token_public_id, integrator_id=integrator.id,
         target="acme-backend", tier="test", depth="light", status="accepted", contract_version=CONTRACT_VERSION,
         correlation_id="pipeline-2", created_at="2026-07-25T00:00:00Z", updated_at="2026-07-25T00:00:00Z",
     )
@@ -1447,7 +1450,7 @@ def test_a_restart_leaves_no_run_holding_capacity_it_can_never_give_back(isolate
 
     for run_id in (unpublished, stopped):
         status = query_service.get_run_status(
-            admission_runtime.history_db, integrator_id=integrator["id"], run_id=run_id)
+            admission_runtime.history_db, integrator_id=integrator.id, run_id=run_id)
         assert status.status.terminal and status.result_ready, (run_id, status.status)
     assert run_supervisor.active_run_count() == 0
 
@@ -1483,7 +1486,7 @@ def test_terminal_callback_uses_the_existing_failed_result_owner_on_unexpected_f
     monkeypatch.setattr(run_records, "fail_run", record_failure)
 
     status = RunFinalization(
-        _runtime(runtime), "r" * 32, "pipeline-terminal", "orbit-backend", UnselectedStand.none(),
+        _runtime(runtime), "r" * 32, "pipeline-terminal", "orbit-backend", NoStand(),
     ).settle("finished")
 
     assert status == "failed"
@@ -1545,7 +1548,7 @@ def test_log_cursor_resumes_without_loss_or_duplicates_after_module_restart(isol
 
     first_page = query_service.get_log_page(
         runtime.history_db(),
-        integrator_id=integrator["id"],
+        integrator_id=integrator.id,
         run_id=run_id,
         cursor=0,
         limit=2,
@@ -1555,14 +1558,14 @@ def test_log_cursor_resumes_without_loss_or_duplicates_after_module_restart(isol
     restarted = isolated_dast.load_runtime()
     second_page = query_service.get_log_page(
         restarted.history_db(),
-        integrator_id=integrator["id"],
+        integrator_id=integrator.id,
         run_id=run_id,
         cursor=first_page.next_cursor,
         limit=2,
     )
     exhausted = query_service.get_log_page(
         restarted.history_db(),
-        integrator_id=integrator["id"],
+        integrator_id=integrator.id,
         run_id=run_id,
         cursor=second_page.next_cursor,
         limit=2,
@@ -1694,7 +1697,7 @@ def test_a_stopped_run_still_delivers_the_audited_report_it_produced(isolated_da
                     {"title": "DEBUG console", "severity": "Medium",
                      "description": "the debug console is remotely reachable"},
                 ],
-                "dast_run_metadata": {"source_commits": selection.winner.source_commits},
+                "dast_run_metadata": {"run_id": run_id, "source_commits": selection.winner.source_commits},
             },
             handle,
         )
@@ -1706,7 +1709,7 @@ def test_a_stopped_run_still_delivers_the_audited_report_it_produced(isolated_da
 
     assert final == "stopped"
     result = query_service.get_terminal_result(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id,
     )
     assert result["status"] == "stopped"
     assert [finding["title"] for finding in result["report"]["findings"]] == [
@@ -1728,7 +1731,7 @@ def test_a_stop_cannot_buy_an_attribution_a_finished_run_would_be_refused(isolat
             {"name": "DAST", "type": "DAST Autonomous Scan",
              "findings": [{"title": "anonymous privilege grant", "severity": "High",
                            "description": "an anonymous caller can grant privileges"}],
-             "dast_run_metadata": {"source_commits": selection.winner.source_commits}},
+             "dast_run_metadata": {"run_id": run_id, "source_commits": selection.winner.source_commits}},
             handle,
         )
     # The stand is redeployed underneath the running scan: the inventory now names a different commit.
@@ -1741,7 +1744,7 @@ def test_a_stop_cannot_buy_an_attribution_a_finished_run_would_be_refused(isolat
     ).finalize("stopped") == "failed"
 
     result = query_service.get_terminal_result(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id,
     )
     assert result["report"]["findings"] == []
     assert result["audit"]["source_verified"] is False
@@ -1768,7 +1771,7 @@ def test_a_stopped_run_with_no_audited_report_delivers_nothing(isolated_dast, mo
 
     assert final == "stopped"
     result = query_service.get_terminal_result(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id,
     )
     assert result["report"]["findings"] == []
 
@@ -1799,7 +1802,7 @@ def test_a_delivering_run_whose_record_names_no_report_is_not_served_as_an_empty
     # sibling case above fetches the same shape for a STOPPED run, which is why the state the row
     # carries is the only thing separating a delivering run's failure from a stopped run's nothing.
     result = query_service.get_terminal_result(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id,
     )
     assert result["report"]["findings"] == []
 
@@ -1823,7 +1826,7 @@ def test_a_report_whose_quality_contradicts_the_stored_record_is_refused(isolate
                     {"title": "anonymous privilege grant", "severity": "High",
                      "description": "an anonymous caller can grant privileges"},
                 ],
-                "dast_run_metadata": {"source_commits": selection.winner.source_commits},
+                "dast_run_metadata": {"run_id": run_id, "source_commits": selection.winner.source_commits},
             },
             handle,
         )
@@ -1843,7 +1846,7 @@ def test_a_report_whose_quality_contradicts_the_stored_record_is_refused(isolate
 
     assert final == "failed"
     page = query_service.get_log_page(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id, cursor=0, limit=50)
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id, cursor=0, limit=50)
     # Matched on the whole sentence: "report quality" alone is also carried by the admission-side
     # refusal of a malformed finding, so a substring match would be satisfied by either message and
     # would be evidence for neither.
@@ -1859,7 +1862,7 @@ def test_an_invalid_engine_report_fails_closed_even_when_the_process_was_stopped
               encoding="utf-8") as handle:
         json.dump(
             {"name": "DAST", "type": "DAST Autonomous Scan", "findings": [{"title": "half-built"}],
-             "dast_run_metadata": {"source_commits": selection.winner.source_commits}},
+             "dast_run_metadata": {"run_id": run_id, "source_commits": selection.winner.source_commits}},
             handle,
         )
     _write_terminal_outcome(
@@ -1878,10 +1881,10 @@ def test_an_invalid_engine_report_fails_closed_even_when_the_process_was_stopped
 
     assert final == "failed"
     result = query_service.get_terminal_result(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id,
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id,
     )
     assert result["report"]["findings"] == []
     assert result["audit"]["source_verified"] is False
     page = query_service.get_log_page(
-        runtime.history_db(), integrator_id=integrator["id"], run_id=run_id, cursor=0, limit=50)
+        runtime.history_db(), integrator_id=integrator.id, run_id=run_id, cursor=0, limit=50)
     assert any("report quality" in event.message for event in page.events), [e.message for e in page.events]

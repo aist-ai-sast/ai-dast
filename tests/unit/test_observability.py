@@ -28,9 +28,10 @@ from dastlib import (
     run_folder,
 )
 from dastlib.domain import plan_models
-from dastlib.domain.plan_models import CHECK_STATUSES, PHASES, RUN_STEPS
+from dastlib.domain.plan_models import CHECK_STATUSES, RUN_STEPS
+from dastlib.domain.run_phases import PHASES
 from dastlib.observability import listener as listener_mod, logs as logs_mod, metrics as metrics_mod
-from dastlib.run import plan_state
+from dastlib.run import plan_state, run_state_mutations
 from dastlib.scenarios import registry as scenarios_registry
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -605,9 +606,10 @@ def test_a_degraded_gate_reaches_the_metrics_from_the_command_that_records_it(tm
         json.dump({"autonomous_policy": {"aws_asset_source": {"on_unavailable": "skip-source"}}}, handle)
     _publish_to_spool(runs_dir, run_id)
 
-    exit_code = plan_state.cmd_gate_degraded(
+    exit_code = run_state_mutations.cmd_gate_degraded(
         Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail="no session for the profile"),
-        runs_dir=str(runs_dir),
+        runs_dir=str(runs_dir), project_root=str(tmp_path),
+        database_path=str(tmp_path / "history.db"),
     )
     assert exit_code == 0
 
@@ -642,8 +644,9 @@ def test_a_gate_whose_policy_forbids_degrading_is_refused(tmp_path):
     with open(run_folder.integration_context_file(str(runs_dir), run_id), "w", encoding="utf-8") as handle:
         json.dump({"autonomous_policy": {"aws_asset_source": {"on_unavailable": "fail"}}}, handle)
 
-    exit_code = plan_state.cmd_gate_degraded(
-        Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail=""), runs_dir=str(runs_dir)
+    exit_code = run_state_mutations.cmd_gate_degraded(
+        Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail=""),
+        runs_dir=str(runs_dir), project_root=str(tmp_path), database_path=str(tmp_path / "history.db")
     )
     assert exit_code == 4
     assert not Path(run_folder.run_state_file(str(runs_dir), run_id)).exists()
@@ -659,8 +662,9 @@ def test_an_absent_answer_does_not_authorise_a_degrade(tmp_path):
     with open(run_folder.integration_context_file(str(runs_dir), run_id), "w", encoding="utf-8") as handle:
         json.dump({"autonomous_policy": {"aws_session": {"on_unavailable": "fail"}}}, handle)
 
-    exit_code = plan_state.cmd_gate_degraded(
-        Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail=""), runs_dir=str(runs_dir)
+    exit_code = run_state_mutations.cmd_gate_degraded(
+        Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail=""),
+        runs_dir=str(runs_dir), project_root=str(tmp_path), database_path=str(tmp_path / "history.db")
     )
 
     assert exit_code == 4
@@ -678,9 +682,10 @@ def test_an_attended_run_records_a_degrade_with_no_registered_policy(tmp_path):
     with open(run_folder.integration_context_file(str(runs_dir), run_id), "w", encoding="utf-8") as handle:
         json.dump({"execution_policy": {"session_capacity": 1}}, handle)
 
-    exit_code = plan_state.cmd_gate_degraded(
+    exit_code = run_state_mutations.cmd_gate_degraded(
         Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail="no session"),
-        runs_dir=str(runs_dir),
+        runs_dir=str(runs_dir), project_root=str(tmp_path),
+        database_path=str(tmp_path / "history.db"),
     )
 
     assert exit_code == 0
@@ -700,9 +705,10 @@ def test_a_degradation_survives_the_snapshot_that_initialises_the_run(tmp_path):
     run_id = "9" * 32
     (runs_dir / run_id).mkdir(parents=True)
     _arm_network_gate(runs_dir, run_id, mode="attended")
-    plan_state.cmd_gate_degraded(
+    run_state_mutations.cmd_gate_degraded(
         Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail="no session"),
-        runs_dir=str(runs_dir),
+        runs_dir=str(runs_dir), project_root=str(tmp_path),
+        database_path=str(tmp_path / "history.db"),
     )
 
     initialised = plan_state.initialise_run_state(str(runs_dir), run_id, target="perimeter")

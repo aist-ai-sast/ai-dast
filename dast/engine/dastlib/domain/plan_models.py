@@ -10,6 +10,7 @@ from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from dastlib import run_folder
 from dastlib.domain.check_result_models import NON_VERDICT_STATUSES, VERDICT_STATUSES
 from dastlib.domain.domain_base import ArtifactModel, Count, Flag, OmitWhenBlank, Rows, Text, Texts
+from dastlib.domain.run_phases import RunPhase
 from dastlib.integration_contract import DastRunState
 
 
@@ -59,30 +60,6 @@ class RunType(StrEnum):
     LIGHT = "light"
     RETEST = "retest"
 
-
-class RunPhase(StrEnum):
-    """The ordered phases a run moves through.
-
-    The member's value is the id stored in artifacts and matched by the engine; `run_phases.phase_name`
-    gives the reader-facing wording. `PROD_VALIDATION` sits between
-    verify and audit, which is why its id is not a whole number.
-    """
-
-    SPEC = "0"
-    AUTH = "1"
-    SNAPSHOT = "2"
-    PRECONDITIONS = "3"
-    PLAN = "4"
-    DEPTH = "6"
-    VERIFY = "7"
-    PROD_VALIDATION = "7b"
-    AUDIT = "8"
-    TEARDOWN = "9"
-
-
-#: Accepted phase values for state updates, in order. Stored state remains permissive on read.
-#: Values, not members: this is also argparse `choices`, whose refusal prints each one with `repr`.
-PHASES = tuple(phase.value for phase in RunPhase)
 
 class PlanSection(StrEnum):
     """The sections of a check plan, each a `CheckPlan` field of the same name."""

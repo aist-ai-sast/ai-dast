@@ -13,7 +13,7 @@ unanswered gate stops the run rather than taking the permissive branch.
 from __future__ import annotations
 
 from dastlib import kernel as kernel_mod, run_folder
-from dastlib.domain import plan_models as plan_models_mod, policy as policy_mod
+from dastlib.domain import plan_models as plan_models_mod, policy as policy_mod, run_phases
 from dastlib.domain.workflow_models import LaunchMode, WorkflowOperation
 from dastlib.registry import targets as targets_mod
 from dastlib.run import lifecycle as lifecycle_mod
@@ -27,7 +27,7 @@ CONNECTION_GATE = scenarios_base_mod.ScenarioGate(
     policy_key="connection",
     policy_field="mode",
     takes_value=True,
-    before_phase=plan_models_mod.RunPhase.SPEC,
+    before_phase=run_phases.RunPhase.SPEC,
 )
 
 #: The gates the CORE puts to a person, which no scenario may remove: how the run reaches the target, and
@@ -46,7 +46,7 @@ UNIVERSAL_GATES = (
         policy_key="stand_confirmation",
         policy_field="mode",
         takes_value=True,
-        before_phase=plan_models_mod.RunPhase.AUTH,
+        before_phase=run_phases.RunPhase.AUTH,
     ),
 )
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from dastlib import kernel as kernel_mod, message_blocks, run_folder
 from dastlib.domain import run_phases, workflow_models as workflow_models_mod
+from dastlib.domain.spend_models import ClosedPhase
 from dastlib.domain.workflow_models import OPEN_JOB_STATUSES, EventLevel, JobStatus
 from dastlib.ledger_view import projected_ledger
 from dastlib.message_blocks import BlockType
@@ -221,26 +222,20 @@ def recorded_token_usage(runs_dir, run_id):
 
 def _published_phase_cost(token_reader, counter=None):
     """Return one publishable phase-cost phrase, suppressing an already-seen transition."""
-    from dastlib.domain import plan_models as plan_models_mod
 
-    record = (token_reader() if token_reader else {}).get("last_closed_phase") or {}
-    if not isinstance(record, dict) or not record.get("calls"):
+    closed = ClosedPhase.model_validate((token_reader() if token_reader else {}).get("last_closed_phase"))
+    if not closed.calls or closed.phase not in run_phases.PHASES:
         return ""
-    phase = str(record.get("phase") or "")
-    if phase not in plan_models_mod.PHASES:
-        return ""
-    at = str(record.get("at") or "")
-    if not at:
+    if not closed.at:
         # Suppression requires a stable publication identity.
         return ""
     if counter is not None:
-        if at == counter.published_phase_at:
+        if closed.at == counter.published_phase_at:
             return ""
-        counter.published_phase_at = at
+        counter.published_phase_at = closed.at
     return (
-        f"{run_phases.phase_name(phase)} done — "
-        f"{int(record['calls'])} model calls, {_sized(int(record.get('tokens') or 0))} tokens "
-        f"({int(record.get('share_percent') or 0)}% of run so far)"
+        f"{run_phases.phase_name(closed.phase)} done — "
+        f"{closed.calls} model calls, {_sized(closed.tokens)} tokens ({closed.share_percent}% of run so far)"
     )
 
 

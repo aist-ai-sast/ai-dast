@@ -42,7 +42,7 @@ def _approve(publisher, owner, tmp_path, *, description="First", replaces=None, 
     draft.mkdir(exist_ok=True)
     (draft / "target.yaml").write_text(yaml.safe_dump({"name": target, "description": description}))
     manifest = publisher.bundles.prepare(draft)
-    task = publisher.store.create(str(owner["id"]), f"create-{description}-{target}", OnboardingInput(
+    task = publisher.store.create(str(owner.id), f"create-{description}-{target}", OnboardingInput(
         target_url="https://example.test", prompt="Investigate authentication and explain floor checks",
     ))
     task = publisher.store.finish(publisher.store.claim(lease_seconds=30), message="Ready", proposal=OnboardingProposal(
@@ -55,7 +55,7 @@ def _approve(publisher, owner, tmp_path, *, description="First", replaces=None, 
 
 def _access(database, owner):
     with sqlite3.connect(database) as connection:
-        return integrators.get_by_public_id(connection, owner["token_public_id"])["allowed_targets"]
+        return integrators.get_by_public_id(connection, owner.token_public_id).allowed_targets
 
 
 def test_local_publication_activates_exact_version_and_grants_catalog_access(publication, tmp_path):
@@ -173,14 +173,14 @@ def test_revocation_before_publication_prevents_activation(publication, tmp_path
     publisher, owner, database = publication
     task = _approve(publisher, owner, tmp_path)
     with sqlite3.connect(database) as connection:
-        integrators.update(connection, owner["token_public_id"], capabilities=[], now="2026-11-27T10:00:01Z")
+        integrators.update(connection, owner.token_public_id, capabilities=[], now="2026-11-27T10:00:01Z")
     result = publisher.publish(task.owner, task.id)
     assert "not authorized" in result.publication_error
     assert not publisher.bundles.active.exists()
     assert _access(database, owner) == []
 
     with sqlite3.connect(database) as connection:
-        integrators.update(connection, owner["token_public_id"], capabilities=["targets:onboard"],
+        integrators.update(connection, owner.token_public_id, capabilities=["targets:onboard"],
                            now="2026-11-27T10:00:02Z")
     approved = publisher.store.approve(task.owner, task.id, "retry-approval", expected_revision=result.revision,
                                        proposal_digest=result.proposal_digest)

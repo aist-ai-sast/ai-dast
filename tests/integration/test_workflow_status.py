@@ -15,7 +15,7 @@ from dastlib.domain.workflow_models import AGENT_EXECUTION_VERSION, ScopePublica
 from dastlib.recon import collector
 from dastlib.run import activity_writer
 from dastlib.secret_scrub import ProjectRedactor
-from dastlib.workflow import launch_authority
+from dastlib.workflow import launch_authority, run_operations
 from dastlib.workflow.store import JobInvalid, WorkflowRunInvalid, WorkflowStore
 
 TARGET = "workflow-source"
@@ -892,7 +892,7 @@ def test_a_lead_proposed_before_plan_build_joins_the_waiting_questions_once_the_
     perform. Such a lead is retained with that reason rather than admitted unjudged, and `plan-build`
     — the step that learns it — offers it again, so it joins the waiting questions without anyone restating it."""
     from dastlib.domain.workflow_models import RejectedProposal
-    from dastlib.workflow import agent_check_admission, application
+    from dastlib.workflow import agent_check_admission
 
     isolated_dast.run("init")
     isolated_dast.add_target(TARGET, SPEC)
@@ -901,7 +901,7 @@ def test_a_lead_proposed_before_plan_build_joins_the_waiting_questions_once_the_
         "--tier", "qa", "--env-rules", "controlled-write", "--hosts", "",
     )
     runtime = isolated_dast.load_runtime()
-    store = application.workflow_store(
+    store = run_operations.workflow_store(
         runtime.layout, load_spec=runtime.load_spec, redactor=ProjectRedactor((), ()), validate_authority=False,
     )
     store.ensure_ledger(RUN)

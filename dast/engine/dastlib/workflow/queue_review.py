@@ -12,7 +12,7 @@ import json
 import os
 
 from dastlib import run_folder
-from dastlib.domain import plan_models as plan_models_mod, workflow_models as workflow_models_mod
+from dastlib.domain import run_phases, workflow_models as workflow_models_mod
 from dastlib.domain.check_result_models import VERDICT_STATUSES, CededSubject, VerdictStatus
 from dastlib.domain.queue_review_models import QuestionDecision
 from dastlib.domain.workflow_models import AgentContractName, JobOrigin, JobPurpose, WorkflowJob
@@ -26,8 +26,8 @@ def advance(store, run_id, phase):
     it failed, questions are admitted by `RejectedProposal.admission_order`: new ones in the order they arrived,
     and one carried from an earlier run by that run's review and the runs that left it.
     """
-    phases = plan_models_mod.PHASES
-    if not phases.index(plan_models_mod.RunPhase.DEPTH) <= phases.index(phase) < len(phases) - 1:
+    phases = run_phases.PHASES
+    if not phases.index(run_phases.RunPhase.DEPTH) <= phases.index(phase) < len(phases) - 1:
         return False
     if os.path.exists(run_folder.stop_sentinel_file(store.runs_dir, run_id)):
         return False

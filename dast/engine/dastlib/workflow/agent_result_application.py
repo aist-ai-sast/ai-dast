@@ -28,7 +28,7 @@ from dastlib.run import (
     teardown as teardown_mod,
 )
 from dastlib.workflow import (
-    application as application_mod,
+    run_operations,
     store as workflow_store_mod,
 )
 from dastlib.workflow.agent_result_models import (
@@ -163,7 +163,7 @@ class AgentResultApplication:
         return filled, "; ".join(faults)
 
     def _application_store(self, redactor):
-        return application_mod.workflow_store(
+        return run_operations.workflow_store(
             self.layout, load_spec=partial(load_target_spec, self.layout.target_specs_dir), redactor=redactor,
         )
 

@@ -17,7 +17,7 @@ from dastlib.domain import plan_models as plan_models_mod
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import logs as logs_mod, metrics as metrics_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import plan_state as plan_state_mod
+from dastlib.run import plan_state as plan_state_mod, run_state_mutations
 from dastlib.scenarios import registry as scenarios_registry
 from dastlib.scenarios.network import assets as assets_mod
 from dastlib.workflow import facts as facts_mod
@@ -280,7 +280,7 @@ def test_record_coverage_answers_the_operators_question_end_to_end(isolated_dast
         layout=runtime.layout,
         org={"logging": {"target": "stream", "config": logs_mod.BUILTIN_CONFIG}},
     )
-    status = plan_state_mod.cmd_record_coverage(
+    status = run_state_mutations.cmd_record_coverage(
         argparse.Namespace(run_id=run_id),
         runs_dir=runs_dir,
         load_spec=lambda _name: _network_spec(),
@@ -326,7 +326,7 @@ def test_the_command_refuses_a_run_whose_target_it_cannot_load(isolated_dast, ca
     runs_dir = isolated_dast.load_runtime().layout.runs_dir
     _write_run_state(runs_dir, "c" * 32)
 
-    status = plan_state_mod.cmd_record_coverage(
+    status = run_state_mutations.cmd_record_coverage(
         argparse.Namespace(run_id="c" * 32),
         runs_dir=runs_dir,
         load_spec=lambda _name: None,
@@ -344,7 +344,7 @@ def test_the_command_succeeds_and_records_nothing_for_a_scenario_that_counts_no_
     run_id = "d" * 32
     _write_run_state(runs_dir, run_id)
 
-    status = plan_state_mod.cmd_record_coverage(
+    status = run_state_mutations.cmd_record_coverage(
         argparse.Namespace(run_id=run_id),
         runs_dir=runs_dir,
         load_spec=lambda _name: targets_mod.TargetSpec.from_mapping({"scenario_type": "blackbox"}),
@@ -366,7 +366,7 @@ def test_a_measurement_holds_until_a_verdict_it_did_not_count_is_recorded(isolat
     results = Path(run_folder.check_results_file(runs_dir, run_id))
     results.write_text(json.dumps([{"check_id": "AUTH-1", "status": "safe"}]), encoding="utf-8")
     measure = functools.partial(
-        plan_state_mod.cmd_record_coverage,
+        run_state_mutations.cmd_record_coverage,
         argparse.Namespace(run_id=run_id),
         runs_dir=runs_dir,
         load_spec=lambda _name: targets_mod.TargetSpec.from_mapping({"scenario_type": "blackbox"}),

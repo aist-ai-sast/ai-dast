@@ -16,13 +16,14 @@ from dastlib.gateway import (
     supervisor as supervisor_mod,
 )
 from dastlib.gateway.finalization_service import RunFinalization
-from dastlib.gateway.stand_resolution import StandResolution, UnselectedStand
+from dastlib.gateway.stand_resolution import DeferredTrigger, LiveStand, NoStand, StandResolution, UnselectedStand
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
     ContractErrorCode,
     DastContractError,
     DastRunState,
     DastStartCommand,
+    DastTriggerResolution,
     RunEventCode,
     optional_trigger_wire,
 )
@@ -46,7 +47,7 @@ class ExecutionRequest:
     """One admitted run, ready to be given a stand and started."""
 
     runtime: AdmissionRuntime
-    integrator: dict
+    integrator: integrators_mod.Integrator
     command: DastStartCommand
     spec: targets_mod.TargetSpec
     parameters: dict
@@ -60,15 +61,18 @@ class _SelectedStand:
     """How a run's stand was chosen, as the SELECTING event and the started run record it."""
 
     selection: StandSelection | UnselectedStand
-    trigger_resolution: dict | None
+    trigger_resolution: DastTriggerResolution | DeferredTrigger | None
     code: RunEventCode
     message: str
     source_commits_before: dict[str, str]
 
     @classmethod
     def unselected(cls, selection: UnselectedStand, trigger, code, message) -> _SelectedStand:
-        return cls(
-            selection, {"resolution": selection.mode, "trigger": optional_trigger_wire(trigger)}, code, message, {})
+        return cls(selection, DeferredTrigger(selection.MODE, trigger), code, message, {})
+
+    @property
+    def trigger_record(self) -> dict | None:
+        return self.trigger_resolution.to_wire() if self.trigger_resolution else None
 
 
 def _select_stand(request: ExecutionRequest) -> _SelectedStand:
@@ -76,12 +80,12 @@ def _select_stand(request: ExecutionRequest) -> _SelectedStand:
     the declared inventory."""
     resolution = _stand_resolution(request)
     if resolution is StandResolution.NONE:
-        selection = UnselectedStand.none(request.environment)
+        selection = NoStand.named_by(request.environment)
         return _SelectedStand.unselected(
             selection, request.command.trigger, RunEventCode.STAND_SELECTION_NOT_APPLICABLE, selection.note)
     if resolution is StandResolution.RESOLVED_LIVE:
         return _SelectedStand.unselected(
-            UnselectedStand.live(targets_mod.integration_dynamic_config(request.spec)),
+            LiveStand.declared(targets_mod.integration_dynamic_config(request.spec)),
             request.command.trigger, RunEventCode.STAND_RESOLVED_LIVE,
             "stand resolved live by the scan session against the trigger ref")
     return _select_declared_inventory(request)
@@ -126,7 +130,7 @@ def _select_declared_inventory(request: ExecutionRequest) -> _SelectedStand:
         raise DastContractError(ContractErrorCode.SOURCE_DRIFT, drift)
     return _SelectedStand(
         selection,
-        selection.trigger_resolution.to_wire() if selection.trigger_resolution else None,
+        selection.trigger_resolution,
         RunEventCode.STAND_SELECTED, "eligible stand selected", dict(selection.winner.source_commits),
     )
 
@@ -134,17 +138,17 @@ def _select_declared_inventory(request: ExecutionRequest) -> _SelectedStand:
 def _admitted_context(request: ExecutionRequest, selected: _SelectedStand, selection: dict) -> IntegrationContext:
     """What the run is admitted with, for the session that performs it."""
     command = request.command
-    policy, assumed = integrators_mod.policy_for_run(request.integrator["autonomous_policy"])
+    policy, assumed = integrators_mod.policy_for_run(request.integrator.autonomous_policy)
     return IntegrationContext(
         contract_version=CONTRACT_VERSION,
         run_id=request.run_id,
         target=command.target_id,
         selected_stand=selection,
         trigger=optional_trigger_wire(command.trigger),
-        trigger_resolution=selected.trigger_resolution,
+        trigger_resolution=selected.trigger_record,
         parameters=request.parameters,
         retest=command.retest.to_wire() if command.retest else None,
-        integrator_name=request.integrator["name"],
+        integrator_name=request.integrator.name,
         autonomous_policy=policy,
         autonomous_policy_assumed=list(assumed),
         # The gateway holds no credentials by design, so it cannot tell whether the operator's AWS SSO
@@ -184,7 +188,7 @@ def execute(request: ExecutionRequest):
             code=selected.code,
             message=selected.message,
             selection_json=json.dumps(selection_wire, sort_keys=True),
-            trigger_resolution_json=json.dumps(selected.trigger_resolution, sort_keys=True),
+            trigger_resolution_json=json.dumps(selected.trigger_record, sort_keys=True),
             source_commits_before_json=json.dumps(selected.source_commits_before, sort_keys=True),
         )
         if DastRunState(run_records_mod.stored_run(runtime, run_id).status).terminal:

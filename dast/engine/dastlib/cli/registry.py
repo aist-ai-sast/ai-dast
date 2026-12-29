@@ -134,11 +134,11 @@ from dastlib.run import (
 )
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
-    application as workflow_application_mod,
     engine as workflow_engine_mod,
     facts as workflow_facts_mod,
     gates as workflow_gates_mod,
     launch_authority as launch_authority_mod,
+    run_operations,
     store as workflow_store_mod,
 )
 from dastlib.workflow.engine_models import DecisionKind, DispatchRefusal
@@ -219,7 +219,7 @@ def _workflow_store(runtime, *, writes=False):
     """The store, with the redactor when this row settles a job — a result is authored by whoever settles
     it and both the stored file and the operator sentence lifted from it leave this box."""
     layout = runtime.layout
-    return workflow_application_mod.workflow_store(
+    return run_operations.workflow_store(
         layout,
         load_spec=runtime.load_spec,
         redactor=(secret_scrub_mod.project_redactor(layout.project_root, layout.database_path) if writes else None),

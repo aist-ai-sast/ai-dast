@@ -1,7 +1,6 @@
 """Compose plan queries, planning policy and atomic plan/state publication."""
 
 import dataclasses
-import json
 import os
 import sys
 
@@ -24,7 +23,7 @@ from dastlib.registry import targets as targets_mod
 from dastlib.registry.target_spec import ResolvedEnvironment
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
-    check_backlog as check_backlog_mod,
+    check_budget,
     plan_builder as plan_builder_mod,
     plan_mutations as plan_mutations_mod,
     plan_persistence as plan_persistence_mod,
@@ -48,100 +47,8 @@ read_terminal_outcome = run_state_store_mod.read_terminal_outcome
 mark_row_done_by_check_id = plan_mutations_mod.mark_row_done_by_check_id
 mark_row_done_by_check_id_unlocked = plan_mutations_mod.mark_row_done_by_check_id_unlocked
 cmd_plan_mark = plan_mutations_mod.cmd_plan_mark
-cmd_gate_degraded = plan_mutations_mod.cmd_gate_degraded
-COUNTS_NO_SURFACE = plan_mutations_mod.COUNTS_NO_SURFACE
-record_coverage = plan_mutations_mod.record_coverage
-cmd_record_coverage = plan_mutations_mod.cmd_record_coverage
-cmd_state_set = plan_mutations_mod.cmd_state_set
 ranked_explore = plan_queries_mod.ranked_explore
 plan_status_map = plan_queries_mod.plan_status_map
-
-
-def cmd_plan_row(a, *, layout):
-    """One plan row, for the agent executing it.
-
-    A runner is handed its row's identity and reads the plan to confirm what it is executing; the plan holds
-    every other row too, so opening it for one row loads the whole worklist. Addressed by `--id`, else by
-    `--skill` and `--scope` for a row that carries no id.
-    """
-    plan = plan_persistence_mod.load_plan(layout.runs_dir, a.run_id)
-
-    def wanted(row):
-        # A row is addressed only by the current plan id. Historical check_id is provenance carried into a
-        # re-test row, not an alternate selector for current work.
-        if a.id:
-            return a.id == row.id
-        return bool(a.skill) and row.skill == a.skill and (not a.scope or row.scope == a.scope)
-
-    rows = [row for row in plan.section_rows(a.section) if wanted(row)]
-    if not rows:
-        print(f"plan-row: no {a.section} row in {a.run_id} for {a.id or a.skill!r}", file=sys.stderr)
-        return 3
-    if len(rows) > 1:
-        print(
-            f"plan-row: {len(rows)} {a.section} rows match — address one by --id: " + ", ".join(row.id for row in rows),
-            file=sys.stderr,
-        )
-        return 3
-    print(json.dumps(rows[0].model_dump(by_alias=True, exclude_unset=True), indent=2))
-
-
-#: What a caller launching a wave needs of a plan row. The rest — the rationale a row carries, its source
-#: run and dates — is the plan's bulk, and `plan-row` hands it over for the one row a runner executes.
-_LAUNCH_FIELDS = ("id", "check_id", "skill", "scope", "status", "target")
-#: How much of a row's `item` one line carries. It identifies the row for a reader; `plan-row` has it whole.
-_ITEM_CHARS = 120
-
-
-def cmd_plan_rows(a, *, layout):
-    """The rows of one plan section, narrowed by status — the answer before launching a wave.
-
-    The orchestrator asks "what is still pending in this section" once per wave. Answering it by loading
-    `plan/check-plan.json` pulls every other row of the worklist into the asker's context alongside the ones
-    it wanted.
-
-    Refuses with 3 when the run has no built plan — absent, unreadable, or still the placeholder the run was
-    created with (`CheckPlan.is_built`), as `plan-row` and `activity` do: this answer decides what a wave
-    launches, so "no plan" answered as "nothing pending" would skip the section and read as worked out.
-    """
-    plan = plan_persistence_mod.load_built_plan(layout.runs_dir, a.run_id)
-    if plan is None:
-        print(f"plan-rows: no built plan at {run_folder.check_plan_file(layout.runs_dir, a.run_id)}", file=sys.stderr)
-        return 3
-    wanted_status = (getattr(a, "status", "") or "").strip()
-    counts = {}
-    shown = 0
-    for row in plan.section_rows(a.section):
-        status = row.status.value
-        counts[status] = counts.get(status, 0) + 1
-        if wanted_status and status != wanted_status:
-            continue
-        answer = {field: getattr(row, field, "") for field in _LAUNCH_FIELDS}
-        answer["status"] = status
-        answer["item"] = (row.item or "")[:_ITEM_CHARS]
-        print(json.dumps(answer, sort_keys=True))
-        shown += 1
-    # On stderr, so the rows stay a clean JSON stream: the per-status tally is what tells a caller whether
-    # the section is worked out or whether its filter simply matched nothing.
-    print(f"plan-rows: {shown} shown of {sum(counts.values())} in {a.section} — {counts}", file=sys.stderr)
-    return 0
-
-
-def cmd_explore_plan(a, *, load_spec, history_db):
-    target_spec = load_spec(a.target)
-    if not target_spec:
-        print(f"target '{a.target}' not found/invalid")
-        sys.exit(1)
-    menu = target_spec.explore_rows()
-    if not menu:
-        print(f"{a.target}: no explore menu.")
-        return
-    ranked, last_tested_by_id = ranked_explore(a.target, menu, history_db=history_db)
-    print(f"explore-plan [{a.target}] — {len(menu)} menu checks, least-recently-tested first:")
-    for row in ranked:
-        print(f"  {(last_tested_by_id.get(row.id) or 'never'):12} {row.id} ({row.skill})")
-    print(f"\nrecommended rotation slice (light run, top {a.top}): {', '.join(row.id for row in ranked[: a.top])}")
-    print("(deep run: work the ENTIRE menu, not a slice.)")
 
 
 def _resolved_plan_target(args, run_meta, *, load_spec):
@@ -386,7 +293,7 @@ def _budget_worklist(
     `deferred-rotation` in place — nothing launches them, the audit does not hold the run to them, and
     the next run's plan derives them again, the least recently tested floor rows first.
     """
-    budget = check_backlog_mod.resolve_budget(target_spec, parameters, org_default=org_default)
+    budget = check_budget.resolve_budget(target_spec, parameters, org_default=org_default)
 
     def pending(rows):
         return [row for row in rows if row.status == PlanRowStatus.PENDING]
@@ -399,7 +306,7 @@ def _budget_worklist(
     )
     floor_pending = sorted(pending(floor_rows), key=lambda row: (row.last_tested or "", row.id))
     ordered = floor_pending + pending(change_driven_rows) + pending(explore_rows)
-    _kept, deferred = check_backlog_mod.apply_budget(
+    _kept, deferred = check_budget.apply_budget(
         budget=budget, already_populated=already_populated, ordered_pending=ordered
     )
     for row in deferred:

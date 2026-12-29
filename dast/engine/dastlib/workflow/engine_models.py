@@ -61,6 +61,14 @@ class BootstrapOutcome(BaseModel):
         return self.model_dump(mode="json")
 
 
+class BootstrapRefused(RuntimeError):
+    """A deterministic launch operation failed or its admitted facts conflict."""
+
+    def __init__(self, detail, *, exit_code=4):
+        super().__init__(str(detail))
+        self.exit_code = int(exit_code)
+
+
 class WaitReason(StrEnum):
     """Why no work was handed out, for the dispatcher, the queue view and the operator alike.
 

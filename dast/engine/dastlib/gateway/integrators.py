@@ -8,6 +8,7 @@ import ipaddress
 import json
 import secrets
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import StrEnum
 
 from dastlib.domain import policy as policy_mod
@@ -136,7 +137,7 @@ def target_allowed(integrator, target):
     Admission asks it of the target a request names; the queue surface asks it of the target a run
     already carries. One predicate, so a later rule — a normalisation, a wildcard — reaches both.
     """
-    return target in integrator.get("allowed_targets", ())
+    return target in integrator.allowed_targets
 
 
 def ip_allowed(client_ip, cidrs):
@@ -201,61 +202,71 @@ class TargetAccessState(StrEnum):
     REVOKED = "revoked"
 
 
-def _row_to_dict(conn, row):
-    (
-        row_id,
-        name,
-        allowed_cidrs,
-        allowed_targets,
-        token_public_id,
-        autonomous_policy,
-        enabled,
-        expires_at,
-        created_at,
-        updated_at,
-        capabilities_json,
-    ) = row
-    access = conn.execute(
-        "SELECT target, state, publication_id FROM integrator_target_access "
-        "WHERE integrator_id=? ORDER BY target", (row_id,),
-    ).fetchall()
-    configured = json.loads(allowed_targets)
-    published = [target for target, _state, publication in access if publication]
-    revoked = [target for target, state, _publication in access if state == TargetAccessState.REVOKED]
-    effective = list(dict.fromkeys(target for target in (*configured, *published) if target not in revoked))
-    return {
-        "id": row_id,
-        "name": name,
-        "allowed_cidrs": json.loads(allowed_cidrs),
-        "allowed_targets": effective,
-        "configured_targets": configured,
-        "published_targets": published,
-        "revoked_targets": revoked,
-        "token_public_id": token_public_id,
-        "autonomous_policy": json.loads(autonomous_policy),
-        "enabled": bool(enabled),
-        "expires_at": expires_at,
-        "created_at": created_at,
-        "updated_at": updated_at,
-        "capabilities": json.loads(capabilities_json),
-    }
+@dataclass(frozen=True, slots=True)
+class Integrator:
+    """One registered caller of the gateway and what it may do; its secret stays in the table."""
+
+    id: int
+    name: str
+    allowed_cidrs: list[str]
+    #: The configured and published targets no operator revoked.
+    allowed_targets: list[str]
+    configured_targets: list[str]
+    published_targets: list[str]
+    revoked_targets: list[str]
+    token_public_id: str
+    autonomous_policy: dict
+    enabled: bool
+    expires_at: str | None
+    created_at: str
+    updated_at: str
+    capabilities: list[str]
+
+    @classmethod
+    def of_row(cls, conn, row) -> Integrator:
+        """The integrator a `_COLUMNS` row describes, with the target access recorded beside it."""
+        stored = dict(zip(_COLUMNS, row, strict=True))
+        access = conn.execute(
+            "SELECT target, state, publication_id FROM integrator_target_access "
+            "WHERE integrator_id=? ORDER BY target", (stored["id"],),
+        ).fetchall()
+        configured = json.loads(stored["allowed_targets"])
+        published = [target for target, _state, publication in access if publication]
+        revoked = [target for target, state, _publication in access if state == TargetAccessState.REVOKED]
+        return cls(
+            id=stored["id"],
+            name=stored["name"],
+            allowed_cidrs=json.loads(stored["allowed_cidrs"]),
+            allowed_targets=list(dict.fromkeys(
+                target for target in (*configured, *published) if target not in revoked)),
+            configured_targets=configured,
+            published_targets=published,
+            revoked_targets=revoked,
+            token_public_id=stored["token_public_id"],
+            autonomous_policy=json.loads(stored["autonomous_policy"]),
+            enabled=bool(stored["enabled"]),
+            expires_at=stored["expires_at"],
+            created_at=stored["created_at"],
+            updated_at=stored["updated_at"],
+            capabilities=json.loads(stored["capabilities_json"]),
+        )
 
 
 def list_integrators(conn):
     rows = conn.execute(_SELECT + " ORDER BY id").fetchall()
-    return [_row_to_dict(conn, r) for r in rows]
+    return [Integrator.of_row(conn, r) for r in rows]
 
 
 def get_by_public_id(conn, public_id):
     row = conn.execute(_SELECT + " WHERE token_public_id=?", (public_id,)).fetchone()
-    return _row_to_dict(conn, row) if row else None
+    return Integrator.of_row(conn, row) if row else None
 
 
 def get_by_name(conn, name):
     rows = conn.execute(_SELECT + " WHERE name=? ORDER BY id", (name,)).fetchall()
     if len(rows) > 1:
         raise ValueError(f"multiple integrators named {name!r}")
-    return _row_to_dict(conn, rows[0]) if rows else None
+    return Integrator.of_row(conn, rows[0]) if rows else None
 
 
 def ensure(conn, *, name, cidrs, targets, policy, expires_at, now, rotate_token=False,
@@ -282,7 +293,7 @@ def ensure(conn, *, name, cidrs, targets, policy, expires_at, now, rotate_token=
             capabilities=capabilities,
         )
         return get_by_public_id(conn, public_id), f"{public_id}.{secret}", True
-    if not existing["enabled"]:
+    if not existing.enabled:
         raise ValueError(f"integrator {name!r} is revoked")
 
     desired_cidrs = list(cidrs)
@@ -294,11 +305,11 @@ def ensure(conn, *, name, cidrs, targets, policy, expires_at, now, rotate_token=
     desired_capabilities = _capabilities(capabilities)
     changed = any(
         (
-            existing["allowed_cidrs"] != desired_cidrs,
-            existing["configured_targets"] != desired_targets,
-            existing["autonomous_policy"] != policy,
-            existing["expires_at"] != desired_expiry,
-            sorted(existing.get("capabilities", ())) != desired_capabilities,
+            existing.allowed_cidrs != desired_cidrs,
+            existing.configured_targets != desired_targets,
+            existing.autonomous_policy != policy,
+            existing.expires_at != desired_expiry,
+            sorted(existing.capabilities) != desired_capabilities,
         )
     )
     if changed:
@@ -312,7 +323,7 @@ def ensure(conn, *, name, cidrs, targets, policy, expires_at, now, rotate_token=
                 desired_expiry,
                 json.dumps(desired_capabilities),
                 now,
-                existing["token_public_id"],
+                existing.token_public_id,
             ),
         )
         conn.commit()
@@ -320,7 +331,7 @@ def ensure(conn, *, name, cidrs, targets, policy, expires_at, now, rotate_token=
 
     token = None
     if rotate_token:
-        new_public_id, secret = rotate(conn, existing["token_public_id"], now=now)
+        new_public_id, secret = rotate(conn, existing.token_public_id, now=now)
         token = f"{new_public_id}.{secret}"
         existing = get_by_public_id(conn, new_public_id)
         changed = True
@@ -349,7 +360,7 @@ class AuthRefusal(StrEnum):
 
 
 def resolve_authorized_integrator(conn, *, public_id, secret, client_ip, target, now, enforce_ip=True):
-    """Full auth chain for one gateway request. Returns (integrator_dict, None) or (None, AuthRefusal).
+    """Full auth chain for one gateway request. Returns (integrator, None) or (None, AuthRefusal).
 
     ``enforce_ip`` defaults to True (every functional endpoint). The gateway passes False only
     for the readiness/health endpoint (``/ping``), which still requires a valid bearer token but
@@ -359,15 +370,15 @@ def resolve_authorized_integrator(conn, *, public_id, secret, client_ip, target,
     integrator = get_by_public_id(conn, public_id)
     if not integrator:
         return None, AuthRefusal.UNKNOWN_INTEGRATOR
-    if not integrator["enabled"]:
+    if not integrator.enabled:
         return None, AuthRefusal.INTEGRATOR_DISABLED
-    if integrator["expires_at"] and integrator["expires_at"] < now:
+    if integrator.expires_at and integrator.expires_at < now:
         return None, AuthRefusal.INTEGRATOR_EXPIRED
     row = conn.execute("SELECT token_secret_hash FROM integrators WHERE token_public_id=?", (public_id,)).fetchone()
     stored_hash = row[0] if row else None
     if not stored_hash or not verify_secret(stored_hash, secret):
         return None, AuthRefusal.BAD_TOKEN
-    if enforce_ip and not ip_allowed(client_ip, integrator["allowed_cidrs"]):
+    if enforce_ip and not ip_allowed(client_ip, integrator.allowed_cidrs):
         return None, AuthRefusal.SOURCE_IP_DENIED
     if target is not None and not target_allowed(integrator, target):
         return None, AuthRefusal.TARGET_DENIED
@@ -402,7 +413,7 @@ def check_publication_access(conn, *, integrator_id, target, now, replacing=Fals
     """Preflight publication without granting access; activation rechecks inside its transaction."""
     validate_target(target)
     integrator = check_onboarding_access(conn, integrator_id=integrator_id, now=now)
-    if target in integrator["revoked_targets"]:
+    if target in integrator.revoked_targets:
         raise ValueError("target access was explicitly revoked")
     if replacing and not target_allowed(integrator, target):
         raise ValueError("integrator cannot replace this target")
@@ -413,11 +424,11 @@ def check_onboarding_access(conn, *, integrator_id, now):
     row = conn.execute(_SELECT + " WHERE id=?", (integrator_id,)).fetchone()
     if row is None:
         raise ValueError("unknown integrator")
-    integrator = _row_to_dict(conn, row)
+    integrator = Integrator.of_row(conn, row)
     if (
-        not integrator["enabled"]
-        or (integrator["expires_at"] and integrator["expires_at"] < now)
-        or policy_mod.TARGET_ONBOARDING_CAPABILITY not in integrator["capabilities"]
+        not integrator.enabled
+        or (integrator.expires_at and integrator.expires_at < now)
+        or policy_mod.TARGET_ONBOARDING_CAPABILITY not in integrator.capabilities
     ):
         raise ValueError("integrator is not authorized to onboard targets")
     return integrator
@@ -446,36 +457,36 @@ def _update(conn, public_id, *, cidrs, targets, policy, expires_at, now, capabil
         errors = validate_policy(policy)
         if errors:
             raise ValueError("invalid autonomous_policy: " + "; ".join(errors))
-    configured = existing["configured_targets"]
+    configured = existing.configured_targets
     if targets is not None:
         desired = list(dict.fromkeys(targets))
-        configured = [target for target in desired if target not in existing["published_targets"]]
-        known = set(existing["allowed_targets"]) | set(existing["revoked_targets"])
+        configured = [target for target in desired if target not in existing.published_targets]
+        known = set(existing.allowed_targets) | set(existing.revoked_targets)
         for target in known - set(desired):
             conn.execute(
                 "INSERT INTO integrator_target_access (integrator_id, target, state, updated_at) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT(integrator_id, target) "
                 "DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
-                (existing["id"], target, TargetAccessState.REVOKED, now),
+                (existing.id, target, TargetAccessState.REVOKED, now),
             )
         for target in desired:
             conn.execute(
                 "UPDATE integrator_target_access SET state=?, updated_at=? WHERE integrator_id=? AND target=?",
-                (TargetAccessState.GRANTED, now, existing["id"], target),
+                (TargetAccessState.GRANTED, now, existing.id, target),
             )
     conn.execute(
         "UPDATE integrators SET "
         "allowed_cidrs=?, allowed_targets=?, autonomous_policy=?, expires_at=?, updated_at=?, capabilities_json=? "
         "WHERE token_public_id=?",
         (
-            json.dumps(list(cidrs)) if cidrs is not None else json.dumps(existing["allowed_cidrs"]),
+            json.dumps(list(cidrs)) if cidrs is not None else json.dumps(existing.allowed_cidrs),
             json.dumps(configured),
-            json.dumps(policy) if policy is not None else json.dumps(existing["autonomous_policy"]),
-            expires_at if expires_at is not None else existing["expires_at"],
+            json.dumps(policy) if policy is not None else json.dumps(existing.autonomous_policy),
+            expires_at if expires_at is not None else existing.expires_at,
             now,
             json.dumps(_capabilities(capabilities))
             if capabilities is not None
-            else json.dumps(existing["capabilities"]),
+            else json.dumps(existing.capabilities),
             public_id,
         ),
     )

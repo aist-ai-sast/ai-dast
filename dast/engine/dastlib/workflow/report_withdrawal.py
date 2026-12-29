@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dastlib import report_tree, tracker as tracker_mod
+from dastlib import report_tree, tracker_publication
 from dastlib.domain.workflow_models import WorkflowOperation
 from dastlib.findings import authored_artifact_store as artifact_store_mod, check_publication as check_publication_mod
 from dastlib.workflow import queue_updates as queue_updates_mod
@@ -20,7 +20,7 @@ def withdraw_replaced(store, run_id, *, layout):
         # The job first: cut short here, the report is still in the tree and is found again.
         store.withdraw_report(run_id, report.source_verdict_id)
         report_tree.remove_finding(layout.reports_dir, report.program, report.base)
-        issues = tracker_mod.recorded_issues(layout.runs_dir, run_id, report.source_verdict_id, results)
+        issues = tracker_publication.recorded_issues(layout.runs_dir, run_id, report.source_verdict_id, results)
         store.record_event(
             run_id, WorkflowOperation.FINDING_STORED,
             f"report withdrawn, its finding is cleared or reported elsewhere: {report.title}"

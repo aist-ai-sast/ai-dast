@@ -7,7 +7,7 @@ import hashlib
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.verdict_queues import may_owe, owes_work, related_subjects
 from dastlib.domain.workflow_models import (
     OPEN_JOB_STATUSES,
@@ -130,8 +130,17 @@ def owed_queues(runs_dir, run_id, scenario, spec):
 class QueueDelta:
     """One queue's exact additions and removals from a state-set request."""
 
-    add: tuple[str, ...]
-    remove: frozenset[str]
+    add: tuple[str, ...] = ()
+    remove: frozenset[str] = frozenset()
+
+    def __bool__(self) -> bool:
+        return bool(self.add or self.remove)
+
+    @classmethod
+    def requested(cls, *, add=(), remove=()) -> QueueDelta:
+        """The delta a caller asks for, its item strings kept verbatim; an item also removed is not added."""
+        removed = frozenset(_values_verbatim(remove))
+        return cls(tuple(value for value in _values_verbatim(add) if value not in removed), removed)
 
 
 def validate_queue_names(updates):
@@ -139,18 +148,6 @@ def validate_queue_names(updates):
     unknown = sorted(set(updates) - set(QUEUE_NAMES))
     if unknown:
         raise JobInvalid(f"unknown workflow queues: {unknown}")
-
-
-def parse_queue_updates(updates):
-    """Parse raw queue state sets once while preserving item strings verbatim."""
-    validate_queue_names(updates)
-    deltas = {}
-    for queue_name in QUEUE_NAMES:
-        update = updates.get(queue_name) or {}
-        removed = frozenset(_values_verbatim(update.get("remove", ())))
-        added = tuple(value for value in _values_verbatim(update.get("add", ())) if value not in removed)
-        deltas[queue_name] = QueueDelta(add=added, remove=removed)
-    return deltas
 
 
 def _values_verbatim(values):
@@ -269,11 +266,11 @@ class QueueUpdater:
         source_verdict_id="",
     ):
         """Mutate ``ledger`` with one validated state-set request and return changed jobs."""
-        deltas = parse_queue_updates(updates)
-        self._refuse_claimed_removals(ledger, deltas)
+        validate_queue_names(updates)
+        self._refuse_claimed_removals(ledger, updates)
         changed = []
         for queue_name in QUEUE_NAMES:
-            delta = deltas[queue_name]
+            delta = updates.get(queue_name, QueueDelta())
             changed.extend(self._settle_removed(run_id, ledger, queue_name, delta.remove))
             changed.extend(
                 self._add_requested(

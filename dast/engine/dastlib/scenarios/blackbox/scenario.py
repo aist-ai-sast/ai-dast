@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.scenarios import fixed_host as fixed_host_mod
 from dastlib.scenarios.base import (
     AuditRequirements,

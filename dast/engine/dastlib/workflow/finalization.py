@@ -14,8 +14,8 @@ from typing import Any
 
 from dastlib import aist_export as aist_export_mod, kernel as kernel_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod
-from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_control_models import mutations_frozen
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import (
     EventLevel,
     FinalizationRecord,
@@ -65,6 +65,20 @@ class ReportState:
     teardown_complete: bool
     has_results: bool
     findings_complete: bool
+
+    @property
+    def metadata(self) -> aist_export_mod.RunMetadata | None:
+        """The report's run metadata, `None` when there is no report or its metadata cannot be read."""
+        try:
+            return aist_export_mod.RunMetadata.of_report(self.report)
+        except ValueError:
+            return None
+
+    @property
+    def recorded_quality(self) -> str:
+        """The delivery quality the report already states, blank while it states none or there is no report."""
+        metadata = self.metadata
+        return (metadata.delivery_quality or "") if metadata else ""
 
 
 class TerminalStageStatus(StrEnum):
@@ -546,8 +560,8 @@ class RunFinalizer:
     def _record_findings_gap(self, state):
         if state.findings_complete or state.report is None:
             return
-        metadata = state.report.get("dast_run_metadata", {})
-        excluded = metadata.get("excluded_findings_total") if isinstance(metadata, dict) else None
+        metadata = state.metadata
+        excluded = metadata.excluded_findings_total if metadata else None
         self._record_terminal_issue(
             operator_actions_mod.OperatorAction(
                 classification=OperatorClassification.ENGINE_DEFECT,
@@ -596,9 +610,7 @@ class RunFinalizer:
             token_usage = {}
         state.report = aist_export_mod.with_terminal_metadata(
             state.report,
-            delivery_quality=self._quality(
-                status, state.report.get("dast_run_metadata", {}).get("delivery_quality", "")
-            ),
+            delivery_quality=self._quality(status, state.recorded_quality),
             audit_state=state.audit_state,
             findings_complete=state.findings_complete,
             operator_summary=operator_summary,
@@ -645,9 +657,8 @@ class RunFinalizer:
         return quality.weaker_of(quality.for_status(status), recorded).value
 
     def _settle(self, state, status, issues):
-        recorded = (state.report or {}).get("dast_run_metadata", {}).get("delivery_quality", "")
         terminal = plan_models_mod.TerminalOutcome(
-            delivery_quality=self._quality(status, recorded),
+            delivery_quality=self._quality(status, state.recorded_quality),
             audit_state=state.audit_state,
             source_verified=state.audit_done,
             findings_complete=state.findings_complete,

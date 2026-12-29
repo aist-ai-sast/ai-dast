@@ -76,7 +76,7 @@ from dastlib.domain.onboarding_resources import (
     ResourceIntakeSettings,
     ResourceUploadQuery,
 )
-from dastlib.domain.plan_models import CHECK_STATUSES, PHASES, RUN_STEPS
+from dastlib.domain.plan_models import CHECK_STATUSES, RUN_STEPS
 from dastlib.domain.queue_control_models import (
     QueueAction,
     QueueMutation,
@@ -85,6 +85,7 @@ from dastlib.domain.queue_control_models import (
     QueueReceiptView,
 )
 from dastlib.domain.queue_descriptor_models import QueueDescriptor
+from dastlib.domain.run_phases import PHASES
 from dastlib.gateway import (
     admission as admission_mod,
     contract_spec,
@@ -334,10 +335,10 @@ def ping_v2():
 @limiter.limit("30 per minute")
 @contract_spec.conditional_read("the catalog this caller is served")
 def targets_v2():
-    specs = [RUNTIME.load_spec(target_id) for target_id in g.integrator["allowed_targets"]]
+    specs = [RUNTIME.load_spec(target_id) for target_id in g.integrator.allowed_targets]
     catalog, refused = targets_mod.build_target_catalog(
         [spec for spec in specs if spec is not None],
-        allowed_target_ids=set(g.integrator["allowed_targets"]),
+        allowed_target_ids=set(g.integrator.allowed_targets),
         resolve_launch_requirements=scenarios_registry_mod.launch_requirements_for,
     )
     for refusal in refused:
@@ -395,7 +396,7 @@ def run_status_v2(run_id):
     return responses.v2_call(
         lambda: query_service_mod.get_run_status(
             RUNTIME.admission_runtime().history_db,
-            integrator_id=g.integrator["id"],
+            integrator_id=g.integrator.id,
             run_id=run_id,
         ).to_wire(),
     )
@@ -410,7 +411,7 @@ def run_logs_v2(run_id, query_data):
     return responses.v2_call(
         lambda: query_service_mod.get_log_page(
             RUNTIME.admission_runtime().history_db,
-            integrator_id=g.integrator["id"],
+            integrator_id=g.integrator.id,
             run_id=run_id,
             cursor=query_data["cursor"],
             limit=query_data["limit"],
@@ -425,7 +426,7 @@ def run_results_v2(run_id):
     return responses.v2_call(
         lambda: query_service_mod.get_terminal_result(
             RUNTIME.admission_runtime().history_db,
-            integrator_id=g.integrator["id"],
+            integrator_id=g.integrator.id,
             run_id=run_id,
         ),
     )
@@ -439,7 +440,7 @@ def stop_run_v2(run_id):
     def stop():
         status_value, requested = query_service_mod.request_stop(
             RUNTIME.admission_runtime(),
-            integrator_id=g.integrator["id"],
+            integrator_id=g.integrator.id,
             run_id=run_id,
         )
         return {**status_value.to_wire(), "stop_requested": requested}

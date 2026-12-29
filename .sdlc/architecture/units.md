@@ -212,7 +212,7 @@ security reviews changes here and not only the deploy reviewer.
 ## agent-contracts — the product's business value
 run-critical
 
-The operational instructions: the monthly orchestrator over the phases `plan_models.PHASES` declares, the scenario contracts,
+The operational instructions: the monthly orchestrator over the phases `run_phases.PHASES` declares, the scenario contracts,
 the product's subagents, the contract differ, and the doctrine file. Every artifact name and engine
 command these files mention is a coupling to the engine.
 

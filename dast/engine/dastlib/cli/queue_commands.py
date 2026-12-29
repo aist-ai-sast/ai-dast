@@ -11,7 +11,7 @@ import sys
 
 from dastlib.domain import policy
 from dastlib.domain.queue_control_models import QueueAction, QueueCommand, QueueRead
-from dastlib.workflow import application
+from dastlib.workflow import application, run_operations
 from dastlib.workflow.errors import JobConflict, JobInvalid, WorkflowRunInvalid, WorkflowRunNotFound
 
 
@@ -54,13 +54,13 @@ def run_queue(args, runtime):
                 runtime,
                 args.run_id,
                 capabilities=policy.QUEUE_CAPABILITIES,
-                redactor=application.host_redactor(runtime),
+                redactor=run_operations.host_redactor(runtime),
             ).model_dump(mode="json")
         elif requested is not None:
             payload = application.query_queue(
                 runtime,
                 args.run_id,
-                redactor=application.host_redactor(runtime),
+                redactor=run_operations.host_redactor(runtime),
                 offset=args.offset,
                 limit=args.limit,
                 status=args.status,
@@ -81,7 +81,7 @@ def run_queue(args, runtime):
             )
             payload = application.control_queue(
                 runtime, args.run_id, command, actor=f"local:{getpass.getuser()}",
-                redactor=application.host_redactor(runtime),
+                redactor=run_operations.host_redactor(runtime),
             ).model_dump(
                 mode="json",
                 exclude={"fingerprint"},

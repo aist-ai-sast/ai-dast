@@ -30,7 +30,7 @@ from enum import StrEnum
 
 from dastlib import run_folder
 from dastlib.domain.artifact_models import TrackerSyncStatus
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import JobPurpose, RepairWork, RestartPolicy, UnrecoverablePolicy
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
 

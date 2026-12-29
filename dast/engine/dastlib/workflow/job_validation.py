@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dastlib.domain import (
     check_result_models,
-    plan_models as plan_models_mod,
+    run_phases,
     workflow_models as workflow_models_mod,
 )
 from dastlib.domain.workflow_models import (
@@ -83,8 +83,8 @@ def _validate_executor_contract(job):
 
 
 def _validate_phase_and_outputs(job):
-    if job.phase and job.phase not in plan_models_mod.PHASES:
-        raise JobInvalid(f"job phase must be one of {plan_models_mod.PHASES}")
+    if job.phase and job.phase not in run_phases.PHASES:
+        raise JobInvalid(f"job phase must be one of {run_phases.PHASES}")
     requirement_ids = [row.id for row in job.validation_requirements]
     if any(not is_safe_job_id(value) for value in requirement_ids):
         raise JobInvalid("every validation requirement needs a stable path-safe id")

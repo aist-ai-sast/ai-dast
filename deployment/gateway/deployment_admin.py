@@ -191,11 +191,11 @@ def ensure_integrator(
     if token is not None:
         _atomic_private_json(
             credential_file,
-            {"integrator_public_id": record["token_public_id"], "token": token},
+            {"integrator_public_id": record.token_public_id, "token": token},
         )
     return {
         "changed": changed,
-        "integrator_public_id": record["token_public_id"],
+        "integrator_public_id": record.token_public_id,
         "credential_written": token is not None,
     }
 

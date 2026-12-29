@@ -17,9 +17,10 @@ import dataclasses
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
     plan_models as plan_models_mod,
+    run_phases,
     workflow_models as workflow_models_mod,
 )
-from dastlib.domain.plan_models import RunPhase
+from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import (
     AgentContractName,
     JobExecutor,
@@ -183,7 +184,7 @@ def _close_phase(store, run_id, phase, remaining, invoked_at, callables, facts, 
     )
     if held is not None:
         return held
-    if phase == plan_models_mod.PHASES[-1]:
+    if phase == run_phases.PHASES[-1]:
         return _done_decision(store, run_id, phase, performed)
     _announce_next_phase(store, run_id, phase, callables)
     return None
@@ -206,7 +207,7 @@ def _gate_decision(store, run_id, phase, performed, *, closing, operations_only,
 
 def _enter_closing_phase(store, run_id, callables, performed):
     current = _known_phase(run_id, store.strict_state(run_id).phase)
-    closing_phase = plan_models_mod.PHASES[-1]
+    closing_phase = run_phases.PHASES[-1]
     if current == closing_phase:
         return
     status = callables[ANNOUNCE_PHASE](closing_phase)
@@ -258,8 +259,8 @@ def _before_agent_handlers(store, run_id, phase, applicable, closing):
     prior_open = any(
         job.required
         and job.status in (JobStatus.PENDING, JobStatus.RUNNING)
-        and job.phase in plan_models_mod.PHASES
-        and plan_models_mod.PHASES.index(job.phase) < plan_models_mod.PHASES.index(phase)
+        and job.phase in run_phases.PHASES
+        and run_phases.PHASES.index(job.phase) < run_phases.PHASES.index(phase)
         for job in store.ledger(run_id).jobs
     )
     return [] if prior_open else before_agent
@@ -320,7 +321,7 @@ def _done_decision(store, run_id, phase, performed):
 
 
 def _announce_next_phase(store, run_id, phase, callables):
-    next_phase = plan_models_mod.PHASES[plan_models_mod.PHASES.index(phase) + 1]
+    next_phase = run_phases.PHASES[run_phases.PHASES.index(phase) + 1]
     callables[ANNOUNCE_PHASE](next_phase)
     if store.strict_state(run_id).phase != next_phase:
         raise StageFailed(
@@ -335,9 +336,9 @@ def _known_phase(run_id, phase):
     `RunState` is permissive on read, so a hand-edited or foreign state file can carry anything; indexing
     the vocabulary with it would end the command in a traceback where the caller's contract has 3 and 4.
     """
-    if phase not in plan_models_mod.PHASES:
+    if phase not in run_phases.PHASES:
         raise workflow_store_mod.WorkflowRunInvalid(
-            f"run {run_id!r} records phase {phase!r}, which is not one of {plan_models_mod.PHASES}"
+            f"run {run_id!r} records phase {phase!r}, which is not one of {run_phases.PHASES}"
         )
     return phase
 
@@ -360,7 +361,7 @@ def _refuse_a_run_this_dispatcher_did_not_drive(store, run_id, phase, stages, *,
     launch = kernel_mod.json_file_or_default(run_folder.workflow_launch_file(store.runs_dir, run_id), None)
     prepared_launch = False
     if not armed and (
-        closing or plan_models_mod.PHASES.index(phase) <= plan_models_mod.PHASES.index(RunPhase.SNAPSHOT)
+        closing or run_phases.PHASES.index(phase) <= run_phases.PHASES.index(RunPhase.SNAPSHOT)
     ):
         try:
             targets_mod.launch_spec(store.runs_dir, run_id)
@@ -379,7 +380,7 @@ def _refuse_a_run_this_dispatcher_did_not_drive(store, run_id, phase, stages, *,
     earlier = [
         handler
         for handler in stages
-        if plan_models_mod.PHASES.index(handler.phase) < plan_models_mod.PHASES.index(phase)
+        if run_phases.PHASES.index(handler.phase) < run_phases.PHASES.index(phase)
     ]
     if not earlier:
         return
@@ -437,7 +438,7 @@ def _mint_derived_queue_jobs(store, run_id, phase, facts, *, mode, load_spec, ca
     due = [
         (queue_phase, queue_name)
         for queue_phase, queue_name in DERIVED_QUEUES.items()
-        if plan_models_mod.PHASES.index(queue_phase) <= plan_models_mod.PHASES.index(phase)
+        if run_phases.PHASES.index(queue_phase) <= run_phases.PHASES.index(phase)
     ]
     if not due:
         return
@@ -925,7 +926,7 @@ def _earlier_phase_still_open(jobs):
     """
     return any(
         job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.WAITING)
-        and plan_models_mod.PHASES.index(job.phase) < plan_models_mod.PHASES.index(RunPhase.DEPTH)
+        and run_phases.PHASES.index(job.phase) < run_phases.PHASES.index(RunPhase.DEPTH)
         for job in jobs
     )
 

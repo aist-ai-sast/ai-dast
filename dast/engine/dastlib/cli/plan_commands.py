@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import sys
 
-from dastlib.domain.plan_models import PHASES, PLAN_SECTIONS, SETTABLE_PLAN_ROW_STATUSES
+from dastlib.domain.plan_models import PLAN_SECTIONS, SETTABLE_PLAN_ROW_STATUSES
 from dastlib.domain.policy import AnswerSource
-from dastlib.run import plan_state as plan_state_mod
+from dastlib.domain.run_phases import PHASES
+from dastlib.run import plan_queries, plan_state as plan_state_mod, run_state_mutations
 from dastlib.workflow import (
-    application as application_mod,
     gates as workflow_gates_mod,
+    run_operations,
     skill_arguments as skill_arguments_mod,
 )
 
@@ -21,7 +22,7 @@ def _configure_explore_plan(parser):
 
 
 def _run_explore_plan(args, runtime):
-    return plan_state_mod.cmd_explore_plan(args, load_spec=runtime.load_spec, history_db=runtime.history_db())
+    return plan_queries.cmd_explore_plan(args, load_spec=runtime.load_spec, history_db=runtime.history_db())
 
 
 #: How many change-driven candidates `plan-build` takes. Named because the dispatcher issues the same
@@ -60,8 +61,8 @@ def _run_plan_build(args, runtime):
     # Leads proposed before this run knew what it can perform were refused for that reason alone; now
     # that the plan has bound it, each is judged again and waits for a place. A run built by hand has no
     # ledger to offer from.
-    store = application_mod._store_for_existing_run(
-        runtime, args.run_id, redactor=application_mod.host_redactor(runtime),
+    store = run_operations.existing_run_store(
+        runtime, args.run_id, redactor=run_operations.host_redactor(runtime),
     )
     for job_id in store.readmit_retained_proposals(args.run_id):
         print(f"plan-build: retained lead {job_id} now waits for a place")
@@ -108,7 +109,7 @@ def _configure_state_set(parser):
 
 def _run_state_set(args, runtime):
     layout = runtime.layout
-    return plan_state_mod.cmd_state_set(
+    return run_state_mutations.cmd_state_set(
         args, runs_dir=layout.runs_dir, project_root=layout.project_root, database_path=layout.database_path
     )
 
@@ -118,7 +119,7 @@ def _configure_record_coverage(parser):
 
 
 def _run_record_coverage(args, runtime):
-    return plan_state_mod.cmd_record_coverage(
+    return run_state_mutations.cmd_record_coverage(
         args,
         runs_dir=runtime.layout.runs_dir,
         load_spec=runtime.load_spec,
@@ -173,7 +174,10 @@ def _configure_gate_degraded(parser):
 
 
 def _run_gate_degraded(args, runtime):
-    return plan_state_mod.cmd_gate_degraded(args, runs_dir=runtime.layout.runs_dir)
+    layout = runtime.layout
+    return run_state_mutations.cmd_gate_degraded(
+        args, runs_dir=layout.runs_dir, project_root=layout.project_root, database_path=layout.database_path
+    )
 
 
 # ---------------- the target registry ----------------

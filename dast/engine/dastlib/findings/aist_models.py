@@ -42,6 +42,14 @@ class RunMetadata(BaseModel):
     excluded_findings_total: int | None = None
     excluded_findings_truncated: bool | None = None
 
+    @classmethod
+    def of_report(cls, report) -> RunMetadata:
+        """The metadata a report carries, its undeclared fields left out; `ValueError` when it carries none."""
+        stored = report.get("dast_run_metadata") if isinstance(report, dict) else None
+        if not isinstance(stored, dict):
+            raise ValueError("terminal report metadata must be an object")
+        return cls(**{key: value for key, value in stored.items() if key in cls.model_fields})
+
     def resolved_commit(self, repository):
         """This repository's revision, or "" when the run did not resolve one."""
         return str(self.source_commits.get(repository) or "")

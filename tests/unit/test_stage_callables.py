@@ -17,11 +17,11 @@ from dastlib import kernel, run_folder
 from dastlib.cli import registry as registry_mod
 from dastlib.credentials_store import absent_credentials
 from dastlib.domain.artifact_models import TrackerSyncStatus
-from dastlib.domain.plan_models import PHASES
+from dastlib.domain.run_phases import PHASES
 from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.registry.targets import TargetSpec
-from dastlib.run import skill_updates as skill_updates_mod
-from dastlib.workflow import engine as engine_mod, handlers as handlers_mod
+from dastlib.run import run_state_mutations, skill_updates as skill_updates_mod
+from dastlib.workflow import application as application_mod, engine as engine_mod, handlers as handlers_mod
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
 from dastlib.workflow.store import HostRefusal, JobConflict, WorkflowStore
 
@@ -334,12 +334,12 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
             registry_mod, name, (lambda label: lambda args, _runtime: called.append((label, vars(args))))(name)
         )
     monkeypatch.setattr(
-        registry_mod.workflow_application_mod,
+        application_mod,
         "restore_and_prepare",
         lambda _runtime, run_id: called.append(("restore_and_prepare", {"run_id": run_id})),
     )
     monkeypatch.setattr(
-        registry_mod.workflow_application_mod,
+        application_mod,
         "arm_snapshot",
         lambda _runtime, run_id: called.append(("arm_snapshot", {"run_id": run_id})),
     )
@@ -364,8 +364,8 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
     (artifacts / "jira-known-issues.json").write_text(json.dumps({"status": "complete"}), encoding="utf-8")
     (artifacts / "change-intelligence.json").write_text(json.dumps({"changed": []}), encoding="utf-8")
     monkeypatch.setattr(
-        registry_mod.plan_state_mod, "record_coverage",
-        lambda *_args, **_kwargs: registry_mod.plan_state_mod.COUNTS_NO_SURFACE,
+        run_state_mutations, "record_coverage",
+        lambda *_args, **_kwargs: run_state_mutations.COUNTS_NO_SURFACE,
     )
     callables, facts = registry_mod._stage_callables(runtime, run_id, "acme-web")
 
@@ -398,7 +398,7 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
     # return, so on its own it is satisfied by a stage that writes `False` whatever it measured —
     # which is the run that counts surface, records none, and passes its own postcondition.
     monkeypatch.setattr(
-        registry_mod.plan_state_mod, "record_coverage", lambda *_args, **_kwargs: {"unit": "check", "analysed": 2}
+        run_state_mutations, "record_coverage", lambda *_args, **_kwargs: {"unit": "check", "analysed": 2}
     )
     callables["record_coverage"]()
 

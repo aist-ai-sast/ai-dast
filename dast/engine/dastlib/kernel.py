@@ -99,6 +99,20 @@ def jsonl_rows(path):
             yield (row if isinstance(row, dict) else None), stripped
 
 
+def readable_jsonl_rows(path):
+    """Every JSON row in `path`, skipping any line the writer left truncated.
+
+    An absent or unreadable artifact yields nothing: these are observability reads, and a missing
+    transcript means no spend to attribute rather than a run that cannot be measured.
+    """
+    try:
+        for row, _line in jsonl_rows(path):
+            if row is not None:
+                yield row
+    except OSError:
+        return
+
+
 def json_if_present(path, default):
     """A JSON file's content, `default` when it is not there — and a refusal when it is there and
     unreadable.
