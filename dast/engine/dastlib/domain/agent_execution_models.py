@@ -407,7 +407,8 @@ class SkillAuditPayload(_ClosedModel):
     #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
     verdict: Literal[SkillAuditVerdict.ACCEPT, SkillAuditVerdict.REJECT]
     reason: str
-    defects: list[SkillAuditDefect] = Field(default_factory=list)
+    #: Stated in every ruling, so a rejection cannot leave out what it found.
+    defects: list[SkillAuditDefect]
 
     @model_validator(mode="after")
     def _a_rejection_names_what_it_found(self):

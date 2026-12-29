@@ -46,7 +46,6 @@ from dastlib.workflow import (
     agent_input_projection as agent_input_projection_mod,
     engine as engine_mod,
     engine_jobs as engine_jobs_mod,
-    engine_review as engine_review_mod,
     facts as facts_mod,
     gates as gates_mod,
     handlers as handlers_mod,
@@ -3303,8 +3302,7 @@ def test_normal_phase_nine_cleans_then_python_verifies_and_disconnects(tmp_path)
 
 def test_each_proposed_skill_body_is_audited_before_the_proposal_is_preserved(tmp_path):
     """The closer proposes and an independent auditor rules, the way Phase 7 separates a finding's author
-    from its challenger. The audits are this phase's agent work, so they are handed out before the stage
-    that applies what was accepted and preserves what was held."""
+    from its challenger. The audits are this phase's agent work, so they are handed out before teardown."""
     # Two real skill files and the confirmed verdict a proposal has to cite: the minter asks
     # `validate_proposals` for its worklist, so a proposal the owner would refuse mints no audit.
     runs_dir, run_id, store, stages = _phase_nine_with_a_finding(tmp_path)
@@ -3321,20 +3319,15 @@ def test_each_proposed_skill_body_is_audited_before_the_proposal_is_preserved(tm
 
     first = _advance(store, run_id, stages)
 
-    assert first.kind == "RUN_AGENT"
-    assert first.work_order.agent_contract == "skill-audit"
+    assert first.kind == DecisionKind.RUN_AGENT
+    assert first.work_order.agent_contract == AgentContractName.SKILL_AUDIT
     assert first.work_order.inputs == [".claude/commands/checks/xss.md"]
     assert stages.calls == [], "no Phase-9 stage runs while an audit is still open"
-    # One proposal set in one file, read-modify-written whole by whichever side answers: two of these
-    # settling at once lose a body, and the loop then spends a round re-auditing one nobody revised.
-    # The ceiling does not stop them — these contracts take no research reservation, so a run with
-    # sessions to spare would hand both out — which is why the second is held by the key instead.
-    assert first.work_order.concurrency_key == engine_review_mod.SKILL_GROWTH_KEY
+    # Each proposal is judged on its own, so a run with sessions to spare hands out the next beside it.
     _set_capacity(runs_dir, run_id, 3)
-    held_back = store.claim_obstacle_for(
+    assert store.claim_obstacle_for(
         run_id, next(job for job in store.ledger(run_id).jobs
-                     if job.job_id.startswith("skill-audit-") and job.job_id != first.job_id))
-    assert held_back is WaitReason.CONCURRENCY_KEY
+                     if job.job_id.startswith("skill-audit-") and job.job_id != first.job_id)) is None
     # Skill growth is optional, so an audit that cannot settle holds its proposal back rather than
     # holding the run open — which a required job would do for ever.
     assert first.work_order.required is False
@@ -3672,6 +3665,27 @@ def test_an_interrupted_round_judged_nothing_and_does_not_spend_one(tmp_path):
     assert revision.work_order.agent_contract == "skill-revision", (
         "the interrupted handout spent the proposal's only revision"
     )
+
+
+def test_rejected_bodies_of_different_checks_are_revised_side_by_side(tmp_path):
+    runs_dir, run_id, store, stages = _phase_nine_with_a_finding(tmp_path)
+    other = ".claude/commands/checks/idor.md"
+    (tmp_path / other).write_text("# idor\n", encoding="utf-8")
+    _complete_declared_outputs(store, run_id, _advance(store, run_id, stages), runs_dir)
+    kernel_mod.jdump(run_folder.artifact_file(str(runs_dir), run_id, "skill-growth.json"), {
+        "version": 1, "run_id": run_id, "proposals": [
+            {"path": path, "content": "body\n", "check_id": "PRODVAL-XSS"} for path in (_PROPOSED_SKILL, other)],
+    })
+    for path in (_PROPOSED_SKILL, other):
+        _rule_on(runs_dir, tmp_path, _advance(store, run_id, stages), path, "reject")
+
+    first = _advance(store, run_id, stages)
+
+    assert first.work_order.agent_contract == AgentContractName.SKILL_REVISION
+    _set_capacity(runs_dir, run_id, 2)
+    (second,) = [job for job in store.ledger(run_id).jobs
+                 if job.agent_contract == AgentContractName.SKILL_REVISION and job.job_id != first.job_id]
+    assert store.claim_obstacle_for(run_id, second) is None
 
 
 def test_a_ruling_the_run_cannot_account_for_decides_nothing(tmp_path):

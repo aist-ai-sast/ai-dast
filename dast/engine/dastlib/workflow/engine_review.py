@@ -124,17 +124,9 @@ def _skill_growth_subjects(store, run_id):
     return tuple(proposal.path for proposal in proposals)
 
 
-#: What every side of this loop contends for: one artifact holding every proposal. A revision is a
-#: read-modify-write of the whole file, so two of them settling at once lose one body — and the loop
-#: then re-audits a body nobody revised and spends a round on it. The key serializes the loop's own
-#: sessions without touching what runs beside them, which is what the ceiling is for.
-SKILL_GROWTH_KEY = "skill-growth-artifact"
-
-
 def _skill_audit_job(path):
     return WorkflowJob(
         job_id=skill_updates_mod.audit_job_id(path),
-        concurrency_key=SKILL_GROWTH_KEY,
         agent_contract=AgentContractName.SKILL_AUDIT,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         purpose=JobPurpose.VALIDATE,
@@ -155,7 +147,6 @@ def _skill_audit_job(path):
 def _skill_revision_job(path):
     return WorkflowJob(
         job_id=skill_updates_mod.revision_job_id(path),
-        concurrency_key=SKILL_GROWTH_KEY,
         agent_contract=AgentContractName.SKILL_REVISION,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         purpose=JobPurpose.CUSTOM,
