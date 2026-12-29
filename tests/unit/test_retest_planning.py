@@ -272,9 +272,10 @@ def test_a_target_of_discovered_hosts_is_never_tested_beyond_production_rules(fo
         "name": "estate", "scenario_type": "network", "component_type": "network-perimeter",
         "environments": {"default_tier": "external", "external": {"rules": "full"}}})
 
-    environment = _admit(found, "https://host-1.example.test", spec=spec)
+    environment = _admit(found, "https://host-1.example.test:8443/orders?ids=1,2", spec=spec)
 
-    assert (environment.scope, environment.env_rules) == ("host-1.example.test", "controlled-write")
+    # Confined to where the finding is served, its port included.
+    assert (environment.scope, environment.env_rules) == ("https://host-1.example.test:8443", "controlled-write")
 
 
 def test_an_address_the_target_never_declared_joins_the_run_under_production_rules(found):

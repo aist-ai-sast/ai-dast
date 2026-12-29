@@ -101,7 +101,7 @@ class RetestAdmission:
         targets = tuple(dict.fromkeys(row.target for row in rows))
         if not self.spec.declared_addresses():
             return RetestEnvironment(
-                tier=tier, stand=stand, scope=host_scope_mod.scope_naming(map(host_scope_mod.canonical_host, targets)),
+                tier=tier, stand=stand, scope=host_scope_mod.scope_naming(targets),
                 env_rules=self._rules(tier or self.spec.default_tier()))
         declared = {target: places for target in targets if (places := self._declared_places(target, tier=tier))}
         chosen = self._one_place(declared, tier=tier, stand=stand)

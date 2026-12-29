@@ -51,13 +51,19 @@ def named_hosts(scope):
     return comma_values(scope)
 
 
-def scope_naming(hosts):
-    """The operator-scope string naming exactly these hosts — what `named_hosts` reads back.
+def scope_naming(addresses):
+    """The operator-scope string naming where these addresses are served — what `named_hosts` reads back.
 
-    Written here rather than at the one site that composes it, so the format has a single owner: the
-    reader already lives in this module, and a writer that spells it elsewhere is a format with two.
+    Each is named by its scheme, host and port alone: a scope says which hosts a run may test, and a path or a
+    query may hold the comma that separates its entries.
     """
-    return ",".join(named_hosts(",".join(str(host) for host in hosts or () if host)))
+    return ",".join(dict.fromkeys(filter(None, map(_served_at, addresses))))
+
+
+def _served_at(address):
+    """`address` without its path and query; its scheme only where it states one."""
+    parts = split_address(address)
+    return urlunsplit((parts.scheme, parts.netloc, "", "", "")).removeprefix("//")
 
 
 #: A label DNS serves and a client therefore reaches, whether or not a host name may hold it: `my_app`, `www-`,

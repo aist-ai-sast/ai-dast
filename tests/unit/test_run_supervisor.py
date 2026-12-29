@@ -1786,7 +1786,7 @@ def test_a_stop_stays_a_stop_however_the_session_ended(isolated_dast):
     wound down cleanly through its results path or the runner had to SIGTERM it. Reporting the clean case
     as `finished` would settle it as `succeeded`, and the operator who pressed stop would have nothing
     separating a completed plan from one abandoned after the first wave. What a stopped run PRODUCED is a
-    different question, answered by `admission._finalize_run`, which reads its audited report."""
+    different question, answered by `RunFinalization`, which reads its audited report."""
     _fresh_run_supervisor(isolated_dast)
 
     class _CleanProc:

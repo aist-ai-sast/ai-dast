@@ -1116,7 +1116,7 @@ def test_dynamic_worker_records_live_resolution_before_launching_exactly_one_sca
 def test_a_standless_scenario_launches_instead_of_reporting_an_internal_error(isolated_dast, monkeypatch):
     """`A155`'s third part: admission accepts a stand-less target and the executor then fails it.
 
-    `_execute_admitted_run` asked `integration_inventory_mode` first, which answers `"static"` for a spec
+    The executor asked `integration_inventory_mode` first, which answers `"static"` for a spec
     carrying no `inventory` block at all — so a scenario that HAS no stands took the hand-listed branch,
     `integration_stand_candidates` raised `unsupported stand inventory source`, the broad handler caught it
     and the integrator was told `INTERNAL_ERROR` for a target the admission path had just accepted on
