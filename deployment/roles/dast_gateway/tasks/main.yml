@@ -566,7 +566,8 @@
       - "--chown=root:root"
       # Directories as the task above creates them. Copied with the source's own mode (0775 in a
       # group-writable checkout), the two tasks set each other back on every provision.
-      - "--chmod=D0755"
+      # Files readable by the gateway's own account: the runner's umask closes the checks it brings up to date.
+      - "--chmod=D0755,Fu=rwX,Fgo=rX"
   loop: "{{ dast_gateway_app_trees }}"
   register: dast_gateway_app_sync
 

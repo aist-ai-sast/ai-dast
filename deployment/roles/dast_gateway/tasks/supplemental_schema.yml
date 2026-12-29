@@ -15,5 +15,6 @@
   ansible.builtin.copy:
     src: "{{ dast_source_root }}/dast/schema/"
     dest: "{{ dast_gateway_app_root }}/dast/schema/"
-    mode: preserve
+    mode: "0644"
+    directory_mode: "0755"
   when: dast_gateway_supplemental_schema.stat.isdir | default(false)
