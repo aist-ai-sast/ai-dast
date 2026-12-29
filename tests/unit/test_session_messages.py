@@ -23,6 +23,8 @@ PROMPT = 15
 
 _CLIENT = textwrap.dedent('''
     import json, sys, time
+    # Unbuffered, so that a frame not taken yet is still in the pipe for `select` to see.
+    sys.stdin = open(0, "rb", buffering=0)
     assert "--replay-user-messages" in sys.argv
     taken = []
     def emit(frame):
@@ -83,7 +85,7 @@ def test_messages_reach_the_working_session_once_and_in_order(tmp_path):
     outcome, elapsed = _run(tmp_path, """
         take(); time.sleep(0.3); take(); time.sleep(0.3); answer()
         # The client leaves once its input is closed and nothing is queued in it.
-        assert sys.stdin.read() == ""
+        assert sys.stdin.read() == b""
     """, inbox)
     assert (outcome.detail, outcome.exit_status) == ("", 0)
     assert outcome.structured_output == {"taken": ["packet\nof two lines", "first", "second"]}
@@ -183,7 +185,7 @@ def test_a_stopped_session_ends_without_an_answer_and_says_so(tmp_path):
     inbox.unread = lambda: [*unread(), *([late] if inbox.stopped() else [])]
     outcome, elapsed = _run(tmp_path, _stopping("""
         begin(); take(); stopped(); emit(aborted)
-        open("sent-after-the-stop", "w").write(sys.stdin.read())
+        open("sent-after-the-stop", "wb").write(sys.stdin.read())
         sys.exit(1)
     """), inbox)
     assert (tmp_path / "sent-after-the-stop").read_text() == ""
