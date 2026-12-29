@@ -12,13 +12,9 @@ from typing import Literal, Protocol, runtime_checkable
 from pydantic import BaseModel
 
 from dastlib.domain import host_scope as host_scope_mod, launch_models as launch_models_mod
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.plan_models import PHASES, RunPhase, SurfaceCoverage
 from dastlib.domain.workflow_models import AgentContractName, DerivedQueueName, EventLevel, JobPurpose
-
-#: The key an admitted context carries a launch's scenario inputs under. Named here because the
-#: workflow writes it and a scenario reads it, and a key each spells for itself reads as "no inputs
-#: were supplied" on the reading side the moment the two disagree.
-SCENARIO_INPUTS_KEY = "_scenario_inputs"
 
 
 class GateTag(StrEnum):
@@ -274,7 +270,9 @@ class ScenarioCommandContext:
     repos: Mapping = field(default_factory=dict)
     runs_dir: str = ""
     run_id: str = ""
-    integration_context: Mapping = field(default_factory=dict)
+    integration_context: IntegrationContext = field(default_factory=IntegrationContext)
+    #: The launch inputs only this scenario understands, by the names it declares.
+    scenario_inputs: Mapping = field(default_factory=dict)
     event: Callable | None = None
     services: ScenarioRuntimeServices | None = None
 

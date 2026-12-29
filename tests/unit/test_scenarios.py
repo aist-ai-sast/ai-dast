@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from dastlib import layout as layout_mod, scenario_services
 from dastlib.domain import plan_models
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.launch_models import LaunchInvocation, RunPreparation
 from dastlib.domain.plan_models import PHASES
 from dastlib.registry import targets as targets_mod
@@ -524,9 +525,8 @@ def test_phase_one_leaves_every_pinned_repository_on_the_commit_its_own_entry_na
         open_db=lambda: None,
         project_root=str(tmp_path),
         repos={"source": "source-repo", "second": "second-repo", "both": "both-repo"},
-        integration_context={
-            "trigger": {"type": "GIT_BRANCH", "repository_key": "source", "ref": "release"},
-        },
+        integration_context=IntegrationContext(
+            trigger={"type": "GIT_BRANCH", "repository_key": "source", "ref": "release"}),
         services=scenario_services.build(),
     )
 
@@ -568,9 +568,8 @@ def test_source_sync_failure_requests_only_the_namespaced_remote_auth_gate(tmp_p
         repos={"source": "source-repo"},
         runs_dir=str(runs_dir),
         run_id=run_id,
-        integration_context={
-            "trigger": {"type": "GIT_BRANCH", "repository_key": "source", "ref": "main"},
-        },
+        integration_context=IntegrationContext(
+            trigger={"type": "GIT_BRANCH", "repository_key": "source", "ref": "main"}),
         services=scenario_services.build(),
     )
     monkeypatch.setattr(
@@ -642,7 +641,7 @@ def _phase_one_context(tmp_path, spec, trigger, *, events=None):
         open_db=lambda: None,
         project_root=str(tmp_path),
         repos={"source": "source-repo"},
-        integration_context={"trigger": trigger} if trigger else {},
+        integration_context=IntegrationContext(trigger=trigger),
         services=scenario_services.build(),
         event=(lambda operation, message, level="INFO": events.append((operation, message, level)))
         if events is not None

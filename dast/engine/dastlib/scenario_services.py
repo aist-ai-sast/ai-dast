@@ -11,6 +11,7 @@ from dastlib import (
     stand_resolution as stand_resolution_mod,
     stand_selection as stand_selection_mod,
 )
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.recon import collector as recon_collector_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import snapshot_runtime as snapshot_runtime_mod
@@ -20,7 +21,7 @@ from dastlib.workflow import gates as workflow_gates_mod
 
 def _resolve_dynamic_stand(spec, context, project_root, repos, stand=""):
     try:
-        trigger = integration_contract_mod.DastTrigger.from_wire(context.get("trigger"))
+        trigger = integration_contract_mod.DastTrigger.from_wire(context.trigger)
         selection = stand_resolution_mod.resolve_stand_for_trigger(
             spec,
             targets_mod.integration_dynamic_config(spec),
@@ -108,7 +109,7 @@ def build() -> scenarios_base_mod.ScenarioRuntimeServices:
     )
 
 
-def command_context(runtime, *, run_id="", integration_context=None, event=None):
+def command_context(runtime, *, run_id="", integration_context=None, scenario_inputs=None, event=None):
     """The record a scenario's own command or hook is handed, built from the composition root — the one
     place it is assembled, so the CLI and the workflow hand a scenario the same facts."""
     return scenarios_base_mod.ScenarioCommandContext(
@@ -122,7 +123,8 @@ def command_context(runtime, *, run_id="", integration_context=None, event=None)
         repos=runtime.settings.repos,
         runs_dir=runtime.layout.runs_dir,
         run_id=run_id,
-        integration_context=integration_context or {},
+        integration_context=integration_context or IntegrationContext(),
+        scenario_inputs=scenario_inputs or {},
         event=event,
         services=build(),
     )

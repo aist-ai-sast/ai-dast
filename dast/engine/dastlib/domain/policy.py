@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain.integration_context import IntegrationContext
 
 
 class ConnectionMode(StrEnum):
@@ -131,19 +131,16 @@ class RunPolicy(BaseModel):
     assumed: tuple[tuple[str, str], ...] = ()
 
     @classmethod
-    def from_context(cls, context):
-        """Read one `integration-context.json` document, field by field so that one unreadable half
-        cannot discard the other. A document that is not a mapping carried no policy."""
-        if not isinstance(context, dict):
+    def from_context(cls, context: IntegrationContext | None):
+        """The policy one run's context carries; a run without a context carried no policy."""
+        if context is None:
             return cls()
-        registered = context.get("autonomous_policy")
-        pairs = context.get("autonomous_policy_assumed") or ()
         return cls(
             carried=True,
-            registered=without_retired_keys(registered) if isinstance(registered, dict) else {},
+            registered=without_retired_keys(context.autonomous_policy),
             assumed=tuple(
                 (str(pair[0]), str(pair[1]))
-                for pair in pairs
+                for pair in context.autonomous_policy_assumed
                 if isinstance(pair, (list, tuple)) and len(pair) == 2
                 and str(pair[0]).split(".")[0] not in RETIRED_POLICY_KEYS
             ),
@@ -170,9 +167,7 @@ class RunPolicy(BaseModel):
 
 def run_policy(runs_dir, run_id) -> RunPolicy:
     """This run's registered policy, through the one model that reads the artifact."""
-    return RunPolicy.from_context(
-        kernel_mod.json_file_or_default(run_folder.integration_context_file(runs_dir, run_id), None)
-    )
+    return RunPolicy.from_context(IntegrationContext.carried(runs_dir, run_id))
 
 
 #: Who authorised a gate's answer, as `GateDegradation.answer_source` and `gate-answers.json` carry it.

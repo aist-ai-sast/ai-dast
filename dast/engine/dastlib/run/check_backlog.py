@@ -20,6 +20,7 @@ from enum import StrEnum
 from dastlib import kernel, org_config, run_folder
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.domain.check_result_models import VERDICT_STATUSES
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.queue_control_models import HandoffState, QueueHandoff
 from dastlib.domain.queue_review_models import QuestionHistory
 from dastlib.domain.workflow_models import (
@@ -95,7 +96,7 @@ def remaining_capacity(runs_dir, run_id, ledger, *, project_root="", spec=None, 
     if spec is None:
         spec = TargetSpec.from_mapping(run_folder.armed_target_spec(runs_dir, run_id) or {})
     budget = resolve_budget(
-        spec, run_folder.run_parameters(runs_dir, run_id),
+        spec, IntegrationContext.load(runs_dir, run_id).parameters,
         org_default=org_config.check_budget_default(org_config.load_org_config(project_root)) if project_root else None,
     )
     if not budget:
@@ -191,12 +192,11 @@ def _compatibility(runs_dir, run_id, history_db):
 
     spec = run_folder.armed_target_spec(runs_dir, run_id) or {}
     resolved = kernel.json_file_or_default(run_folder.resolved_target_file(runs_dir, run_id), {})
-    integration = kernel.json_file_or_default(run_folder.integration_context_file(runs_dir, run_id), {})
     target = str(resolved.get("target_name") or spec.get("name") or "")
     if not target or not resolved.get("env_rules") or not spec:
         return None
     owner = "local-operator"
-    if integration:
+    if IntegrationContext.load(runs_dir, run_id).says_anything():
         connection = history_db.connect()
         try:
             record = connection.execute(

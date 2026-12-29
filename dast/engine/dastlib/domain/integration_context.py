@@ -1,0 +1,51 @@
+"""What the gateway admitted one run with, as its `integration-context.json` holds it."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Self
+
+from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain.domain_base import ArtifactModel, Loose, Mapping, OmitWhenBlank, Text
+
+
+class IntegrationContext(ArtifactModel):
+    """The one per-run store of an integrator's request. An interactive run has none, and reads as an empty one."""
+
+    contract_version: Text = ""
+    run_id: Text = ""
+    target: Text = ""
+    selected_stand: Mapping = {}
+    #: `trigger` and `retest` stay as they were written: the integration contract parses them, and has to
+    #: see a malformed one to refuse it.
+    trigger: Any = None
+    trigger_resolution: Any = None
+    retest: OmitWhenBlank[Any] = None
+    parameters: Mapping = {}
+    integrator_name: Text = ""
+    autonomous_policy: Mapping = {}
+    #: Which of those answers the integrator never registered, so the run's authority stays readable.
+    autonomous_policy_assumed: Loose = []
+    aws_session_state: Text = ""
+    created_at: Text = ""
+    #: The operator's session ceiling, which the host runner adds.
+    execution_policy: Mapping = {}
+    source_commits: Mapping = {}
+
+    @classmethod
+    def read(cls, document: Any) -> Self | None:
+        """`document` as a context, or `None` for one that is not an object: such a run carries no context."""
+        return cls.model_validate(document) if isinstance(document, dict) else None
+
+    @classmethod
+    def carried(cls, runs_dir, run_id) -> Self | None:
+        """The context this run carries, or `None` when it has none this engine can read."""
+        return cls.read(kernel_mod.json_file_or_default(run_folder.integration_context_file(runs_dir, run_id), None))
+
+    @classmethod
+    def load(cls, runs_dir, run_id) -> Self:
+        """This run's context, empty when it carries none."""
+        return cls.carried(runs_dir, run_id) or cls()
+
+    def to_json(self) -> str:
+        return json.dumps(self.model_dump(exclude_unset=True), indent=2, sort_keys=True)

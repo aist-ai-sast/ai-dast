@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from dastlib import org_config as org_config_mod
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.launch_models import LaunchInvocation
 from dastlib.domain.plan_models import RunType
 from dastlib.integration_contract import DastRetestRequest
@@ -27,12 +28,13 @@ class RetestLaunch:
     runtime: Any
     load_spec: Callable[..., Any]
 
-    def complete(self, request, *, context, recorded: LaunchInvocation):
+    def complete(self, request, *, context: IntegrationContext | None, recorded: LaunchInvocation):
         """`request` with its run type, environment and findings settled; unchanged when it re-tests nothing."""
         if recorded.retest:
             self._refuse_objectives(request)
             return replace(request, retest=self._agreed(request, recorded))
-        admitted = DastRetestRequest.from_wire(context["retest"]) if context.get("retest") else None
+        context = context or IntegrationContext()
+        admitted = DastRetestRequest.from_wire(context.retest) if context.retest else None
         subjects = request.retest or (admitted.findings if admitted else ())
         if not subjects:
             if request.run_type == RunType.RETEST:
@@ -40,7 +42,7 @@ class RetestLaunch:
             return request
         self._refuse_objectives(request)
         self._refuse_other_scope(request)
-        target = request.target or str(context.get("target") or "")
+        target = request.target or context.target
         admission = self._admission(target, request.run_id, context)
         environment = admission.admit(
             subjects,
@@ -64,13 +66,12 @@ class RetestLaunch:
         return f"{dated}_{uuid.uuid4().hex[:8]}"
 
     def _admission(self, target, run_id, context):
-        parameters = context.get("parameters")
         return RetestAdmission.of(
             RetestPlanner.of(
                 self.load_spec(self.runtime, target, run_id), target_name=target,
                 runs_dir=self.runtime.layout.runs_dir, history_db=self.runtime.history_db(),
             ),
-            parameters=parameters if isinstance(parameters, dict) else {},
+            parameters=context.parameters,
             org_default=org_config_mod.check_budget_default(self.runtime.settings.org),
         )
 

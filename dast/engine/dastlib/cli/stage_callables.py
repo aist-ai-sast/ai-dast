@@ -23,6 +23,7 @@ from dastlib.credentials_store import (
     absent_credentials,
     retire_credentials,
 )
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.workflow_models import (
     EventLevel,
@@ -473,15 +474,10 @@ class StageCallableBuilder:
             raise ValueError(
                 f"scenario {self.scenario.scenario_type!r} handlers() must return a mapping"
             )
-        integration_context = kernel_mod.json_file_or_default(
-            run_folder.integration_context_file(self.layout.runs_dir, self.run_id), {}
-        )
         context = self.commands.scenario_context(
             self.runtime,
             run_id=self.run_id,
-            integration_context=(
-                integration_context if isinstance(integration_context, dict) else {}
-            ),
+            integration_context=IntegrationContext.load(self.layout.runs_dir, self.run_id),
             event=self._event,
         )
         for handler_id, scenario_handler in declared_handlers.items():

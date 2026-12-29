@@ -15,6 +15,7 @@ from dastlib.domain import (
     policy as policy_mod,
     resolved_target_models,
 )
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.workflow_models import (
     AGENT_EXECUTION_VERSION,
@@ -203,15 +204,13 @@ class AgentInvocationBuilder:
                 ),
                 required=True,
             )
-            integration_context = projection.json(
+            # Read through the projection, which records the file for redaction and provenance.
+            integration_context = IntegrationContext.read(projection.json(
                 run_folder.integration_context_file(self.runs_dir, self.decision.run_id),
                 required=True,
-            )
-            if not isinstance(integration_context, dict):
+            ))
+            if integration_context is None:
                 raise AgentInputBuildError("unattended integration context is not an object")
-            # Through the model that owns the artifact's shape, so the key is spelled where it is
-            # declared. The read above stays as it is: `projection.json` records it for redaction and
-            # provenance, which a reader reaching past it would lose.
             autonomous_policy = dict(policy_mod.RunPolicy.from_context(integration_context).registered)
         return LaunchPolicyProjection(
             mode=launch_mode,

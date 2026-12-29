@@ -18,6 +18,7 @@ from dastlib.domain import (
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
 )
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.plan_models import PlanRowStatus, PlanSection
 from dastlib.registry import targets as targets_mod
 from dastlib.registry.target_spec import ResolvedEnvironment
@@ -438,7 +439,7 @@ class _AssessmentWorklist:
         _budget_worklist(
             *sections,
             target_spec=self.inputs.target_spec,
-            parameters=run_folder.run_parameters(self.layout.runs_dir, self.run_id),
+            parameters=IntegrationContext.load(self.layout.runs_dir, self.run_id).parameters,
             org_default=org_config_mod.check_budget_default(
                 org_config_mod.load_org_config(getattr(self.layout, "project_root", ""))
             ),

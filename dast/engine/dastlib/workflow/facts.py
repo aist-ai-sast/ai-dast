@@ -13,6 +13,7 @@ from dastlib.domain import (
     workflow_models as workflow_models_mod,
 )
 from dastlib.domain.agent_execution_models import AgentEngagementBoundary
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.run_work import RunWork
 from dastlib.domain.target_context_models import EnvRules
@@ -31,11 +32,10 @@ from dastlib.workflow.stage_facts import ArtifactFacts, StageFacts
 
 def execution_capacity(runs_dir, run_id):
     """Read the operator's model-session ceiling; absent or invalid policy is serial."""
-    context = kernel_mod.json_file_or_default(run_folder.integration_context_file(runs_dir, run_id), {})
-    policy = context.get("execution_policy") if isinstance(context, dict) else {}
+    policy = IntegrationContext.load(runs_dir, run_id).execution_policy
     try:
-        return max(int((policy or {}).get("session_capacity") or runner_host_mod.SERIAL_CAPACITY), 1)
-    except (TypeError, ValueError, AttributeError):
+        return max(int(policy.get("session_capacity") or runner_host_mod.SERIAL_CAPACITY), 1)
+    except (TypeError, ValueError):
         return runner_host_mod.SERIAL_CAPACITY
 
 

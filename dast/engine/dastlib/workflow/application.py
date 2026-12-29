@@ -26,6 +26,7 @@ from dastlib.domain import (
     plan_models as plan_models_mod,
     stand_models as stand_models_mod,
 )
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.launch_models import LaunchAuthentication, normalised_resolution
 from dastlib.domain.plan_models import RunPhase
 from dastlib.domain.queue_control_models import QueuePage
@@ -294,9 +295,9 @@ def finalize_run(runtime, run_id, *, callables, facts, stopped=False):
     )
 
 
-def _scenario_context(runtime, run_id, integration_context, store, phase):
+def _scenario_context(runtime, run_id, integration_context, store, phase, scenario_inputs=None):
     return scenario_services_mod.command_context(
-        runtime, run_id=run_id, integration_context=integration_context,
+        runtime, run_id=run_id, integration_context=integration_context, scenario_inputs=scenario_inputs,
         event=lambda operation, message, level=EventLevel.INFO: _event(
             store, run_id, operation, message, level=level, phase=phase
         ),
@@ -304,12 +305,8 @@ def _scenario_context(runtime, run_id, integration_context, store, phase):
 
 
 def _load_context(runtime, request):
-    if not request.run_id:
-        return {}
-    payload = kernel_mod.json_file_or_default(
-        run_folder.integration_context_file(runtime.layout.runs_dir, request.run_id), None
-    )
-    return payload if isinstance(payload, dict) else {}
+    """The context the run was admitted with, or `None`: for an interactive run, and before a run exists."""
+    return IntegrationContext.carried(runtime.layout.runs_dir, request.run_id) if request.run_id else None
 
 
 def _load_launch(runtime, run_id):
@@ -374,13 +371,14 @@ def _resolve_dynamic_stand(runtime, target, context, run_id, *, spec, recorded=N
     """What this run resolved about its host, or `{}` when it resolved nothing."""
     if isinstance(recorded, dict) and recorded.get("selected_stand"):
         return dict(recorded)
-    selected = context.get("selected_stand") or {}
-    if not isinstance(selected, dict) or selected.get("mode") != targets_mod.StandInventorySource.DYNAMIC:
+    context = context or IntegrationContext()
+    selected = context.selected_stand
+    if selected.get("mode") != targets_mod.StandInventorySource.DYNAMIC:
         return normalised_resolution(
             {
-                "selected_stand": selected if isinstance(selected, dict) else {},
-                "trigger_resolution": context.get("trigger_resolution"),
-                "source_commits": dict(context.get("source_commits") or {}),
+                "selected_stand": selected,
+                "trigger_resolution": context.trigger_resolution,
+                "source_commits": dict(context.source_commits),
             }
         )
     del target, run_id
@@ -405,7 +403,7 @@ def _resolve_dynamic_stand(runtime, target, context, run_id, *, spec, recorded=N
 
 
 def _initialise_run(
-    runtime, run_id, prepared, spec, *, context, mode, connection="", invocation=None, host_resolution=None
+    runtime, run_id, prepared, spec, *, mode, connection="", invocation=None, host_resolution=None
 ):
     store = _store(runtime, run_id)
     runs_dir = runtime.layout.runs_dir
@@ -449,8 +447,6 @@ def _initialise_run(
         target_host=prepared["target_host"],
         env_rules=prepared["env_rules"],
     )
-    if context and not os.path.exists(run_folder.integration_context_file(runs_dir, run_id)):
-        kernel_mod.jdump(run_folder.integration_context_file(runs_dir, run_id), context)
     return store, launch
 
 
@@ -780,8 +776,7 @@ def restore_and_prepare(runtime, run_id):
         with lifecycle_mod.transaction(runs_dir, run_id):
             lifecycle_mod.atomic_store(restore_checkpoint, restore.model_dump(mode="json"))
     scenario = scenarios_registry_mod.resolve(launch.scenario_type)
-    context = dict(_load_context(runtime, BootstrapRequest(run_id=run_id)))
-    context[scenarios_base.SCENARIO_INPUTS_KEY] = dict(launch.scenario_inputs)
+    context = _load_context(runtime, BootstrapRequest(run_id=run_id))
     result = run_operator(
         store,
         run_id,
@@ -789,7 +784,8 @@ def restore_and_prepare(runtime, run_id):
         f"{launch.scenario_type or 'scenario'} post-restore preparation",
         lambda: scenario.prepare_restored(
             _validated_launch_spec(runtime, launch.target, run_id),
-            context=_scenario_context(runtime, run_id, context, store, RunPhase.AUTH),
+            context=_scenario_context(
+                runtime, run_id, context, store, RunPhase.AUTH, dict(launch.scenario_inputs)),
             launch=scenarios_base.LaunchPreparation(
                 hosts=tuple(launch.hosts),
                 addresses=dict(launch.addresses),

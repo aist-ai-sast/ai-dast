@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from dastlib import observability, secret_scrub as secret_scrub_mod
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.gateway import (
     integrators as integrators_mod,
     run_records as run_records_mod,
@@ -16,6 +17,7 @@ from dastlib.gateway import (
 from dastlib.gateway.finalization_service import RunFinalization
 from dastlib.gateway.stand_resolution import StandResolution, UnselectedStand
 from dastlib.integration_contract import (
+    CONTRACT_VERSION,
     ContractErrorCode,
     DastContractError,
     DastRunState,
@@ -128,12 +130,34 @@ def _select_declared_inventory(request: ExecutionRequest) -> _SelectedStand:
     )
 
 
+def _admitted_context(request: ExecutionRequest, selected: _SelectedStand, selection: dict) -> IntegrationContext:
+    """What the run is admitted with, for the session that performs it."""
+    command = request.command
+    policy, assumed = integrators_mod.policy_for_run(request.integrator["autonomous_policy"])
+    return IntegrationContext(
+        contract_version=CONTRACT_VERSION,
+        run_id=request.run_id,
+        target=command.target_id,
+        selected_stand=selection,
+        trigger=optional_trigger_wire(command.trigger),
+        trigger_resolution=selected.trigger_resolution,
+        parameters=request.parameters,
+        retest=command.retest.to_wire() if command.retest else None,
+        integrator_name=request.integrator["name"],
+        autonomous_policy=policy,
+        autonomous_policy_assumed=list(assumed),
+        # The gateway holds no credentials by design, so it cannot tell whether the operator's AWS SSO
+        # session is live. The scan session on the host runs each published AWS gate against the profile
+        # that gate names, and the `aws-sso-keepalive@` timer maintains the session.
+        aws_session_state="deferred",
+        created_at=request.runtime.now(),
+    )
+
+
 def execute(request: ExecutionRequest):
     """Give an admitted run its stand and hand it to the supervisor; a failure is recorded as the run's own."""
     runtime = request.runtime
-    integrator = request.integrator
     command = request.command
-    parameters = request.parameters
     run_id = request.run_id
     observability.bind_run(run_id)
     handle = supervisor_mod.get_handle(run_id)
@@ -164,22 +188,12 @@ def execute(request: ExecutionRequest):
         )
         if DastRunState(run_records_mod.run_snapshot(runtime, run_id)["status"]).terminal:
             return
-        run_policy, assumed_policy_fields = integrators_mod.policy_for_run(integrator["autonomous_policy"])
         redactor = secret_scrub_mod.gateway_redactor(
             runtime.layout.database_path, project_root=runtime.layout.project_root,
         )
         supervisor_mod.start_reserved_v2_run(
             run_id,
-            target=command.target_id,
-            trigger=optional_trigger_wire(command.trigger),
-            trigger_resolution=selected.trigger_resolution,
-            parameters=parameters,
-            retest=command.retest.to_wire() if command.retest else None,
-            selection=selection_wire,
-            integrator_name=integrator["name"],
-            autonomous_policy=run_policy,
-            autonomous_policy_assumed=assumed_policy_fields,
-            created_at=runtime.now(),
+            context=_admitted_context(request, selected, selection_wire),
             runs_dir=runtime.layout.runs_dir,
             reports_dir=runtime.layout.reports_dir,
             history_db=runtime.history_db,

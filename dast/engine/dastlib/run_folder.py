@@ -359,17 +359,6 @@ def integration_context_file(runs_dir, run_id):
     return run_file(runs_dir, run_id, "integration-context.json")
 
 
-def run_parameters(runs_dir, run_id):
-    """The launch parameters this run was admitted with, or `{}` for an interactive run with none.
-
-    The gateway writes them to `integration-context.json`, which is the one per-run parameter store, so
-    every reader of a per-run tunable resolves it from here rather than being threaded the value.
-    """
-    context = kernel_mod.json_file_or_default(integration_context_file(runs_dir, run_id), {})
-    parameters = context.get("parameters") if isinstance(context, dict) else {}
-    return parameters if isinstance(parameters, dict) else {}
-
-
 #: The gateway writes it into the run's spool, and the runner mirrors it into the run folder.
 STOP_SENTINEL_FILENAME = ".stop-requested"
 

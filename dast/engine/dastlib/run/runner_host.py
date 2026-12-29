@@ -9,6 +9,7 @@ import re
 import tempfile
 
 from dastlib import run_folder
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.run import plan_state as plan_state_mod
 
 SESSION_STREAM_DIRNAME = "streams"
@@ -89,16 +90,17 @@ def record_execution_policy(scan_run_dir: str, capacity: int, *, context_filenam
     try:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as handle:
-                context = json.load(handle)
+                document = json.load(handle)
         else:
-            context = {}
-        if not isinstance(context, dict):
+            document = {}
+        context = IntegrationContext.read(document)
+        if context is None:
             raise ValueError("integration context is not an object")
-        context["execution_policy"] = {"session_capacity": int(capacity)}
+        context = context.model_copy(update={"execution_policy": {"session_capacity": int(capacity)}})
         run_folder.create_run_directory(scan_run_dir)
         temporary = path + ".tmp-runner"
         with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(context, handle, sort_keys=True)
+            handle.write(context.to_json())
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)

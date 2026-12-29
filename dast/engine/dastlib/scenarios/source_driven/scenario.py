@@ -20,7 +20,6 @@ from dastlib.registry import targets as _targets_mod
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.scenarios import fixed_host as fixed_host_mod
 from dastlib.scenarios.base import (
-    SCENARIO_INPUTS_KEY,
     AuditRequirements,
     GateRequest,
     GateTag,
@@ -55,8 +54,7 @@ class LaunchInputs:
     token_file: str = ""
 
     @classmethod
-    def from_context(cls, admitted):
-        supplied = (admitted or {}).get(SCENARIO_INPUTS_KEY) or {}
+    def of(cls, supplied):
         return cls(**{row.name: str(supplied.get(row.name) or "") for row in fields(cls)})
 
 
@@ -97,7 +95,7 @@ declared_floor = fixed_host_mod.declared_floor
 declared_menu = fixed_host_mod.declared_menu
 
 
-def _admitted_trigger(admitted, *, context):
+def _admitted_trigger(context):
     """The admitted run's trigger, through the contract's own parser, or None.
 
     A row the contract refuses leaves this phase with no ref of the trigger's choosing, same as a run
@@ -106,7 +104,7 @@ def _admitted_trigger(admitted, *, context):
     ref nobody asked for. Parsed by `from_wire` rather than by key, so this reader admits exactly
     what every other reader of that row admits.
     """
-    row = admitted.get("trigger")
+    row = context.integration_context.trigger
     if not row:
         return None
     try:
@@ -126,8 +124,7 @@ def prepare_restored(spec, *, context, launch):
     mirror, then each `source_pin[]` entry is resolved to a deployed commit and checked out.
     """
     services = context.runtime_services()
-    admitted = context.integration_context or {}
-    trigger = _admitted_trigger(admitted, context=context)
+    trigger = _admitted_trigger(context)
     _synchronise_declared_sources(spec, context=context, services=services, trigger=trigger)
     _pin_declared_entries(
         spec,
@@ -135,7 +132,7 @@ def prepare_restored(spec, *, context, launch):
         services=services,
         trigger=trigger,
         addresses=launch.addresses,
-        token_file=LaunchInputs.from_context(admitted).token_file,
+        token_file=LaunchInputs.of(context.scenario_inputs).token_file,
     )
     return launch
 
@@ -256,7 +253,7 @@ def _gate(name):
 
 
 def _degrade_or_raise(context, gate, detail):
-    run_id = context.run_id or str(context.integration_context.get("run_id") or "")
+    run_id = context.run_id or context.integration_context.run_id
     if run_id and context.runs_dir:
         settled = context.runtime_services().answered_gates(context.runs_dir, run_id)
         if gate.name in settled:

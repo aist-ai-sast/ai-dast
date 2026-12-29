@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import fcntl
 import functools
-import json
 import os
 import re
 import threading
@@ -21,6 +20,7 @@ from dastlib import (
     observability,
     run_folder,
 )
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.gateway import (
     stream_log as stream_log_mod,
     supervisor_recovery as recovery_mod,
@@ -241,16 +241,7 @@ def reserve_v2_run(run_id, *, integrator_public_id, target, history_dir, source_
 def start_reserved_v2_run(
     run_id,
     *,
-    target,
-    trigger,
-    trigger_resolution,
-    parameters,
-    retest=None,
-    selection,
-    integrator_name,
-    autonomous_policy,
-    autonomous_policy_assumed=(),
-    created_at,
+    context: IntegrationContext,
     runs_dir,
     history_db,
     now,
@@ -262,40 +253,13 @@ def start_reserved_v2_run(
     handle = get_handle(run_id)
     if handle is None or handle.lock_fd is None or handle.proc is not None:
         raise RunLockHeld
-    # The gateway is credential-less by design (read-only container, no ~/.aws — see the deployment
-    # README), so it cannot evaluate the operator's AWS SSO session at all. The AWS gate lives on the
-    # host side, where the creds are: the scan session (scenario-autonomous) runs each published AWS
-    # gate against the profile that gate names, and the aws-sso-keepalive@ timer maintains the session.
-    # "deferred" is what tells
-    # the scan session to gate it.
-    aws_session_state = "deferred"
-
     run_folder.create_run_directory(run_folder.run_dir(runs_dir, run_id))
-    context = {
-        "contract_version": "2.0",
-        "run_id": run_id,
-        "target": target,
-        "selected_stand": selection,
-        "trigger": trigger,
-        "trigger_resolution": trigger_resolution,
-        "parameters": parameters,
-        **({"retest": retest} if retest else {}),
-        "integrator_name": integrator_name,
-        "autonomous_policy": autonomous_policy,
-        # Which of those answers the integrator never registered, so the run's authority stays readable.
-        "autonomous_policy_assumed": list(autonomous_policy_assumed),
-        "aws_session_state": aws_session_state,
-        "created_at": created_at,
-    }
-    kernel_mod.atomic_write(
-        run_folder.integration_context_file(runs_dir, run_id),
-        json.dumps(context, indent=2, sort_keys=True),
-    )
+    kernel_mod.atomic_write(run_folder.integration_context_file(runs_dir, run_id), context.to_json())
     # Publish the run for the host runner instead of executing it here. This process is the
     # network-facing one and runs without the credentials, tooling or capabilities a scan needs;
     # `host_run_spool` carries a run identity and a target name only, never a command line.
     open(_run_log_path(runs_dir, run_id), "a", encoding="utf-8").close()
-    spool.write_launch_request(runs_dir, run_id, target=target, created_at=created_at)
+    spool.write_launch_request(runs_dir, run_id, target=context.target, created_at=context.created_at)
     with handle.lock:
         handle.proc = _HostRunRef(runs_dir, run_id)
         handle.status = DastRunState.RUNNING

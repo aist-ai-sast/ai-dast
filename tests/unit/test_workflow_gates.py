@@ -6,6 +6,7 @@ from argparse import Namespace
 
 import pytest
 from dastlib.domain import policy
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.run import plan_state
 from dastlib.scenarios import registry as scenarios_registry
 from dastlib.workflow import gates as gates_mod
@@ -75,10 +76,10 @@ def test_who_authorised_a_gate_answer_is_decided_by_the_mode_not_by_a_file(tmp_p
     carries a registered policy whenever a gateway launched it, which is why its presence cannot be
     the test."""
     gate = gates_mod.declared_gate(gates_mod.for_run(*_run(tmp_path, scenario="network")), "connection")
-    carried = policy.RunPolicy.from_context(
-        {"autonomous_policy": {"connection": {"mode": "direct"}},
-         "autonomous_policy_assumed": [["connection", "on_failure"]]}
-    )
+    carried = policy.RunPolicy.from_context(IntegrationContext(
+        autonomous_policy={"connection": {"mode": "direct"}},
+        autonomous_policy_assumed=[["connection", "on_failure"]],
+    ))
 
     assert policy.answer_source(carried, gate, attended=True) == "operator"
     assert policy.answer_source(carried, gate, attended=False) == "registered"
@@ -88,10 +89,10 @@ def test_who_authorised_a_gate_answer_is_decided_by_the_mode_not_by_a_file(tmp_p
         "network:route53-asset-source-login",
     )
     assert policy.answer_source(
-        policy.RunPolicy.from_context(
-            {"autonomous_policy": {},
-             "autonomous_policy_assumed": [[assumed_gate.policy_key, assumed_gate.policy_field]]}
-        ),
+        policy.RunPolicy.from_context(IntegrationContext(
+            autonomous_policy={},
+            autonomous_policy_assumed=[[assumed_gate.policy_key, assumed_gate.policy_field]],
+        )),
         assumed_gate,
         attended=False,
     ) == "schema-default"

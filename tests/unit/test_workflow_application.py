@@ -12,6 +12,7 @@ import pytest
 from dastlib import aist_export, kernel, run_folder, secret_scrub, source_pin, stand_selection
 from dastlib.cli import stage_callables
 from dastlib.domain import plan_models, workflow_models
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.run import host_release as host_release_mod, snapshot_runtime, snapshot_sources
@@ -293,10 +294,10 @@ def test_dynamic_stand_resolution_admits_the_branch_trigger_aist_sends_and_persi
         "resolve_stand_for_trigger",
         lambda *args, **kwargs: calls.append((args, kwargs)) or selection,
     )
-    context = {
-        "selected_stand": {"mode": "dynamic"},
-        "trigger": {"repository_key": "source", "type": "GIT_BRANCH", "ref": "develop"},
-    }
+    context = IntegrationContext(
+        selected_stand={"mode": "dynamic"},
+        trigger={"repository_key": "source", "type": "GIT_BRANCH", "ref": "develop"},
+    )
 
     result = application._resolve_dynamic_stand(runtime, "fixed", context, "run-1", spec=spec)
 
@@ -334,7 +335,7 @@ def test_the_exporter_reads_the_stand_selection_where_the_launcher_writes_it(tmp
 
     application._initialise_run(
         runtime, "run-span", _prepared(), _Spec(),
-        context={"target": "fixed"}, mode="unattended", host_resolution=resolution,
+        mode="unattended", host_resolution=resolution,
     )
     launch = kernel.jload(run_folder.workflow_launch_file(runtime.layout.runs_dir, "run-span"), {})
 
@@ -353,10 +354,10 @@ def test_dynamic_stand_resolver_refusal_is_a_named_bootstrap_failure(tmp_path, m
             "sources": [{"repo": "source", "branch": "main"}],
         }
     )
-    context = {
-        "selected_stand": {"mode": "dynamic"},
-        "trigger": {"repository_key": "source", "type": "GIT_BRANCH", "ref": "develop"},
-    }
+    context = IntegrationContext(
+        selected_stand={"mode": "dynamic"},
+        trigger={"repository_key": "source", "type": "GIT_BRANCH", "ref": "develop"},
+    )
     monkeypatch.setattr(source_scenario.targets_mod, "integration_dynamic_config", lambda _spec: object())
     monkeypatch.setattr(source_scenario.targets_mod, "integration_eligibility_policy", lambda _spec, **_: object())
     monkeypatch.setattr(

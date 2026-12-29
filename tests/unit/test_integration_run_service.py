@@ -538,6 +538,8 @@ def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_d
     assert context["selected_stand"] == status.selection
     assert context["trigger"] == {"repository_key": "acme-backend", "type": "GIT_BRANCH", "ref": "main"}
     assert context["trigger_resolution"]["resolved_commit"] == SHA
+    # The gateway holds no credentials, so it leaves the AWS session to the gate the host's session runs.
+    assert context["aws_session_state"] == "deferred"
     # Execution left the gateway: exactly one launch request must be published for the run,
     # and the gateway must not have started a process itself.
     assert popen_calls == []
@@ -1093,7 +1095,7 @@ def test_dynamic_worker_records_live_resolution_before_launching_exactly_one_sca
     assert json.loads(snapshot["trigger_resolution_json"])["resolution"] == "dynamic"
     assert json.loads(snapshot["trigger_json"]) == {"repository_key": "core", "type": "GIT_BRANCH", "ref": "master"}
     assert len(launches) == 1
-    assert launches[0]["selection"]["mode"] == "dynamic"
+    assert launches[0]["context"].selected_stand["mode"] == "dynamic"
     # The two things the run's own log depends on, asserted where they are actually wired: without the
     # reports tree the finding lines fall back to a bare phrase and `dast_run_findings` reads zeros, and
     # without the redactor a bearer this system minted publishes verbatim to the integrator's page.
@@ -1163,7 +1165,7 @@ def test_a_standless_scenario_launches_instead_of_reporting_an_internal_error(is
     assert json.loads(snapshot["trigger_resolution_json"])["trigger"] is None
     assert json.loads(snapshot["trigger_json"]) is None
     assert len(launches) == 1
-    assert launches[0]["trigger"] is None
+    assert launches[0]["context"].trigger is None
 
     # The executor's answer reaches the finaliser ONLY through this callback, which the supervisor's reader
     # thread fires once the scan ends — after the launch, which is why it is invoked here rather than inside

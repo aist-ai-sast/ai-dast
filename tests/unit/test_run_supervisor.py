@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from dastlib import host_run_spool as spool, run_folder
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.workflow_models import WorkflowJob
 from dastlib.gateway import (
     query_service as query_service_mod,
@@ -60,14 +61,18 @@ def _start_v2(runtime, run_id, *, target="orbit-backend", policy=None, now="2026
     )
     return run_supervisor.start_reserved_v2_run(
         run_id,
-        target=target,
-        trigger={"repository_key": "acme-backend", "type": "GIT_BRANCH", "ref": "main"},
-        trigger_resolution={"resolved_commit": "a" * 40},
-        parameters={},
-        selection={"stand_id": "qa", "relation": "exact", "distance": 0},
-        integrator_name="aist",
-        autonomous_policy=policy or {},
-        created_at=now,
+        context=IntegrationContext(
+            contract_version="2.0",
+            run_id=run_id,
+            target=target,
+            selected_stand={"stand_id": "qa", "relation": "exact", "distance": 0},
+            trigger={"repository_key": "acme-backend", "type": "GIT_BRANCH", "ref": "main"},
+            trigger_resolution={"resolved_commit": "a" * 40},
+            parameters={},
+            integrator_name="aist",
+            autonomous_policy=policy or {},
+            created_at=now,
+        ),
         runs_dir=runtime.layout.runs_dir,
         history_db=runtime.history_db(),
         now=runtime.now,
@@ -1183,21 +1188,6 @@ def test_cmd_request_stop_cli_rejects_unknown_run(isolated_dast):
     result = isolated_dast.run("request-stop", "no-such-run", check=False)
     assert result.returncode != 0
     assert "unknown run" in result.stdout
-
-
-def test_gateway_defers_the_aws_session_gate_to_the_host(isolated_dast):
-    """The gateway container is credential-less (no ~/.aws), so it cannot evaluate the AWS SSO
-    session and does not gate on it: it always publishes the run and records
-    aws_session_state="deferred". The real fail-closed AWS gate is the host scan session, which
-    holds the operator's SSO session."""
-    runtime = _fresh_run_supervisor(isolated_dast)
-    # Even a fail-closed policy does not block the gateway handoff — the host gates it instead.
-    handle = _start_v2(runtime, RUN_ONE, policy={"aws_session": {"on_unavailable": "fail"}})
-
-    assert handle.status == "running"
-    assert os.path.exists(spool.launch_request_path(runtime.layout.runs_dir, RUN_ONE))
-    with open(run_folder.integration_context_file(runtime.layout.runs_dir, RUN_ONE), encoding="utf-8") as fh:
-        assert json.load(fh)["aws_session_state"] == "deferred"
 
 
 def test_a_session_reporting_success_does_not_settle_a_run_that_produced_nothing(isolated_dast):

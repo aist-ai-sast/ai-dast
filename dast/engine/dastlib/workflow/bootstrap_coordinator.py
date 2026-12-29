@@ -8,6 +8,7 @@ from typing import Any
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import policy as policy_mod
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.launch_models import (
     LaunchInvocation,
     RunPreparation,
@@ -34,7 +35,7 @@ from dastlib.workflow.retest_launch import RetestLaunch
 class BootstrapServices:
     """Application seams required to prepare one launch."""
 
-    load_context: Callable[..., dict[str, Any]]
+    load_context: Callable[..., IntegrationContext | None]
     load_launch: Callable[..., dict[str, Any]]
     admitted_value: Callable[..., Any]
     validated_launch_spec: Callable[..., Any]
@@ -59,7 +60,7 @@ class BootstrapServices:
 class LaunchInputs:
     """Immutable invocation values admitted for one bootstrap attempt."""
 
-    context: dict[str, Any]
+    context: IntegrationContext | None
     existing: WorkflowLaunch
     mode: str
     target: str
@@ -136,9 +137,9 @@ class BootstrapCoordinator:
         mode = self.request.mode or existing.mode
         if mode not in gates_mod.MODES:
             raise self.services.refused(f"launch mode must be one of {gates_mod.MODES}", exit_code=3)
-        target = self.request.target or existing.target or str(context.get("target") or "")
+        target = self.request.target or existing.target or (context.target if context else "")
         self._validate_target(target, existing, context)
-        parameters = context.get("parameters") if isinstance(context.get("parameters"), dict) else {}
+        parameters = context.parameters if context else {}
         recorded = existing.invocation
         scope = self.services.admitted_value("scope", self.request.scope, recorded.scope)
         hosts_override = self.services.admitted_value(
@@ -199,7 +200,7 @@ class BootstrapCoordinator:
             raise self.services.refused("target is required", exit_code=3)
         if self.request.target and existing.target and self.request.target != existing.target:
             raise self.services.refused("requested target differs from this run's durable launch target", exit_code=3)
-        admitted_target = str(context.get("target") or "")
+        admitted_target = context.target if context else ""
         if admitted_target and target != admitted_target:
             raise self.services.refused(
                 f"requested target {target!r} differs from admitted target {admitted_target!r}",
@@ -251,7 +252,6 @@ class BootstrapCoordinator:
             run_id,
             prepared.model_dump(by_alias=True, exclude_unset=True),
             inputs.spec,
-            context=inputs.context,
             mode=inputs.mode,
             connection=self.request.connection or inputs.existing.connection,
             invocation=inputs.invocation.model_dump(by_alias=True, exclude_unset=True),
