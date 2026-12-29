@@ -291,6 +291,7 @@ enters_stand_selection = _catalog_mod.enters_stand_selection
 integration_inventory_mode = _catalog_mod.integration_inventory_mode
 #: Re-exported beside the function that answers in it, so a caller comparing a mode has the vocabulary.
 StandInventorySource = _spec_models_mod.StandInventorySource
+IntegrationScenario = _spec_models_mod.IntegrationScenario
 IntegrationDynamicConfig = _catalog_mod.IntegrationDynamicConfig
 integration_dynamic_config = _catalog_mod.integration_dynamic_config
 integration_stand_candidates = _catalog_mod.integration_stand_candidates
@@ -390,7 +391,7 @@ def hosts_claimed_by_autonomous_targets(targets_dir, *, exclude=""):
         if name == exclude:
             continue
         spec = load_target_spec(targets_dir, name)
-        if spec is None or not spec.allows_integration_scenario("autonomous"):
+        if spec is None or not spec.allows_integration_scenario(IntegrationScenario.AUTONOMOUS):
             continue
         try:
             autonomous = spec.autonomous_block()

@@ -98,7 +98,7 @@ def _ready_target(runtime, target_id):
         raise DastContractError(
             ContractErrorCode.POLICY_DENIED, f"target cannot serve an integration contract: {error}"
         ) from error
-    if capability is None or not spec.allows_integration_scenario("autonomous"):
+    if capability is None or not spec.allows_integration_scenario(targets_mod.IntegrationScenario.AUTONOMOUS):
         raise DastContractError(ContractErrorCode.POLICY_DENIED, "target is not enabled for autonomous integration")
     if not capability.autonomous_ready:
         raise DastContractError(ContractErrorCode.POLICY_DENIED, "target autonomous safety policy is not ready")

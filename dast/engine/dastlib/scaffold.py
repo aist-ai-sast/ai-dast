@@ -7,6 +7,7 @@ import copy
 from jsonschema import Draft202012Validator
 
 from dastlib.domain.target_context_models import EnvRules
+from dastlib.registry.spec_models import IntegrationScenario
 from dastlib.scenarios import registry as scenarios_registry
 
 
@@ -31,7 +32,7 @@ def scaffold_target_spec(name, component_type="", product_family="", scenario_ty
     if integration:
         spec["integration"] = {
             "enabled": True,
-            "scenarios": ["autonomous"],
+            "scenarios": [IntegrationScenario.AUTONOMOUS.value],
             "parameters": {
                 "schema": {"$schema": Draft202012Validator.META_SCHEMA["$id"], "type": "object",
                            "properties": {}, "additionalProperties": False},

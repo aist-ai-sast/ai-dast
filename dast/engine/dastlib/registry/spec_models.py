@@ -512,11 +512,17 @@ class Autonomous(StrictClosedSpecModel):
     # is stated in `registry.targets._integration_capability_problems`, which has both answers.
 
 
+class IntegrationScenario(StrEnum):
+    """What an integrator may launch on a target that offers it."""
+
+    AUTONOMOUS = "autonomous"
+
+
 class Integration(StrictClosedSpecModel):
     DISPLAY_NAME_LIMIT: ClassVar[int] = 255
 
     enabled: bool
-    scenarios: list[Literal["autonomous"]] | None = None
+    scenarios: list[Annotated[IntegrationScenario, Field(strict=False)]] | None = None
     # Optional for the same reason, and checked in the same place: a repository key answers which commit
     # caused a run, so only a scenario whose runs a commit can cause owes one. The first key is the target's
     # primary repository — the one a stand's deployed commit is read for, and the one a finding is published

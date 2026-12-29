@@ -198,9 +198,7 @@ def _targets_capabilities(args, runtime):
     # Transport/credentials are organisation-wide; which queries apply is a reviewed target fact.
     capabilities["has_tracker"] = bool(
         runtime.settings.org.get("tracker")
-        and isinstance(spec.tracker, dict)
-        and spec.tracker.get("enabled")
-        and spec.tracker.get("queries")
+        and spec.has_tracker_queries
     )
     # Both launch modes consume the same scenario dispatch declaration.
     try:

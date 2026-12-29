@@ -259,7 +259,8 @@ def _integration_capability_problems(payload, prior_problems, resolve_launch_req
     # it is permitted. Without this the spec validates, reaches the catalogue with
     # `autonomous_ready: false`, and every run of it is refused POLICY_DENIED — a failure the author
     # meets only at run time, which is the one `dast targets validate` exists to move earlier.
-    if integration.enabled and "autonomous" in (integration.scenarios or ()) and autonomous is None:
+    offers_autonomous = spec_models.IntegrationScenario.AUTONOMOUS in (integration.scenarios or ())
+    if integration.enabled and offers_autonomous and autonomous is None:
         return ["integration: a target offering the autonomous scenario must declare `autonomous`"]
     if (
         target_catalog_mod.enters_stand_selection(

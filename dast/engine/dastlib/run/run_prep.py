@@ -99,9 +99,7 @@ def prepare(
     )
     capabilities["has_tracker"] = bool(
         settings.org.get("tracker")
-        and isinstance(spec.tracker, dict)
-        and spec.tracker.get("enabled")
-        and spec.tracker.get("queries")
+        and spec.has_tracker_queries
     )
     decided_type, type_basis = snapshot_runtime_mod.decide_run_type(run_type, history_db=history_db)
     stands = spec.scannable_stand_ids(resolved.tier)

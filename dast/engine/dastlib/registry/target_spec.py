@@ -396,6 +396,12 @@ class TargetSpec:
             return [str(tier)]
         return []
 
+    @property
+    def has_tracker_queries(self) -> bool:
+        """Whether the target enables a tracker and states what to ask it."""
+        tracker = self.tracker if isinstance(self.tracker, dict) else {}
+        return bool(tracker.get("enabled") and tracker.get("queries"))
+
     def network_scope_setting(self, key, default):
         """Return a network-scope setting or the caller's default."""
         return self._spec_setting(self.network_scope, key, default)
