@@ -88,6 +88,7 @@ from dastlib.domain.queue_descriptor_models import QueueDescriptor
 from dastlib.gateway import (
     admission as admission_mod,
     contract_spec,
+    finalization_service as finalization_service_mod,
     integrators as integrators_mod,
     onboarding_service,
     responses,
@@ -183,7 +184,7 @@ def _authorize():
         ResourceIntakeSettings.model_validate(RUNTIME.settings.org.get("onboarding_resources") or {}).maximum_bytes
         if request.endpoint == "attach_onboarding_resource_v2" or (
             request.endpoint == "create_onboarding_v2" and request.mimetype == "multipart/form-data"
-        ) else admission_mod.MAX_REPORT_BYTES if request.endpoint in _CARRIES_FINDINGS
+        ) else finalization_service_mod.MAX_REPORT_BYTES if request.endpoint in _CARRIES_FINDINGS
         else COMMAND_MAX_BYTES
     )
     return responses.authorize(RUNTIME)
@@ -246,7 +247,7 @@ def _rebuild_run_registry():
     what this process opens, where a module-scope binding would hold one built at import for the life of
     the worker.
     """
-    admission_mod.reconcile_on_startup(RUNTIME.admission_runtime())
+    finalization_service_mod.reconcile_on_startup(RUNTIME.admission_runtime())
 
 
 

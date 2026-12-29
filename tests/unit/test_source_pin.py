@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 from dastlib import credentialed_http as credentialed_http_mod, source_pin as source_pin_mod
 from dastlib.cli import commands
-from dastlib.gateway import admission
+from dastlib.gateway import stand_resolution
 from dastlib.layout import resolve_project_layout
 from dastlib.registry.targets import TargetSpec
 
@@ -85,7 +85,7 @@ def test_cli_pins_and_gateway_claims_sources_in_the_instance_not_the_engine(tmp_
         target=spec.name, host="", token_file="", fetch=False, no_checkout=False,
     ), runtime)
     assert json.loads(capsys.readouterr().out)["commit"] == _git("rev-parse", "HEAD", cwd=author)
-    assert admission._source_mirrors_for_spec(runtime, spec) == frozenset({str(checkout.resolve())})
+    assert stand_resolution.source_mirrors_for_spec(runtime, spec) == frozenset({str(checkout.resolve())})
 
 
 class _EndpointResponse:

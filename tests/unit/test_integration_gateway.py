@@ -11,13 +11,17 @@ from types import SimpleNamespace
 
 import prometheus_client.registry as prometheus_registry
 import pytest
-from dastlib import host_run_spool as spool, integration_contract as contract_mod, run_folder
+from dastlib import host_run_spool as spool, integration_contract as contract_mod, run_folder, secret_scrub
 from dastlib.domain.workflow_models import JobExecutor, ScopePublication, WorkflowJob
 from dastlib.gateway import (
+    finalization_service,
     integrators as integrators_mod,
+    run_records,
     stream_log as stream_log_mod,
     supervisor as run_supervisor,
 )
+from dastlib.gateway.finalization_service import RunFinalization
+from dastlib.gateway.stand_resolution import UnselectedStand
 from dastlib.observability import logs as logs_mod, token_usage
 from dastlib.onboarding import runtime as onboarding_runtime
 from dastlib.onboarding.resources import ResourceStore
@@ -1476,9 +1480,9 @@ def test_v2_logs_receive_operator_readable_workflow_stage_and_error_events(isola
     claim = store.claim(run_id, "validator", job_id="validate-auth-bypass")
     store.fail(run_id, claim.job_id, claim.claim_token, {"error": "scanner unavailable"})
     runtime = gateway.RUNTIME.admission_runtime()
-    redactor = gateway.admission_mod.secret_scrub_mod.gateway_redactor(runtime.layout.database_path)
+    redactor = secret_scrub.gateway_redactor(runtime.layout.database_path)
     for line in stream_log_mod.workflow_lines(runtime.layout.runs_dir, run_id, stream_log_mod.StreamCounters()):
-        gateway.admission_mod._record_stream_event(
+        run_records.record_stream_event(
             runtime, run_id, "pipeline-1", line, redactor
         )
 
@@ -1550,7 +1554,7 @@ def test_v2_rejects_oversized_body_with_typed_error(isolated_dast, monkeypatch):
     response = client.post(
         "/integrations/v2/runs",
         headers={**_auth(public_id, secret), "Content-Type": "application/json"},
-        data=b'{' + b'"padding":"' + (b"x" * gateway.admission_mod.MAX_REPORT_BYTES) + b'"}',
+        data=b'{' + b'"padding":"' + (b"x" * finalization_service.MAX_REPORT_BYTES) + b'"}',
     )
 
     assert response.status_code == 413
@@ -1792,12 +1796,12 @@ def test_the_last_line_about_a_run_says_how_it_ended_and_what_it_produced(isolat
             {"target": "b.example.test", "item": "z", "status": "safe"},
         ], handle)
 
-    stopped = gateway.admission_mod._terminal_message(
+    stopped = finalization_service.terminal_message(
         runtime, run_id, gateway.DastRunState.STOPPED, {"findings": [{"title": "one"}]}, "")
-    failed = gateway.admission_mod._terminal_message(
+    failed = finalization_service.terminal_message(
         runtime, run_id, gateway.DastRunState.FAILED, {"findings": []}, "validated report is missing")
 
-    re_tested = gateway.admission_mod._terminal_message(
+    re_tested = finalization_service.terminal_message(
         runtime, run_id, gateway.DastRunState.SUCCEEDED, {"findings": [], "retests": [{}, {}, {}]}, "")
 
     assert stopped == "run stopped — verdicts 1 safe, 2 vuln — 1 finding reported"
@@ -1808,11 +1812,7 @@ def test_the_last_line_about_a_run_says_how_it_ended_and_what_it_produced(isolat
 
     # And it reaches the event an integrator reads, for the commonest failure of all: a session that ended
     # without producing what a terminal result needs.
-    gateway.admission_mod._finalize_run(
-        runtime, run_id, "correlation-1", "acme-backend",
-        {"mode": "none", "note": "this scenario declares no stands"}, "error",
-        stand_resolution=gateway.admission_mod.StandResolution.NONE,
-    )
+    RunFinalization(runtime, run_id, "correlation-1", "acme-backend", UnselectedStand.none()).finalize("error")
     conn = runtime.history_db.connect()
     try:
         recorded = conn.execute(
@@ -1837,10 +1837,10 @@ def test_a_token_this_system_minted_does_not_survive_into_the_integrators_log_pa
     public_id, secret = _register(gateway)
     # The gateway's own composition: the token store it authenticates against, and no credentials store —
     # this is the process exposed to the network.
-    redactor = gateway.admission_mod.secret_scrub_mod.gateway_redactor(runtime.layout.database_path)
+    redactor = secret_scrub.gateway_redactor(runtime.layout.database_path)
     run_id = "a" * 32
 
-    gateway.admission_mod._record_stream_event(
+    run_records.record_stream_event(
         runtime, run_id, "correlation-1",
         f"[WARN] tool refused: Bash — curl -H 'Authorization: Bearer {public_id}.{secret}' /integrations/v2/ping",
         redactor,
@@ -1864,9 +1864,9 @@ def test_a_warning_the_supervisor_raised_reaches_the_integrator_as_a_warning(iso
     runtime = gateway.RUNTIME.admission_runtime()
     run_id = "9" * 32
 
-    redactor = gateway.admission_mod.secret_scrub_mod.gateway_redactor(runtime.layout.database_path)
+    redactor = secret_scrub.gateway_redactor(runtime.layout.database_path)
     for line in ("[WARN] gate degraded, work skipped: route53", "[INFO] run armed", "[ERROR] broken"):
-        gateway.admission_mod._record_stream_event(runtime, run_id, "correlation-1", line, redactor)
+        run_records.record_stream_event(runtime, run_id, "correlation-1", line, redactor)
 
     conn = runtime.history_db.connect()
     try:
@@ -1890,7 +1890,7 @@ def test_a_run_reaching_a_terminal_state_is_counted_by_outcome(isolated_dast, mo
     before = _sample("dast_runs_total", labels)
 
     records = _capture_records(gateway, monkeypatch)
-    gateway.admission_mod._set_state(
+    run_records.set_state(
         runtime, run_id, "correlation-1", gateway.DastRunState.FAILED,
         code="INTERNAL_ERROR", message="run reached terminal state",
     )

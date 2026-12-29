@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from dastlib import observability, secret_scrub as secret_scrub_mod
-from dastlib.gateway import integrators as integrators_mod, supervisor as supervisor_mod
+from dastlib.gateway import (
+    integrators as integrators_mod,
+    run_records as run_records_mod,
+    stand_resolution as stand_resolution_mod,
+    supervisor as supervisor_mod,
+)
+from dastlib.gateway.finalization_service import RunFinalization
+from dastlib.gateway.stand_resolution import StandResolution, UnselectedStand
 from dastlib.integration_contract import (
     ContractErrorCode,
     DastContractError,
     DastRunState,
+    DastStartCommand,
     RunEventCode,
     optional_trigger_wire,
 )
@@ -25,72 +33,67 @@ from dastlib.stand_selection import (
     select_nearest_eligible_stand,
 )
 
+if TYPE_CHECKING:
+    from dastlib.gateway.admission import AdmissionRuntime
+    from dastlib.run.retest_admission import RetestEnvironment
+
 
 @dataclass(frozen=True, slots=True)
-class ExecutionOperations:
-    resolution_type: object
-    set_state: Callable
-    stand_resolution_for: Callable
-    standless_selection: Callable
-    dynamic_selection: Callable
-    history_for_spec: Callable
-    run_snapshot: Callable
-    record_stream_event: Callable
-    terminal_callback: Callable
-    fail_run: Callable
+class ExecutionRequest:
+    """One admitted run, ready to be given a stand and started."""
+
+    runtime: AdmissionRuntime
+    integrator: dict
+    command: DastStartCommand
+    spec: targets_mod.TargetSpec
+    parameters: dict
+    run_id: str
+    #: What a run that re-tests findings prepares; None for a run that looks for defects.
+    environment: RetestEnvironment | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _SelectedStand:
-    """How a run's stand was chosen, as the SELECTING event and the started run record it.
+    """How a run's stand was chosen, as the SELECTING event and the started run record it."""
 
-    `selection` is what finalisation drift-checks: the ranked `StandSelection` of a declared inventory, or the
-    record of a run that selects no stand (none declared, or one the session resolves live), which is also
-    its wire form. `wire` and `trigger_resolution` are the stored JSON forms.
-    """
-
-    selection: StandSelection | dict[str, str]
-    wire: dict
+    selection: StandSelection | UnselectedStand
     trigger_resolution: dict | None
     code: RunEventCode
     message: str
     source_commits_before: dict[str, str]
 
+    @classmethod
+    def unselected(cls, selection: UnselectedStand, trigger, code, message) -> _SelectedStand:
+        return cls(
+            selection, {"resolution": selection.mode, "trigger": optional_trigger_wire(trigger)}, code, message, {})
 
-def _select_stand(request, operations, stand_resolution) -> _SelectedStand:
+
+def _select_stand(request: ExecutionRequest) -> _SelectedStand:
     """Choose the run's stand the way its stand resolution says: none, live by the session, or ranked from
     the declared inventory."""
-    command = request.command
-    if stand_resolution is operations.resolution_type.NONE:
-        selection = operations.standless_selection(request.environment)
-        return _SelectedStand(
-            selection, selection,
-            {"resolution": str(operations.resolution_type.NONE), "trigger": optional_trigger_wire(command.trigger)},
-            RunEventCode.STAND_SELECTION_NOT_APPLICABLE,
-            selection["note"], {},
-        )
-    if stand_resolution is operations.resolution_type.RESOLVED_LIVE:
-        selection = operations.dynamic_selection(targets_mod.integration_dynamic_config(request.spec))
-        return _SelectedStand(
-            selection, selection,
-            {"resolution": targets_mod.StandInventorySource.DYNAMIC.value,
-             "trigger": optional_trigger_wire(command.trigger)},
-            RunEventCode.STAND_RESOLVED_LIVE,
-            "stand resolved live by the scan session against the trigger ref", {},
-        )
-    return _select_declared_inventory(request, operations)
+    resolution = _stand_resolution(request)
+    if resolution is StandResolution.NONE:
+        selection = UnselectedStand.none(request.environment)
+        return _SelectedStand.unselected(
+            selection, request.command.trigger, RunEventCode.STAND_SELECTION_NOT_APPLICABLE, selection.note)
+    if resolution is StandResolution.RESOLVED_LIVE:
+        return _SelectedStand.unselected(
+            UnselectedStand.live(targets_mod.integration_dynamic_config(request.spec)),
+            request.command.trigger, RunEventCode.STAND_RESOLVED_LIVE,
+            "stand resolved live by the scan session against the trigger ref")
+    return _select_declared_inventory(request)
 
 
-def _stand_resolution(request, operations):
+def _stand_resolution(request: ExecutionRequest) -> StandResolution:
     """How this run gets its stand. The inventory lists the stands of the default tier, so a re-test sent to
     another tier by name takes the environment its request was admitted with."""
     environment = request.environment
     if environment is not None and environment.tier not in ("", request.spec.default_tier()):
-        return operations.resolution_type.NONE
-    return operations.stand_resolution_for(request.spec)
+        return StandResolution.NONE
+    return stand_resolution_mod.stand_resolution_for(request.spec)
 
 
-def _select_declared_inventory(request, operations) -> _SelectedStand:
+def _select_declared_inventory(request: ExecutionRequest) -> _SelectedStand:
     """Rank the declared inventory's eligible stands, and refuse a winner that drifted before launch."""
     runtime, command, spec = request.runtime, request.command, request.spec
     eligibility = targets_mod.integration_eligibility_policy(
@@ -107,7 +110,7 @@ def _select_declared_inventory(request, operations) -> _SelectedStand:
             candidates=candidates,
             trigger=command.trigger,
             eligibility=eligibility,
-            history=operations.history_for_spec(runtime, spec),
+            history=stand_resolution_mod.history_for_spec(runtime, spec),
             resolved_at=runtime.now(),
         )
         if command.trigger is not None
@@ -119,13 +122,14 @@ def _select_declared_inventory(request, operations) -> _SelectedStand:
     if drift:
         raise DastContractError(ContractErrorCode.SOURCE_DRIFT, drift)
     return _SelectedStand(
-        selection, selection.to_wire(),
+        selection,
         selection.trigger_resolution.to_wire() if selection.trigger_resolution else None,
         RunEventCode.STAND_SELECTED, "eligible stand selected", dict(selection.winner.source_commits),
     )
 
 
-def execute(request, operations: ExecutionOperations):
+def execute(request: ExecutionRequest):
+    """Give an admitted run its stand and hand it to the supervisor; a failure is recorded as the run's own."""
     runtime = request.runtime
     integrator = request.integrator
     command = request.command
@@ -136,7 +140,7 @@ def execute(request, operations: ExecutionOperations):
     if handle is not None:
         with handle.lock:
             handle.status = DastRunState.SELECTING
-    operations.set_state(
+    run_records_mod.set_state(
         runtime,
         run_id,
         command.correlation_id,
@@ -145,11 +149,9 @@ def execute(request, operations: ExecutionOperations):
         message="selecting an eligible stand",
     )
     try:
-        stand_resolution = _stand_resolution(request, operations)
-        selected = _select_stand(request, operations, stand_resolution)
-        selection, selection_wire, trigger_resolution_wire = (
-            selected.selection, selected.wire, selected.trigger_resolution)
-        operations.set_state(
+        selected = _select_stand(request)
+        selection_wire = selected.selection.to_wire()
+        run_records_mod.set_state(
             runtime,
             run_id,
             command.correlation_id,
@@ -157,10 +159,10 @@ def execute(request, operations: ExecutionOperations):
             code=selected.code,
             message=selected.message,
             selection_json=json.dumps(selection_wire, sort_keys=True),
-            trigger_resolution_json=json.dumps(trigger_resolution_wire, sort_keys=True),
+            trigger_resolution_json=json.dumps(selected.trigger_resolution, sort_keys=True),
             source_commits_before_json=json.dumps(selected.source_commits_before, sort_keys=True),
         )
-        if DastRunState(operations.run_snapshot(runtime, run_id)["status"]).terminal:
+        if DastRunState(run_records_mod.run_snapshot(runtime, run_id)["status"]).terminal:
             return
         run_policy, assumed_policy_fields = integrators_mod.policy_for_run(integrator["autonomous_policy"])
         redactor = secret_scrub_mod.gateway_redactor(
@@ -170,7 +172,7 @@ def execute(request, operations: ExecutionOperations):
             run_id,
             target=command.target_id,
             trigger=optional_trigger_wire(command.trigger),
-            trigger_resolution=trigger_resolution_wire,
+            trigger_resolution=selected.trigger_resolution,
             parameters=parameters,
             retest=command.retest.to_wire() if command.retest else None,
             selection=selection_wire,
@@ -182,24 +184,17 @@ def execute(request, operations: ExecutionOperations):
             reports_dir=runtime.layout.reports_dir,
             history_db=runtime.history_db,
             now=runtime.now,
-            event_callback=lambda line: operations.record_stream_event(
+            event_callback=lambda line: run_records_mod.record_stream_event(
                 runtime,
                 run_id,
                 command.correlation_id,
                 line,
                 redactor,
             ),
-            terminal_callback=lambda process_status: operations.terminal_callback(
-                runtime,
-                run_id,
-                command.correlation_id,
-                command.target_id,
-                selection,
-                process_status,
-                stand_resolution=stand_resolution,
-            ),
+            terminal_callback=RunFinalization(
+                runtime, run_id, command.correlation_id, command.target_id, selected.selection).settle,
         )
-        operations.set_state(
+        run_records_mod.set_state(
             runtime,
             run_id,
             command.correlation_id,
@@ -208,11 +203,11 @@ def execute(request, operations: ExecutionOperations):
             message="scan process started",
         )
     except StandSelectionError:
-        operations.fail_run(
+        run_records_mod.fail_run(
             runtime,
             run_id,
             command.correlation_id,
             DastContractError(ContractErrorCode.NO_ELIGIBLE_STAND, "no eligible compatible stand"),
         )
     except Exception as error:
-        operations.fail_run(runtime, run_id, command.correlation_id, error)
+        run_records_mod.fail_run(runtime, run_id, command.correlation_id, error)

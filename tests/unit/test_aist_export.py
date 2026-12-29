@@ -998,7 +998,7 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     # sectioned shape here, because reading `findings` off it answers "no findings" for a run that
     # found four — a wrong answer that no flat-shape test can catch.
     from dastlib.findings import audit_runtime as audit_runtime_mod
-    from dastlib.gateway import admission as admission_mod
+    from dastlib.gateway import finalization_service
     from dastlib.workflow import finalization as finalization_mod
 
     applies, ok, reason = audit_runtime_mod._validate_aist_envelope(envelope)
@@ -1007,7 +1007,7 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     assert len(aist_export_mod.envelope_findings(envelope)) == 4
 
     runtime = types.SimpleNamespace(layout=types.SimpleNamespace(runs_dir=str(isolated_dast.history_dir / "runs")))
-    message = admission_mod._terminal_message(
+    message = finalization_service.terminal_message(
         runtime, "run-two-repos", DastRunState.SUCCEEDED, envelope, ""
     )
     assert "4 findings reported" in message
@@ -1015,7 +1015,7 @@ def test_a_two_repository_target_publishes_one_section_per_repository(isolated_d
     # The delivery gate itself, on the file the export wrote: a sectioned report is admitted rather
     # than refused REPORT_INVALID, which is what decides whether the run delivers anything at all.
     (run_dir / "run-state.json").write_text(json.dumps({"audit_done": True}), encoding="utf-8")
-    admitted = admission_mod._read_report(runtime, "run-two-repos")
+    admitted = finalization_service.read_report(runtime, "run-two-repos")
     assert [section["repository"] for section in admitted["results"]] == ["core", "portal"]
 
     # Terminal finalization's own read of the same file: a sectioned run that ends badly still has
