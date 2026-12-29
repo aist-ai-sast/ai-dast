@@ -147,13 +147,9 @@ def _refuse_unauthorized_repair_publications(job, settlement):
     if settlement.repair_commit is not None:
         raise JobInvalid("repair_commit is written only by the host publication owner")
     try:
-        publications = workflow_models_mod.validate_repair_publications(settlement.written())
+        workflow_models_mod.authorized_repair(job, settlement.written())
     except workflow_models_mod.RepairResultInvalid as error:
         raise JobInvalid(str(error)) from error
-    authorized = {str(value) for value in getattr(job, "repair_destinations", ()) if value}
-    submitted = {row.destination for row in publications}
-    if not authorized or submitted != authorized:
-        raise JobInvalid("repair publications must exactly match engine-authorized destinations")
 
 
 def _refuse_unreported_repair_failure(failure):
@@ -530,7 +526,7 @@ class WorkflowTransitionsMixin:
         path = run_folder.workflow_result_file(self.runs_dir, run_id, job_id)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         kernel_mod.atomic_jdump(path, self._redacted(result.written()))
-        return os.path.relpath(path, run_folder.run_dir(self.runs_dir, run_id))
+        return run_folder.workflow_result_ref(self.runs_dir, run_id, job_id)
 
     def begin_agent_publication(self, run_id, job_id, claim_token, *, result, input_digest):
         """Retain an accepted result before the first domain write, under the publication fence."""
@@ -640,8 +636,7 @@ class WorkflowTransitionsMixin:
             if not job.result_ref:
                 return None
             path = run_folder.workflow_result_file(self.runs_dir, run_id, job_id)
-            expected_ref = os.path.relpath(path, run_folder.run_dir(self.runs_dir, run_id))
-            if job.result_ref != expected_ref:
+            if job.result_ref != run_folder.workflow_result_ref(self.runs_dir, run_id, job_id):
                 raise JobInvalid(f"job {job_id!r} has a non-canonical result_ref")
             payload = _json_if_present(path, {})
             if not isinstance(payload, dict) or "publication_intent" not in payload:
@@ -660,8 +655,7 @@ class WorkflowTransitionsMixin:
             ):
                 raise JobConflict(f"job {job_id!r} is not a completed repair result")
             path = run_folder.workflow_result_file(self.runs_dir, run_id, job_id)
-            expected_ref = os.path.relpath(path, run_folder.run_dir(self.runs_dir, run_id))
-            if job.result_ref != expected_ref:
+            if job.result_ref != run_folder.workflow_result_ref(self.runs_dir, run_id, job_id):
                 raise JobInvalid(f"job {job_id!r} has a non-canonical result_ref")
             settled = _as_result(JobSettlement, _json_if_present(path, {}))
             recorded = workflow_models_mod.RepairCommit.model_validate(self._redacted(commit.model_dump(mode="json")))
@@ -712,10 +706,12 @@ class WorkflowTransitionsMixin:
                 self._claimed(job, claim_token)
                 if job.status == JobStatus.WAITING:
                     raise JobConflict("registered operation must settle before job completion")
-                if _is_repair(job):
-                    _refuse_unauthorized_repair_publications(job, settlement)
                 self._validation_outcomes(job, settlement.validation_requirements)
-                self._required_outputs(run_id, job, settlement)
+                if _is_repair(job):
+                    # What a repair owes is its candidates, whatever outputs its job was declared with.
+                    _refuse_unauthorized_repair_publications(job, settlement)
+                else:
+                    self._required_outputs(run_id, job, settlement)
                 if job.result_ref:
                     settlement = self._carry_accepted_fields(run_id, job_id, settlement)
                 job.result_ref = self._write_result(run_id, job_id, settlement)

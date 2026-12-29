@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
-from dastlib import run_folder
+from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models
 from dastlib.run import session_sandbox
 
@@ -61,15 +63,25 @@ def secure_staging_dir(runs_dir: str, run_id: str, job_id: str, session_attempt:
             if (
                 not stat.S_ISDIR(metadata.st_mode)
                 or metadata.st_uid != os.geteuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o700
+                # A set-group-ID bit inherited from a shared run directory grants nobody access.
+                or metadata.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
             ):
-                raise session_sandbox.SandboxUnavailable("repair staging directories must be runner-owned mode 0700")
+                raise session_sandbox.SandboxUnavailable(
+                    "repair staging directories must be runner-owned and closed to every other account")
         finally:
             os.close(descriptor)
         real = os.path.realpath(path)
         if real != os.path.abspath(path) or os.path.commonpath((run_work, real)) != run_work:
             raise session_sandbox.SandboxUnavailable("repair staging path contains a symlink or escapes run work")
     return stage
+
+
+def _place(stage: str, name: str, payload: Mapping) -> None:
+    """Write one report for the session to edit, unless a session this one continues already has it."""
+    path = os.path.join(stage, os.path.basename(name))
+    if not os.path.lexists(path):
+        # Whole or absent: a continued session would keep a report cut short by a stopped runner.
+        kernel_mod.atomic_jdump(path, payload, ensure_ascii=False, mode=0o600)
 
 
 def submission_paths(runs_dir: str, run_id: str, job_id: str, session_attempt: int) -> tuple[str, str]:
@@ -87,8 +99,12 @@ def prepare(
     job_id: str,
     session_attempt: int,
     writable_paths=(),
+    reports: Mapping[str, Mapping] = MappingProxyType({}),
 ) -> RepairSandbox:
     """Confine a repair session: a read-only root plus its own staging directory to author in.
+
+    `reports` are the finding reports to correct, by file name. Each is placed in the staging directory, so the
+    session edits the one field at fault instead of writing the whole report out again.
 
     The boundary itself is `session_sandbox`'s; what repair adds is the staging directory and the checks that
     it is the runner's own.
@@ -97,6 +113,8 @@ def prepare(
     stage = secure_staging_dir(runs_dir, run_id, job_id, session_attempt, create=True)
     if not os.path.isdir(run_directory):
         raise session_sandbox.SandboxUnavailable("repair run directory does not exist")
+    for name, payload in reports.items():
+        _place(stage, name, payload)
     sandbox = session_sandbox.build(
         command,
         boundary,

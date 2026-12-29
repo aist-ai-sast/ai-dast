@@ -149,8 +149,8 @@ class Handler:
     #: before scenario steps and ordinary jobs; post-agent stages remain the default. Phase 4 is the
     #: important split: changeset/tracker first, change analysis next, plan-build last.
     before_agent: bool = False
-    #: Optional agent work derived from a failed mechanical gate. It receives the freshly established
-    #: facts and returns the `RepairWork` the repair job does, or nothing when the failure needs a person.
+    #: Optional agent work derived from a failed mechanical gate: `(store, run_id) -> RepairWork`, whose
+    #: `destinations` are what a repair may rewrite and are empty when the failure needs a person.
     #: This keeps the handler declaration as the owner of its recovery path instead of branching on an id
     #: in core.
     failure_work: Callable | None = None
@@ -290,6 +290,21 @@ def _teardown_complete(state, context):
             "teardown left the connection up or a prepared service running, or agent cleanup failed "
             "independent verification"
         ),
+    )
+
+
+def _repair_left_out_reports(store, run_id):
+    # Imported where it is used: the export reaches the scenario registry, and a scenario imports this module.
+    from dastlib import aist_export as aist_export_mod
+
+    return RepairWork(
+        purpose=JobPurpose.TROUBLESHOOT,
+        objective="Correct the finding report in `authorized_staged_destinations`, which the delivery left out for "
+                  "the reasons in `validation_failures`. Return the typed terminal diagnosis instead when a reason "
+                  "is about a field outside `repairable_fields`, or is in engine code or in the contract.",
+        inputs=("finding reports excluded from the Phase 8 envelope",),
+        destinations=tuple(aist_export_mod.repairable_primary_finding_destinations(
+            store.runs_dir, run_id, store.reports_dir)),
     )
 
 
@@ -465,14 +480,7 @@ _DECLARED_HANDLERS = (
         # its remaining phases — cleanup, skill growth, teardown — and the shortfall travels as
         # `excluded_findings`, an audit PARTIAL line and an operator action.
         on_unrecoverable=UnrecoverablePolicy.CONTINUE,
-        failure_work=lambda _facts: RepairWork(
-            purpose=JobPurpose.TROUBLESHOOT,
-            objective="Repair only the exact finding artifacts listed in `repair_destinations`. "
-                      "Preserve engine-owned identity and evidence, and return an explicit typed "
-                      "terminal diagnosis when the defect is in engine code or the contract.",
-            inputs=("finding reports excluded from the Phase 8 envelope",),
-            required_outputs=("finding-repair-result",),
-        ),
+        failure_work=_repair_left_out_reports,
     ),
     Handler(
         AUDIT_HANDLER_ID,

@@ -6,13 +6,12 @@ hypotheses, techniques, related assets, job purposes or validation requirements.
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from dastlib.domain.domain_base import (
     ArtifactModel,
@@ -24,7 +23,9 @@ from dastlib.domain.domain_base import (
     Rows,
     Text,
     Texts,
+    refused_fields,
 )
+from dastlib.domain.file_models import RelativePath
 from dastlib.domain.operation_models import OwnedOperation
 from dastlib.domain.plan_models import GateDegradation, SurfaceCoverage
 from dastlib.domain.queue_control_models import HoldKind, QueueHold, QueueReceipt, QueueState, RunAnnotation
@@ -589,15 +590,49 @@ class FinalizationRecord(BaseModel):
     operations: dict = Field(default_factory=dict)
 
 
+def _content_hash(value: str) -> str:
+    if value != ABSENT_DESTINATION and not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError(f"must be a lowercase sha256 or {ABSENT_DESTINATION!r}")
+    return value
+
+
+def _trimmed_text(limit: int) -> AfterValidator:
+    """Text trimmed and held to `limit` characters.
+
+    A validator rather than a schema length, because an agent's result schema is generated from these
+    models and must not carry a constraint the model's transport does not honour.
+    """
+    def trimmed(value: str) -> str:
+        text = value.strip()
+        if not text or len(text) > limit:
+            raise ValueError(f"must contain 1..{limit} characters")
+        return text
+
+    return AfterValidator(trimmed)
+
+
 class RepairPublication(BaseModel):
     """One engine-authorized staged artifact named by a repair result."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    staged_path: str
-    destination: str
-    before_sha256: str
-    reason: str
+    staged_path: RelativePath = Field(
+        description="The candidate's path relative to `$DAST_REPAIR_STAGING`, never absolute.")
+    destination: RelativePath = Field(
+        description="The authorized destination, exactly as `authorized_staged_destinations` names it.")
+    before_sha256: Annotated[str, AfterValidator(_content_hash)] = Field(
+        description="The `before_sha256` of this destination's record in `authoritative_source`, copied unchanged.")
+    reason: Annotated[str, _trimmed_text(500)] = Field(
+        description="What the candidate corrects, in at most 500 characters.")
+
+
+class SuccessfulRepairResult(BaseModel):
+    """What a repair hands in: the candidates it staged, each for one authorized destination."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal[SettlementOutcome.SETTLED]
+    repair_publications: list[RepairPublication] = Field(min_length=1)
 
 
 class CommittedPublication(BaseModel):
@@ -625,8 +660,7 @@ class RepairCommit(BaseModel):
 class RepairWork(BaseModel):
     """What a failed mechanical stage asks its repair job to do, as the stage's `failure_work` states it.
 
-    Only these fields are the stage's to state; the repair job's lifecycle, authority and destinations
-    are the engine's.
+    Only these fields are the stage's to state; the repair job's lifecycle and authority are the engine's.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -634,81 +668,30 @@ class RepairWork(BaseModel):
     purpose: JobPurpose
     objective: str
     inputs: tuple[str, ...]
-    required_outputs: tuple[str, ...]
+    #: What the stage's owner allows a repair to rewrite; empty when nothing of the failure can be repaired.
+    destinations: tuple[str, ...]
 
 
-def _contained_relative(value, *, field: str) -> str:
-    relative = str(value or "").replace("\\", "/")
-    if (
-        not relative
-        or relative.startswith("/")
-        or relative != os.path.normpath(relative).replace("\\", "/")
-        or relative == "."
-        or relative.startswith("../")
-    ):
-        raise RepairResultInvalid(f"{field} must be a contained relative path")
-    return relative
+def authorized_repair(job, result) -> SuccessfulRepairResult:
+    """A repair's result as its model, refused unless it publishes exactly what the engine authorized for `job`."""
+    try:
+        repaired = SuccessfulRepairResult.model_validate(result)
+    except ValidationError as error:
+        # Named by field and rule: the refused value is the agent's own text.
+        raise RepairResultInvalid(refused_fields(error, "repair result")) from error
+    refuse_unauthorized_publications(job, repaired.repair_publications)
+    return repaired
 
 
-def validate_repair_publications(result) -> tuple[RepairPublication, ...]:
-    """Validate the result shape before a repair claim may settle."""
-    if not isinstance(result, dict) or set(result) != {"outcome", "outputs", "repair_publications"}:
+def refuse_unauthorized_publications(job, publications) -> None:
+    authorized = sorted(str(value) for value in getattr(job, "repair_destinations", ()) if value)
+    if not authorized or sorted(row.destination for row in publications) != authorized:
         raise RepairResultInvalid(
-            "successful repair result must contain exactly outcome, outputs and repair_publications"
-        )
-    if result["outcome"] != SettlementOutcome.SETTLED:
-        raise RepairResultInvalid("successful repair outcome must be settled")
-    if not isinstance(result["outputs"], list) or not all(
-        isinstance(value, str) and value for value in result["outputs"]
-    ):
-        raise RepairResultInvalid("successful repair outputs must be a list of non-empty strings")
-    rows = result.get("repair_publications") if isinstance(result, dict) else None
-    if not isinstance(rows, list) or not rows:
-        raise RepairResultInvalid("repair result requires a non-empty repair_publications list")
-    validated = []
-    for index, row in enumerate(rows):
-        if not isinstance(row, dict) or set(row) != {
-            "staged_path",
-            "destination",
-            "before_sha256",
-            "reason",
-        }:
-            raise RepairResultInvalid(
-                f"repair_publications[{index}] must contain exactly staged_path, destination, before_sha256 and reason"
-            )
-        before = str(row["before_sha256"] or "")
-        if before != ABSENT_DESTINATION and not re.fullmatch(r"[0-9a-f]{64}", before):
-            raise RepairResultInvalid(f"before_sha256 must be a lowercase sha256 or {ABSENT_DESTINATION!r}")
-        reason = str(row["reason"] or "").strip()
-        if not reason or len(reason) > 500:
-            raise RepairResultInvalid("repair publication reason must contain 1..500 characters")
-        validated.append(
-            RepairPublication(
-                staged_path=_contained_relative(row["staged_path"], field="staged_path"),
-                destination=_contained_relative(row["destination"], field="destination"),
-                before_sha256=before,
-                reason=reason,
-            )
-        )
-    destinations = [row.destination for row in validated]
-    if len(destinations) != len(set(destinations)):
-        raise RepairResultInvalid("a repair result may publish each destination only once")
-    return tuple(validated)
+            f"a repair publishes each engine-authorized destination once, and nothing else: {authorized}")
 
 
-def _diagnosis_sentence(value: str) -> str:
-    """One sentence of a repair's diagnosis, trimmed; the operator action it becomes holds 1..2000 characters.
-
-    A validator rather than a schema length, because the agent's result schema is generated from this
-    model and must not carry a constraint the model's transport does not honour.
-    """
-    stripped = value.strip()
-    if not stripped or len(stripped) > 2_000:
-        raise ValueError("must contain 1..2000 characters")
-    return stripped
-
-
-_DiagnosisSentence = Annotated[str, AfterValidator(_diagnosis_sentence)]
+#: One sentence of a repair's diagnosis, within what the operator action it becomes holds.
+_DiagnosisSentence = Annotated[str, _trimmed_text(2_000)]
 
 
 class RepairTerminalIssue(BaseModel):

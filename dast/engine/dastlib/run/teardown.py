@@ -15,6 +15,7 @@ from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, prepar
 from dastlib.domain import artifact_models as artifact_models_mod
 from dastlib.domain.agent_execution_models import SkillGrowthArtifact
 from dastlib.domain.artifact_models import CleanupDisposition
+from dastlib.domain.domain_base import refused_fields
 from dastlib.domain.execution_state import OperationState
 from dastlib.domain.resource_vocabulary import ResourceKind
 from dastlib.domain.run_phases import RunPhase
@@ -134,11 +135,11 @@ def _accepted_growth(job, payload, draft_fault) -> SkillGrowthArtifact:
         return SkillGrowthArtifact(run_id=job.run_id)
     if draft_fault:
         raise ValueError(draft_fault)
-    skill_growth = job.redactor.payload(payload.skill_growth.model_dump(mode="json"))
+    growth = SkillGrowthArtifact.model_validate(job.redactor.payload(payload.skill_growth.model_dump(mode="json")))
     skill_updates_mod.validate_proposals(
-        runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id, payload=skill_growth,
+        runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id, growth=growth,
     )
-    return SkillGrowthArtifact.model_validate(skill_growth)
+    return growth
 
 
 def store_close_result(context, prepared: PreparedAgentArtifacts) -> artifact_models_mod.CleanupArtifact:
@@ -212,8 +213,7 @@ def _parsed(model, raw):
     try:
         return model.model_validate(raw), ""
     except ValidationError as error:
-        reasons = "; ".join(f"{'.'.join(map(str, row['loc'])) or 'cleanup'}: {row['msg']}" for row in error.errors())
-        return None, f"cleanup artifact is not a cleanup record: {reasons}"
+        return None, f"cleanup artifact is not a cleanup record: {refused_fields(error, 'cleanup')}"
 
 
 def _identity_failures(artifact, *, run_id, job_id, attempt):
@@ -387,7 +387,7 @@ def closer_output_validators(runs_dir, project_root):
     def cleanup_holds(run_id, job, _path):
         return verify_cleanup(runs_dir, run_id, job.env_rules, job_id=job.job_id, attempt=job.attempt).ok
 
-    def skill_growth_holds(run_id, _job, path):
+    def skill_growth_holds(run_id, _job, _path):
         from dastlib.run import skill_updates as skill_updates_mod
 
         try:
@@ -395,7 +395,7 @@ def closer_output_validators(runs_dir, project_root):
                 runs_dir=runs_dir,
                 project_root=project_root,
                 run_id=run_id,
-                payload=kernel_mod.json_file_or_default(path, None),
+                growth=skill_updates_mod.stored_growth(runs_dir, run_id),
             )
         except (OSError, ValueError):
             return False

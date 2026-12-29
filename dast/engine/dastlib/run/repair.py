@@ -25,15 +25,22 @@ from dastlib import (
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     finding_models as finding_models_mod,
+    resolved_target_models as resolved_target_models_mod,
     workflow_models as workflow_models_mod,
 )
+from dastlib.domain.domain_base import refused_fields
 from dastlib.domain.workflow_models import ABSENT_DESTINATION, JobStatus, WorkflowOperation
 from dastlib.findings import (
+    aist_validation as aist_validation_mod,
     authored_artifact_store as artifact_store_mod,
     check_publication as check_publication_mod,
 )
 from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod, repair_staging as repair_staging_mod
+from dastlib.run import (
+    lifecycle as lifecycle_mod,
+    repair_staging as repair_staging_mod,
+    session_sandbox as session_sandbox_mod,
+)
 
 _PRIMARY_FINDING_DESTINATION = re.compile(
     r"finding-reports/([A-Za-z0-9][A-Za-z0-9._-]{0,127})/"
@@ -41,7 +48,9 @@ _PRIMARY_FINDING_DESTINATION = re.compile(
 )
 _MAX_CANDIDATE_BYTES = 10 * 1024 * 1024
 _DIFF_CHARS = 4_000
-_REPAIRABLE_PRIMARY_FIELDS = frozenset(
+#: The fields of a finding a repair may correct; every other one is a conclusion, its evidence or its
+#: identity.
+REPAIRABLE_PRIMARY_FIELDS = frozenset(
     {
         "cwe",
         "vulnerability_ids",
@@ -84,36 +93,83 @@ CommittedPublication = workflow_models_mod.CommittedPublication
 RepairCommit = workflow_models_mod.RepairCommit
 
 
-def validate_result_manifest(result) -> tuple[RepairPublication, ...]:
-    """Validate the agent-to-engine half of repair publication before the job may settle."""
-    return workflow_models_mod.validate_repair_publications(result)
+@dataclass(frozen=True)
+class _Repair:
+    """One repair attempt's staged candidates, as the owner of what they replace judges and publishes them."""
+
+    store: object
+    run_id: str
+    job: object
+    manifest: tuple[RepairPublication, ...]
+    stage: str
+    redactor: object
+
+    def judge(self):
+        """Refuse what could not be published; what is returned is ready to be."""
+        raise NotImplementedError
+
+    def publish(self, publish_primary) -> RepairCommit:
+        raise NotImplementedError
 
 
-def validate_staged_candidates(store, run_id, job, result) -> tuple[RepairPublication, ...]:
-    """Resolve every declared candidate inside the owned staging boundary without publishing it."""
-    manifest = validate_result_manifest(result)
-    stage = repair_staging_mod.secure_staging_dir(
-        store.runs_dir, run_id, job.job_id, job.session_attempts.start, create=False)
-    for publication in manifest:
-        candidate = _inside_regular_file(stage, publication.staged_path)
-        _json_object(candidate)
-        _destination(store, run_id, publication.destination)
-    return manifest
+class _DecisionRepair(_Repair):
+    def judge(self):
+        return _authorized_traces(self)
+
+    def publish(self, publish_primary) -> RepairCommit:
+        del publish_primary
+        return _publish_decisions(self, *self.judge())
 
 
-def _destination(store, run_id: str, relative: str) -> str:
+class _PrimaryRepair(_Repair):
+    def judge(self):
+        return _prepare_primary_publications(self)
+
+    def publish(self, publish_primary) -> RepairCommit:
+        return _publish_primary_publications(self, self.judge(), publish_primary)
+
+
+def _repair_of(store, run_id, job, manifest, redactor) -> _Repair:
+    if not callable(getattr(redactor, "payload", None)):
+        raise RepairPublicationError("repair publication requires the project payload redactor")
+    try:
+        stage = repair_staging_mod.secure_staging_dir(
+            store.runs_dir, run_id, job.job_id, job.session_attempts.start, create=False)
+    except session_sandbox_mod.SandboxUnavailable as error:
+        raise RepairPublicationError(str(error)) from error
+    kind = _DecisionRepair if list(job.repair_destinations) == [run_folder.DECISIONS_FILE] else _PrimaryRepair
+    return kind(store, run_id, job, tuple(manifest), stage, redactor)
+
+
+def judge_handed_in(store, run_id, job, result, *, redactor) -> workflow_models_mod.SuccessfulRepairResult:
+    """Judge a repair's answer as its publication will, while the session that wrote it can still answer."""
+    repaired = workflow_models_mod.authorized_repair(job, result)
+    _repair_of(store, run_id, job, repaired.repair_publications, redactor).judge()
+    return repaired
+
+
+def current_sha256(runs_dir: str, run_id: str, reports_dir: str, relative: str) -> str:
+    """The hash a repair of this destination states as what it replaces."""
+    return _destination_hash(_destination(runs_dir, run_id, reports_dir, relative))
+
+
+def _destination(runs_dir: str, run_id: str, reports_dir: str, relative: str) -> str:
     if relative == run_folder.DECISIONS_FILE:
-        return run_folder.decisions_file(store.runs_dir, run_id)
-    primary = _PRIMARY_FINDING_DESTINATION.fullmatch(relative)
-    if primary and store.reports_dir:
-        return report_tree.finding_sidecar(
-            store.reports_dir,
-            primary.group(1),
-            primary.group(2).removesuffix(".json"),
+        return run_folder.decisions_file(runs_dir, run_id)
+    program, base = _primary_address(relative)
+    if not reports_dir:
+        raise RepairPublicationError("a primary finding cannot be repaired without a report tree")
+    return report_tree.finding_sidecar(reports_dir, program, base)
+
+
+def _primary_address(relative: str) -> tuple[str, str]:
+    """The program and base name of the finding report `relative` addresses."""
+    match = _PRIMARY_FINDING_DESTINATION.fullmatch(relative)
+    if match is None:
+        raise RepairPublicationError(
+            "repair may publish only an engine-authorized primary finding sidecar or decisions.json"
         )
-    raise RepairPublicationError(
-        "repair may publish only an engine-authorized primary finding sidecar or decisions.json"
-    )
+    return match.group(1), match.group(2).removesuffix(".json")
 
 
 def _record_commit(store, run_id, job, publications) -> RepairCommit:
@@ -134,17 +190,20 @@ def _announce_commit(store, run_id, job, committed: RepairCommit) -> None:
     )
 
 
-def _commit_decision_repair(store, run_id, job, row, stage, redactor):
-    candidate = _inside_regular_file(stage, row.staged_path)
-    destination = _destination(store, run_id, row.destination)
+def _authorized_traces(repair: _DecisionRepair):
+    """The staged traces and the identities among them this repair may write, or a refusal."""
+    store, run_id, redactor, row = repair.store, repair.run_id, repair.redactor, repair.manifest[0]
+    candidate = _inside_regular_file(repair.stage, row.staged_path)
+    destination = _destination(store.runs_dir, run_id, store.reports_dir, row.destination)
     payload, _candidate_text = _json_object(candidate)
-    if redactor is None or not callable(getattr(redactor, "payload", None)):
-        raise RepairPublicationError("repair publication requires the project payload redactor")
-    traces = analysis_models_mod.DecisionTraceSet.from_dict(redactor.payload(payload))
+    try:
+        traces = analysis_models_mod.DecisionTraceSet.from_dict(redactor.payload(payload))
+    except (TypeError, ValueError) as error:
+        raise RepairPublicationError(f"decision trace candidate is invalid: {error}") from error
     normalized = traces.to_dict()
     current = analysis_models_mod.DecisionTraceSet.from_dict(kernel_mod.json_file_or_default(destination, {}))
     current_payload = current.to_dict()
-    required = tuple(row for row in getattr(job, "repair_decision_keys", ()) if row.key and row.item)
+    required = tuple(row for row in getattr(repair.job, "repair_decision_keys", ()) if row.key and row.item)
     if not required:
         raise RepairPublicationError("decision repair has no engine-authorized trace identities")
     # Judged per key, because publication is per key: `store_decision_trace` merges the authorized
@@ -165,6 +224,12 @@ def _commit_decision_repair(store, run_id, job, row, stage, redactor):
         trace = traces.get(str(identity.key))
         if trace is None or not trace.is_adequate_for_finding():
             raise RepairPublicationError(f"decision repair did not supply an adequate trace for {identity.key!r}")
+    return traces, required
+
+
+def _publish_decisions(repair: _DecisionRepair, traces, required) -> RepairCommit:
+    store, run_id, redactor, row = repair.store, repair.run_id, repair.redactor, repair.manifest[0]
+    destination = _destination(store.runs_dir, run_id, store.reports_dir, row.destination)
     before_hash = _destination_hash(destination)
     before_text = kernel_mod.read_text(destination) if before_hash != ABSENT_DESTINATION else ""
     with lifecycle_mod.transaction(store.runs_dir, run_id):
@@ -178,7 +243,7 @@ def _commit_decision_repair(store, run_id, job, row, stage, redactor):
                 trace=traces.get(str(identity.key)),
                 redactor=redactor,
             )
-        committed = _record_commit(store, run_id, job, [
+        return _record_commit(store, run_id, repair.job, [
             CommittedPublication(
                 destination=row.destination,
                 before_sha256=before_hash,
@@ -187,9 +252,6 @@ def _commit_decision_repair(store, run_id, job, row, stage, redactor):
                 reason=row.reason,
             )
         ])
-    _announce_commit(store, run_id, job, committed)
-    shutil.rmtree(stage, ignore_errors=True)
-    return committed
 
 
 def _inside_regular_file(root: str, relative: str) -> str:
@@ -203,74 +265,55 @@ def _inside_regular_file(root: str, relative: str) -> str:
     return candidate
 
 
-def _primary_finding(payload: dict):
-    try:
-        finding = (
-            finding_models_mod.InconclusiveFinding.model_validate(payload)
-            if "severity_estimate" in payload
-            else finding_models_mod.CuratedFinding.model_validate(payload)
-        )
-    except (TypeError, ValueError) as error:
-        raise RepairPublicationError(f"primary finding candidate is invalid: {error}") from error
-    errors = finding_models_mod.integration_signal_errors(finding) + finding_models_mod.authored_vocabulary_errors(
-        finding
-    )
-    if errors:
-        raise RepairPublicationError(f"primary finding candidate is invalid: {list(errors)}")
-    return finding
-
-
-def _primary_finding_without_integration_validation(payload: dict):
+def _parsed_primary(payload: dict, role: str):
     model = (
         finding_models_mod.InconclusiveFinding if "severity_estimate" in payload else finding_models_mod.CuratedFinding
     )
     try:
         return model.model_validate(payload)
     except (TypeError, ValueError) as error:
-        raise RepairPublicationError(f"authoritative primary finding is invalid: {error}") from error
+        raise RepairPublicationError(f"{role} primary finding is invalid: {error}") from error
+
+
+def _primary_finding(payload: dict, role: str = "candidate"):
+    """The finding `payload` holds, refused when the delivery could not carry its content."""
+    finding = _parsed_primary(payload, role)
+    errors = aist_validation_mod.authoring_errors(finding)
+    if errors:
+        raise RepairPublicationError(f"{role} primary finding is invalid: {'; '.join(errors)}")
+    return finding
+
+
+def delivery_refusals(reports_dir: str, relative: str, payload: dict) -> tuple[str, ...]:
+    """Why the delivery cannot carry this report: what is wrong with its content, or that it was not published."""
+    try:
+        _primary_finding(payload, "stored")
+    except RepairPublicationError as error:
+        return (str(error),)
+    address = _primary_address(relative)
+    if all(os.path.isfile(path) for path in (
+            report_tree.finding_sidecar(reports_dir, *address), report_tree.finding_report(reports_dir, *address))):
+        return ()
+    return ("the report was not published in full, and nothing is wrong with its content",)
+
+
+def is_curable(runs_dir: str, run_id: str, reports_dir: str, relative: str) -> bool:
+    """Whether a repair has anything to correct in this report: it can be read, and the delivery refuses it for
+    itself rather than for what its verdict or its run says."""
+    try:
+        payload, _text = _json_object(authoritative_primary_source_path(runs_dir, run_id, reports_dir, relative))
+    except RepairPublicationError:
+        return False
+    return bool(delivery_refusals(reports_dir, relative, payload))
 
 
 def _immutable_primary_projection(payload: dict) -> tuple[type, dict]:
-    finding = _primary_finding_without_integration_validation(payload)
+    finding = _parsed_primary(payload, "authoritative")
     projection = finding.model_dump(
         by_alias=True,
-        exclude=_REPAIRABLE_PRIMARY_FIELDS,
+        exclude=REPAIRABLE_PRIMARY_FIELDS,
     )
     return type(finding), projection
-
-
-def _raw_primary_source(
-    runs_dir: str,
-    run_id: str,
-    finding,
-    *,
-    redactor,
-) -> dict:
-    """Find the one report-writer input when initial primary publication never succeeded."""
-    prefix = "_inconclusive_" if isinstance(finding, finding_models_mod.InconclusiveFinding) else "_finding_"
-    matches = []
-    for path in _staged_candidate_paths(runs_dir, run_id, prefixes=(prefix,)):
-        try:
-            payload, _text = _json_object(path)
-        except RepairPublicationError:
-            continue
-        payload = redactor.payload(payload)
-        if (
-            str(payload.get("target") or "") == str(finding.target or "")
-            and str(payload.get("source_item") or "") == str(finding.source_item or "")
-            and str(payload.get("asset") or "") == str(finding.asset or "")
-        ):
-            matches.append(payload)
-    if len(matches) != 1:
-        raise RepairPublicationError("missing primary sidecar requires exactly one matching report-writer source")
-    return matches[0]
-
-
-def _staged_candidate_paths(runs_dir, run_id, *, prefixes=run_folder.STAGED_FINDING_PREFIXES):
-    try:
-        return run_folder.staged_finding_candidates(runs_dir, run_id, prefixes=prefixes)
-    except OSError as error:
-        raise RepairPublicationError("primary finding source directory is unavailable") from error
 
 
 def authoritative_primary_source_path(
@@ -280,18 +323,11 @@ def authoritative_primary_source_path(
     relative: str,
 ) -> str:
     """Resolve the exact existing sidecar or unique raw report input for a repair packet."""
-    match = _PRIMARY_FINDING_DESTINATION.fullmatch(relative)
-    if match is None:
-        raise RepairPublicationError("repair source is not a primary finding destination")
-    destination = report_tree.finding_sidecar(
-        reports_dir,
-        match.group(1),
-        match.group(2).removesuffix(".json"),
-    )
+    program, base = _primary_address(relative)
+    destination = report_tree.finding_sidecar(reports_dir, program, base)
     if os.path.isfile(destination):
         return destination
 
-    expected_name = match.group(2)
     try:
         staged = artifact_store_mod.staged_findings(runs_dir, run_id)
     except OSError as error:
@@ -299,7 +335,7 @@ def authoritative_primary_source_path(
     matches = [
         candidate.path
         for candidate in staged
-        if candidate.program == match.group(1) and f"{candidate.base}.json" == expected_name
+        if candidate.program == program and candidate.base == base
     ]
     if len(matches) != 1:
         raise RepairPublicationError("missing primary sidecar requires exactly one matching report-writer source")
@@ -325,45 +361,17 @@ def _primary_owner_and_destination(relative, finding, jobs, run_id):
     # `repair_destinations` and enforced where the result is accepted. This checks only that the
     # destination is shaped like a report path; deriving the name again here would be a second
     # answer to a question the job already carries.
-    if _PRIMARY_FINDING_DESTINATION.fullmatch(relative) is None:
-        raise RepairPublicationError("primary finding destination is not a report path")
+    _primary_address(relative)
     return source_item, asset
 
 
-def _previous_primary(destination, *, runs_dir, run_id, finding, redactor):
-    if not os.path.exists(destination):
-        return _raw_primary_source(runs_dir, run_id, finding, redactor=redactor)
-    try:
-        with open(destination, encoding="utf-8") as handle:
-            previous = json.load(handle)
-    except (OSError, UnicodeError, ValueError) as error:
-        raise RepairPublicationError("primary finding destination is not readable complete JSON") from error
-    if not isinstance(previous, dict):
-        raise RepairPublicationError("primary finding destination is not a JSON object")
-    return redactor.payload(previous)
-
-
-def _primary_identity(
-    relative: str,
-    destination: str,
-    finding,
-    jobs,
-    run_id: str,
-    *,
-    expected_target: str,
-    runs_dir: str,
-    redactor,
-) -> None:
-    source_item, asset = _primary_owner_and_destination(relative, finding, jobs, run_id)
+def _primary_identity(repair: _PrimaryRepair, relative: str, finding, jobs, expected_target: str) -> None:
+    source_item, asset = _primary_owner_and_destination(relative, finding, jobs, repair.run_id)
     if not expected_target or str(finding.target or "") != expected_target:
         raise RepairPublicationError("primary finding target does not match the run's resolved target")
-    previous = _previous_primary(
-        destination,
-        runs_dir=runs_dir,
-        run_id=run_id,
-        finding=finding,
-        redactor=redactor,
-    )
+    source, _text = _json_object(authoritative_primary_source_path(
+        repair.store.runs_dir, repair.run_id, repair.store.reports_dir, relative))
+    previous = repair.redactor.payload(source)
     if (
         str(previous.get("source_item") or "") != source_item
         or str(previous.get("asset") or "") != asset
@@ -399,10 +407,22 @@ class PreparedRepairPublication:
 
 @dataclass(frozen=True)
 class RepairCommitState:
-    ledger: object
     job: object
     manifest: tuple[RepairPublication, ...]
     committed: RepairCommit | None
+
+
+def _job_record(store, run_id, job, reference) -> dict:
+    """What the store recorded for `job`, refused when `reference` is not the file the store writes it to."""
+    if reference != run_folder.workflow_result_ref(store.runs_dir, run_id, job.job_id):
+        raise RepairPublicationError(f"repair job {job.job_id!r} does not name its own recorded result")
+    try:
+        record, _text = _json_object(authored_files.regular_file_inside(
+            run_folder.run_dir(store.runs_dir, run_id),
+            run_folder.workflow_result_file(store.runs_dir, run_id, job.job_id)))
+    except ValueError as error:
+        raise RepairPublicationError(f"the recorded result of {job.job_id!r} is refused: {error}") from error
+    return record
 
 
 def _load_repair_commit_state(store, run_id, job_id, attempt):
@@ -415,25 +435,17 @@ def _load_repair_commit_state(store, run_id, job_id, attempt):
         or int(job.attempt) != int(attempt)
     ):
         raise RepairPublicationError("only the matching publication-pending repair attempt may be published")
-    result_path = run_folder.run_file(store.runs_dir, run_id, *str(job.result_ref).split("/"))
-    run_root = os.path.realpath(run_folder.run_dir(store.runs_dir, run_id))
-    if os.path.commonpath((run_root, os.path.realpath(result_path))) != run_root:
-        raise RepairPublicationError("repair result_ref escaped its run")
-    result, _result_text = _json_object(result_path)
-    if job.status == JobStatus.PUBLICATION_PENDING:
-        if "repair_commit" in result:
-            raise RepairPublicationError("publication-pending repair result contains a forged repair_commit")
-        manifest, committed = validate_result_manifest(result), None
-    else:
-        try:
-            settled = workflow_models_mod.JobSettlement.model_validate(result)
-        except ValidationError as error:
-            raise RepairPublicationError(f"completed repair result cannot be read: {error}") from error
-        manifest, committed = tuple(settled.repair_publications or ()), settled.repair_commit
-    authorized = {str(value) for value in getattr(job, "repair_destinations", ()) if value}
-    if not authorized or {row.destination for row in manifest} != authorized:
-        raise RepairPublicationError("repair manifest does not match its engine-authorized destinations")
-    return RepairCommitState(ledger, job, manifest, committed)
+    result = _job_record(store, run_id, job, job.result_ref)
+    try:
+        settled = workflow_models_mod.JobSettlement.model_validate(result)
+    except ValidationError as error:
+        raise RepairPublicationError(
+            f"recorded repair result cannot be read: {refused_fields(error, 'result')}") from error
+    if job.status == JobStatus.PUBLICATION_PENDING and settled.repair_commit is not None:
+        raise RepairPublicationError("publication-pending repair result contains a forged repair_commit")
+    manifest, committed = tuple(settled.repair_publications or ()), settled.repair_commit
+    workflow_models_mod.refuse_unauthorized_publications(job, manifest)
+    return RepairCommitState(job, manifest, committed)
 
 
 def _completed_repair_commit(store, run_id, job_id, state):
@@ -446,39 +458,22 @@ def _completed_repair_commit(store, run_id, job_id, state):
     raise RepairPublicationError("completed repair result has no committed publication record")
 
 
-def _prepare_primary_publications(
-    store,
-    run_id,
-    manifest,
-    stage,
-    ledger,
-    expected_target,
-    redactor,
-) -> tuple[PreparedRepairPublication, ...]:
+def _prepare_primary_publications(repair: _PrimaryRepair) -> tuple[PreparedRepairPublication, ...]:
+    store, run_id, redactor = repair.store, repair.run_id, repair.redactor
+    jobs = store.ledger(run_id).jobs
+    expected_target = resolved_target_models_mod.ResolvedTarget.model_validate(
+        kernel_mod.jload(run_folder.resolved_target_file(store.runs_dir, run_id), {})).target_name
     prepared = []
-    for row in manifest:
-        candidate = _inside_regular_file(stage, row.staged_path)
-        destination = _destination(store, run_id, row.destination)
+    for row in repair.manifest:
+        candidate = _inside_regular_file(repair.stage, row.staged_path)
+        destination = _destination(store.runs_dir, run_id, store.reports_dir, row.destination)
         parent = os.path.dirname(destination)
         allowed_root = os.path.realpath(store.reports_dir)
         if os.path.commonpath((allowed_root, os.path.realpath(parent))) != allowed_root:
             raise RepairPublicationError("repair destination escaped through a symlink")
-        os.makedirs(parent, exist_ok=True)
         payload, _candidate_text = _json_object(candidate)
-        if redactor is None or not callable(getattr(redactor, "payload", None)):
-            raise RepairPublicationError("repair publication requires the project payload redactor")
-        payload = redactor.payload(payload)
-        finding = _primary_finding(payload)
-        _primary_identity(
-            row.destination,
-            destination,
-            finding,
-            ledger.jobs,
-            run_id,
-            expected_target=expected_target,
-            runs_dir=store.runs_dir,
-            redactor=redactor,
-        )
+        finding = _primary_finding(redactor.payload(payload))
+        _primary_identity(repair, row.destination, finding, jobs, expected_target)
         # Identity is checked on the candidate as its author staged it; the bytes are measured after the
         # owner's own binding, because that owner binds again on the way to disk. Measuring the staged
         # candidate instead makes this ledger's hash and diff describe a file nobody wrote.
@@ -509,14 +504,8 @@ def _prepare_primary_publications(
     return tuple(prepared)
 
 
-def _publish_primary_publications(
-    store,
-    run_id,
-    job,
-    prepared,
-    publish_primary,
-    redactor,
-) -> RepairCommit:
+def _publish_primary_publications(repair: _PrimaryRepair, prepared, publish_primary) -> RepairCommit:
+    store, run_id, redactor = repair.store, repair.run_id, repair.redactor
     publications = []
     with lifecycle_mod.transaction(store.runs_dir, run_id):
         for candidate in prepared:
@@ -526,6 +515,7 @@ def _publish_primary_publications(
                 raise RepairPublicationError(f"destination {row.destination!r} changed before atomic publication")
             if not callable(publish_primary):
                 raise RepairPublicationError("primary finding repair requires its host-side publication owner")
+            os.makedirs(os.path.dirname(candidate.destination), exist_ok=True)
             try:
                 published = publish_primary(run_id, candidate.finding, candidate.destination)
             except Exception as error:
@@ -541,7 +531,7 @@ def _publish_primary_publications(
                     reason=row.reason,
                 )
             )
-        return _record_commit(store, run_id, job, publications)
+        return _record_commit(store, run_id, repair.job, publications)
 
 
 def commit_completed(
@@ -558,36 +548,10 @@ def commit_completed(
     if committed := _completed_repair_commit(store, run_id, job_id, state):
         return committed
 
-    stage = repair_staging_mod.secure_staging_dir(
-        store.runs_dir, run_id, job_id, state.job.session_attempts.start, create=False)
-    if {row.destination for row in state.manifest} == {run_folder.DECISIONS_FILE}:
-        if len(state.manifest) != 1:
-            raise RepairPublicationError("decision repair accepts one decisions.json publication")
-        return _commit_decision_repair(store, run_id, state.job, state.manifest[0], stage, redactor)
-    resolved_target = kernel_mod.jload(
-        run_folder.resolved_target_file(store.runs_dir, run_id),
-        {},
-    )
-    expected_target = str(resolved_target.get("target_name") or "") if isinstance(resolved_target, dict) else ""
-    prepared = _prepare_primary_publications(
-        store,
-        run_id,
-        state.manifest,
-        stage,
-        state.ledger,
-        expected_target,
-        redactor,
-    )
-    committed = _publish_primary_publications(
-        store,
-        run_id,
-        state.job,
-        prepared,
-        publish_primary,
-        redactor,
-    )
+    repair = _repair_of(store, run_id, state.job, state.manifest, redactor)
+    committed = repair.publish(publish_primary)
     _announce_commit(store, run_id, state.job, committed)
-    shutil.rmtree(stage, ignore_errors=True)
+    shutil.rmtree(repair.stage, ignore_errors=True)
     return committed
 
 
@@ -604,15 +568,12 @@ def record_terminal_diagnosis(store, run_id: str, job_id: str, attempt: int) -> 
         or int(job.attempt) != int(attempt)
     ):
         raise RepairPublicationError("only the matching failed repair attempt may record a diagnosis")
-    error_path = run_folder.run_file(store.runs_dir, run_id, *str(job.error_ref).split("/"))
-    run_root = os.path.realpath(run_folder.run_dir(store.runs_dir, run_id))
-    if os.path.commonpath((run_root, os.path.realpath(error_path))) != run_root:
-        raise RepairPublicationError("repair error_ref escaped its run")
-    result, _text = _json_object(error_path)
+    result = _job_record(store, run_id, job, job.error_ref)
     try:
         issue = workflow_models_mod.JobFailure.model_validate(result).repair_terminal_issue
     except ValidationError as error:
-        raise RepairPublicationError(f"repair failure record is not a job failure: {error}") from error
+        raise RepairPublicationError(
+            f"repair failure record is not a job failure: {refused_fields(error, 'record')}") from error
     if issue is None:
         return {"recorded": False, "reason": "repair failure is retryable"}
     row = store.record_operator_issue(

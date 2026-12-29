@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from dastlib import model_acceptance
@@ -16,6 +17,21 @@ from dastlib.secret_scrub import ProjectRedactor
 
 from tests.conftest import needs_session_sandbox
 from tests.helpers.waiting import wait_until
+
+
+@needs_session_sandbox
+def test_a_continued_repair_finds_its_own_edit_of_the_report_it_was_given(host_path):
+    (host_path / "runs" / "run-1" / "work").mkdir(parents=True)
+
+    def staged():
+        sandbox = repair_staging.prepare(
+            ["claude"], session_sandbox.SessionBoundary(str(host_path)), runs_dir=str(host_path / "runs"),
+            run_id="run-1", job_id="repair-1", session_attempt=1, reports={"one.json": {"payload": "a\x00"}})
+        return Path(sandbox.staging_dir, "one.json")
+
+    assert json.loads(staged().read_text(encoding="utf-8")) == {"payload": "a\x00"}
+    staged().write_text('{"payload": "a^@"}', encoding="utf-8")
+    assert json.loads(staged().read_text(encoding="utf-8")) == {"payload": "a^@"}
 
 
 @needs_session_sandbox

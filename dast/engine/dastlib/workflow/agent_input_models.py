@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -13,6 +14,7 @@ from dastlib.domain import check_result_models, runbook_artifact_models, target_
 from dastlib.domain.analysis_models import ProdStatus
 from dastlib.domain.queue_review_models import QuestionGrounds
 from dastlib.domain.workflow_models import JobStatus
+from dastlib.run_folder import DECISIONS_FILE
 
 
 class AgentInputBuildError(ValueError):
@@ -416,10 +418,34 @@ class SkillRevisionContext(AgentContextModel):
     source_verdict: list[dict[str, JsonValue]]
 
 
+class RepairRecord(AgentContextModel):
+    """One destination a repair may write: the content it starts from, and the hash of what it replaces.
+
+    A report that was never published starts from its writer's own source and replaces nothing.
+    """
+
+    ref: str
+    current: dict[str, JsonValue]
+    before_sha256: str
+    #: The verdicts a decision trace explains; empty for a finding report.
+    source_verdicts: tuple[PacketVerdict, ...] = ()
+
+
+class RepairSource(AgentContextModel):
+    description: str
+    records: tuple[RepairRecord, ...]
+
+    def reports(self) -> dict[str, dict[str, JsonValue]]:
+        """The finding reports among the records, by file name; decision traces are not one."""
+        return {os.path.basename(row.ref): row.current for row in self.records if row.ref != DECISIONS_FILE}
+
+
 class RepairContext(AgentContextModel):
     validation_failures: tuple[str, ...]
-    authoritative_source: dict[str, JsonValue]
+    authoritative_source: RepairSource
     authorized_staged_destinations: tuple[str, ...]
+    #: The fields of a finding report this repair may change; empty for a repair of decision traces.
+    repairable_fields: tuple[str, ...]
     existing_evidence: tuple[dict[str, JsonValue], ...]
 
 

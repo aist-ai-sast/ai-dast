@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import glob
 import grp
@@ -13,7 +14,13 @@ import sqlite3
 import subprocess  # noqa: F401 -- public monkeypatch seam shared with sync_transport
 import sys
 
-from dastlib import current_run as current_run_mod, kernel as kernel_mod, report_tree, run_folder
+from dastlib import (
+    current_run as current_run_mod,
+    kernel as kernel_mod,
+    report_tree,
+    run_folder,
+    shared_files as shared_files_mod,
+)
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.integration_contract import DastRunState
 from dastlib.store import (
@@ -620,15 +627,19 @@ def _restore_single_run(settings, snapshot, run_id):
 
 
 def _materialize_db_from_snapshot(settings, history_db, live_run, live_verdicts):
-    """Materialize the restored database and re-fold newer on-disk verdicts."""
+    """Materialize the restored database and re-fold newer on-disk verdicts; whether it now holds them all."""
     database_path = settings.layout.database_path
     snapshot_path = _db_snapshot_path(settings)
-    if not os.path.isfile(snapshot_path):
-        return
-    if os.path.isfile(database_path) and os.path.getmtime(snapshot_path) < os.path.getmtime(database_path):
-        return
-    shutil.copy2(snapshot_path, database_path)
-    print("history.db materialized from consistent snapshot ->", database_path)
+    if os.path.isfile(snapshot_path) and (
+        not os.path.isfile(database_path) or os.path.getmtime(snapshot_path) >= os.path.getmtime(database_path)
+    ):
+        shutil.copyfile(snapshot_path, database_path)
+        # The database may belong to the gateway's account, and only its owner sets its times.
+        with contextlib.suppress(PermissionError):
+            taken = os.stat(snapshot_path)
+            os.utime(database_path, ns=(taken.st_atime_ns, taken.st_mtime_ns))
+        shared_files_mod.share_file(database_path)
+        print("history.db materialized from consistent snapshot ->", database_path)
     # Re-fold verdicts written after the durable snapshot.
     if live_verdicts > _db_verdict_count(history_db, live_run):
         from dastlib.store import indexing as _indexing
@@ -637,9 +648,12 @@ def _materialize_db_from_snapshot(settings, history_db, live_run, live_verdicts)
             f"restored DB is missing verdicts for '{live_run}' "
             f"({live_verdicts} on disk) — re-folding from the run directory"
         )
-        if _indexing.cmd_reindex(None, runs_dir=settings.layout.runs_dir, history_db=history_db):
+        refused = _indexing.cmd_reindex(None, runs_dir=settings.layout.runs_dir, history_db=history_db)
+        # Counted again: a re-fold passes over a run whose baseline it cannot read, and reports success.
+        if refused or live_verdicts > _db_verdict_count(history_db, live_run):
             print(
-                f"restore: the re-fold was refused — '{live_run}' verdicts are still missing from the DB",
+                f"restore: '{live_run}' verdicts are still missing from the DB after the re-fold",
                 file=sys.stderr,
             )
-            return 3
+            return False
+    return True

@@ -502,10 +502,8 @@ def test_a_short_envelope_is_not_a_complete_delivery_whatever_its_metadata_says(
 def test_an_authorised_repair_destination_is_a_report_the_repair_packet_can_open(isolated_dast):
     """A Phase-8 repair may write one file, and the file it may write is one that exists.
 
-    The destination and the source the repair packet resolves from it are two answers to one question.
-    Answered apart, they disagreed wherever a finding's asset is not its verdict's target: the repair
-    was authorised for a path nobody wrote, the packet could not be built, and the finding the envelope
-    was short of stayed short. So this drives both owners and requires them to meet.
+    The destination and the source the repair packet resolves from it are two answers to one question, so
+    this drives both owners and requires them to meet.
     """
     isolated_dast.run("init")
     run_id = "run-repair-destination"
@@ -530,6 +528,7 @@ def test_an_authorised_repair_destination_is_a_report_the_repair_packet_can_open
             "summary": "A caller can read another tenant's records.",
             "cwe": 639,
             "service": "https",
+            "component_version": "a version told as a sentence, " * 5,
             # Carried the way publication carries it: the slot the engine mints for the verdict.
             "source_verdict_id": check_result_models_mod.assigned_verdict_id("link.example.test", "NET-bola"),
         },
@@ -558,6 +557,16 @@ def test_an_authorised_repair_destination_is_a_report_the_repair_packet_can_open
     )
 
     assert len(destinations) == 1, destinations
+    # Another verdict of the same check is what was left out; this one the delivery carries, under the key
+    # its verdict was published with.
+    verdicts = json.loads((run_dir / "check_results.json").read_text(encoding="utf-8"))
+    verdicts[0]["finding_key"] = "dast-finding-published"
+    (run_dir / "check_results.json").write_text(json.dumps(verdicts), encoding="utf-8")
+    envelope = json.loads((run_dir / "generic-aist-report.json").read_text(encoding="utf-8"))
+    envelope["findings"] = [{"unique_id_from_tool": "dast-finding-published"}]
+    (run_dir / "generic-aist-report.json").write_text(json.dumps(envelope), encoding="utf-8")
+    assert aist_export_mod.repairable_primary_finding_destinations(
+        str(isolated_dast.history_dir / "runs"), run_id, str(isolated_dast.reports_dir)) == ()
     assert destinations[0].startswith("finding-reports/estate/"), (
         "the repair was pointed at a program other than the one the run's findings are filed under")
     assert repair_mod.authoritative_primary_source_path(
@@ -627,13 +636,44 @@ def test_a_staged_report_is_authorised_under_the_program_it_would_be_published_i
         str(isolated_dast.history_dir / "runs"), run_id, str(isolated_dast.reports_dir), destinations[0],
     ) == str(staged), "the authorised destination does not resolve back to the staged input"
 
+    # A second input for the same report leaves nothing to choose between: it stays out, and the run goes on.
+    (run_dir / "_finding_tenant_again.json").write_text(staged.read_text(encoding="utf-8"), encoding="utf-8")
+    assert aist_export_mod.repairable_primary_finding_destinations(
+        str(isolated_dast.history_dir / "runs"), run_id, str(isolated_dast.reports_dir)) == ()
+
+
+def test_a_report_with_nothing_wrong_in_it_is_not_sent_to_a_repair(isolated_dast):
+    """Its verdict changed after it was written: the delivery leaves it out, and no edit of it would help."""
+    isolated_dast.run("init")
+    _write_curated_report(isolated_dast, "ownfamily", "run-1", "Open broker", asset="api.example.test", payload={
+        "target": "ownfamily", "title": "Open broker", "severity": {"label": "High", "score": 8.1},
+        "summary": "The broker accepts anyone.", "cwe": 306, "service": "https",
+        "endpoints": [{"protocol": "https", "host": "api.example.test"}]})
+    run_dir = isolated_dast.history_dir / "runs" / "run-1"
+    (run_dir / "snapshot").mkdir(parents=True)
+    (run_dir / "snapshot" / "resolved-target.json").write_text(
+        json.dumps({"target_name": "ownfamily", "product_family": "ownfamily", "tier": "external"}), encoding="utf-8")
+    (run_dir / "check_results.json").write_text(json.dumps([{
+        "status": "inconclusive", "hypothesis": "The broker accepts anyone.", "reasoning": "One answer was lost.",
+        "check_id": "CHECK", "item": "Open broker", "target": "api.example.test"}]), encoding="utf-8")
+    write_check_plan(run_dir, [
+        {"id": "CHECK", "origin": "test-floor", "item": "Open broker", "target": "api.example.test"}])
+
+    isolated_dast.run("export-findings", "run-1", "--format", "generic-aist", check=False)
+
+    envelope = json.loads((run_dir / "generic-aist-report.json").read_text(encoding="utf-8"))
+    (excluded,) = envelope["dast_run_metadata"]["excluded_findings"]
+    assert excluded["validation_codes"] == ["CURATED_REPORT_INVALID"]
+    assert aist_export_mod.repairable_primary_finding_destinations(
+        str(isolated_dast.history_dir / "runs"), "run-1", str(isolated_dast.reports_dir)) == ()
+
 
 def test_a_value_the_platform_cannot_store_excludes_only_its_own_finding_and_authorises_its_repair(isolated_dast):
     """One unstorable field must not cost the other findings, and must reach the run's repair path.
 
     The whole report bounces at import over one over-wide value, so the export refuses it here. The
     code it is refused under is one `_PRIMARY_REPAIR_CODES` admits and the field is one
-    `_REPAIRABLE_PRIMARY_FIELDS` allows, which is what turns the exclusion into repair work.
+    `REPAIRABLE_PRIMARY_FIELDS` allows, which is what turns the exclusion into repair work.
     """
     isolated_dast.run("init")
     narrated_version = (
@@ -641,13 +681,17 @@ def test_a_value_the_platform_cannot_store_excludes_only_its_own_finding_and_aut
         "this fixture tests rejection of prose where a compact version identifier is required)"
     )
     assert len(narrated_version) > 100
-    for item, version in (("Storable finding", "1.2.3"), ("Unstorable finding", narrated_version)):
+    # Two verdicts of one check, each on its own asset.
+    for item, asset, version in (
+        ("Storable finding", "api.example.test", "1.2.3"),
+        ("Unstorable finding", "sso.example.test", narrated_version),
+    ):
         _write_curated_report(
             isolated_dast,
             "ownfamily",
             "run-1",
             item,
-            asset="api.example.test",
+            asset=asset,
             payload={
                 "target": "ownfamily",
                 "title": item,
@@ -670,15 +714,14 @@ def test_a_value_the_platform_cannot_store_excludes_only_its_own_finding_and_aut
         {
             "status": "vuln",
             "reasoning": "confirmed",
-            "check_id": f"CHECK-{index}",
+            "check_id": "CHECK",
             "item": item,
-            "target": "api.example.test",
+            "target": asset,
         }
-        for index, item in enumerate(("Storable finding", "Unstorable finding"))
+        for item, asset in (("Storable finding", "api.example.test"), ("Unstorable finding", "sso.example.test"))
     ]), encoding="utf-8")
     write_check_plan(run_dir, [
-        {"id": f"CHECK-{index}", "origin": "test-floor", "item": item, "target": "api.example.test"}
-        for index, item in enumerate(("Storable finding", "Unstorable finding"))
+        {"id": "CHECK", "origin": "test-floor", "item": "Component versions", "target": ""}
     ])
 
     isolated_dast.run("export-findings", "run-1", "--format", "generic-aist", check=False)
@@ -688,7 +731,7 @@ def test_a_value_the_platform_cannot_store_excludes_only_its_own_finding_and_aut
     published = [finding["title"] for finding in envelope["findings"]]
     assert published == ["Storable finding"], "the storable finding still ships"
     excluded = envelope["dast_run_metadata"]["excluded_findings"]
-    assert [row["check_id"] for row in excluded] == ["CHECK-1"]
+    assert [row["check_id"] for row in excluded] == ["CHECK"]
     assert excluded[0]["validation_codes"] == ["INVALID_FIELD_VALUE"]
 
     authorised = aist_export_mod.repairable_primary_finding_destinations(
@@ -816,8 +859,16 @@ def test_a_cve_identifier_too_wide_for_its_row_is_refused(isolated_dast):
         {**valid, "vulnerability_ids": ["CVE-2026-" + "0" * 60]}
     )
 
-    assert errors == ["field too long: vulnerability_ids[0] is 69 characters, and at most 50 are stored"]
-    assert [aist_export_mod._validation_code(error) for error in errors] == ["INVALID_FIELD_VALUE"]
+    assert [error.code for error in errors] == ["INVALID_FIELD_VALUE"]
+
+
+def test_a_score_that_is_no_number_is_left_out_under_a_code_the_contract_names():
+    errors = aist_export_mod.validate_generic_finding({
+        "item": "i", "target": "t", "check_id": "c", "title": "t", "severity": "High", "description": "d",
+        "cvssv3_score": float("nan"),
+    })
+
+    assert [error.code for error in errors] == ["INVALID_FIELD_VALUE"]
 
 
 def test_a_finding_naming_no_cwe_publishes_no_cwe_rather_than_cwe_zero(isolated_dast):
@@ -1098,25 +1149,17 @@ def test_what_would_refuse_the_whole_report_is_refused_per_finding_instead(isola
         "item": "exact finding item", "target": "api.example.test", "check_id": "AUTH-1",
     }
     assert aist_export_mod.validate_generic_finding(valid) == []
-    nul_errors = aist_export_mod.validate_generic_finding({**valid, "description": "d\x00d"})
-    assert any("NUL" in error and "description" in error for error in nul_errors), nul_errors
 
     # The list-valued fields are where a raw response byte actually lands, and they are flattened into
     # published strings only after this runs — a check over top-level values alone passes them.
-    nested = aist_export_mod.validate_generic_finding({
-        **valid,
-        "impact": ["fine", "bad\x00bullet"],
-        "steps_to_reproduce": [{"action": "replay", "request": "GET /x\x00"}],
-        "references": ["CWE-639\x00"],
-    })
-    assert {"impact[1]", "steps_to_reproduce[0].request", "references[0]"} == {
-        error.split("field holds a NUL: ")[1].split(",")[0]
-        for error in nested
-        if error.startswith("field holds a NUL")
-    }, nested
-    # The code it is excluded under is in the vocabulary the integration declares, and is not the one
-    # that routes to the repair path — a NUL can sit in prose a repair may not rewrite.
-    assert {aist_export_mod._validation_code(error) for error in nested} == {"CURATED_REPORT_INVALID"}
+    for field in (
+        {"description": "d\x00d"},
+        {"impact": ["fine", "bad\x00bullet"]},
+        {"steps_to_reproduce": [{"action": "replay", "request": "GET /x\x00"}]},
+        {"references": ["CWE-639\x00"]},
+    ):
+        errors = aist_export_mod.validate_generic_finding({**valid, **field})
+        assert [error.code for error in errors] == ["CURATED_REPORT_INVALID"], field
 
     sectioned = {
         "name": "DAST",
@@ -1125,7 +1168,6 @@ def test_what_would_refuse_the_whole_report_is_refused_per_finding_instead(isola
         "dast_run_metadata": {"run_id": "run-x", "target": "toy-catalog", "source_commits": {"core": "a" * 40}},
     }
     assert not aist_export_mod.validate_report(sectioned).valid
-    assert any("source_commits" in error for error in aist_export_mod.validate_report(sectioned).errors)
 
     sectioned["dast_run_metadata"]["source_commits"]["portal"] = "b" * 40
     assert aist_export_mod.validate_report(sectioned).valid

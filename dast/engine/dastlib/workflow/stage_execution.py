@@ -6,10 +6,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from dastlib import aist_export as aist_export_mod, kernel as kernel_mod, run_folder
+from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import plan_models as plan_models_mod, workflow_models as workflow_models_mod
 from dastlib.domain.workflow_models import (
-    AgentContractName,
     EventLevel,
     FailureCause,
     JobExecutor,
@@ -25,9 +24,9 @@ from dastlib.domain.workflow_models import (
     WorkflowOperation,
 )
 from dastlib.workflow import (
-    facts as facts_mod,
     gates as gates_mod,
     handlers as handlers_mod,
+    stage_repair as stage_repair_mod,
 )
 from dastlib.workflow.engine_models import ENGINE_CLAIMANT, Decision, DecisionKind, StageFailed, WaitReason
 from dastlib.workflow.store_core import job_is_due
@@ -147,7 +146,7 @@ def run_stage(
     *,
     mode,
     load_spec,
-    decision_for_claim: Callable[..., Decision],
+    claim_decision: Callable[..., Decision],
 ):
     """Perform or resume one stage and return any decision that holds dispatch."""
     prepared = _prepare_stage(store, run_id, handler, invoked_at, facts)
@@ -181,7 +180,7 @@ def run_stage(
         outcome,
         facts,
         performed,
-        decision_for_claim,
+        claim_decision,
     )
 
 
@@ -277,73 +276,17 @@ def _handle_failed_outcome(
     outcome,
     facts,
     performed,
-    decision_for_claim,
+    claim_decision,
 ):
     failed = stage_row(store.ledger(run_id), handler.handler_id)
     # A stage that spent its retry bound is not performed again, so a repair for it would answer nothing.
     repairable = callable(handler.failure_work) and not (failed is not None and failed.spent_its_bound)
-    repair = handler.failure_work(facts) if repairable else None
-    destinations = (
-        aist_export_mod.repairable_primary_finding_destinations(store.runs_dir, run_id, store.reports_dir)
-        if repair
-        else ()
-    )
-    if repair and destinations:
-        return _create_repair_job(
-            store,
-            run_id,
-            handler,
-            repair,
-            destinations,
-            decision_for_claim,
-            attempt=failed.attempt if failed is not None else 1,
-        )
+    work = handler.failure_work(store, run_id) if repairable else None
+    if work is not None and (decision := stage_repair_mod.hand_out(store, run_id, handler, work, claim_decision)):
+        return decision
     if settle_reduced(store, run_id, handler, outcome, facts, performed):
         return None
     raise StageFailed(handler.handler_id, outcome.detail)
-
-
-def _create_repair_job(
-    store,
-    run_id,
-    handler,
-    repair,
-    destinations,
-    decision_for_claim,
-    *,
-    attempt,
-):
-    job_id = f"repair-{handler.handler_id}-{attempt}"
-    store.add_job(
-        run_id,
-        WorkflowJob(
-            job_id=job_id,
-            agent_contract=AgentContractName.REPAIR,
-            agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
-            origin=JobOrigin.ENGINE,
-            phase=handler.phase,
-            required=handler.on_unrecoverable is not UnrecoverablePolicy.UNAFFECTED,
-            repair_scope=workflow_models_mod.REPAIR_SCOPE,
-            repair_destinations=list(destinations),
-            concurrency_key=f"repair:{run_id}",
-            purpose=repair.purpose,
-            objective=repair.objective,
-            inputs=list(repair.inputs),
-            required_outputs=list(repair.required_outputs),
-            **facts_mod.authority(store.runs_dir, run_id).job_fields(),
-        ),
-    )
-    claim = store.claim(run_id, ENGINE_CLAIMANT, job_id=job_id)
-    if claim is None:
-        return Decision(
-            kind=DecisionKind.WAIT_WORK,
-            run_id=run_id,
-            phase=handler.phase,
-            stage=handler.handler_id,
-            job_ids=(job_id,),
-            reasons=(f"{job_id} was claimed by another caller",),
-        )
-    return decision_for_claim(store, run_id, claim).model_copy(update={"stage": handler.handler_id})
 
 
 def settle_reduced(store, run_id, handler, outcome, facts, performed):

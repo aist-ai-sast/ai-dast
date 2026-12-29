@@ -425,18 +425,12 @@ class QueueReviewPayload(_ClosedModel):
     verdicts: list[queue_review_models.VerdictRuling]
 
 
-class SuccessfulRepairResult(_ClosedModel):
-    outcome: Literal[workflow_models.SettlementOutcome.SETTLED]
-    outputs: list[str]
-    repair_publications: list[workflow_models.RepairPublication] = Field(min_length=1)
-
-
 class FailedRepairResult(_ClosedModel):
     repair_terminal_issue: workflow_models.RepairTerminalIssue
 
 
 class RepairPayload(_ClosedModel):
-    repair_result: SuccessfulRepairResult | FailedRepairResult | EmptyPayload
+    repair_result: workflow_models.SuccessfulRepairResult | FailedRepairResult | EmptyPayload
 
 
 class ResearchPayload(_ClosedModel):
@@ -616,7 +610,7 @@ class RepairResult(_AgentExecutionResult):
 
     @model_validator(mode="after")
     def _repair_payload_matches_outcome(self):
-        successful = isinstance(self.payload.repair_result, SuccessfulRepairResult)
+        successful = isinstance(self.payload.repair_result, workflow_models.SuccessfulRepairResult)
         if successful != (self.outcome == AgentOutcome.COMPLETED):
             raise ValueError("repair payload must match the envelope outcome")
         if isinstance(self.payload.repair_result, EmptyPayload) and (

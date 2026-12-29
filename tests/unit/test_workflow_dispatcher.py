@@ -9,7 +9,8 @@ import sqlite3
 import types
 
 import pytest
-from dastlib import finding_sidecar, kernel as kernel_mod, run_folder
+from dastlib import aist_export as aist_export_mod, finding_sidecar, kernel as kernel_mod, run_folder
+from dastlib.domain.agent_execution_models import SkillAuditVerdict
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.plan_models import PlanRow, RunState
@@ -17,11 +18,14 @@ from dastlib.domain.queue_review_models import QuestionRuling
 from dastlib.domain.run_phases import PHASES, RunPhase
 from dastlib.domain.workflow_models import (
     REPAIR_SCOPE,
+    AgentContractName,
+    ExecutionFailure,
     FailureCause,
     GrantedAuthority,
     JobLedger,
     JobStatus,
     OutputKind,
+    RepairCommit,
     RequiredOutput,
     RetryPolicy,
     ValidationRequirement,
@@ -49,7 +53,7 @@ from dastlib.workflow import (
     launch_document,
     scenario_steps as scenario_steps_mod,
 )
-from dastlib.workflow.engine_models import DecisionTraceNeed, WaitReason
+from dastlib.workflow.engine_models import DecisionKind, DecisionTraceNeed, WaitReason
 from dastlib.workflow.errors import JobInvalid
 from dastlib.workflow.queue_updates import QueueDelta
 from dastlib.workflow.report_withdrawal import withdraw_replaced
@@ -1526,10 +1530,10 @@ def test_phase_six_repairs_a_missing_decision_trace_before_the_between_wave_sync
 
     repair = _advance(store, run_id, stages)
 
-    assert repair.kind == "RUN_AGENT"
+    assert repair.kind == DecisionKind.RUN_AGENT
     assert repair.job_id.startswith("repair-phase-6-wave-1-decisions-")
     assert "admin bypass" in repair.work_order.objective
-    assert repair.agent_contract == "repair"
+    assert repair.agent_contract == AgentContractName.REPAIR
     assert repair.work_order.repair_scope == REPAIR_SCOPE
     assert repair.work_order.repair_destinations == ["decisions.json"]
     assert [row.model_dump(by_alias=True, exclude_unset=True) for row in repair.work_order.repair_decision_keys] == [
@@ -1562,7 +1566,6 @@ def test_phase_six_repairs_a_missing_decision_trace_before_the_between_wave_sync
         repair.claim_token,
         {
             "outcome": "settled",
-            "outputs": ["decision-traces"],
             "repair_publications": [
                 {
                     "staged_path": "decisions.json",
@@ -2113,6 +2116,111 @@ def test_an_envelope_short_some_findings_still_lets_the_run_reach_its_teardown(t
     assert stages.facts.teardown_complete is True
 
 
+def _drive_to_the_end_of_repairs(store, run_id, stages, settle):
+    """Drive the run, settling each repair handed out with `settle`; the destinations each one was given."""
+    given = []
+    decision = _drive(store, run_id, stages)
+    while decision.agent_contract == AgentContractName.REPAIR and len(given) < 20:
+        given.append((decision.job_id, tuple(decision.work_order.repair_destinations)))
+        settle(decision)
+        decision = _drive(store, run_id, stages)
+    return given
+
+
+def _left_out(monkeypatch, *destinations):
+    left_out = list(destinations)
+    monkeypatch.setattr(
+        aist_export_mod,
+        "repairable_primary_finding_destinations",
+        lambda _runs_dir, _run_id, _reports_dir: tuple(left_out),
+    )
+    return left_out
+
+
+def test_a_run_whose_repair_cannot_start_delivers_the_envelope_it_has(monkeypatch, tmp_path):
+    """A host that starts no repair session costs the run the findings left out, not its delivery."""
+    _runs_dir, store, run_id, stages = _phase_eight_run_owing_an_envelope(tmp_path)
+    stages.facts.envelope_assembled = True
+    _left_out(monkeypatch, "finding-reports/acme/dast-one.json")
+
+    given = _drive_to_the_end_of_repairs(store, run_id, stages, lambda decision: store.fail(
+        run_id, decision.job_id, decision.claim_token, {"outcome": "failed", "detail": "not launched"},
+        cause=FailureCause(futile=True, execution=ExecutionFailure(started=False))))
+
+    assert given == [("repair-phase-8-export-1", ("finding-reports/acme/dast-one.json",))] * 3
+    exported = next(job for job in store.ledger(run_id).jobs if job.job_id == "phase-8-export")
+    assert exported.status == JobStatus.COMPLETED
+    assert stages.facts.teardown_complete is True
+
+
+def test_each_report_is_given_to_one_repair(monkeypatch, tmp_path):
+    """A repair that settled without curing the export is not repeated; a report left out since gets its own."""
+    _runs_dir, store, run_id, stages = _phase_eight_run_owing_an_envelope(tmp_path)
+    stages.facts.envelope_assembled = True
+    left_out = _left_out(monkeypatch, "finding-reports/acme/dast-one.json")
+
+    def settle(decision):
+        store.complete(run_id, decision.job_id, decision.claim_token, {
+            "outcome": "settled", "repair_publications": [
+                {"staged_path": "candidate.json", "destination": destination, "before_sha256": "absent",
+                 "reason": "regenerate"} for destination in decision.work_order.repair_destinations]})
+        store._record_repair_commit(run_id, decision.job_id, RepairCommit(
+            version=1, committed_at="2026-12-29T10:56:14Z", publications=()))
+        if len(left_out) == 1:
+            left_out.append("finding-reports/acme/dast-two.json")
+
+    given = _drive_to_the_end_of_repairs(store, run_id, stages, settle)
+
+    assert [destinations for _job_id, destinations in given] == [
+        ("finding-reports/acme/dast-one.json",), ("finding-reports/acme/dast-two.json",)]
+    assert stages.facts.teardown_complete is True
+
+
+def test_a_report_nobody_can_cure_does_not_cost_another_its_repair(monkeypatch, tmp_path):
+    _runs_dir, store, run_id, stages = _phase_eight_run_owing_an_envelope(tmp_path)
+    stages.facts.envelope_assembled = True
+    _left_out(monkeypatch, "finding-reports/acme/dast-one.json", "finding-reports/acme/dast-two.json")
+
+    given = _drive_to_the_end_of_repairs(store, run_id, stages, lambda decision: store.fail(
+        run_id, decision.job_id, decision.claim_token, {"repair_terminal_issue": {
+            "classification": "engine_defect", "impact": "source", "error": "The defect is in an immutable field",
+            "action": "Correct the source", "authority_boundary": "A repair may not change that field"}},
+        cause=FailureCause(terminal=True)))
+
+    assert [destinations for _job_id, destinations in given] == [
+        ("finding-reports/acme/dast-one.json",), ("finding-reports/acme/dast-two.json",)]
+    assert stages.facts.teardown_complete is True
+
+
+def test_a_pause_that_lands_during_the_export_holds_its_repair_until_the_release(monkeypatch, tmp_path):
+    _runs_dir, store, run_id, stages = _phase_eight_run_owing_an_envelope(tmp_path)
+    stages.facts.envelope_assembled = True
+    _left_out(monkeypatch, "finding-reports/acme/dast-one.json")
+    export, holds = stages.callables["export_findings"], []
+
+    def control(action, **named):
+        return store.control_queue(run_id, {
+            "request_id": f"operator-{action}", "action": action, "reason": "maintenance",
+            "expected_revision": store.ledger(run_id).revision, **named}, actor="operator")
+
+    def paused_meanwhile(*args, **kwargs):
+        if not holds:
+            holds.append(control("pause").item_id)
+        return export(*args, **kwargs)
+
+    stages.callables["export_findings"] = paused_meanwhile
+
+    held = _drive(store, run_id, stages)
+
+    # The reason is what keeps an unattended runner waiting instead of ending the run.
+    assert (held.kind, held.wait_reason) == (DecisionKind.WAIT_WORK, WaitReason.OPERATOR_HOLD)
+    control("resume", item_id=holds[0])
+    released = _drive(store, run_id, stages)
+
+    assert released.agent_contract == AgentContractName.REPAIR
+    assert released.work_order.repair_destinations == ["finding-reports/acme/dast-one.json"]
+
+
 def test_an_envelope_that_was_never_written_still_stops_the_run(tmp_path):
     """The other branch of the same policy. `continue` is for an effect that is present but reduced; no
     envelope at all is no effect, and shipping a run as delivered on that would be the worse failure."""
@@ -2132,20 +2240,20 @@ def test_a_failed_envelope_export_hands_its_required_repair_to_the_runner(monkey
     runs_dir, store, run_id, stages = _phase_eight_run_owing_an_envelope(tmp_path)
     destination = "finding-reports/acme/dast-missing-finding.json"
     monkeypatch.setattr(
-        engine_mod.stage_execution_mod.aist_export_mod,
+        aist_export_mod,
         "repairable_primary_finding_destinations",
         lambda _runs_dir, _run_id, _reports_dir: (destination,),
     )
 
     decision = _drive(store, run_id, stages, mode=mode)
 
-    assert decision.kind == "RUN_AGENT"
+    assert decision.kind == DecisionKind.RUN_AGENT
     assert decision.stage == "phase-8-export"
-    assert decision.agent_contract == "repair"
+    assert decision.agent_contract == AgentContractName.REPAIR
     assert decision.work_order.repair_destinations == [destination]
     assert decision.wire_dump()["work_order"]["repair_destinations"] == [destination]
     claimed = next(job for job in store.ledger(run_id).jobs if job.job_id == decision.job_id)
-    assert claimed.status == "running"
+    assert claimed.status == JobStatus.RUNNING
     assert claimed.claim_token == decision.claim_token
 
 
@@ -3584,13 +3692,13 @@ def test_a_ruling_the_run_cannot_account_for_decides_nothing(tmp_path):
 
     _rule_on(runs_dir, tmp_path, audit, path, "reject", reason="a guessed route")
 
-    growth = json.loads((runs_dir / run_id / "artifacts" / "skill-growth.json").read_text())
+    growth = skill_updates_mod.stored_growth(str(runs_dir), run_id)
     applied, held = skill_updates_mod.audited_proposals(
-        runs_dir=str(runs_dir), project_root=str(tmp_path), run_id=run_id, payload=growth
+        runs_dir=str(runs_dir), project_root=str(tmp_path), run_id=run_id, growth=growth
     )
 
     assert applied == []
-    assert [row.verdict for row in held] == ["reject"]
+    assert [row.verdict for row in held] == [SkillAuditVerdict.REJECT]
 
 
 def test_a_revision_record_the_run_cannot_account_for_does_not_move_the_loop(tmp_path):
@@ -5512,6 +5620,7 @@ def test_a_re_audit_is_handed_its_own_last_ruling_and_only_one_the_run_answered(
     (run_dir / "artifacts" / "skill-growth.json").write_text(
         json.dumps(
             {
+                "run_id": run_id,
                 "proposals": [{"path": proposed_path, "content": "# revised body\n", "check_id": "SQLI-1"}],
             }
         ),
@@ -5554,7 +5663,7 @@ def test_a_re_audit_is_handed_its_own_last_ruling_and_only_one_the_run_answered(
         encoding="utf-8",
     )
     pathlib.Path(skill_updates_mod.ruling_file(str(runs_dir), run_id, proposed_path, 99)).write_text(
-        json.dumps({"path": proposed_path, "verdict": "accept", "reason": "planted"}), encoding="utf-8"
+        json.dumps({"path": proposed_path, "verdict": "accept", "reason": "planted", "defects": []}), encoding="utf-8"
     )
 
     job = WorkflowJob(
@@ -5636,6 +5745,7 @@ def test_a_retried_audit_is_not_told_to_reconcile_state_it_never_touched(tmp_pat
     (run_dir / "artifacts" / "skill-growth.json").write_text(
         json.dumps(
             {
+                "run_id": run_id,
                 "proposals": [{"path": proposed_path, "content": "# body\n", "check_id": "SQLI-1"}],
             }
         ),
@@ -6219,7 +6329,8 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
         "evidence_files": "evidence/auto/0001.txt",
         "check_id": "AUTH-1",
     }
-    (run_dir / "check_results.json").write_text(json.dumps([verdict]), encoding="utf-8")
+    unrelated = {**verdict, "item": "logout", "check_id": "AUTH-2", "evidence_files": "evidence/auto/0002.txt"}
+    (run_dir / "check_results.json").write_text(json.dumps([verdict, unrelated]), encoding="utf-8")
     (run_dir / "decisions.json").write_text(
         json.dumps(
             {
@@ -6364,7 +6475,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
             repair_destinations=["decisions.json"],
             repair_decision_keys=[
                 {
-                    "key": "qa.example.test|login",
+                    "key": result_identity(verdict),
                     "target": "qa.example.test",
                     "item": "login",
                 }
@@ -6384,7 +6495,12 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
         assert isinstance(projected.context, contract.context_model)
         context = projected.context.model_dump(mode="json")
         assert all(key in context for key in contract.mandatory)
-        if name == "report":
+        if name == AgentContractName.REPAIR:
+            # The verdict the missing trace must explain, with its evidence, and no other verdict of the run.
+            (record,) = context["authoritative_source"]["records"]
+            assert [row["item"] for row in record["source_verdicts"]] == ["login"]
+            assert "evidence/auto/0001.txt" in json.dumps(context["existing_evidence"])
+        if name == AgentContractName.REPORT:
             assert context["report_kind"] == "inconclusive"
 
 
@@ -7177,6 +7293,25 @@ def _report_strategy_fixture(tmp_path, monkeypatch, source_item, kind="curated")
             lambda _connection, _run_id, finding, _output, **_kwargs: f"<html>{finding.summary}</html>",
         )
     return agent_result_mod, layout, store, claim, decision
+
+
+@pytest.mark.parametrize("unstorable", [
+    {"payload": "CONNECT\n\n\x00"},
+    # Within its width as written, and past it once the credential in it is replaced by its marker.
+    {"component_version": "s3cret-value" + "v" * 87},
+])
+def test_a_report_the_export_would_leave_out_is_refused_to_its_author(tmp_path, monkeypatch, unstorable):
+    source_item = "Cross-tenant object read"
+    agent_result_mod, layout, store, claim, decision = _report_strategy_fixture(tmp_path, monkeypatch, source_item)
+    monkeypatch.setattr(agent_result_mod.secret_scrub_mod, "project_redactor",
+                        lambda *_args, **_kwargs: ProjectRedactor((("s3cret-value", "account.password"),), ()))
+    result = _curated_report_result(decision, claim, source_item)
+    result["payload"]["finding"].update({"component_name": "broker", **unstorable})
+
+    with pytest.raises(agent_result_mod.AgentResultInvalid):
+        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+
+    assert not list(pathlib.Path(layout.reports_dir).rglob("*.json"))
 
 
 def _inconclusive_report_result(decision, claim, source_item):
@@ -8408,7 +8543,7 @@ def test_agent_result_rejects_all_publications_before_write_on_identity_or_paylo
     nested_extra = _grouped_result(claim)
     nested_extra["run_id"] = decision.run_id
     nested_extra["payload"]["results"][0]["verdict"]["invented_transport_field"] = "ignored?"
-    with pytest.raises(ValueError, match="extra_forbidden"):
+    with pytest.raises(ValueError, match="invented_transport_field"):
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=nested_extra)
     assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
 
@@ -9030,9 +9165,11 @@ def test_a_re_test_answer_that_shows_its_proof_is_recorded(tmp_path, answer):
     assert (verdict["status"], verdict.get("fixed_part", "")) == (answer["status"], answer.get("fixed_part", ""))
 
 
-def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publishes_it(tmp_path):
+def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publishes_it(tmp_path, monkeypatch):
     from dastlib.workflow import agent_result as agent_result_mod
 
+    monkeypatch.setattr(agent_result_mod.secret_scrub_mod, "project_redactor",
+                        lambda *_args, **_kwargs: ProjectRedactor((("s3cret-value", "account.password"),), ()))
     runs_dir, run_id = _runs(tmp_path)
     _written(pathlib.Path(run_folder.check_results_file(str(runs_dir), run_id)), [{
         "target": "qa.example", "item": "missing trace", "check_id": "CHECK-REPAIR", "status": "vuln",
@@ -9047,7 +9184,6 @@ def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publish
             purpose="troubleshoot",
             phase="6",
             inputs=[_repair_identity()],
-            required_outputs=["decision-traces"],
             repair_scope=REPAIR_SCOPE,
             repair_source="check_results.json and decisions.json",
             repair_destinations=["decisions.json"],
@@ -9102,7 +9238,6 @@ def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publish
         "payload": {
             "repair_result": {
                 "outcome": "settled",
-                "outputs": ["decision-traces"],
                 "repair_publications": [
                     {
                         "staged_path": "decisions.json",
@@ -9115,6 +9250,38 @@ def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publish
         },
     }
     layout = instance_layout(tmp_path, runs_dir=runs_dir, target_specs_dir=tmp_path / "dast" / "targets")
+    misnamed = json.loads(json.dumps(result))
+    misnamed["payload"]["repair_result"]["repair_publications"][0]["staged_path"] = str(stage / "decisions.json")
+
+    # A trace the repair would publish from its own directory, in the one above it.
+    outside = json.loads(json.dumps(result))
+    outside["payload"]["repair_result"]["repair_publications"][0]["staged_path"] = "../decisions.json"
+    shutil.copyfile(stage / "decisions.json", stage.parent / "decisions.json")
+
+    without_candidate = json.loads(json.dumps(result))
+    without_candidate["payload"]["repair_result"]["repair_publications"] = []
+    # Within the bound as written and past it as stored, where the credential's marker is longer.
+    too_long_as_stored = json.loads(json.dumps(result))
+    too_long_as_stored["payload"]["repair_result"]["repair_publications"][0]["reason"] = "s3cret-value " + "x" * 485
+    given_up = {**result, "outcome": "failed", "detail": "the source is wrong", "payload": {"repair_result": {
+        "repair_terminal_issue": {
+            "classification": "engine_defect", "impact": "source", "error": "The source is wrong",
+            "action": "Correct the source", "authority_boundary": "A repair may not change it"}}}}
+
+    # The kind of refusal its session is given a turn to correct; the claim stays open for that answer.
+    for refused in (misnamed, outside, without_candidate, too_long_as_stored):
+        with pytest.raises(agent_result_mod.AgentResultInvalid):
+            agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=refused)
+    adequate = (stage / "decisions.json").read_text(encoding="utf-8")
+    (stage / "decisions.json").write_text(json.dumps({_repair_identity(): {"verdict": "vuln"}}), encoding="utf-8")
+    with pytest.raises(agent_result_mod.AgentResultInvalid):
+        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+    (stage / "decisions.json").write_text(adequate, encoding="utf-8")
+    stage.chmod(0o755)
+    for refused in (result, given_up):
+        with pytest.raises(agent_result_mod.AgentResultInvalid):
+            agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=refused)
+    stage.chmod(0o700)
 
     assert (
         agent_result_mod.apply_agent_result(
@@ -9126,13 +9293,13 @@ def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publish
     )
     assert json.loads((stage / "result.json").read_text(encoding="utf-8")) == result["payload"]["repair_result"]
     pending = next(row for row in store.ledger(run_id).jobs if row.job_id == claim.job_id)
-    assert pending.status == "publication_pending"
+    assert pending.status == JobStatus.PUBLICATION_PENDING
 
     repair_mod.commit_completed(store, run_id, claim.job_id, claim.attempt, redactor=ProjectRedactor((), ()))
 
     completed = next(row for row in store.ledger(run_id).jobs if row.job_id == claim.job_id)
     decisions = json.loads(pathlib.Path(run_folder.decisions_file(str(runs_dir), run_id)).read_text(encoding="utf-8"))
-    assert completed.status == "completed"
+    assert completed.status == JobStatus.COMPLETED
     assert _repair_identity() in decisions
 
 

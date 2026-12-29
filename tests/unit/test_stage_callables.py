@@ -20,7 +20,7 @@ from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.run_phases import PHASES
 from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.registry.targets import TargetSpec
-from dastlib.run import run_state_mutations, skill_updates as skill_updates_mod
+from dastlib.run import run_state_mutations, skill_landing as skill_landing_mod
 from dastlib.workflow import application as application_mod, engine as engine_mod, handlers as handlers_mod
 from dastlib.workflow.stage_facts import SkillGrowthOutcome
 from dastlib.workflow.store import HostRefusal, JobConflict, WorkflowStore
@@ -344,11 +344,11 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
         lambda _runtime, run_id: called.append(("arm_snapshot", {"run_id": run_id})),
     )
     monkeypatch.setattr(
-        registry_mod.skill_updates_mod,
+        registry_mod.skill_landing_mod,
         "land",
         lambda **kwargs: (
             called.append(("skill_growth_apply", {"run_id": kwargs["run_id"]}))
-            or skill_updates_mod.SkillGrowthResult(run_id=kwargs["run_id"])
+            or skill_landing_mod.SkillGrowthResult(run_id=kwargs["run_id"])
         ),
     )
     runtime = _registry_runtime(tmp_path)
@@ -429,8 +429,8 @@ def test_a_preserved_landing_is_a_settled_phase_the_postcondition_can_tell_apart
     run_id = "2026-08-20_qa_deep_x"
     _prepare_registry_run(runtime, run_id)
     monkeypatch.setattr(
-        registry_mod.skill_updates_mod, "land",
-        lambda **_kwargs: skill_updates_mod.SkillGrowthResult(
+        registry_mod.skill_landing_mod, "land",
+        lambda **_kwargs: skill_landing_mod.SkillGrowthResult(
             run_id=run_id, skipped_reason="a proposed skill has uncommitted changes: x.md"),
     )
     callables, facts = registry_mod._stage_callables(runtime, run_id, "acme-web")

@@ -415,7 +415,7 @@ def run_stage(store, run_id, handler, invoked_at, callables, facts, performed, *
         performed,
         mode=mode,
         load_spec=load_spec,
-        decision_for_claim=_decision_for_claim,
+        claim_decision=_claim_decision,
     )
 
 
@@ -525,14 +525,26 @@ def _claim_decision(store, run_id, job, *, wave=0):
     except workflow_store_mod.JobConflict:
         claim = None
     if claim is None:
-        return Decision(
-            kind=DecisionKind.WAIT_WORK,
-            run_id=run_id,
-            phase=job.phase,
-            reasons=(f"{job.job_id} was claimed by another caller between the read and the claim",),
-            job_ids=(job.job_id,),
-        )
+        return _unclaimed(store, run_id, (job,))
     return _decision_for_claim(store, run_id, claim)
+
+
+def _unclaimed(store, run_id, candidates):
+    """The wait owed for work this call could not claim, for the reason the store gives.
+
+    An unattended caller polls only on the reasons in `TRANSIENT_WAIT_REASONS`; the others clear when the
+    job holding them settles.
+    """
+    obstacle = store.claim_obstacle_for(run_id, candidates[0]) if candidates else None
+    return Decision(
+        kind=DecisionKind.WAIT_WORK,
+        run_id=run_id,
+        phase=candidates[0].phase if candidates else "",
+        wait_reason=obstacle,
+        reasons=((CLAIM_REFUSALS[obstacle],) if obstacle is not None
+                 else ("eligible work changed before the atomic claim",)),
+        job_ids=tuple(job.job_id for job in candidates),
+    )
 
 
 def _decision_for_claim(store, run_id, claim):
@@ -562,19 +574,7 @@ def _claim_eligible_decision(store, run_id, candidates, *, capacity, wave=0):
         wave=wave,
     )
     if claim is None:
-        # Why it could not be claimed is the store's answer, not a guess here. An operator pause is
-        # answered before this point, so what reaches it is an occupied session, concurrency key or
-        # research reservation — each clears on its own, and the reason is what says so.
-        obstacle = store.claim_obstacle_for(run_id, candidates[0]) if candidates else None
-        return Decision(
-            kind=DecisionKind.WAIT_WORK,
-            run_id=run_id,
-            phase=candidates[0].phase if candidates else "",
-            wait_reason=obstacle,
-            reasons=((CLAIM_REFUSALS[obstacle],) if obstacle is not None
-                     else ("eligible work changed before the atomic claim",)),
-            job_ids=tuple(job.job_id for job in candidates),
-        )
+        return _unclaimed(store, run_id, candidates)
     return _decision_for_claim(store, run_id, claim)
 
 
@@ -615,10 +615,9 @@ def _wave_repair(store, run_id, wave, missing):
             return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=RunPhase.DEPTH,
                             wait_reason=WaitReason.RETRY_BACKOFF,
                             job_ids=(previous.job_id,), reasons=("Decision repair retry is delayed",))
-    job = WorkflowJob(
+    job = engine_jobs_mod.repair_job(
+        store.runs_dir, run_id,
         job_id=f"{prefix}{len(repairs) + 1}",
-        agent_contract=AgentContractName.REPAIR,
-        agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         purpose=JobPurpose.TROUBLESHOOT,
         objective=(
             f"Before wave {wave + 1} of the checks, record an adequate authored decision trace for each "
@@ -626,17 +625,12 @@ def _wave_repair(store, run_id, wave, missing):
             "Missing traces: " + "; ".join(row.item for row in missing)
         ),
         inputs=[row.key for row in missing],
-        required_outputs=["decision-traces"],
-        origin=JobOrigin.ENGINE,
         required=True,
         phase=RunPhase.DEPTH,
         wave_barrier_repair=True,
-        repair_scope=workflow_models_mod.REPAIR_SCOPE,
         repair_source="check_results.json and decisions.json",
         repair_destinations=[run_folder.DECISIONS_FILE],
         repair_decision_keys=[dataclasses.asdict(row) for row in missing],
-        concurrency_key=f"repair:{run_id}",
-        **facts_mod.authority(store.runs_dir, run_id).job_fields(),
     )
     store.add_job(run_id, job)
     return _claim_decision(store, run_id, job, wave=wave)

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from dastlib.domain import agent_execution_models as execution_models
 from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import AgentContractName, LaunchMode
-from dastlib.scan_launch import DRAFT_REPAIR, RESULT_REPAIR
+from dastlib.scan_launch import CANDIDATE_REPAIR, DRAFT_REPAIR, RESULT_REPAIR
 from dastlib.workflow import (
     agent_input_models as input_models,
     agent_input_projection as input_projection_mod,
@@ -71,10 +71,8 @@ class AgentContract:
     #: drop the field. A result carrying one is settled by dropping the field and announcing the drop.
     withheld_payload_fields: tuple[str, ...] = ()
 
-    @property
-    def result_repair(self) -> str:
-        """Where a session corrects a refused answer: a body it drafted is corrected in the draft."""
-        return DRAFT_REPAIR if self.drafted_rows else RESULT_REPAIR
+    #: Where a session corrects a refused answer: the result itself, or the files it left beside it.
+    result_repair: str = RESULT_REPAIR
 
     def delegates_operations(self, launch_mode) -> bool:
         """Both adapters attach the same host driver after accepting an interim result."""
@@ -326,6 +324,7 @@ AGENT_CONTRACTS = {
         result_model=execution_models.CloseResult,
         applicator=result_publication_mod.CLOSE_APPLICATOR,
         drafted_rows=result_publication_mod.proposed_rows,
+        result_repair=DRAFT_REPAIR,
         withheld_payload_fields=("content",),
         mandatory=(
             "resources",
@@ -352,6 +351,7 @@ AGENT_CONTRACTS = {
         result_model=execution_models.SkillRevisionResult,
         applicator=result_publication_mod.SKILL_REVISION_APPLICATOR,
         drafted_rows=lambda payload: (payload,),
+        result_repair=DRAFT_REPAIR,
         withheld_payload_fields=("path", "content"),
         mandatory=("proposed_path", "draft_file", "ruling"),
         optional=("source_verdict",),
@@ -379,7 +379,8 @@ AGENT_CONTRACTS = {
             "authoritative_source",
             "authorized_staged_destinations",
         ),
-        optional=("existing_evidence",),
+        optional=("existing_evidence", "repairable_fields"),
+        result_repair=CANDIDATE_REPAIR,
         allow_host_packages=False,
     ),
     AgentContractName.RESEARCH.value: AgentContract(

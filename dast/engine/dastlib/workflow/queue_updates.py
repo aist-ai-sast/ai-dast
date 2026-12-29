@@ -164,6 +164,16 @@ def _values_verbatim(values):
     return result
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _JobRequest:
+    """What one request for derived work states besides the item: who asks, and about which verdict."""
+
+    origin: JobOrigin
+    report_tracker_required: bool
+    target: str
+    source_verdict_id: str
+
+
 class QueueUpdater:
     """Translate queue state sets into ledger jobs inside the caller's transaction."""
 
@@ -247,9 +257,8 @@ class QueueUpdater:
             verdict = results.select(verdict_id=candidate.verdict_id)
             if unsettled & _rests_on(verdict, related_subjects(queue_name, results, verdict)):
                 continue
-            job = self._new_job(run_id, queue_name, candidate.item, (), origin=JobOrigin.ENGINE,
-                                report_tracker_required=report_tracker_required,
-                                target=candidate.target, source_verdict_id=candidate.verdict_id, results=results)
+            job = self._new_job(run_id, queue_name, candidate.item, (), _JobRequest(
+                JobOrigin.ENGINE, report_tracker_required, candidate.target, candidate.verdict_id), results)
             if job is not None:
                 planned.append(job)
         return tuple(planned)
@@ -268,22 +277,12 @@ class QueueUpdater:
         """Mutate ``ledger`` with one validated state-set request and return changed jobs."""
         validate_queue_names(updates)
         self._refuse_claimed_removals(ledger, updates)
+        request = _JobRequest(origin, report_tracker_required, target, source_verdict_id)
         changed = []
         for queue_name in QUEUE_NAMES:
             delta = updates.get(queue_name, QueueDelta())
             changed.extend(self._settle_removed(run_id, ledger, queue_name, delta.remove))
-            changed.extend(
-                self._add_requested(
-                    run_id,
-                    ledger,
-                    queue_name,
-                    delta.add,
-                    origin=origin,
-                    report_tracker_required=report_tracker_required,
-                    target=target,
-                    source_verdict_id=source_verdict_id,
-                )
-            )
+            changed.extend(self._add_requested(run_id, ledger, queue_name, delta.add, request))
         return changed
 
     @staticmethod
@@ -309,47 +308,27 @@ class QueueUpdater:
                 changed.append(job)
         return changed
 
-    def _add_requested(
-        self,
-        run_id,
-        ledger,
-        queue_name,
-        added,
-        *,
-        origin,
-        report_tracker_required,
-        target,
-        source_verdict_id,
-    ):
+    def _add_requested(self, run_id, ledger, queue_name, added, request):
         changed = []
         # The refusing reader: what is minted here is written down, so a torn verdicts file stops it.
         results = check_publication_mod.recorded_results(self.runs_dir, run_id)
         for value in added:
             try:
-                source = results.select(verdict_id=source_verdict_id, target=target, item=value)
+                source = results.select(verdict_id=request.source_verdict_id, target=request.target, item=value)
             except ValueError as error:
                 raise JobInvalid(str(error)) from error
-            if source_verdict_id and (source is None or source.item != value):
+            if request.source_verdict_id and (source is None or source.item != value):
                 raise JobInvalid("queue source must name the exact assigned verdict")
             if queue_name == DerivedQueueName.REPORT and source is not None and not results.owes_report(source):
                 elsewhere = ", ".join(row.item for row in results.reported_in(source))
                 raise JobInvalid(f"{value!r} owes no report: " + (
                     f"its finding is written up in the report on {elsewhere}" if elsewhere else "it states no finding"))
             identity = source.identity if source is not None else ""
-            matching = self._matching_jobs(ledger, queue_name, value, target, identity)
-            if any(job.status in OPEN_JOB_STATUSES or job.disposition for job in matching):
+            matching = self._matching_jobs(ledger, queue_name, value, request.target, identity)
+            if any(job.handed_out_again or job.disposition for job in matching):
                 continue
             job = self._new_job(
-                run_id,
-                queue_name,
-                value,
-                matching,
-                origin=origin,
-                report_tracker_required=report_tracker_required,
-                target=target,
-                source_verdict_id=identity,
-                results=results,
-            )
+                run_id, queue_name, value, matching, dataclasses.replace(request, source_verdict_id=identity), results)
             if job is None:
                 continue
             self.validate_job(job, ledger)
@@ -370,26 +349,15 @@ class QueueUpdater:
             )
         ]
 
-    def _new_job(
-        self,
-        run_id,
-        queue_name,
-        value,
-        matching,
-        *,
-        origin,
-        report_tracker_required,
-        target,
-        source_verdict_id,
-        results,
-    ):
+    def _new_job(self, run_id, queue_name, value, matching, request, results):
+        target, source_verdict_id = request.target, request.source_verdict_id
         base_id = _queue_job_id(queue_name, source_verdict_id or value, target)
         job_id = base_id if not matching else f"{base_id}-{len(matching) + 1}"
         queue = _QUEUE_JOBS[queue_name]
         purpose, phase = queue.purpose, queue.phase
         objective, agent_contract = queue.objective, queue.agent_contract
         required_outputs = [*queue.required_outputs]
-        if report_tracker_required and agent_contract == AgentContractName.REPORT:
+        if request.report_tracker_required and agent_contract == AgentContractName.REPORT:
             required_outputs.append(RequiredOutput.TRACKER_RECORD_INPUTS)
         validation_asset = self._validation_asset(run_id, queue_name, target)
         if validation_asset is None:
@@ -404,7 +372,7 @@ class QueueUpdater:
             inputs=[value],
             required_outputs=required_outputs,
             validation_requirements=self._operator_requirements(run_id, queue_name),
-            origin=origin,
+            origin=request.origin,
             phase=phase,
             queue_name=queue_name,
             queue_item=value,

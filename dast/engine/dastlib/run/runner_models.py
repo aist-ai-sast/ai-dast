@@ -7,8 +7,10 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 
+from dastlib.domain.agent_execution_models import AgentExecutionInput
 from dastlib.domain.workflow_models import REPAIR_SCOPE, JobExecutor, JobStatus, WorkflowJob
 from dastlib.workflow import agent_contracts as agent_contracts_mod, agent_result as agent_result_mod
+from dastlib.workflow.agent_input_models import RepairContext
 
 
 class RunnerProtocolModel(BaseModel):
@@ -149,6 +151,16 @@ class PreparedJobDecision(RunnerProtocolModel):
     @property
     def is_repair(self) -> bool:
         return self.work_order.repair_scope == REPAIR_SCOPE
+
+    def reports_to_repair(self) -> dict[str, dict]:
+        """The finding reports a repair starts from, by the file name it edits each one under; none for other jobs."""
+        if not self.is_repair:
+            return {}
+        packet = AgentExecutionInput.model_validate_json(self.agent_input)
+        source = RepairContext.handed(packet, "authoritative_source")
+        if source is None:
+            raise ValueError("the repair's packet carries no authoritative source")
+        return source.reports()
 
     def result_decision(self):
         return agent_result_mod.HeldAgentDecision(

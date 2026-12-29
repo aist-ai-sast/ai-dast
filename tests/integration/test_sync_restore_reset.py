@@ -2,6 +2,7 @@ import dataclasses
 import json
 import os
 import shutil
+import sqlite3
 import time
 from argparse import Namespace
 from pathlib import Path
@@ -285,7 +286,7 @@ def test_sync_gate_names_an_unreachable_repository_without_probing_first(monkeyp
 
 
 @pytest.mark.integration
-def test_restore_uses_stored_path_and_never_clobbers_newer_local(monkeypatch, isolated_dast, capsys):
+def test_restore_uses_stored_path_and_never_clobbers_newer_local(monkeypatch, isolated_dast):
     # A durable DB snapshot exists but no live DB — the fresh-box recovery case.
     (isolated_dast.history_dir / "history.db.snapshot").write_bytes(b"snapshot-bytes")
 
@@ -296,9 +297,7 @@ def test_restore_uses_stored_path_and_never_clobbers_newer_local(monkeypatch, is
 
     sync_runtime_mod.cmd_restore(
         Namespace(force=False, run="", hydrate_run=""), settings=runtime.settings, history_db=runtime.history_db())
-    stdout = capsys.readouterr().out
 
-    assert "durable snapshot: abc123de" in stdout
     restore_cmd = _commands(calls, "restore")[0]
     # Restoring by `snapshotID:subfolder` keeps recovery independent of the absolute path the
     # backup was taken from, so another machine/user can restore the same snapshot.
@@ -307,7 +306,33 @@ def test_restore_uses_stored_path_and_never_clobbers_newer_local(monkeypatch, is
     assert restore_cmd[restore_cmd.index("--overwrite") + 1] == "if-newer"
     # The live DB is materialized from the consistent snapshot.
     assert (isolated_dast.history_dir / "history.db").read_bytes() == b"snapshot-bytes"
-    assert "history.db materialized from consistent snapshot" in stdout
+    # The gateway's account writes the same database.
+    assert (isolated_dast.history_dir / "history.db").stat().st_mode & 0o060 == 0o060
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("snapshot", "refused"), [(True, True), (False, False)])
+def test_a_restore_that_leaves_verdicts_out_of_the_database_says_so_every_time(
+        monkeypatch, isolated_dast, snapshot, refused):
+    """A re-fold may refuse, or pass over the run because its folder holds no baseline."""
+    from dastlib.store import indexing
+
+    run_id = "2026-07-18_local-build_deep_camstack"
+    if snapshot:
+        sqlite3.connect(isolated_dast.history_dir / "history.db.snapshot").execute("VACUUM").connection.close()
+    runtime = isolated_dast.load_runtime()
+    runtime, _password_file = _configure_backup(monkeypatch, runtime, isolated_dast)
+    monkeypatch.setattr(sync_runtime_mod.subprocess, "run", _restic_stub([]))
+    recorded = Path(runtime.layout.runs_dir) / run_id / "check_results.json"
+    recorded.parent.mkdir(parents=True)
+    recorded.write_text(json.dumps([{"item": "one"}]), encoding="utf-8")
+    if refused:
+        monkeypatch.setattr(indexing, "cmd_reindex", lambda *_args, **_kwargs: 1)
+
+    for _attempt in range(2):
+        restored = sync_runtime_mod.cmd_restore(Namespace(force=True, run=run_id, hydrate_run=""),
+                                                settings=runtime.settings, history_db=runtime.history_db())
+        assert restored.degraded
 
 
 @pytest.mark.integration
@@ -528,7 +553,7 @@ def test_a_run_that_ended_does_not_refuse_the_next_run_s_restore(
 
 
 @pytest.mark.integration
-def test_a_forced_restore_refolds_the_verdicts_the_snapshot_predates(monkeypatch, isolated_dast, capsys):
+def test_a_forced_restore_refolds_the_verdicts_the_snapshot_predates(monkeypatch, isolated_dast):
     """`--force` restore rolls the DB back to a snapshot older than the live run, and the refusal
     message it overrides promises the run's verdicts are re-folded from its run directory
     afterwards. That re-fold is the only thing standing between a forced restore and a DB the
@@ -547,10 +572,10 @@ def test_a_forced_restore_refolds_the_verdicts_the_snapshot_predates(monkeypatch
     runtime, password_file = _configure_backup(monkeypatch, runtime, isolated_dast)
     monkeypatch.setattr(sync_runtime_mod.subprocess, "run", _restic_stub([]))
 
-    sync_runtime_mod.cmd_restore(
+    restored = sync_runtime_mod.cmd_restore(
         Namespace(force=True, run="", hydrate_run=""), settings=runtime.settings, history_db=runtime.history_db())
 
-    assert "re-folding from the run directory" in capsys.readouterr().out
+    assert not restored.degraded
     assert isolated_dast.db_rows(
         "SELECT COUNT(*) FROM check_results WHERE run_id=?", (run_id,)
     ) == [(2,)]

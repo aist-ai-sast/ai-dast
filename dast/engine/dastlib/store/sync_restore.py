@@ -22,7 +22,8 @@ class RestoreStatus(StrEnum):
 
 class RestoreResult(BaseModel):
     """What one canonical history restore came to, as Phase 1 checkpoints it. `degraded` marks a
-    restore that did not bring the durable snapshot back whole; `detail` says why."""
+    restore that did not bring the durable snapshot back whole, or left verdicts on disk out of the
+    database; `detail` says why."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -103,6 +104,7 @@ def cmd_restore(args=None, *, settings, history_db, operations: RestoreOperation
         return RestoreResult(
             status=RestoreStatus.PARTIAL, degraded=True, detail="restore failed for " + ", ".join(failures),
         )
-    if not hydrate_run:
-        operations.materialize_db(settings, history_db, live_run, live_verdicts)
+    if not hydrate_run and not operations.materialize_db(settings, history_db, live_run, live_verdicts):
+        return RestoreResult(status=RestoreStatus.PARTIAL, degraded=True,
+                             detail=f"the verdicts of {live_run!r} on disk are not all in the restored database")
     return RestoreResult(status=RestoreStatus.RESTORED, degraded=False)

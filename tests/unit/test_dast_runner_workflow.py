@@ -24,7 +24,7 @@ import pytest
 from dastlib import claude_backend, host_run_spool as spool, run_folder, scan_launch
 from dastlib.domain.launch_models import WorkflowLaunch
 from dastlib.domain.plan_models import TerminalOutcome
-from dastlib.domain.workflow_models import REPAIR_SCOPE
+from dastlib.domain.workflow_models import REPAIR_SCOPE, WorkflowJob
 from dastlib.run import (
     gateway_spool,
     plan_state,
@@ -757,7 +757,7 @@ def test_a_job_starts_while_the_worker_that_settled_its_key_is_still_returning(s
     _complete_the_run(tmp_path)
     engine = _Engine([
         {"kind": "RUN_AGENT", "job_id": job_id, "attempt": 1, "claim_token": job_id, "phase": "9",
-         "concurrency_key": "skill-growth-artifact"}
+         "concurrency_key": "one-at-a-time"}
         for job_id in ("skill-audit-1", "skill-revise-1")
     ])
     successor_started = threading.Event()
@@ -781,6 +781,20 @@ def test_a_job_starts_while_the_worker_that_settled_its_key_is_still_returning(s
     assert "workflow-terminal-issue" not in engine.calls
 
 
+_REPORT = {"title": "Open broker", "payload": "CONNECT"}
+
+
+def _repair_input(tmp_path, job_id):
+    ref = "finding-reports/acme/open-broker.json"
+    job = WorkflowJob(job_id=job_id, agent_contract="repair", attempt=1)
+    return check_handout(tmp_path / "runs", RUN_ID, job, prepared_context={
+        "validation_failures": [], "repairable_fields": ["payload"], "existing_evidence": [],
+        "authorized_staged_destinations": [ref],
+        "authoritative_source": {
+            "description": "", "records": [{"ref": ref, "current": _REPORT, "before_sha256": "absent"}]},
+    }).model_dump_json()
+
+
 def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_root, tmp_path, monkeypatch):
     runner = _runner()
     _complete_the_run(tmp_path)
@@ -794,6 +808,7 @@ def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_roo
                 "attempt": 1,
                 "claim_token": "repair-claim",
                 "work_order": {"purpose": "troubleshoot", "repair_scope": "derived-artifacts"},
+                "agent_input": _repair_input(tmp_path, job_id),
             },
             {"kind": "DONE", "complete": True},
         ],
@@ -813,6 +828,7 @@ def test_an_engine_declared_repair_is_wrapped_in_the_mandatory_sandbox(spool_roo
     assert status == 0
     assert len(wrapped) == 1
     assert wrapped[0][1]["job_id"] == "repair-phase-8-audit-1"
+    assert wrapped[0][1]["reports"] == {"open-broker.json": _REPORT}
     assert launched[0][:2] == ["confined", "--"]
     assert launched[0][2:4] == ["/opt/scan-cli/claude", "-p"]
     commit = next(command for command in engine.commands if command[2] == "workflow-repair-commit")
@@ -832,6 +848,7 @@ def test_failed_repair_diagnosis_is_finalized_outside_the_sandbox(spool_root, tm
                 "attempt": 1,
                 "claim_token": "repair-claim",
                 "work_order": {"purpose": "troubleshoot", "repair_scope": "derived-artifacts"},
+                "agent_input": _repair_input(tmp_path, job_id),
             },
             {"kind": "DONE", "complete": False},
         ],
@@ -1123,7 +1140,6 @@ def test_an_adopted_repair_session_cannot_publish_a_result_whose_stdout_pipe_was
             purpose="troubleshoot",
             phase="8",
             inputs=["missing decision"],
-            required_outputs=["decision-traces"],
             agent_contract="repair",
             agent_execution_version=1,
             repair_scope="derived-artifacts",
@@ -1155,7 +1171,7 @@ def test_an_adopted_repair_session_cannot_publish_a_result_whose_stdout_pipe_was
                         "claim_token": claim.claim_token,
                         "agent_contract": "repair",
                         "env_rules": "",
-                        "required_outputs": ["decision-traces"],
+                        "required_outputs": [],
                         "repair_scope": "derived-artifacts",
                     }
                 ),
@@ -3439,6 +3455,7 @@ def test_a_repair_handout_this_runner_cannot_apply_is_refused_like_any_other(spo
         update={
             "work_order": decision.work_order.model_copy(update={"repair_scope": REPAIR_SCOPE}),
             "session_read_boundary": ("./source-target",),
+            "agent_input": _repair_input(tmp_path, claim.job_id),
         }
     )
     assert decision.is_repair, "this case must drive the repair arm, or it measures the other one"

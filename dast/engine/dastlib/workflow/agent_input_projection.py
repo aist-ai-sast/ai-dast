@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import re
 from typing import Any
 
 from dastlib import (
@@ -20,6 +19,7 @@ from dastlib.domain import (
     resolved_target_models,
     runbook_artifact_models,
 )
+from dastlib.domain.agent_execution_models import SkillGrowthArtifact
 from dastlib.domain.analysis_models import DecisionTraceSet
 from dastlib.domain.workflow_models import JobLedger
 from dastlib.findings import check_publication
@@ -78,6 +78,8 @@ from dastlib.workflow.agent_input_models import (
     ReconContext,
     RecordedFindingEvidence,
     RepairContext,
+    RepairRecord,
+    RepairSource,
     ReportContext,
     ReportedProduction,
     ResearchContext,
@@ -540,21 +542,21 @@ def _proposal_under_audit(p, job):
     two readers of one artifact are how they come to be given different bodies.
     """
     proposed_path = job.draft_path
-    growth = p.json(run_folder.skill_growth_file(p.runs_dir, p.run_id), required=True)
     try:
-        proposal = skill_updates_mod.proposal_for(growth, proposed_path)
+        proposal = skill_updates_mod.proposal_for(
+            SkillGrowthArtifact.model_validate(
+                p.json(run_folder.skill_growth_file(p.runs_dir, p.run_id), required=True)), proposed_path)
     except ValueError as error:
         raise AgentInputBuildError(str(error)) from None
-    check_id = str(proposal.get("check_id") or "")
     verdicts = p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
     return (
         proposed_path,
-        str(proposal.get("content") or ""),
+        proposal.content,
         p.text(os.path.join(p.project_root, proposed_path), required=True),
         [
             row
             for row in (verdicts if isinstance(verdicts, list) else [])
-            if isinstance(row, dict) and str(row.get("check_id") or "") == check_id
+            if isinstance(row, dict) and str(row.get("check_id") or "") == proposal.check_id
         ],
     )
 
@@ -639,52 +641,55 @@ def project_skill_revision(p, job):
 
 
 def project_repair(p, job):
-    destinations = tuple(getattr(job, "repair_destinations", []))
-    sources = []
+    failures = list(job.inputs)
+    records = []
     evidence = []
-    decision_keys = {str(row.key or "") for row in getattr(job, "repair_decision_keys", ()) if row.key}
-    if run_folder.DECISIONS_FILE in destinations:
-        decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
-        verdicts = check_result_models.RecordedCheckResults.from_list(
-            p.json(run_folder.check_results_file(p.runs_dir, p.run_id), required=True)
-        )
-        exact = [
-            row
-            for row in verdicts.rows
-            if row.identity in decision_keys or f"{row.target}|{row.item}" in decision_keys or row.item in decision_keys
-        ]
-        sources.append({
-            "ref": run_folder.DECISIONS_FILE, "current": decisions,
-            "source_verdicts": [row.model_dump(mode="json", exclude_unset=True) for row in exact],
-        })
-        for verdict in exact:
-            evidence.extend(_evidence_for(p, verdict))
-    for destination in destinations:
-        match = re.fullmatch(r"finding-reports/([^/]+)/([^/]+\.json)", destination)
-        if match and p.reports_dir:
-            try:
-                source_path = repair_mod.authoritative_primary_source_path(
-                    p.runs_dir, p.run_id, p.reports_dir, destination
-                )
-            except repair_mod.RepairPublicationError as error:
-                raise AgentInputBuildError(str(error)) from error
-            sources.append(
-                {
-                    "ref": destination,
-                    "current": p.json(source_path, required=True),
-                }
-            )
+    repairable = ()
+    for destination in job.repair_destinations:
+        if destination == run_folder.DECISIONS_FILE:
+            record, cited = _decisions_to_repair(p, job)
+            evidence.extend(cited)
+        else:
+            record = _report_to_repair(p, destination)
+            repairable = tuple(sorted(repair_mod.REPAIRABLE_PRIMARY_FIELDS))
+            failures.extend(f"{destination}: {refusal}" for refusal in repair_mod.delivery_refusals(
+                p.reports_dir, destination, record.current))
+        records.append(record)
     return ProjectionData(
         RepairContext(
-            validation_failures=tuple(job.inputs),
-            authoritative_source={
-                "description": getattr(job, "repair_source", ""),
-                "records": sources,
-            },
-            authorized_staged_destinations=destinations,
+            validation_failures=tuple(failures),
+            authoritative_source=RepairSource(description=job.repair_source, records=tuple(records)),
+            authorized_staged_destinations=tuple(job.repair_destinations),
+            repairable_fields=repairable,
             existing_evidence=tuple(evidence),
         )
     )
+
+
+def _repair_record(p, destination, current, source_verdicts=()):
+    return RepairRecord(
+        ref=destination, current=current, source_verdicts=source_verdicts,
+        before_sha256=repair_mod.current_sha256(p.runs_dir, p.run_id, p.reports_dir, destination))
+
+
+def _decisions_to_repair(p, job):
+    decision_keys = {str(row.key or "") for row in job.repair_decision_keys if row.key}
+    verdicts = check_result_models.RecordedCheckResults.from_list(
+        p.json(run_folder.check_results_file(p.runs_dir, p.run_id), required=True)
+    )
+    exact = [row for row in verdicts.rows if row.identity in decision_keys]
+    record = _repair_record(
+        p, run_folder.DECISIONS_FILE, check_publication.load_decisions(p.runs_dir, p.run_id),
+        tuple(PacketVerdict.of(row) for row in exact))
+    return record, [cited for verdict in exact for cited in _evidence_for(p, verdict)]
+
+
+def _report_to_repair(p, destination):
+    try:
+        source_path = repair_mod.authoritative_primary_source_path(p.runs_dir, p.run_id, p.reports_dir, destination)
+    except repair_mod.RepairPublicationError as error:
+        raise AgentInputBuildError(str(error)) from error
+    return _repair_record(p, destination, p.json(source_path, required=True))
 
 
 def project_research(p, job):

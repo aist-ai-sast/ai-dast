@@ -2,12 +2,13 @@
 
 import json
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from dastlib import kernel
-from dastlib.run import skill_updates
+from dastlib.run import skill_landing, skill_updates
 from git import Actor, Repo
 
 
@@ -134,7 +135,7 @@ def test_common_phase_nine_operator_lands_and_commits_only_the_proposed_skill(tm
     )
     (project / "unrelated.txt").write_text("workspace noise\n", encoding="utf-8")
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert result.applied == (relative,)
     assert target.read_text() == "learned\n"
@@ -169,7 +170,7 @@ def test_skill_growth_redacts_a_secret_before_writing_and_committing_it(tmp_path
         ],
     )
 
-    skill_updates.land(layout=layout, run_id="run-1")
+    skill_landing.land(layout=layout, run_id="run-1")
 
     committed = subprocess.run(
         ["git", "-C", str(project), "show", "HEAD:.claude/commands/reference.md"],
@@ -208,7 +209,7 @@ def test_skill_growth_refuses_a_proposal_without_a_confirmed_vulnerability(tmp_p
     ).stdout
 
     with pytest.raises(ValueError, match="not tied to a vulnerable verdict"):
-        skill_updates.land(layout=layout, run_id="run-1")
+        skill_landing.land(layout=layout, run_id="run-1")
 
     assert target.read_text(encoding="utf-8") == "old\n"
     after = subprocess.run(
@@ -231,13 +232,13 @@ def test_a_body_never_lands_over_an_edit_committed_after_its_audit(tmp_path, edi
             repository.index.add([relative])
             repository.index.commit("Edit the skill", author=actor, committer=actor)
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert target.read_text() == ("operator's own rule\n" if edited_since else "learned\n")
     assert result.applied == (() if edited_since else (relative,))
     assert [row.reason for row in result.held] == (
         ["the file was changed after this body was audited against it"] if edited_since else [])
-    assert skill_updates.land(layout=layout, run_id="run-1").applied == result.applied, "a repeat says the same"
+    assert skill_landing.land(layout=layout, run_id="run-1").applied == result.applied, "a repeat says the same"
 
 
 def test_an_unaudited_proposal_is_held_back_rather_than_written_into_the_corpus(tmp_path):
@@ -251,7 +252,7 @@ def test_an_unaudited_proposal_is_held_back_rather_than_written_into_the_corpus(
         audited=False,
     )
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert result.applied == ()
     assert [row.to_dict() for row in result.held] == [{
@@ -274,7 +275,7 @@ def test_a_rejected_proposal_is_held_back_and_says_why(tmp_path):
     )
     _ruling(layout, ".claude/commands/reference.md", "reject", reason="a guessed route sweeps 404s")
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert result.applied == ()
     assert result.held[0].verdict == "reject"
@@ -302,7 +303,7 @@ def test_a_ruling_is_found_by_the_job_that_settled_it_rather_than_by_what_its_pa
         encoding="utf-8",
     )
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert result.applied == (proposed,)
     assert target.read_text() == "learned\n"
@@ -340,6 +341,32 @@ def test_a_revision_replaces_one_body_and_leaves_everything_else_where_it_was(tm
             path=".claude/commands/absent.md", content="x\n")
 
 
+def test_revisions_of_different_checks_that_settle_together_are_all_kept(tmp_path):
+    _project_root, _target, layout = _project(tmp_path)
+    commands = Path(layout.project_root) / ".claude" / "commands"
+    paths = [f".claude/commands/check-{number}.md" for number in range(6)]
+    for path in paths:
+        (commands / Path(path).name).write_text("old\n", encoding="utf-8")
+    _proposal(layout, [{"path": path, "check_id": "C-1", "content": "draft\n"} for path in paths], audited=False)
+    together = threading.Barrier(len(paths))
+
+    def revise(path):
+        together.wait()
+        for round_ in range(1, 6):
+            skill_updates.replace_proposal_body(
+                runs_dir=layout.runs_dir, project_root=layout.project_root, run_id="run-1",
+                path=path, content=f"{path} {round_}\n")
+
+    sessions = [threading.Thread(target=revise, args=(path,)) for path in paths]
+    for session in sessions:
+        session.start()
+    for session in sessions:
+        session.join()
+
+    stored = json.loads((Path(layout.runs_dir) / "run-1" / "artifacts" / "skill-growth.json").read_text())
+    assert {row["path"]: row["content"] for row in stored["proposals"]} == {path: f"{path} 5\n" for path in paths}
+
+
 def test_an_unreadable_proposal_is_refused_rather_than_replaced_with_an_empty_one(tmp_path):
     """An absent artifact and a corrupt one are different facts, and only one of them is routine.
 
@@ -352,7 +379,7 @@ def test_an_unreadable_proposal_is_refused_rather_than_replaced_with_an_empty_on
     artifact.write_text('{"version": 1, "run_id": "run-1", "proposals": [', encoding="utf-8")
 
     with pytest.raises(ValueError, match="cannot read complete JSON"):
-        skill_updates.land(layout=layout, run_id="run-1")
+        skill_landing.land(layout=layout, run_id="run-1")
 
     assert artifact.read_text(encoding="utf-8").startswith('{"version": 1, "run_id": "run-1"')
     assert target.read_text(encoding="utf-8") == "old\n"
@@ -366,7 +393,7 @@ def test_a_run_that_proposed_nothing_preserves_an_explicit_empty_proposal(tmp_pa
     artifact = Path(layout.runs_dir) / "run-1" / "artifacts" / "skill-growth.json"
     assert not artifact.exists()
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert result.applied == () and result.held == ()
     assert json.loads(artifact.read_text(encoding="utf-8")) == {
@@ -378,7 +405,7 @@ def test_no_confirmed_growth_records_a_successful_noop(tmp_path):
     _project_root, target, layout = _project(tmp_path)
     _proposal(layout, [])
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert result.to_dict() == {
         "version": 1, "run_id": "run-1", "ok": True, "applied": [], "held": []}
@@ -426,7 +453,7 @@ def test_every_reason_the_corpus_may_not_be_written_is_one_recorded_answer(tmp_p
             subprocess.run(["git", "-C", str(project), "commit", "-qm", "untrack"],
                            check=True, capture_output=True)
 
-        result = skill_updates.land(layout=layout, run_id="run-1")
+        result = skill_landing.land(layout=layout, run_id="run-1")
 
         expected_text = "operator edit\n" if condition in ("worktree", "index") else "old\n"
         assert result.ok is True, condition
@@ -448,7 +475,7 @@ def test_every_reason_the_corpus_may_not_be_written_is_one_recorded_answer(tmp_p
 
 def test_staging_or_commit_failure_rolls_back_worktree_and_index(tmp_path, monkeypatch):
     """A failed write, stage, or commit leaves neither a file mutation nor a staged mutation."""
-    real_git = skill_updates._git
+    real_git = skill_landing._git
     for failure_command in ("write", "add", "commit"):
         project, target, layout = _project(tmp_path / failure_command)
         _proposal(
@@ -470,15 +497,15 @@ def test_staging_or_commit_failure_rolls_back_worktree_and_index(tmp_path, monke
         with monkeypatch.context() as case_patch:
             if failure_command == "write":
                 case_patch.setattr(
-                    skill_updates,
+                    skill_landing,
                     "_write_skill",
                     lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("write refused")),
                 )
             else:
-                case_patch.setattr(skill_updates, "_git", failing_git)
+                case_patch.setattr(skill_landing, "_git", failing_git)
 
             with pytest.raises((OSError, ValueError), match=failure_command):
-                skill_updates.land(layout=layout, run_id="run-1")
+                skill_landing.land(layout=layout, run_id="run-1")
 
         assert target.read_text(encoding="utf-8") == "old\n", failure_command
         assert (
@@ -502,13 +529,13 @@ def test_a_fault_is_recorded_in_the_run_before_it_is_raised(tmp_path, monkeypatc
     project, target, layout = _project(tmp_path)
     _proposal(layout, [{"path": ".claude/commands/reference.md", "check_id": "C-1",
                         "content": "learned\n"}])
-    real_git = skill_updates._git
-    monkeypatch.setattr(skill_updates, "_git", lambda root, *args, **kwargs: (
+    real_git = skill_landing._git
+    monkeypatch.setattr(skill_landing, "_git", lambda root, *args, **kwargs: (
         subprocess.CompletedProcess(args, 1, "", "commit-msg hook refused")
         if args and args[0] == "commit" else real_git(root, *args, **kwargs)))
 
     with pytest.raises(ValueError, match="commit-msg hook refused"):
-        skill_updates.land(layout=layout, run_id="run-1")
+        skill_landing.land(layout=layout, run_id="run-1")
 
     recorded = json.loads(
         (Path(layout.runs_dir) / "run-1" / "artifacts" / "skill-growth-apply.json")
@@ -551,7 +578,7 @@ def test_retry_finishes_a_transaction_interrupted_after_the_expected_write(tmp_p
     )
     target.write_text("learned\n", encoding="utf-8")
 
-    result = skill_updates.land(layout=layout, run_id="run-1")
+    result = skill_landing.land(layout=layout, run_id="run-1")
 
     assert result.applied == (".claude/commands/reference.md",)
     assert target.read_text(encoding="utf-8") == "learned\n"
@@ -572,7 +599,7 @@ def test_producer_and_lander_reject_noncanonical_or_missing_destinations(tmp_pat
         _proposal(layout, [{"path": relative, "check_id": "C-1", "content": "learned\n"}])
 
         with pytest.raises(ValueError, match="existing command skill"):
-            skill_updates.land(layout=layout, run_id="run-1")
+            skill_landing.land(layout=layout, run_id="run-1")
 
 
 def test_producer_and_lander_reject_duplicate_canonical_destination(tmp_path):
@@ -581,4 +608,4 @@ def test_producer_and_lander_reject_duplicate_canonical_destination(tmp_path):
     _proposal(layout, [proposal, dict(proposal)])
 
     with pytest.raises(ValueError, match="duplicated"):
-        skill_updates.land(layout=layout, run_id="run-1")
+        skill_landing.land(layout=layout, run_id="run-1")

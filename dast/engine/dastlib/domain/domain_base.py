@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    ValidationError,
     model_serializer,
     model_validator,
 )
@@ -303,3 +304,11 @@ class ArtifactModel(BaseModel):
             nested = _model_types(field.annotation)
             redacted[key] = redacted_value(value, redact, nested[0] if nested else None)
         return redacted
+
+
+def refused_fields(error: ValidationError, whole: str) -> str:
+    """Each field a model refused, with the message of the rule it broke; `whole` names the model itself.
+
+    The input is not added, though a validator's own message may quote it.
+    """
+    return "; ".join(f"{'.'.join(map(str, row['loc'])) or whole}: {row['msg']}" for row in error.errors())

@@ -102,19 +102,19 @@ The declaration does not say these, because they are the engine's own:
 The exporter never parses prose, references, or curl commands to manufacture a structured field, and never
 rewrites an authored value to make it fit. A value the platform cannot store is a defect in how the finding
 was generated, and the authoring gate refuses it while its author is still in session. A finding stored before
-that gate existed is excluded under `INVALID_FIELD_VALUE`. That code reaches the run's own repair path, which
+that gate existed is excluded, an over-width value under `INVALID_FIELD_VALUE`. That code reaches the run's own repair path, which
 may rewrite only the structured integration fields — so an over-width `service`, `component_name`,
 `component_version` or `vulnerability_ids` entry is repaired and re-exported, while an over-width `title`,
 `severity` or `cvssv3` is a conclusion a repair may not touch and stays an exclusion for a person to settle.
 A repair shortens the value in place: the finding's prose is already published and immutable to it.
 
-Two kinds of value are unstorable. One is wider than its column, which the authoring gate names in the
-refusal it raises; the printout states every declared column width.
+Two kinds of value are unstorable, and the authoring gate refuses both by field name. One is wider than its
+column; the printout states every declared column width.
 The other is a NUL character, which no column stores — the unbounded prose fields included. A finding
 picks one up by quoting a raw response byte, so an author replaces the byte with a printable placeholder
-in the same way a secret is replaced. A NUL excludes its own finding under `CURATED_REPORT_INVALID`
-rather than refusing the whole report, which is what it would cost at import; that code is not the repair
-path's, because a NUL can sit in the finding's own prose, which a repair may not rewrite.
+in the same way a secret is replaced. In a stored finding a NUL excludes that finding under
+`CURATED_REPORT_INVALID` rather than refusing the whole report, which is what it would cost at import. The run's
+repair job replaces one in a structured integration field; in any other field it stays an exclusion.
 
 ## Envelope metadata and import mapping
 

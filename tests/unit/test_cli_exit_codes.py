@@ -156,7 +156,7 @@ def test_apply_skill_growth_refuses_a_torn_proposal_instead_of_raising_at_its_ca
 
 def test_apply_skill_growth_reports_a_git_fault_as_a_refusal_not_a_traceback(isolated_dast, capsys, monkeypatch):
     """A git fault while landing is one of the faults `land` records, so the re-attempt answers it with 4."""
-    from dastlib.run import skill_updates
+    from dastlib.run import skill_landing
     from git import InvalidGitRepositoryError
 
     runtime = isolated_dast.load_runtime()
@@ -165,7 +165,7 @@ def test_apply_skill_growth_reports_a_git_fault_as_a_refusal_not_a_traceback(iso
     def no_repository(*_args):
         raise InvalidGitRepositoryError("/corpus")
 
-    monkeypatch.setattr(skill_updates, "_land", no_repository)
+    monkeypatch.setattr(skill_landing, "_land", no_repository)
 
     assert isolated_dast.load_command("apply-skill-growth", runtime)(
         Namespace(cmd="apply-skill-growth", run_id=run_id)) == 4

@@ -70,8 +70,8 @@ def _report(guard, planned, reserved):
 
 def subprocess_free_main(guard, plan, capsys=None):
     """Run the guard's own entry point and return what it printed."""
-    import io
     import contextlib
+    import io
 
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):

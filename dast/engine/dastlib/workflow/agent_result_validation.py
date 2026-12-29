@@ -9,20 +9,18 @@ from pydantic import ValidationError
 
 from dastlib.domain import agent_execution_models, runbook_artifact_models, workflow_models
 from dastlib.domain.agent_execution_models import AgentOutcome, RequirementOutcome, is_package_name
+from dastlib.domain.domain_base import refused_fields
 from dastlib.domain.operation_models import SessionWait
 from dastlib.workflow.agent_result_models import AgentResultInvalid, HeldAgentDecision
 
 
 def parse_structured_result(model, raw, *, contract_name, extra="forbid"):
-    """Apply the declared model without guessing missing fields or disclosing invalid inputs."""
+    """Apply the declared model without guessing missing fields."""
     try:
         return model.model_validate(raw, extra=extra)
     except ValidationError as error:
-        problems = "; ".join(
-            f"{'/'.join(map(str, issue['loc']))}: {issue['msg']} [{issue['type']}]"
-            for issue in error.errors(include_input=False, include_context=False)
-        )
-        raise AgentResultInvalid(f"structured result does not satisfy {contract_name}: {problems}") from None
+        raise AgentResultInvalid(
+            f"structured result does not satisfy {contract_name}: {refused_fields(error, 'result')}") from None
 
 
 def without_runbook_surplus(raw, contract_name):

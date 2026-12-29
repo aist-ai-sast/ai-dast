@@ -6,7 +6,7 @@ import dataclasses
 import os
 from typing import Any
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
 from dastlib.domain.workflow_models import (
     AgentContractName,
@@ -115,7 +115,7 @@ def _skill_growth_subjects(store, run_id):
             runs_dir=store.runs_dir,
             project_root=store.project_root,
             run_id=run_id,
-            payload=kernel_mod.json_file_or_default(run_folder.skill_growth_file(store.runs_dir, run_id), None),
+            growth=skill_updates_mod.stored_growth(store.runs_dir, run_id),
         )
     except ValueError:
         # The closer's own required-output gate refuses the same artifact by the same rule, so the run
@@ -132,9 +132,8 @@ SKILL_GROWTH_KEY = "skill-growth-artifact"
 
 
 def _skill_audit_job(path):
-    job_id = skill_updates_mod.audit_job_id(path)
     return WorkflowJob(
-        job_id=job_id,
+        job_id=skill_updates_mod.audit_job_id(path),
         concurrency_key=SKILL_GROWTH_KEY,
         agent_contract=AgentContractName.SKILL_AUDIT,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,

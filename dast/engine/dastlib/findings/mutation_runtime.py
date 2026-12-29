@@ -28,6 +28,7 @@ from dastlib.domain import (
     check_result_models as check_result_models_mod,
     finding_models as finding_models_mod,
 )
+from dastlib.findings import aist_validation as aist_validation_mod
 from dastlib.findings.authored_artifact_store import (
     republish_production_status,
     store_change_analysis,
@@ -96,9 +97,7 @@ def _authored_finding(shape, payload):
 
 
 def _finding_signals_valid(finding):
-    errors = finding_models_mod.integration_signal_errors(finding) + finding_models_mod.authored_vocabulary_errors(
-        finding
-    )
+    errors = aist_validation_mod.authoring_errors(finding)
     for error in errors:
         print(f"set-finding: {error}", file=sys.stderr)
     return not errors

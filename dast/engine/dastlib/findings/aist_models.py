@@ -13,6 +13,15 @@ from dastlib.domain import (
 )
 
 
+class ExcludedFinding(BaseModel):
+    """One finding the delivery left out: what it came from, when that is known, and why."""
+
+    finding_ref: str | None = None
+    check_id: str | None = None
+    #: `ExclusionCode` values; a report written by an earlier version may hold one no longer issued.
+    validation_codes: list[str]
+
+
 class RunMetadata(BaseModel):
     """Run metadata embedded in an export envelope."""
 
@@ -38,7 +47,7 @@ class RunMetadata(BaseModel):
     operator_actions: list | None = None
     operator_actions_total: int | None = None
     operator_actions_truncated: bool | None = None
-    excluded_findings: list | None = None
+    excluded_findings: list[ExcludedFinding] | None = None
     excluded_findings_total: int | None = None
     excluded_findings_truncated: bool | None = None
 

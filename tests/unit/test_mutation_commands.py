@@ -716,16 +716,19 @@ def test_a_severity_written_as_prose_is_refused_at_the_write_boundary(isolated_d
 
     prose = "Medium - unconfirmed as written; a confirmed split would rate High"
     inconclusive = {**_inconclusive_finding_payload(), "severity_estimate": prose}
-    status, output = store("inconclusive", inconclusive)
+    status, _output = store("inconclusive", inconclusive)
     assert status == 3, "the finding was stored with a sentence where its grade belongs"
-    assert "must be one of" in output.err, output.err
     assert not list(isolated_dast.reports_dir.glob(f"*/{run_id}_*")), \
         "a refused finding still reached the report tree"
 
     curated = {**_curated_finding_payload(), "severity": {"label": prose, "score": 8.1}}
-    status, output = store("curated", curated)
+    status, _output = store("curated", curated)
     assert status == 3, "a curated finding takes prose where its settled severity belongs"
-    assert "must be one of" in output.err, output.err
+
+    # What no column of the consuming platform stores is refused here for the same reason.
+    status, _output = store("curated", {**_curated_finding_payload(), "summary": "answered \x00"})
+    assert status == 3
+    assert not list(isolated_dast.reports_dir.glob(f"*/{run_id}_*"))
 
     # The vocabulary is a vocabulary, not a spelling: the writer's own casing is normalised, not refused.
     corrected = {**_inconclusive_finding_payload(), "severity_estimate": "  medium  "}

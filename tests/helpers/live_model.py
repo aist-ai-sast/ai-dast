@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from dastlib import model_acceptance
 from dastlib.domain.claude_models import ModelProvider
+from dastlib.domain.workflow_models import JobStatus
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.run import runner_jobs, runner_operation
 from dastlib.scenarios import registry as scenarios
@@ -82,7 +83,7 @@ def recorded_corrections():
         yield refused
 
 
-def run_live_job(runtime, store, run_id, job_id, spec, redactor):
+def run_live_job(runtime, store, run_id, job_id, spec, redactor, *, settled=(JobStatus.COMPLETED,)):
     """Drive only the selected existing job contract, using the deployed model/result/operation owners.
 
     A result the host sent back for correction fails here even when the correction was accepted: that turn is
@@ -114,10 +115,10 @@ def run_live_job(runtime, store, run_id, job_id, spec, redactor):
             )
         assert not refused, refused
         job = next(row for row in store.ledger(run_id).jobs if row.job_id == job_id)
-        if job.status == "completed":
+        if job.status in settled:
             return job
         failure = Path(run_directory, job.error_ref).read_text(encoding="utf-8") if job.error_ref else outcome.detail
-        assert job.status == "waiting", (job.status, failure)
+        assert job.status == JobStatus.WAITING, (job.status, failure)
         assert operations.next_action(store, run_id).job_id == job_id
         runner_operation.execute(store, run_id, job_id, job.claim_token, attempt=job.attempt, layout=layout)
     pytest.fail(f"{job_id} did not settle after its isolated operations")

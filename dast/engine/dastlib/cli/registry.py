@@ -130,7 +130,7 @@ from dastlib.run import (
     driver_authority as driver_authority_mod,
     plan_state as _plan_state_mod,
     repair as repair_mod,
-    skill_updates as _skill_updates_mod,
+    skill_landing as _skill_landing_mod,
 )
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
@@ -144,7 +144,7 @@ from dastlib.workflow import (
 from dastlib.workflow.engine_models import DecisionKind, DispatchRefusal
 
 plan_state_mod = _plan_state_mod
-skill_updates_mod = _skill_updates_mod
+skill_landing_mod = _skill_landing_mod
 
 
 @dataclass(frozen=True)

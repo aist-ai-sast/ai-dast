@@ -289,7 +289,8 @@ def fail_recovered_job(project_root, scan_run_dir, decision: RecoveredJobClaim, 
                 layout=job_layout(project_root, scan_run_dir), decision=held, raw_result=response,
             )
             return
-    except (OSError, ValueError, workflow_store_mod.JobConflict, workflow_store_mod.JobInvalid) as error:
+    except (OSError, ValueError, session_sandbox_mod.SandboxUnavailable, workflow_store_mod.JobConflict,
+            workflow_store_mod.JobInvalid) as error:
         logger.warning("run %s: retained answer for %s could not be replayed: %s",
                        decision.run_id, decision.job_id, error)
     _fail_claim(

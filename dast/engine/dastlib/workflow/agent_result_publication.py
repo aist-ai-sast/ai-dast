@@ -67,6 +67,7 @@ from dastlib.workflow.agent_result_models import (
     AppliedContractResult,
     PreparedRunbookPublication,
 )
+from dastlib.workflow.errors import JobInvalid
 from dastlib.workflow.result_identity import validates_production
 
 
@@ -577,33 +578,33 @@ def _apply_skill_revision(context, payload, prepared):
 
 
 def _prepared_repair(context, payload, _additional_scope):
-    repair_result = payload.repair_result.model_dump(mode="json")
-    publications = repair_mod.validate_staged_candidates(
-        context.store,
-        context.run_id,
-        context.job,
-        repair_result,
-    )
-    authorized = {str(value) for value in getattr(context.job, "repair_destinations", ()) if value}
-    if not authorized or {row.destination for row in publications} != authorized:
-        raise AgentResultInvalid("repair publications do not match the engine-authorized destinations")
-    return repair_result
+    # Judged as it will be stored and published: a redaction marker can be longer than what it replaces.
+    repair_result = context.redactor.payload(payload.repair_result.model_dump(mode="json"))
+    try:
+        return repair_mod.judge_handed_in(
+            context.store, context.run_id, context.job, repair_result, redactor=context.redactor)
+    except repair_mod.RepairPublicationError as error:
+        raise AgentResultInvalid(str(error)) from error
 
 
 def _apply_repair(context, _payload, prepared):
+    settlement = prepared.model_dump(mode="json")
     result_path, _error_path = repair_staging_mod.submission_paths(
         context.layout.runs_dir,
         context.run_id,
         context.job_id,
         context.job.session_attempts.start,
     )
-    store_redacted_json(result_path, prepared, context.redactor)
-    context.store.complete(
-        context.run_id,
-        context.job_id,
-        context.job.claim_token,
-        JobSettlement.model_validate(prepared),
-    )
+    store_redacted_json(result_path, settlement, context.redactor)
+    try:
+        context.store.complete(
+            context.run_id,
+            context.job_id,
+            context.job.claim_token,
+            JobSettlement.model_validate(settlement),
+        )
+    except JobInvalid as error:
+        raise AgentResultInvalid(str(error)) from error
     return AppliedContractResult(status=JobStatus.PUBLICATION_PENDING)
 
 

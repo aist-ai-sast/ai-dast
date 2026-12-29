@@ -10,7 +10,7 @@ from dastlib import aist_export as aist_export_mod
 from dastlib.cli import commands as cli_commands
 from dastlib.domain.triage_models import StatusKind
 from dastlib.gateway import commands as integrator_commands_mod, supervisor as gateway_supervisor_mod
-from dastlib.run import skill_updates as skill_updates_mod
+from dastlib.run import skill_landing as skill_landing_mod
 from dastlib.triage import commands as triage_commands_mod
 
 
@@ -151,8 +151,8 @@ def run_apply_skill_growth(args, runtime):
     call for different work: a preserved landing waits on the tree, a fault waits on a fix.
     """
     try:
-        result = skill_updates_mod.land(layout=runtime.layout, run_id=args.run_id)
-    except skill_updates_mod.land_faults() as fault:
+        result = skill_landing_mod.land(layout=runtime.layout, run_id=args.run_id)
+    except skill_landing_mod.land_faults() as fault:
         print(f"skill growth could not be settled: {type(fault).__name__}: {fault}", file=sys.stderr)
         return 4
     print(json.dumps(result.to_dict(), sort_keys=True))

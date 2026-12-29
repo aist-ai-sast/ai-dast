@@ -624,6 +624,20 @@ def test_a_queue_update_dedups_and_lets_a_removal_beat_an_add_in_the_same_call(t
     assert [(job.queue_item, job.status) for job in store.ledger(run_id).jobs] == [("keep", "pending")]
 
 
+def test_an_item_whose_job_failed_once_keeps_that_job_when_it_is_queued_again(tmp_path):
+    """A second job beside one the run still retries works the same item twice, each with its own retries."""
+    runs_dir, run_id = _runs(tmp_path)
+    store = _store(runs_dir)
+    store.update_queues(run_id, {"verify": QueueDelta.requested(add=["candidate"])})
+    claimed = store.claim(run_id, "runner")
+    store.fail(run_id, claimed.job_id, claimed.claim_token, {"detail": "the session was cut off"},
+               cause=FailureCause(execution=ExecutionFailure()))
+
+    store.update_queues(run_id, {"verify": QueueDelta.requested(add=["candidate"])})
+
+    assert [(job.job_id, job.status) for job in store.ledger(run_id).jobs] == [(claimed.job_id, "failed")]
+
+
 def test_queue_items_preserve_the_exact_verdict_item(tmp_path):
     """Derived queues address verdicts by exact item, so normalization must not silently redirect work."""
     runs_dir, run_id = _runs(tmp_path)

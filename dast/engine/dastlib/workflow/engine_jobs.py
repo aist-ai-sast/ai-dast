@@ -260,6 +260,22 @@ CORE_JOBS = (
 SKILL_AUDIT_PHASE = next(row.phase for row in CORE_JOBS if row.job_id == SKILL_GROWTH_JOB)
 
 
+def repair_job(runs_dir, run_id, **work) -> WorkflowJob:
+    """One repair the engine asks for: `work` states what to repair, and the rest is the same for every repair.
+
+    It declares no outputs: what it must hand in is a candidate for each of its `repair_destinations`.
+    """
+    return WorkflowJob(
+        agent_contract=AgentContractName.REPAIR,
+        agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
+        origin=JobOrigin.ENGINE,
+        repair_scope=workflow_models_mod.REPAIR_SCOPE,
+        concurrency_key=f"repair:{run_id}",
+        **facts_mod.authority(runs_dir, run_id).job_fields(),
+        **work,
+    )
+
+
 def core_jobs(authority, facts, *, phase=""):
     """One projection for universal work in the scheduler and operator queue."""
     return tuple(

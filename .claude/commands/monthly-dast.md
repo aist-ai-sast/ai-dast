@@ -97,8 +97,12 @@ it is still ahead of you. Act only on what the driver returns:
   `{"outcome": "failed", "detail": "<what stopped it>"}`.
 - An attended `repair` handout is work this session cannot settle: its staged candidates live in a
   directory only a spawned session creates, so `workflow-apply` refuses. Report that to the operator and
-  stop; re-running the settle refuses again, and failing the job has the dispatcher mint a fresh repair
-  job on the next attach.
+  stop; re-running the settle refuses again. When the operator chooses to fail it, `workflow-fail` takes a
+  `--result` that carries only `{"repair_terminal_issue": {"classification": "engine_defect", "impact":
+  "audit", "error": "<what stopped it>", "action": "<what the operator does next>", "authority_boundary":
+  "<why this session may not repair it>"}}`, with `impact` `findings` when the repair is of a finding report. The
+  dispatcher then mints a fresh repair of decision traces on a later attach, until their retry bound; a report is
+  given to one repair only, and stays out of the delivery.
 - Reach for an interactive command only where you are recording something outside the driver loop
   rather than answering a handed-out job — `dast set-finding` and `dast set-inconclusive-finding` for a
   finding authored outside any job, `dast set-decision` for that finding's decision trace, which the

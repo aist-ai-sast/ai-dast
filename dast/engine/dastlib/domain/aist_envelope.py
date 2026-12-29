@@ -23,6 +23,7 @@ here for a person to compare.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Annotated, Any, get_args, get_origin
 
 from pydantic import BaseModel, Field
@@ -208,6 +209,29 @@ def project(finding: BaseModel) -> dict[str, Any]:
     return projected
 
 
+class ExclusionCode(StrEnum):
+    """Why the delivery left a finding out, as the integration declares it."""
+
+    CHECK_PROVENANCE_INVALID = "CHECK_PROVENANCE_INVALID"
+    CURATED_REPORT_AMBIGUOUS = "CURATED_REPORT_AMBIGUOUS"
+    CURATED_REPORT_INVALID = "CURATED_REPORT_INVALID"
+    CURATED_REPORT_MISSING = "CURATED_REPORT_MISSING"
+    INVALID_FIELD_VALUE = "INVALID_FIELD_VALUE"
+    MISSING_REQUIRED_FIELD = "MISSING_REQUIRED_FIELD"
+    UNDECLARED_FIELD = "UNDECLARED_FIELD"
+
+
+class Refusal(str):
+    """What is wrong with a finding, in words its author can act on, with the code it is excluded under."""
+
+    code: ExclusionCode
+
+    def __new__(cls, detail: str, code: ExclusionCode):
+        refusal = super().__new__(cls, detail)
+        refusal.code = code
+        return refusal
+
+
 def authored_width_errors(finding: BaseModel) -> list[str]:
     """Every authored value wider than the column its envelope field is stored in.
 
@@ -268,8 +292,8 @@ def contract(shapes: dict[str, type[BaseModel]]) -> dict:
     return dict(sorted(fields.items()))
 
 
-def nul_errors(payload: dict) -> list[str]:
-    """Every published string carrying a NUL, which no column on the consuming platform stores.
+def nul_errors(payload: dict) -> list[Refusal]:
+    """Every string in `payload` carrying a NUL, which no column on the consuming platform stores.
 
     Walks nested lists and mappings, because the fields that quote a raw response byte are the
     list-valued ones — an impact bullet, a reproduction step's request, a reference, an endpoint path —
@@ -284,7 +308,8 @@ def nul_errors(payload: dict) -> list[str]:
     def walk(value, path):
         if isinstance(value, str):
             if "\x00" in value:
-                errors.append(f"field holds a NUL: {path}, which the platform stores in no column")
+                errors.append(Refusal(f"field holds a NUL: {path}, which the platform stores in no column; "
+                                      "write it visibly, as ^@", ExclusionCode.CURATED_REPORT_INVALID))
         elif isinstance(value, dict):
             for key in sorted(value):
                 walk(value[key], f"{path}.{key}" if path else str(key))
@@ -296,21 +321,20 @@ def nul_errors(payload: dict) -> list[str]:
     return errors
 
 
-def width_errors(payload: dict, widths: dict[str, int]) -> list[str]:
-    """Every value in `payload` the platform could not store, named with its field and both lengths.
-
-    The message leads with a stable marker so a caller classifying errors by code does not have to
-    match on its prose.
-    """
+def width_errors(payload: dict, widths: dict[str, int]) -> list[Refusal]:
+    """Every value in `payload` the platform could not store, named with its field and both lengths."""
     errors = []
     for name, limit in sorted(widths.items()):
         value = payload.get(name)
         if isinstance(value, str) and len(value) > limit:
-            errors.append(f"field too long: {name} is {len(value)} characters, and at most {limit} are stored")
+            errors.append(
+                Refusal(f"field too long: {name} is {len(value)} characters, and at most {limit} are stored",
+                        ExclusionCode.INVALID_FIELD_VALUE))
     for index, identifier in enumerate(payload.get("vulnerability_ids") or ()):
         if isinstance(identifier, str) and len(identifier) > CVE_WIDTH:
-            errors.append(
+            errors.append(Refusal(
                 f"field too long: vulnerability_ids[{index}] is {len(identifier)} characters, "
-                f"and at most {CVE_WIDTH} are stored"
-            )
+                f"and at most {CVE_WIDTH} are stored",
+                ExclusionCode.INVALID_FIELD_VALUE,
+            ))
     return errors

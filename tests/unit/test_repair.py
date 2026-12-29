@@ -2,12 +2,16 @@ import hashlib
 import json
 import os
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 from dastlib import finding_sidecar, report_tree, run_folder, secret_scrub
 from dastlib.domain import check_result_models
 from dastlib.domain.workflow_models import REPAIR_SCOPE, ExecutionFailure, FailureCause, WorkflowJob
+from dastlib.registry.target_spec import TargetSpec
 from dastlib.run import lifecycle, repair, repair_staging, session_sandbox
+from dastlib.run.runner_models import PreparedJobDecision
+from dastlib.workflow import agent_input, agent_input_context, agent_input_projection, engine
 from dastlib.workflow.store import JobInvalid, WorkflowStore
 
 from tests.conftest import result_identity
@@ -27,6 +31,26 @@ class _Redactor:
 def test_a_repair_staging_directory_stays_inside_its_run(tmp_path):
     with pytest.raises(ValueError):
         repair_staging.staging_dir(str(tmp_path / "runs"), "run-1", "../source", 1)
+
+
+def test_a_repair_is_staged_inside_a_run_directory_shared_with_the_gateway(tmp_path):
+    """A gateway's run directories carry the set-group-ID bit, and what is created in them inherits it."""
+    work = tmp_path / "runs" / "run-1" / "work"
+    work.mkdir(parents=True)
+    work.chmod(0o2770)
+
+    stage = repair_staging.secure_staging_dir(str(tmp_path / "runs"), "run-1", "repair-1", 1, create=True)
+
+    assert os.stat(stage).st_mode & 0o077 == 0
+
+
+def test_a_repair_staging_directory_another_account_can_enter_is_refused(tmp_path):
+    staging = tmp_path / "runs" / "run-1" / "work" / "repair-staging"
+    staging.mkdir(parents=True)
+    staging.chmod(0o2750)
+
+    with pytest.raises(session_sandbox.SandboxUnavailable):
+        repair_staging.secure_staging_dir(str(tmp_path / "runs"), "run-1", "repair-1", 1, create=True)
 
 
 def test_repair_sandbox_rejects_a_preplanted_staging_symlink(tmp_path):
@@ -97,6 +121,7 @@ def _completed_repair(
     destination="",
     initial_publication=True,
     continued=False,
+    required_outputs=(),
 ):
     runs = tmp_path / "runs"
     reports = tmp_path / "reports"
@@ -135,6 +160,7 @@ def _completed_repair(
             phase="8",
             repair_scope=REPAIR_SCOPE,
             repair_destinations=[destination],
+            required_outputs=list(required_outputs),
             agent_contract="repair",
             agent_execution_version=1,
         ),
@@ -154,7 +180,6 @@ def _completed_repair(
     before_sha256 = hashlib.sha256(published.read_bytes()).hexdigest() if initial_publication else "absent"
     result = {
         "outcome": "settled",
-        "outputs": [],
         "repair_publications": [
             {
                 "staged_path": "candidate.json",
@@ -206,18 +231,106 @@ def test_completed_repair_is_validated_and_atomically_published_with_audit(tmp_p
 
 def test_a_continued_repair_publishes_what_its_session_staged_before_it_was_cut_off(tmp_path):
     """The session is told to build on what it already wrote, so the host looks where it wrote it."""
-    store, run_id, claimed, publisher, _published = _completed_repair(
+    store, run_id, claimed, publisher, published = _completed_repair(
         tmp_path, candidate=_primary_finding(), previous={**_primary_finding(), "cwe": 0}, continued=True)
     assert (claimed.attempt, claimed.session_attempt) == (2, 1)
-    manifest = [{"staged_path": "candidate.json", "destination": claimed.repair_destinations[0],
-                 "before_sha256": "0" * 64, "reason": "regenerate"}]
-    assert repair.validate_staged_candidates(
-        store, run_id, claimed, {"outcome": "settled", "outputs": [], "repair_publications": manifest})
+    assert repair.judge_handed_in(
+        store, run_id, claimed, _handed_in(claimed, published), redactor=_Redactor())
 
     committed = repair.commit_completed(
         store, run_id, claimed.job_id, claimed.attempt, redactor=_Redactor(), publish_primary=publisher)
 
     assert len(committed.publications) == 1
+
+
+def _handed_in(claimed, published):
+    return {"outcome": "settled", "repair_publications": [{
+        "staged_path": "candidate.json", "destination": claimed.repair_destinations[0],
+        "before_sha256": hashlib.sha256(published.read_bytes()).hexdigest(), "reason": "regenerate"}]}
+
+
+@pytest.mark.parametrize("candidate", [
+    _primary_finding(payload="CONNECT\n\n\x00"),
+    _primary_finding(summary="Another conclusion"),
+])
+def test_a_repair_that_could_not_be_published_is_refused_when_it_is_handed_in(tmp_path, candidate):
+    """A refusal after its session has gone leaves nobody to answer it, and the run stops on it."""
+    store, run_id, claimed, _publisher, published = _completed_repair(
+        tmp_path, candidate=candidate, previous={**_primary_finding(), "cwe": 0})
+
+    with pytest.raises(repair.RepairPublicationError):
+        repair.judge_handed_in(
+            store, run_id, claimed, _handed_in(claimed, published), redactor=_Redactor())
+
+
+def test_a_repair_is_told_what_is_wrong_with_the_report_it_was_given(tmp_path):
+    """The run records which report was left out; its session has to know why to correct it."""
+    def told(root, stored, *, rendered):
+        store, run_id, claimed, _publisher, published = _completed_repair(root, candidate=stored)
+        if rendered:
+            published.with_suffix(".html").write_text("<html></html>", encoding="utf-8")
+        return _packet(root, store, run_id, claimed).validation_failures
+
+    assert len(told(tmp_path / "refused", _primary_finding(payload="CONNECT\n\n\x00"), rendered=True)) == 1
+    assert len(told(tmp_path / "unpublished", _primary_finding(), rendered=False)) == 1
+    assert told(tmp_path / "deliverable", _primary_finding(), rendered=True) == ()
+
+
+@pytest.mark.parametrize("initial_publication", [True, False])
+def test_a_repair_built_from_its_own_packet_is_accepted(tmp_path, initial_publication):
+    corrected = _primary_finding()
+    store, run_id, claimed, _publisher, _published = _completed_repair(
+        tmp_path, candidate=corrected, previous={**corrected, "cwe": 0}, initial_publication=initial_publication)
+    packet = _packet(tmp_path, store, run_id, claimed)
+    (record,) = packet.authoritative_source.records
+    changed = {field for field in corrected if corrected[field] != record.current[field]}
+
+    assert changed == {"cwe"}
+    assert changed <= set(packet.repairable_fields)
+    assert repair.judge_handed_in(store, run_id, claimed, {
+        "outcome": "settled", "repair_publications": [{
+            "staged_path": "candidate.json", "destination": record.ref, "before_sha256": record.before_sha256,
+            "reason": "name the weakness"}]}, redactor=_Redactor())
+
+
+def test_a_repair_session_starts_from_the_reports_its_own_packet_carries(tmp_path):
+    """The engine adds sections of its own to a packet, and a repair of traces carries no report."""
+    stored = _primary_finding(payload="CONNECT\n\n\x00")
+    report = _completed_repair(tmp_path / "report", candidate=stored)
+    traces = _decision_repair(tmp_path / "traces", candidate_for=lambda _key: [],
+                              authorized_key="api.example.test|Finding One", existing_traces=[])
+
+    staged = _handed_out(tmp_path / "report", *report[:3]).reports_to_repair()
+
+    assert staged == {report[4].name: stored}
+    assert _handed_out(tmp_path / "traces", *traces[:3]).reports_to_repair() == {}
+
+
+def _handed_out(root, store, run_id, claimed):
+    """The decision a runner is given for this repair, with the packet the engine builds for it."""
+    contract = root / ".claude" / "commands" / "scenario-blackbox.md"
+    contract.parent.mkdir(parents=True)
+    contract.write_text("# Scenario\n", encoding="utf-8")
+    pathlib.Path(run_folder.workflow_launch_file(store.runs_dir, run_id)).write_text(
+        json.dumps({"run_id": run_id, "target": "program", "mode": "attended"}), encoding="utf-8")
+    invocation = agent_input.build_agent_invocation(
+        decision=engine.Decision(
+            kind="RUN_AGENT", run_id=run_id, phase=claimed.phase, job_id=claimed.job_id, attempt=claimed.attempt,
+            claim_token=claimed.claim_token, agent_contract=claimed.agent_contract),
+        job=claimed, target_spec=TargetSpec.from_mapping({"name": "program", "scenario_type": "blackbox"}),
+        runs_dir=store.runs_dir, project_root=str(root), reports_dir=store.reports_dir,
+        scenario=SimpleNamespace(scenario_type="blackbox", contract=".claude/commands/scenario-blackbox.md"),
+        session_read_boundary=(), redactor=secret_scrub.ProjectRedactor((), ()))
+    return PreparedJobDecision(
+        run_id=run_id, job_id=claimed.job_id, attempt=claimed.attempt, claim_token=claimed.claim_token,
+        agent_contract=claimed.agent_contract, agent_profile=invocation.agent_profile,
+        agent_input=invocation.agent_input, result_schema=invocation.result_schema, work_order=claimed)
+
+
+def _packet(root, store, run_id, claimed):
+    return agent_input_projection.project_repair(agent_input_context._Projection(
+        runs_dir=store.runs_dir, run_id=run_id, project_root=str(root), reports_dir=store.reports_dir,
+        boundary=(), target_spec=None), claimed).context
 
 
 def _adequate_trace(conclusion):
@@ -283,7 +396,6 @@ def _decision_repair(tmp_path, *, candidate_for, authorized_key, existing_traces
         claimed.claim_token,
         {
             "outcome": "settled",
-            "outputs": ["decision-traces"],
             "repair_publications": [
                 {
                     "staged_path": "decisions.json",
@@ -375,6 +487,10 @@ def test_repair_recovers_a_missing_primary_from_its_unique_report_writer_source(
         previous=source,
         initial_publication=False,
     )
+
+    # Another check reported the same item on the same asset; its report is filed under its own verdict.
+    (tmp_path / "runs" / run_id / "_finding_other_check.json").write_text(
+        json.dumps({**source, "source_verdict_id": "other-verdict"}), encoding="utf-8")
 
     committed = repair.commit_completed(
         store, run_id, claimed.job_id, claimed.attempt, redactor=_Redactor(), publish_primary=publisher
@@ -603,7 +719,6 @@ def test_workflow_repair_commit_recovers_the_primary_through_its_real_owner(
         claimed.claim_token,
         {
             "outcome": "settled",
-            "outputs": [],
             "repair_publications": [
                 {
                     "staged_path": "candidate.json",
@@ -711,13 +826,31 @@ def test_publication_pending_result_cannot_inject_a_repair_commit_on_disk(tmp_pa
     result = json.loads(result_path.read_text(encoding="utf-8"))
     result["repair_commit"] = {
         "version": 1,
-        "publications": [{"destination": claimed.repair_destinations[0]}],
+        "committed_at": "2026-12-29T10:56:14Z",
+        "publications": [{
+            "destination": claimed.repair_destinations[0], "before_sha256": "absent", "after_sha256": "absent",
+            "diff": "", "reason": "forged publication"}],
     }
     result_path.write_text(json.dumps(result), encoding="utf-8")
 
     with pytest.raises(repair.RepairPublicationError, match="forged repair_commit"):
         repair.commit_completed(store, run_id, claimed.job_id, claimed.attempt, redactor=_Redactor())
     assert not (tmp_path / "runs" / run_id / "generic-aist-report.json").exists()
+
+
+def test_a_repair_an_earlier_engine_left_open_is_published(tmp_path):
+    """Its job declared an output and its recorded result named it; what it owes is still only its candidate."""
+    store, run_id, claimed, publisher, published = _completed_repair(
+        tmp_path, candidate=_primary_finding(), previous={**_primary_finding(), "cwe": 0},
+        required_outputs=["finding-repair-result"])
+    result_path = tmp_path / "runs" / run_id / "work" / "results" / "repair-phase-8-audit-1.json"
+    recorded = json.loads(result_path.read_text(encoding="utf-8"))
+    result_path.write_text(json.dumps({**recorded, "outputs": ["finding-repair-result"]}), encoding="utf-8")
+
+    repair.commit_completed(
+        store, run_id, claimed.job_id, claimed.attempt, redactor=_Redactor(), publish_primary=publisher)
+
+    assert json.loads(published.read_text(encoding="utf-8"))["cwe"] == _primary_finding()["cwe"]
 
 
 def test_repair_redacts_the_payload_before_publication_validation_hash_and_diff(tmp_path):
@@ -762,22 +895,20 @@ def test_repair_refuses_source_destination_and_never_writes_it(tmp_path):
     assert not (tmp_path / "runs" / run_id / "source.py").exists()
 
 
-def test_repair_manifest_rejects_traversal_before_job_completion(tmp_path):
-    with pytest.raises(repair.RepairPublicationError, match="contained relative path"):
-        repair.validate_result_manifest(
-            {
-                "outcome": "settled",
-                "outputs": [],
-                "repair_publications": [
-                    {
-                        "staged_path": "../decisions.json",
-                        "destination": "generic-aist-report.json",
-                        "before_sha256": "absent",
-                        "reason": "escape",
-                    }
-                ],
-            }
-        )
+def test_a_repair_writes_nothing_for_a_destination_it_was_not_given(tmp_path):
+    """The program folders of the report tree are the programs a report lists."""
+    store, run_id, claimed, _publisher, _published = _completed_repair(
+        tmp_path, candidate=_primary_finding(), initial_publication=False)
+    answer = {"outcome": "settled", "repair_publications": [{
+        "staged_path": "candidate.json", "destination": claimed.repair_destinations[0],
+        "before_sha256": "absent", "reason": "publish it"}]}
+    assert repair.judge_handed_in(store, run_id, claimed, answer, redactor=_Redactor())
+    answer["repair_publications"][0]["destination"] = "finding-reports/invented/x.json"
+
+    with pytest.raises(repair.RepairPublicationError):
+        repair.judge_handed_in(store, run_id, claimed, answer, redactor=_Redactor())
+
+    assert not (tmp_path / "reports" / "invented").exists()
 
 
 def test_typed_source_defect_is_not_retried_and_becomes_operator_action(tmp_path):

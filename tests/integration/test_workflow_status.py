@@ -559,8 +559,21 @@ def test_workflow_next_hands_out_the_report_job_a_run_it_drove_still_owes(isolat
     assert set(handed) <= {"report", "validate", "custom"}
 
 
+_ABSENT_REPORT = "finding-reports/example/absent.json"
+
+
 @pytest.mark.integration
-def test_a_job_whose_packet_cannot_be_built_costs_that_job_and_not_the_run(isolated_dast, monkeypatch):
+@pytest.mark.parametrize("unbuildable", [
+    # A check job pointing at a plan row the plan does not carry: the packet builder refuses the exact
+    # assignment, which is the same class of refusal as a methodology file it cannot read.
+    {"agent_contract": "check", "purpose": "check", "inputs": ["NO-SUCH-ROW"], "plan_section": "floor",
+     "plan_rows": ["NO-SUCH-ROW"], "required_outputs": ["verdicts:inputs"], "origin": "floor"},
+    # A repair whose report has no source to repair from.
+    {"agent_contract": "repair", "purpose": "troubleshoot", "inputs": ["reports left out"],
+     "repair_scope": "derived-artifacts", "repair_destinations": [_ABSENT_REPORT],
+     "origin": "engine"},
+], ids=["check", "repair"])
+def test_a_job_whose_packet_cannot_be_built_costs_that_job_and_not_the_run(isolated_dast, monkeypatch, unbuildable):
     """One unbuildable packet must not end a run that still has work it can do.
 
     The dispatcher already settles such a job terminally — it is failed, unretryable, and recorded. What
@@ -570,25 +583,9 @@ def test_a_job_whose_packet_cannot_be_built_costs_that_job_and_not_the_run(isola
     """
     run_id = _driven_run(isolated_dast, monkeypatch)
     store = _writing_store(isolated_dast.history_dir / "runs")
-    # A check job pointing at a plan row the plan does not carry: the packet builder refuses the exact
-    # assignment, which is the same class of refusal as a methodology file it cannot read.
-    store.add_job(
-        run_id,
-        WorkflowJob(
-            job_id="row-floor-NO-SUCH-ROW",
-            agent_contract="check",
-            agent_execution_version=AGENT_EXECUTION_VERSION,
-            purpose="check",
-            objective="Execute plan row NO-SUCH-ROW",
-            inputs=["NO-SUCH-ROW"],
-            plan_section="floor",
-            plan_rows=["NO-SUCH-ROW"],
-            required_outputs=["verdicts:inputs"],
-            origin="floor",
-            phase="8",
-            required=False,
-        ),
-    )
+    store.add_job(run_id, WorkflowJob(
+        job_id="unbuildable", agent_execution_version=AGENT_EXECUTION_VERSION, objective="Do what cannot be prepared",
+        phase="8", required=False, **unbuildable))
 
     settled_elsewhere = 0
     for _ in range(8):
@@ -613,7 +610,7 @@ def test_a_job_whose_packet_cannot_be_built_costs_that_job_and_not_the_run(isola
     else:
         pytest.fail("the dispatcher never reached the job whose packet cannot be built")
 
-    dead = next(row for row in store.ledger(run_id).jobs if row.job_id == "row-floor-NO-SUCH-ROW")
+    dead = next(row for row in store.ledger(run_id).jobs if row.job_id == "unbuildable")
     assert dead.status == "failed"
     # The run kept going: the work it could still hand out was handed out, not lost with the bad job.
     assert settled_elsewhere >= 1

@@ -85,6 +85,17 @@ class PreparedLaunch:
     connection: claude_backend.ClaudeConnection
 
 
+@dataclass(frozen=True)
+class _Launching:
+    """What confining one session needs: the job, the host's operations, and the reports a repair starts from."""
+
+    request: JobSessionRequest
+    prepared: PreparedJobDecision
+    services: JobSessionServices
+    connection: claude_backend.ClaudeConnection
+    reports: Mapping[str, Mapping[str, Any]]
+
+
 def run_job_session(
     request: JobSessionRequest,
     decision: PreparedJobDecision | Mapping[str, Any],
@@ -168,6 +179,7 @@ def _prepare_launch(
         prepared.phase,
     )
     try:
+        reports = prepared.reports_to_repair()
         command = services.build_launch_command(
             request.run_id,
             prepared.job_id,
@@ -207,7 +219,7 @@ def _prepare_launch(
         )
         return None
 
-    command = _apply_read_boundary(request, prepared, command, services, connection)
+    command = _apply_read_boundary(_Launching(request, prepared, services, connection, reports), command)
     if not command:
         services.fail_prepared_job(
             request.scan_run_dir,
@@ -221,13 +233,8 @@ def _prepare_launch(
     return PreparedLaunch(list(command), instruction, identity, connection)
 
 
-def _apply_read_boundary(
-    request: JobSessionRequest,
-    prepared: PreparedJobDecision,
-    command: list[str],
-    services: JobSessionServices,
-    connection: claude_backend.ClaudeConnection,
-) -> list[str]:
+def _apply_read_boundary(launching: _Launching, command: list[str]) -> list[str]:
+    request, prepared, services = launching.request, launching.prepared, launching.services
     boundary, detail = None, "omitted session_read_boundary"
     if prepared.boundary_declared:
         try:
@@ -255,10 +262,11 @@ def _apply_read_boundary(
             run=request.engine_run,
         )
         return []
-    writable = (str(connection.config_directory),) if connection.config_directory else ()
+    writable = launching.connection.config_directory
+    writable_paths = (str(writable),) if writable else ()
     confine = _confine_repair if prepared.is_repair else _confine_session
     try:
-        return confine(request, prepared, command, services, boundary, writable, connection)
+        return confine(launching, command, boundary, writable_paths)
     except services.sandbox_errors as error:
         logger.error("run %s: job %s cannot be confined: %s", request.run_id, prepared.job_id, error)
         services.record_terminal_issue(
@@ -276,8 +284,9 @@ def _apply_read_boundary(
         return []
 
 
-def _confine_repair(request, prepared, command, services, boundary, writable_paths, _connection) -> list[str]:
-    sandbox = services.prepare_repair_sandbox(
+def _confine_repair(launching: _Launching, command, boundary, writable_paths) -> list[str]:
+    request, prepared = launching.request, launching.prepared
+    sandbox = launching.services.prepare_repair_sandbox(
         command,
         boundary,
         runs_dir=os.path.dirname(request.scan_run_dir),
@@ -285,6 +294,7 @@ def _confine_repair(request, prepared, command, services, boundary, writable_pat
         job_id=prepared.job_id,
         session_attempt=prepared.opening_attempt,
         writable_paths=writable_paths,
+        reports=launching.reports,
     )
     logger.info(
         "run %s: repair %s is confined to %s",
@@ -295,10 +305,11 @@ def _confine_repair(request, prepared, command, services, boundary, writable_pat
     return list(sandbox.command)
 
 
-def _confine_session(request, prepared, command, services, boundary, writable_paths, connection) -> list[str]:
+def _confine_session(launching: _Launching, command, boundary, writable_paths) -> list[str]:
+    request, prepared, services = launching.request, launching.prepared, launching.services
     services_socket = services.reach_services(
         services.job_layout(request.project_root, request.scan_run_dir).run_services_dir, request.run_id,
-        boundary, starts=prepared.starts_services, environment=connection.environment,
+        boundary, starts=prepared.starts_services, environment=launching.connection.environment,
     )
     sandbox = services.build_session_sandbox(
         command,

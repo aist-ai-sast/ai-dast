@@ -2,7 +2,7 @@
 
 import pytest
 from dastlib.domain.plan_models import TerminalOutcome
-from dastlib.domain.workflow_models import RepairResultInvalid, validate_repair_publications
+from dastlib.domain.workflow_models import RepairResultInvalid, WorkflowJob, authorized_repair
 from dastlib.integration_contract import DastRunState
 from dastlib.workflow.completion import evaluate_completion, terminal_state
 
@@ -60,12 +60,10 @@ def test_terminal_outcome_cannot_carry_a_second_status():
 
 
 def test_successful_repair_result_has_one_closed_top_level_schema():
-    with pytest.raises(RepairResultInvalid, match="exactly outcome, outputs and repair_publications"):
-        validate_repair_publications(
-            {
-                "outcome": "settled",
-                "outputs": [],
-                "repair_publications": [],
-                "debug": "secret",
-            }
-        )
+    job = WorkflowJob(repair_destinations=["decisions.json"])
+    closed = {"outcome": "settled", "repair_publications": [{
+        "staged_path": "decisions.json", "destination": "decisions.json", "before_sha256": "absent", "reason": "r"}]}
+    assert authorized_repair(job, closed)
+
+    with pytest.raises(RepairResultInvalid):
+        authorized_repair(job, {**closed, "debug": "secret"})

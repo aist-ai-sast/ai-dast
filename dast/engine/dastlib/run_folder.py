@@ -127,6 +127,11 @@ def skill_growth_file(runs_dir, run_id):
     return artifact_file(runs_dir, run_id, "skill-growth.json")
 
 
+def skill_growth_outcome_file(runs_dir, run_id):
+    """What the landing did with this run's skill growth."""
+    return artifact_file(runs_dir, run_id, "skill-growth-apply.json")
+
+
 def workflow_jobs_file(runs_dir, run_id):
     """The generic workflow job ledger; only ``dastlib.workflow.store`` writes it."""
     return run_file(runs_dir, run_id, "work", "jobs.json")
@@ -145,6 +150,11 @@ def lifecycle_lock_file(runs_dir, run_id):
 def workflow_result_file(runs_dir, run_id, job_id):
     """One job's validated structured result, written by the workflow store."""
     return os.path.join(workflow_results_dir(runs_dir, run_id), f"{job_id}.json")
+
+
+def workflow_result_ref(runs_dir, run_id, job_id):
+    """That result as a job names it: its path from the run folder."""
+    return os.path.relpath(workflow_result_file(runs_dir, run_id, job_id), run_dir(runs_dir, run_id))
 
 
 def workflow_refusals_file(runs_dir, run_id, job_id):
@@ -264,7 +274,7 @@ def check_results_file(runs_dir, run_id):
 STAGED_FINDING_PREFIXES = ("_finding_", "_inconclusive_")
 
 
-def staged_finding_candidates(runs_dir, run_id, *, prefixes=STAGED_FINDING_PREFIXES):
+def staged_finding_candidates(runs_dir, run_id):
     """Every report-writer input the run folder holds, sorted; `OSError` when it cannot be listed.
 
     Symlinks and anything other than a regular file are left out: what this names, a repair reads and
@@ -274,7 +284,7 @@ def staged_finding_candidates(runs_dir, run_id, *, prefixes=STAGED_FINDING_PREFI
         return tuple(sorted(
             entry.path for entry in entries
             if entry.name.endswith(".json")
-            and entry.name.startswith(tuple(prefixes))
+            and entry.name.startswith(STAGED_FINDING_PREFIXES)
             and not entry.is_symlink()
             and entry.is_file(follow_symlinks=False)
         ))
@@ -566,11 +576,7 @@ RUN_ARTIFACTS = (
     RunArtifact("artifacts/cleanup.json", cleanup_file, ArtifactKind.JSON),
     RunArtifact("artifacts/operator-actions.json", operator_actions_file, ArtifactKind.JSON),
     RunArtifact("artifacts/skill-growth.json", skill_growth_file, ArtifactKind.JSON),
-    RunArtifact(
-        "artifacts/skill-growth-apply.json",
-        lambda runs_dir, run_id: artifact_file(runs_dir, run_id, "skill-growth-apply.json"),
-        ArtifactKind.JSON,
-    ),
+    RunArtifact("artifacts/skill-growth-apply.json", skill_growth_outcome_file, ArtifactKind.JSON),
     RunArtifact("artifacts/teardown.json", teardown_file, ArtifactKind.JSON),
     RunArtifact("artifacts/jira-known-issues.json", known_issues_file, ArtifactKind.JSON, content_query=True),
     RunArtifact("artifacts/tracker-created.json", tracker_created_file, ArtifactKind.JSON),

@@ -26,6 +26,7 @@ from dastlib.domain import (
     plan_models as plan_models_mod,
     spend_models as spend_models_mod,
 )
+from dastlib.domain.aist_envelope import ExclusionCode, Refusal
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.launch_models import HostResolution
 from dastlib.domain.report_models import FindingDisplayStatus
@@ -38,6 +39,7 @@ from dastlib.findings import (
 )
 from dastlib.findings.aist_models import (
     GENERIC_FINDING_FIELDS as GENERIC_FINDING_FIELDS,
+    ExcludedFinding,
     GenericFinding,
     ReportValidation as ReportValidation,
     RunMetadata,
@@ -54,6 +56,7 @@ from dastlib.findings.aist_validation import (
 )
 from dastlib.observability import token_usage as token_usage_mod
 from dastlib.registry import targets as targets_mod
+from dastlib.run import repair as repair_mod
 from dastlib.workflow import queue_updates as queue_updates_mod, result_identity as result_identity_mod
 from dastlib.workflow.retest_answers import RetestAnswers
 from dastlib.workflow.retested_finding import RetestedFindings
@@ -72,15 +75,14 @@ _INTERNAL_PROJECTION_KEYS = {
     "check_id",
     "prod_status",
 }
-_PRIMARY_REPAIR_CODES = frozenset(
-    {
-        "CURATED_REPORT_INVALID",
-        "CURATED_REPORT_MISSING",
-        "INVALID_FIELD_VALUE",
-        "MISSING_REQUIRED_FIELD",
-        "UNDECLARED_FIELD",
-    }
-)
+#: What a repair of the report may cure; the rest need the run's own results or a person.
+_PRIMARY_REPAIR_CODES = frozenset({
+    ExclusionCode.CURATED_REPORT_INVALID,
+    ExclusionCode.CURATED_REPORT_MISSING,
+    ExclusionCode.INVALID_FIELD_VALUE,
+    ExclusionCode.MISSING_REQUIRED_FIELD,
+    ExclusionCode.UNDECLARED_FIELD,
+})
 
 
 def unique_id_from_tool(check_id, item, target):
@@ -97,29 +99,30 @@ def unique_id_from_tool(check_id, item, target):
     return f"dast-{report_tree.report_slug(exact_item)}-{digest}"
 
 
+def exported_finding_id(finding_key, check_id, item, target):
+    """The id a finding is delivered under: the key its verdict was published with, else its derived identity."""
+    return finding_key or unique_id_from_tool(check_id, item, target)
+
+
 def repairable_primary_finding_destinations(runs_dir, run_id, reports_dir=""):
     """The reports a Phase-8 repair may rewrite: those this delivery excluded for a defect repair answers.
 
-    Each destination is a report that EXISTS — the published sidecar, or the report-writer input staged
-    for one publication never completed — named by the owner that named the file rather than predicted
-    from the verdict. Predicted, the name disagreed with the publisher's wherever a finding's asset is
-    not its verdict's target, and the repair was authorized for a path nobody wrote while the real
-    report stayed unrepairable.
+    Each destination is a report that exists: the published sidecar, or the report-writer input staged for
+    one publication never completed. It is named by the owner that named the file, because a finding's
+    asset may differ from its verdict's target.
     """
     report = kernel_mod.jload(run_folder.aist_report_file(runs_dir, run_id), {})
-    metadata = report.get("dast_run_metadata") if isinstance(report, dict) else None
-    exclusions = metadata.get("excluded_findings") if isinstance(metadata, dict) else None
+    try:
+        excluded = RunMetadata.of_report(report).excluded_findings or ()
+    except ValueError:
+        return ()
     excluded_check_ids = {
-        str(row.get("check_id") or "")
-        for row in (exclusions or ())
-        if (
-            isinstance(row, dict)
-            and str(row.get("check_id") or "")
-            and _PRIMARY_REPAIR_CODES.intersection(row.get("validation_codes") or ())
-        )
+        row.check_id for row in excluded if row.check_id and _PRIMARY_REPAIR_CODES.intersection(row.validation_codes)
     }
     if not excluded_check_ids:
         return ()
+    # Several verdicts may share one check, and what this delivery carries needs no repair.
+    delivered = {finding.get("unique_id_from_tool") for finding in envelope_findings(report) or ()}
     # `default=""` keeps repair authority bounded to a run whose program actually resolves: a run with
     # no frozen family authorizes no destination rather than authorizing one under the fallback folder.
     program = targets_mod.program_for_run(run_id, runs_dir=runs_dir, default="")
@@ -139,9 +142,19 @@ def repairable_primary_finding_destinations(runs_dir, run_id, reports_dir=""):
             asset=found.asset,
             target=found.target_name,
         )
-        if source is not None and source.check_id in excluded_check_ids:
+        if source is not None and source.check_id in excluded_check_ids and not _delivered(source, delivered):
             bases.add(found.base)
-    return tuple(f"finding-reports/{program}/{base}.json" for base in sorted(bases))
+    destinations = (f"finding-reports/{program}/{base}.json" for base in sorted(bases))
+    return tuple(row for row in destinations if repair_mod.is_curable(runs_dir, run_id, reports_dir, row))
+
+
+def _delivered(verdict, delivered_ids):
+    """Whether this verdict's finding is among the delivered; one that names no item or target cannot be."""
+    try:
+        return exported_finding_id(
+            verdict.finding_key, verdict.check_id, verdict.item, verdict.target) in delivered_ids
+    except ValueError:
+        return False
 
 
 def _published_reports(reports_dir, run_id):
@@ -246,7 +259,7 @@ def assemble_finding(
     if finding.cvssv3_score is not None:
         assembled["cvssv3_score"] = float(finding.cvssv3_score)
 
-    dedup_id = finding_key or unique_id_from_tool(finding.check_id, item, finding.target)
+    dedup_id = exported_finding_id(finding_key, finding.check_id, item, finding.target)
     assembled["unique_id_from_tool"] = dedup_id
     # AIST uses both fields for canonical and re-import deduplication.
     assembled["vuln_id_from_tool"] = dedup_id
@@ -406,30 +419,6 @@ def _ranked_stand_selection(launch):
     return stand_selection_mod.ranked_selection(resolution.selected_stand if resolution else None) or None
 
 
-def _validation_code(error):
-    """A stable machine code for an excluded finding without publishing diagnostic prose."""
-    if error.startswith("missing required"):
-        return "MISSING_REQUIRED_FIELD"
-    if error.startswith("undeclared field"):
-        return "UNDECLARED_FIELD"
-    if error.startswith("no curated report"):
-        return "CURATED_REPORT_MISSING"
-    # A NUL is a conclusion a repair may not rewrite — it can sit in the finding's own prose, and the
-    # repair path rewrites only the structured integration fields. Mapped here rather than left to the
-    # fallback, which publishes `FINDING_INVALID` beside any second code and that name is not in the
-    # exclusion vocabulary the integration declares.
-    if error.startswith("field holds a NUL"):
-        return "CURATED_REPORT_INVALID"
-    # A value the platform cannot store is a defect in how the finding was generated, and the code is
-    # the one `_PRIMARY_REPAIR_CODES` admits, so the run's own repair job is handed the exact sidecar
-    # rather than the finding being dropped.
-    if error.startswith("field too long"):
-        return "INVALID_FIELD_VALUE"
-    if "must be" in error or "not in" in error or "not numeric" in error:
-        return "INVALID_FIELD_VALUE"
-    return "FINDING_INVALID"
-
-
 def _curated_sources(reports_dir, run_id):
     """Load the existing curated sidecars through their one domain reader."""
     return finding_sidecar.for_run(reports_dir, run_id)
@@ -446,21 +435,19 @@ def _source_for_verdict(sources, verdict, *, run_id, results=None):
     if len(matches) == 1:
         return matches[0], None
     if len(matches) > 1:
-        return None, "CURATED_REPORT_AMBIGUOUS"
+        return None, ExclusionCode.CURATED_REPORT_AMBIGUOUS
     expected_prefix = report_tree.finding_base_prefix(run_id, verdict.item)
     malformed = [source for source in sources if not source.readable and source.base.startswith(expected_prefix)]
     if len(malformed) == 1:
-        return None, "CURATED_REPORT_INVALID"
+        return None, ExclusionCode.CURATED_REPORT_INVALID
     if len(malformed) > 1:
-        return None, "CURATED_REPORT_AMBIGUOUS"
-    return None, "CURATED_REPORT_MISSING"
+        return None, ExclusionCode.CURATED_REPORT_AMBIGUOUS
+    return None, ExclusionCode.CURATED_REPORT_MISSING
 
 
 def _excluded_verdict(verdict, *codes):
-    return {
-        **({"finding_ref": str(verdict.check_id), "check_id": str(verdict.check_id)} if verdict.check_id else {}),
-        "validation_codes": sorted(set(codes)),
-    }
+    check_id = str(verdict.check_id or "") or None
+    return ExcludedFinding(finding_ref=check_id, check_id=check_id, validation_codes=sorted(set(codes)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,14 +456,14 @@ class CuratedAssembly:
     #: blank for a target declaring no repository keys; it is never a field of the finding itself,
     #: because the consuming platform stores no column for it.
     findings: tuple[tuple[str, dict], ...]
-    exclusions: tuple[dict, ...]
+    exclusions: tuple[ExcludedFinding, ...]
     errors: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class CuratedVerdictResult:
     finding: dict | None = None
-    exclusion: dict | None = None
+    exclusion: ExcludedFinding | None = None
     errors: tuple[str, ...] = ()
 
 
@@ -502,9 +489,9 @@ def _load_curated_finding(source, verdict):
 
 
 def _project_curated_finding(finding, verdict, source, *, redactor):
-    finding_errors = finding_models_mod.integration_signal_errors(finding)
-    if finding_errors:
-        raise ValueError("; ".join(finding_errors))
+    signal_errors = finding_models_mod.integration_signal_errors(finding)
+    if signal_errors:
+        return None, signal_errors
     generic = curated_finding_to_generic(
         finding,
         verdict,
@@ -533,7 +520,7 @@ def _assemble_curated_verdict(
     if provenance is None or provenance_error:
         return _invalid_curated_verdict(
             verdict,
-            "CHECK_PROVENANCE_INVALID",
+            ExclusionCode.CHECK_PROVENANCE_INVALID,
             errors=("check provenance is missing or does not match the exact verdict item/target",),
         )
     source, source_error = _source_for_verdict(sources, verdict, run_id=run_id, results=results)
@@ -543,7 +530,7 @@ def _assemble_curated_verdict(
     if not os.path.isfile(html_path):
         return _invalid_curated_verdict(
             verdict,
-            "CURATED_REPORT_MISSING",
+            ExclusionCode.CURATED_REPORT_MISSING,
             errors=("curated report HTML is missing",),
         )
     try:
@@ -556,12 +543,9 @@ def _assemble_curated_verdict(
         )
     except (AttributeError, TypeError, ValueError) as error:
         assembled = None
-        finding_errors = [f"curated report is invalid: {error}"]
+        finding_errors = [Refusal(f"curated report is invalid: {error}", ExclusionCode.CURATED_REPORT_INVALID)]
     if finding_errors:
-        codes = sorted({_validation_code(error) for error in finding_errors} or {"CURATED_REPORT_INVALID"})
-        if codes == ["FINDING_INVALID"]:
-            codes = ["CURATED_REPORT_INVALID"]
-        return _invalid_curated_verdict(verdict, *codes, errors=finding_errors)
+        return _invalid_curated_verdict(verdict, *(error.code for error in finding_errors), errors=finding_errors)
     return CuratedVerdictResult(finding=assembled)
 
 
@@ -593,7 +577,8 @@ def _assemble_curated_findings(
             if told_by & outdated:
                 # The report that is to tell it was not written with it, and it has none of its own.
                 unwritten = _invalid_curated_verdict(
-                    verdict, "CURATED_REPORT_MISSING", errors=("the report this finding was left to does not hold it",))
+                    verdict, ExclusionCode.CURATED_REPORT_MISSING,
+                    errors=("the report this finding was left to does not hold it",))
                 exclusions.append(unwritten.exclusion)
                 errors.extend(unwritten.errors)
             continue

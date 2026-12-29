@@ -29,6 +29,18 @@ from dastlib.workflow import (
 from dastlib.workflow.engine_models import DecisionKind
 
 
+def _unbuildable_repair(job, error) -> JobFailure:
+    consequence = ("the next wave of checks waits for it" if getattr(job, "wave_barrier_repair", False)
+                   else "this run goes on without the repair")
+    return JobFailure(repair_terminal_issue=RepairTerminalIssue(
+        classification=OperatorClassification.ENGINE_DEFECT,
+        impact=OperatorImpact.SOURCE,
+        error=f"repair input build failed: {error}",
+        action=f"Restore one unambiguous authoritative repair source; {consequence}",
+        authority_boundary="The repair model may not guess or rebuild an authoritative source.",
+    ))
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class WorkflowNextServices:
     """Registry-owned seams used by the workflow-next application service."""
@@ -197,46 +209,24 @@ class WorkflowNext:
         )
 
     def _settle_unbuildable_agent(self, decision, claimed, error):
-        settled_this_job = False
-        if claimed is not None:
-            try:
-                if claimed.agent_contract == AgentContractName.REPAIR:
-                    self._settle_unbuildable_repair(decision, error)
-                else:
-                    self.store.fail(
-                        self.args.run_id,
-                        decision.job_id,
-                        decision.claim_token,
-                        JobFailure(outcome=AgentOutcome.FAILED, detail=f"agent input build failed: {error}"),
-                        cause=FailureCause(terminal=True),
-                    )
-                    settled_this_job = True
-            except (workflow_store_mod.JobConflict, workflow_store_mod.JobNotFound):
-                pass
-        if not settled_this_job:
+        if claimed is None:
             return decision, self._refuse(error)
-        self.services.record_dead_job(self.store, self.args.run_id, decision.job_id, error)
+        repair = claimed.agent_contract == AgentContractName.REPAIR
+        failure = _unbuildable_repair(claimed, error) if repair else JobFailure(
+            outcome=AgentOutcome.FAILED, detail=f"agent input build failed: {error}")
+        try:
+            self.store.fail(
+                self.args.run_id, decision.job_id, decision.claim_token, failure, cause=FailureCause(terminal=True))
+        except (workflow_store_mod.JobConflict, workflow_store_mod.JobNotFound):
+            return decision, self._refuse(error)
+        if repair:
+            repair_mod.record_terminal_diagnosis(self.store, self.args.run_id, decision.job_id, decision.attempt)
+        else:
+            self.services.record_dead_job(self.store, self.args.run_id, decision.job_id, error)
         return (
             workflow_engine_mod.unbuildable_job_decision(self.args.run_id, decision.job_id, decision.phase, str(error)),
             None,
         )
-
-    def _settle_unbuildable_repair(self, decision, error):
-        issue = RepairTerminalIssue(
-            classification=OperatorClassification.ENGINE_DEFECT,
-            impact=OperatorImpact.SOURCE,
-            error=f"repair input build failed: {error}",
-            action="Restore one unambiguous authoritative repair source before running a replacement repair",
-            authority_boundary="The repair model may not guess or rebuild an authoritative source.",
-        )
-        self.store.fail(
-            self.args.run_id,
-            decision.job_id,
-            decision.claim_token,
-            JobFailure(repair_terminal_issue=issue),
-            cause=FailureCause(terminal=True),
-        )
-        repair_mod.record_terminal_diagnosis(self.store, self.args.run_id, decision.job_id, decision.attempt)
 
     def _print(self, decision):
         payload = decision.wire_dump()

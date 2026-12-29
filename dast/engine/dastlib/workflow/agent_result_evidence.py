@@ -22,6 +22,7 @@ from dastlib.domain import (
 from dastlib.domain.artifact_models import LeadStatus
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.findings import (
+    aist_validation as aist_validation_mod,
     authored_artifact_store as artifact_store_mod,
     check_publication as check_publication_mod,
 )
@@ -398,9 +399,9 @@ def validate_report(layout, run_id, job, payload, redactor, prepared_input):
         raise AgentResultInvalid("report finding does not name the exact source item")
     if payload.tracker_record is not None:
         raise AgentResultInvalid("tracker publication belongs to the host, not the report session")
-    errors = finding_models_mod.integration_signal_errors(finding) + finding_models_mod.authored_vocabulary_errors(
-        finding
-    )
+    # As it will be stored: a redaction marker can be longer than what it replaces.
+    errors = aist_validation_mod.authoring_errors(
+        type(finding).model_validate(redactor.payload(finding.model_dump(by_alias=True, exclude_unset=True))))
     if errors:
         raise AgentResultInvalid("invalid report finding: " + "; ".join(errors))
     if payload.decision is not None:

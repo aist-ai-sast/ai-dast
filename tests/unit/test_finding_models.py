@@ -1,5 +1,6 @@
 import pytest
 from dastlib.domain import agent_execution_models, finding_models as finding_models_mod
+from dastlib.findings import aist_validation
 from jsonschema import Draft202012Validator
 
 _FINDING_TARGET = """\
@@ -242,6 +243,7 @@ def test_a_finding_whose_required_text_is_only_whitespace_is_refused(fields, pat
     (refusal,) = finding_models_mod.integration_signal_errors(_finding(**fields))
 
     assert path in refusal
+    assert refusal.code == "MISSING_REQUIRED_FIELD"
 
 
 def test_an_ungraded_finding_is_refused_by_the_name_its_own_author_writes(isolated_dast):
@@ -278,6 +280,15 @@ def test_one_character_past_the_column_width_is_refused_while_its_author_can_sho
     assert len(errors) == 1
     assert "component_version is 101 characters" in errors[0]
     assert "at most 100" in errors[0]
+
+
+@pytest.mark.parametrize(("refused", "accepted"), [
+    ({"payload": "CONNECT\n\n\x00"}, {"payload": "CONNECT\n\n^@"}),
+    ({"severity": {"label": "High", "score": "8.1 (estimated)"}}, {"severity": {"label": "High", "score": "8.1"}}),
+])
+def test_what_the_export_would_leave_out_is_refused_while_its_author_can_rewrite_it(isolated_dast, refused, accepted):
+    assert len(aist_validation.authoring_errors(_finding(**refused))) == 1
+    assert aist_validation.authoring_errors(_finding(**accepted)) == ()
 
 
 def test_a_version_carrying_its_own_provenance_sentence_is_refused_at_authoring(isolated_dast):

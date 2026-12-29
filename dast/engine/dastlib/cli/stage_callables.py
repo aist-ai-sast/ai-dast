@@ -37,7 +37,7 @@ from dastlib.run import (
     host_release as host_release_mod,
     operator_actions as operator_actions_mod,
     run_state_mutations,
-    skill_updates as skill_updates_mod,
+    skill_landing as skill_landing_mod,
     teardown as teardown_mod,
 )
 from dastlib.scenarios import registry as scenarios_registry_mod
@@ -462,7 +462,7 @@ class StageCallableBuilder:
         with `skipped_reason` and the proposal preserved. Only a fault leaves by raising, and a fault
         is this stage failing — which is what keeps a broken commit from reading like a landed one.
         """
-        result = skill_updates_mod.land(layout=self.layout, run_id=self.run_id, event=self._event)
+        result = skill_landing_mod.land(layout=self.layout, run_id=self.run_id, event=self._event)
         self.facts.skill_growth = (
             SkillGrowthOutcome.PRESERVED if result.skipped_reason else SkillGrowthOutcome.APPLIED)
         return 0

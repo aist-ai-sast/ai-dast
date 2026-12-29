@@ -193,6 +193,14 @@ DRAFT_REPAIR = (
 )
 
 
+#: The same for an answer whose candidates are files in the session's staging directory.
+CANDIDATE_REPAIR = (
+    "Do not revisit your conclusions. Where a refusal is about a candidate's content, correct that file in "
+    "`$DAST_REPAIR_STAGING`; correct anything else in the result. Then return the result through "
+    "StructuredOutput again."
+)
+
+
 def build_correction_input(refusals, *, repair: str = RESULT_REPAIR) -> str:
     """The sole message a resumed session is given: repair the result, do not repeat the work.
 

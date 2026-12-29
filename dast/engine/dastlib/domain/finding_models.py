@@ -9,7 +9,7 @@ from jsonschema import Draft202012Validator
 from pydantic import AfterValidator, BeforeValidator, Field, GetPydanticSchema, StringConstraints
 
 from dastlib.domain import aist_envelope as aist_envelope_mod
-from dastlib.domain.aist_envelope import published
+from dastlib.domain.aist_envelope import ExclusionCode, Refusal, published
 from dastlib.domain.analysis_models import ProdStatus
 from dastlib.domain.domain_base import (
     ArtifactModel,
@@ -305,43 +305,48 @@ def authored_vocabulary_errors(finding: BaseFinding) -> tuple[str, ...]:
 _REQUIRED_TEXTS = ("target", "title", "asset", "summary", "source_item")
 _ENDPOINT_TEXTS = ("protocol", "host")
 
+#: What a primary finding must carry, each rule with the code a finding that breaks it is left out under.
+_PRIMARY_FINDING_RULES = (
+    *(
+        (ExclusionCode.MISSING_REQUIRED_FIELD, {"description": f"finding requires a nonblank {name}",
+              "required": [name], "properties": {name: {"type": "string", "minLength": 1}}})
+        for name in _REQUIRED_TEXTS
+    ),
+    (ExclusionCode.INVALID_FIELD_VALUE,
+     {"description": "cwe must be a nonnegative integer",
+      "properties": {"cwe": {"type": "integer", "minimum": 0}}}),
+    (ExclusionCode.MISSING_REQUIRED_FIELD,
+     {"description": "finding requires a primary cwe or at least one CVE vulnerability_id",
+      "anyOf": [
+          {"required": ["cwe"], "properties": {"cwe": {"type": "integer", "minimum": 1}}},
+          {"required": ["vulnerability_ids"],
+           "properties": {"vulnerability_ids": {"type": "array", "minItems": 1}}},
+      ]}),
+    (ExclusionCode.MISSING_REQUIRED_FIELD,
+     {"description": "component_version requires component_name",
+      "if": {"required": ["component_version"],
+             "properties": {"component_version": {"type": "string", "minLength": 1}}},
+      "then": {"required": ["component_name"],
+               "properties": {"component_name": {"type": "string", "minLength": 1}}}}),
+    (ExclusionCode.MISSING_REQUIRED_FIELD,
+     {"description": "finding requires endpoints or both service and component_name",
+      "anyOf": [
+          {"required": ["endpoints"], "properties": {"endpoints": {"type": "array", "minItems": 1}}},
+          {"required": ["service", "component_name"],
+           "properties": {name: {"type": "string", "minLength": 1}
+                          for name in ("service", "component_name")}},
+      ]}),
+    (ExclusionCode.MISSING_REQUIRED_FIELD,
+     {"description": "each endpoint requires a nonblank protocol and host",
+      "properties": {"endpoints": {"type": "array", "items": {
+          "type": "object", "allOf": [{"required": list(_ENDPOINT_TEXTS),
+              "properties": {name: {"type": "string", "minLength": 1} for name in _ENDPOINT_TEXTS}}],
+      }}}}),
+)
+
 #: The publication requirements are also the authored schema. Stored artifact models stay tolerant;
 #: the same rules are applied when writing, repairing and exporting a primary finding.
-_PRIMARY_FINDING_SCHEMA = {
-    "type": "object",
-    "allOf": [
-        *[
-            {"description": f"finding requires a nonblank {name}",
-             "required": [name], "properties": {name: {"type": "string", "minLength": 1}}}
-            for name in _REQUIRED_TEXTS
-        ],
-        {"description": "cwe must be a nonnegative integer",
-         "properties": {"cwe": {"type": "integer", "minimum": 0}}},
-        {"description": "finding requires a primary cwe or at least one CVE vulnerability_id",
-         "anyOf": [
-             {"required": ["cwe"], "properties": {"cwe": {"type": "integer", "minimum": 1}}},
-             {"required": ["vulnerability_ids"],
-              "properties": {"vulnerability_ids": {"type": "array", "minItems": 1}}},
-         ]},
-        {"description": "component_version requires component_name",
-         "if": {"required": ["component_version"],
-                "properties": {"component_version": {"type": "string", "minLength": 1}}},
-         "then": {"required": ["component_name"],
-                  "properties": {"component_name": {"type": "string", "minLength": 1}}}},
-        {"description": "finding requires endpoints or both service and component_name",
-         "anyOf": [
-             {"required": ["endpoints"], "properties": {"endpoints": {"type": "array", "minItems": 1}}},
-             {"required": ["service", "component_name"],
-              "properties": {name: {"type": "string", "minLength": 1}
-                             for name in ("service", "component_name")}},
-         ]},
-        {"description": "each endpoint requires a nonblank protocol and host",
-         "properties": {"endpoints": {"type": "array", "items": {
-             "type": "object", "allOf": [{"required": list(_ENDPOINT_TEXTS),
-                 "properties": {name: {"type": "string", "minLength": 1} for name in _ENDPOINT_TEXTS}}],
-         }}}},
-    ],
-}
+_PRIMARY_FINDING_SCHEMA = {"type": "object", "allOf": [rule for _code, rule in _PRIMARY_FINDING_RULES]}
 
 
 _Finding = TypeVar("_Finding", bound=BaseFinding)
@@ -359,14 +364,15 @@ def _blank_texts(payload):
         for name in names:
             text = row.get(name)
             if isinstance(text, str) and text.isspace():
-                yield f"finding requires a nonblank {name} ({path}.{name})"
+                yield Refusal(
+                    f"finding requires a nonblank {name} ({path}.{name})", ExclusionCode.MISSING_REQUIRED_FIELD)
 
 
-def integration_signal_errors(finding: BaseFinding) -> tuple[str, ...]:
+def integration_signal_errors(finding: BaseFinding) -> tuple[Refusal, ...]:
     """Validate the same primary-finding requirements advertised to the author."""
     payload = finding.model_dump(mode="json")
     return (*_blank_texts(payload), *(
-        f"{rule['description']} ({error.json_path})"
-        for rule in _PRIMARY_FINDING_SCHEMA["allOf"]
+        Refusal(f"{rule['description']} ({error.json_path})", code)
+        for code, rule in _PRIMARY_FINDING_RULES
         for error in Draft202012Validator(rule).iter_errors(payload)
     ))

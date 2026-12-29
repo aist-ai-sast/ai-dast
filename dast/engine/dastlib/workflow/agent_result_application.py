@@ -24,6 +24,7 @@ from dastlib.domain.workflow_models import (
 from dastlib.registry.targets import load_target_spec
 from dastlib.run import (
     repair_staging as repair_staging_mod,
+    session_sandbox as session_sandbox_mod,
     skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
@@ -262,12 +263,15 @@ class AgentResultApplication:
                 host_tool_unavailable=True,
             )
             return self._fail(context, result, failed, prepared_tool_growth, tool_gap=True)
-        _success_path, error_path = repair_staging_mod.submission_paths(
-            context.layout.runs_dir,
-            context.run_id,
-            context.job_id,
-            context.job.session_attempts.start,
-        )
+        try:
+            _success_path, error_path = repair_staging_mod.submission_paths(
+                context.layout.runs_dir,
+                context.run_id,
+                context.job_id,
+                context.job.session_attempts.start,
+            )
+        except session_sandbox_mod.SandboxUnavailable as error:
+            raise AgentResultInvalid(str(error)) from error
         self.services.store_json(error_path, repair_result.model_dump(mode="json"), context.redactor)
         failed = JobFailure(repair_terminal_issue=repair_result.repair_terminal_issue)
         return self._fail(context, result, failed, prepared_tool_growth)

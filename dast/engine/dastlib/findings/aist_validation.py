@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import collections.abc
+import math
 
 from dastlib import finding_sidecar
 from dastlib.domain import (
     aist_envelope as aist_envelope_mod,
     analysis_models as analysis_models_mod,
+    finding_models as finding_models_mod,
     plan_models as plan_models_mod,
 )
+from dastlib.domain.aist_envelope import ExclusionCode, Refusal
 from dastlib.domain.retest_models import RetestAnswer
 from dastlib.findings.aist_models import (
     GENERIC_FINDING_FIELDS,
@@ -74,14 +77,14 @@ def _identity_and_content_errors(finding):
     errors = []
     for identity in ("item", "target", "check_id"):
         if not isinstance(finding.get(identity), str) or not finding[identity].strip():
-            errors.append(f"{identity} must be a nonblank string")
+            errors.append(Refusal(f"{identity} must be a nonblank string", ExclusionCode.INVALID_FIELD_VALUE))
     missing = sorted(
         key
         for key in CONTENT_REQUIRED
         if key not in finding or not isinstance(finding.get(key), str) or not finding.get(key).strip()
     )
     if missing:
-        errors.append(f"missing required field(s): {missing}")
+        errors.append(Refusal(f"missing required field(s): {missing}", ExclusionCode.MISSING_REQUIRED_FIELD))
     return errors
 
 
@@ -89,16 +92,23 @@ def _declaration_and_choice_errors(finding):
     errors = []
     undeclared = sorted(set(finding) - GENERIC_FINDING_FIELDS)
     if undeclared:
-        errors.append(
+        errors.append(Refusal(
             f"undeclared field(s): {undeclared} — every key is copied into the published envelope, and the "
             "consuming platform refuses a report carrying a field it has no column for. Declare the field on "
             "the finding field that feeds it (`published(...)`) and add it to `GenericFinding`, or drop it; "
-            "`dast report-format` prints what is declared today"
-        )
+            "`dast report-format` prints what is declared today",
+            ExclusionCode.UNDECLARED_FIELD,
+        ))
     if "severity" in finding and not _is_choice(finding["severity"], SEVERITY_CHOICES):
-        errors.append(f"severity {finding['severity']!r} not in {sorted(SEVERITY_CHOICES)}")
+        errors.append(Refusal(
+            f"severity {finding['severity']!r} not in {sorted(SEVERITY_CHOICES)}",
+            ExclusionCode.INVALID_FIELD_VALUE,
+        ))
     if not _is_choice(finding.get("prod_status"), (None, *PROD_STATUS_CHOICES)):
-        errors.append(f"prod_status {finding['prod_status']!r} not in {sorted(PROD_STATUS_CHOICES)}")
+        errors.append(Refusal(
+            f"prod_status {finding['prod_status']!r} not in {sorted(PROD_STATUS_CHOICES)}",
+            ExclusionCode.INVALID_FIELD_VALUE,
+        ))
     return errors
 
 
@@ -107,18 +117,25 @@ def _endpoint_and_impact_errors(finding):
     if finding.get("endpoints") is not None:
         endpoints = finding["endpoints"]
         if not isinstance(endpoints, list) or not all(isinstance(endpoint, dict) for endpoint in endpoints):
-            errors.append("endpoints must be a list of structured endpoint mappings")
+            errors.append(Refusal(
+                "endpoints must be a list of structured endpoint mappings",
+                ExclusionCode.INVALID_FIELD_VALUE,
+            ))
     if finding.get("impact") is not None:
         impact = finding["impact"]
         if not isinstance(impact, list) or not all(isinstance(item, str) for item in impact):
-            errors.append("impact must be a list of bullet strings, not a single string")
+            errors.append(Refusal(
+                "impact must be a list of bullet strings, not a single string",
+                ExclusionCode.INVALID_FIELD_VALUE,
+            ))
     if finding.get("steps_to_reproduce") is not None:
         steps = finding["steps_to_reproduce"]
         if not isinstance(steps, list) or not all(isinstance(step, (str, dict)) for step in steps):
-            errors.append(
+            errors.append(Refusal(
                 "steps_to_reproduce must be a list of steps (strings or {action, request, expect} mappings), "
-                "not a single string"
-            )
+                "not a single string",
+                ExclusionCode.INVALID_FIELD_VALUE,
+            ))
     return errors
 
 
@@ -127,42 +144,70 @@ def _reference_errors(finding):
     if finding.get("references") is not None:
         references = finding["references"]
         if not isinstance(references, list) or not all(isinstance(reference, str) for reference in references):
-            errors.append("references must be a list of reference strings, not a single string")
+            errors.append(Refusal(
+                "references must be a list of reference strings, not a single string",
+                ExclusionCode.INVALID_FIELD_VALUE,
+            ))
     if finding.get("vulnerability_ids") is not None:
         identifiers = finding["vulnerability_ids"]
         if not isinstance(identifiers, list) or not all(isinstance(identifier, str) for identifier in identifiers):
-            errors.append("vulnerability_ids must be a list of CVE identifier strings")
+            errors.append(Refusal(
+                "vulnerability_ids must be a list of CVE identifier strings",
+                ExclusionCode.INVALID_FIELD_VALUE,
+            ))
     return errors
-
-
-def _storage_errors(finding):
-    """Values the consuming platform cannot store, which refuse the whole report at import."""
-    return [
-        *aist_envelope_mod.width_errors(finding, PUBLISHED_WIDTHS),
-        *aist_envelope_mod.nul_errors(finding),
-    ]
 
 
 def _score_errors(finding):
     errors = []
     if finding.get("cvssv3_score") is not None:
         try:
-            float(finding["cvssv3_score"])
-        except (TypeError, ValueError):
-            errors.append(f"cvssv3_score {finding['cvssv3_score']!r} is not numeric")
+            numeric = math.isfinite(float(finding["cvssv3_score"]))
+        except (TypeError, ValueError, OverflowError):
+            numeric = False
+        if not numeric:
+            errors.append(Refusal(
+                f"the CVSS score {finding['cvssv3_score']!r} is not numeric",
+                ExclusionCode.INVALID_FIELD_VALUE,
+            ))
     return errors
+
+
+def authoring_errors(finding) -> tuple[str, ...]:
+    """Every content rule the export applies to a finding, and the authoring vocabulary, by authored field.
+
+    Applied at hand-in, because after it only a repair of the structured integration fields can still correct
+    the finding.
+    """
+    published = aist_envelope_mod.project(finding)
+    return (
+        *finding_models_mod.integration_signal_errors(finding),
+        # Includes the widths.
+        *finding_models_mod.authored_vocabulary_errors(finding),
+        # Only a published NUL refuses the finding; the paths named are the authored ones.
+        *(aist_envelope_mod.nul_errors(finding.model_dump(by_alias=True)) if aist_envelope_mod.nul_errors(published)
+          else ()),
+        *_published_errors(published),
+    )
 
 
 def validate_generic_finding(finding):
     if not isinstance(finding, dict):
-        return ["finding must be a mapping"]
+        return [Refusal("finding must be a mapping", ExclusionCode.CURATED_REPORT_INVALID)]
     return [
         *_identity_and_content_errors(finding),
+        *_published_errors(finding),
+        *aist_envelope_mod.nul_errors(finding),
+        *aist_envelope_mod.width_errors(finding, PUBLISHED_WIDTHS),
+    ]
+
+
+def _published_errors(finding):
+    return [
         *_declaration_and_choice_errors(finding),
         *_endpoint_and_impact_errors(finding),
         *_reference_errors(finding),
         *_score_errors(finding),
-        *_storage_errors(finding),
     ]
 
 
