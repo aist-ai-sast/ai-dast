@@ -485,10 +485,6 @@ dast_docker_address_pool_size: 24
 # The default bridge, `docker0`. `default-address-pools` does not govern it — that is `bip`'s job —
 # and this address sits outside the pool so the daemon can never hand the same /24 out twice.
 dast_docker_default_bridge_cidr: 100.96.0.1/24
-# The two stack networks, pinned rather than allocated, so they are the same on a host whose daemon
-# configuration is not ours. Outside the pool, for the reason above.
-dast_compose_gateway_subnet: 100.96.1.0/24
-dast_compose_triage_subnet: 100.96.2.0/24
 
 # Ranges this host must keep reaching, which no Docker bridge may take. The deploy fails naming the
 # overlap rather than leaving the host unable to reach them. Declared, not discovered, because the

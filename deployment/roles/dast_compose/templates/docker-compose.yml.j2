@@ -324,25 +324,19 @@ services:
 {% endif %}
 
 {#
-  Pinned rather than allocated. Left to pick, the daemon takes the next free range from its pool,
-  which on a host whose daemon configuration is not ours is 172.17-172.31 — and a bridge that lands
-  on a range the host must reach swallows it, because the bridge is on-link and beats the default
-  route. Declaring the subnet also makes the two stacks reproducible across hosts.
+  The range these take comes from the daemon's own address pool, which `base` configures, rather
+  than from a subnet pinned here. Pinning it looks like the stronger guarantee and is not: compose
+  refuses to adopt a network whose declared subnet has changed, so the first release after any such
+  change tears down a running stack by hand before it can proceed.
 #}
 networks:
 {% if 'gateway' in dast_compose_profiles %}
   dast-gateway-tls:
     driver: bridge
-    ipam:
-      config:
-        - subnet: "{{ dast_compose_gateway_subnet }}"
 {% endif %}
 {% if 'triage' in dast_compose_profiles %}
   dast-triage-tls:
     driver: bridge
-    ipam:
-      config:
-        - subnet: "{{ dast_compose_triage_subnet }}"
 {% endif %}
 
 {#

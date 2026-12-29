@@ -10,8 +10,6 @@ base_docker_network_plan:
   planned:
     - "{{ dast_docker_address_pool_base }}"
     - "{{ dast_docker_default_bridge_cidr }}"
-    - "{{ dast_compose_gateway_subnet }}"
-    - "{{ dast_compose_triage_subnet }}"
   reserved: "{{ dast_docker_reserved_networks }}"
 
 base_session_launcher_limits:
