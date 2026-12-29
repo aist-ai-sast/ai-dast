@@ -63,7 +63,7 @@ the skill-audit/revision loop and lands accepted changes; an audit agent returns
 
 Read every line of the source in order, including comments, tables, payload/data examples and appendices.
 Read long files in bounded portions until every line has been covered; a truncated tool response is not
-a full read. Apply all 18 questions below wherever relevant to each line, then evaluate relationships
+a full read. Apply all 19 questions below wherever relevant to each line, then evaluate relationships
 across sections. A global summary cannot replace the line review; a line review cannot prove coherence
 of the whole. Search and parsers assist these readings, never substitute for them. Repeat both readings
 on the complete proposed or edited result, not just on the changed hunks.
@@ -220,7 +220,7 @@ serving, responder or listener roles. Resolve these names under `.claude/command
 missing capability against the relevant maintained contract and implementation before declaring it
 unavailable. Do not copy infrastructure inventories or assume a deployed service is currently healthy.
 
-## The 18 questions: every line and its consumers
+## The 19 questions: every line and its consumers
 
 Apply this rubric throughout the file using the coverage ledger. Record an inapplicability reason when
 it is not evident from the unit's type; a missing tool or input makes execution blocked, not a question
@@ -306,6 +306,18 @@ irrelevant. Shared evidence may be linked from several rows, but “all checked�
     Existing promises define repair obligations; question 15 independently detects missing capabilities.
     Do not demand the most severe imaginable outcome or require a vulnerable target to prove that a
     correctly controlled experiment can conclude negative.
+19. **Does a line carry the engagement it was learned on?** Every file skill growth can land sits in a
+    public repository, and the landing stage commits an accepted body without a further human reading,
+    so a disclosure accepted here is published rather than proposed. Apply `skill-authoring.md` rule 15
+    to each concrete token the material adds — a host, a domain, an address, a URL outside this project,
+    a target or product name, a stand or environment name, an account or profile name, a credential
+    reference, a path outside the repository — by that rule's own test: a token that would change for
+    another org, target or environment belongs in config rather than in the prose. For a file under
+    `checks/`, apply that corpus's own `CLAUDE.md`, which bars two classes rule 15 does not name: a
+    finding, and private engagement history. The class a technique addresses is part of the technique,
+    so naming the language, protocol, product family or deployment shape it applies to is what makes it
+    usable; the instance it was observed on is what it must lose. A hit is `blocking`, and its required
+    change names the argument, config key or generic form that takes the token's place.
 
 Then evaluate the whole document: reconcile rules repeated across sections, common setup and optional
 branches, artifact ownership, ordering, shared-state interference, and aggregation of partial outcomes.
@@ -603,7 +615,7 @@ The report contains these sections:
    Reconcile every omitted action or deeper outcome with its remaining obligation. Report attended and
    unattended evidence separately, including environment restoration and remaining mode-specific gaps.
 
-A source audit/proposal is complete only when every source span is read, all 18 questions have been
+A source audit/proposal is complete only when every source span is read, all 19 questions have been
 applied where relevant, every material defect has a concrete repair or precisely blocked dependency,
 all authorized independent work is done, research-model gaps have concrete proposals or justified
 scope dispositions, and the proposed composition has passed both rereads. Call

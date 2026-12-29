@@ -3,3 +3,12 @@
   ansible.builtin.systemd_service:
     name: systemd-journald
     state: restarted
+
+# Skipped where Docker is not installed yet: the first daemon to start reads the configuration the
+# task wrote, so there is nothing to restart. Restarting it does not move an existing network onto
+# the new pool — only recreating that network does, which the overlap assertion asks for by name.
+- name: Restart docker
+  ansible.builtin.systemd_service:
+    name: docker
+    state: restarted
+  when: base_docker_unit.stat.exists | default(false)

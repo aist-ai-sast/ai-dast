@@ -101,6 +101,7 @@ def _complete_answers(target_name):
         "",                            # triage domain -> blank, no triage stack
         "",                            # log-shipping endpoint -> blank, no shipper
         "",                            # metrics scraper cidr -> blank, no metrics port
+        "",                            # networks no Docker bridge may take -> blank, none declared
         "",                            # reproducible package slice -> default yes
         "",                            # data disk root -> blank, system disk holds /opt
     ]
@@ -108,7 +109,7 @@ def _complete_answers(target_name):
 
 def _complete_answers_with_triage(target_name):
     """An operator configures triage while retaining an existing certificate authority."""
-    return _complete_answers(target_name)[:-5] + [
+    return _complete_answers(target_name)[:-6] + [
         "triage.example.internal",     # triage domain -> opts the stack in
         "dast-admin@example.com",      # acme contact
         "8443",                        # triage edge port, distinct from the gateway's 443
@@ -120,6 +121,7 @@ def _complete_answers_with_triage(target_name):
         "example-existing-ca.crt",      # retained system trust-store entry
         "",                            # log-shipping endpoint -> blank, no shipper
         "",                            # metrics scraper cidr -> blank, no metrics port
+        "",                            # networks no Docker bridge may take -> blank, none declared
         "",                            # reproducible package slice -> default yes
         "",                            # data disk root -> blank
     ]
@@ -128,11 +130,12 @@ def _complete_answers_with_triage(target_name):
 def _complete_answers_with_log_shipping(target_name):
     """The same session, naming an ingest endpoint. Blank on the endpoint skips the two that follow,
     so the two shapes differ by exactly the questions the opt-in adds."""
-    return _complete_answers(target_name)[:-4] + [
+    return _complete_answers(target_name)[:-5] + [
         "https://logs.example.internal",  # endpoint -> opts shipping in
         "monitoring",                   # tenant
         "",                             # fail a deploy on no delivery -> default no
         "",                             # metrics scraper cidr -> blank, no metrics port
+        "",                             # networks no Docker bridge may take -> blank, none declared
         "",                             # reproducible package slice -> default yes
         "",                             # data disk root -> blank
     ]

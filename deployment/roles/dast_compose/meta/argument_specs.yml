@@ -35,6 +35,21 @@ argument_specs:
         description: Host path of the scraper's private key, mounted nowhere and handed to the scraper's owner.
         type: path
         required: false
+      dast_compose_gateway_subnet:
+        description:
+          - Subnet the gateway stack's bridge network is pinned to.
+          - >-
+            Pinned rather than allocated: a bridge the daemon places on a range the host must reach
+            swallows that range, because the bridge is on-link and beats the default route.
+          - Needed by the `gateway` profile; a render without it omits the whole block.
+        type: str
+        required: false
+      dast_compose_triage_subnet:
+        description:
+          - Subnet the triage stack's bridge network is pinned to, for the same reason.
+          - Needed by the `triage` profile; a render without it omits the whole block.
+        type: str
+        required: false
       dast_metrics_listener_port:
         description: Port each application's metrics listener binds inside the container network.
         type: int

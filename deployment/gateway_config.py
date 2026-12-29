@@ -100,6 +100,9 @@ _OPTIONAL_FIELDS = {
     "dast_metrics_scraper_cidr",
     # Client certificates stay required unless the operator explicitly selects the CIDR-only bridge.
     "dast_metrics_require_client_cert",
+    # Ranges this site must keep reaching, which no Docker bridge may take. Declared here because the
+    # ones worth protecting are the ones the host does not route yet, which nothing can discover.
+    "dast_docker_reserved_networks",
 }
 
 
@@ -252,6 +255,7 @@ class _GatewayConfigParser:
         identity = self._identity_values()
         self._validate_runner_path()
         self._validate_host_reserve()
+        self._validate_docker_reserved_networks()
         network = self._network_values()
         access = self._access_values()
         self._validate_triage(network.edge_port)
@@ -374,6 +378,21 @@ class _GatewayConfigParser:
                                       ("dast_workload_cpu_weight", 1, 10000)):
             if name in self.payload:
                 self._bounded_integer(name, self.payload[name], lowest, highest)
+
+    def _validate_docker_reserved_networks(self):
+        """Ranges no Docker bridge may take. Refused here so a typo surfaces before the daemon is reconfigured."""
+        values = self.payload.get("dast_docker_reserved_networks", [])
+        if not isinstance(values, list):
+            raise DeploymentConfigError("dast_docker_reserved_networks must be a list of CIDR ranges")
+        for value in values:
+            if not isinstance(value, str):
+                raise DeploymentConfigError("dast_docker_reserved_networks holds CIDR ranges as strings")
+            try:
+                # Host bits set means the operator wrote an interface address where a range belongs, and
+                # a silently widened range protects more than they declared.
+                ipaddress.ip_network(value, strict=True)
+            except ValueError as error:
+                raise DeploymentConfigError(f"dast_docker_reserved_networks entry {value!r}: {error}") from error
 
     @staticmethod
     def _bounded_integer(name, value, lowest, highest=None):

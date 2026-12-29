@@ -751,6 +751,19 @@ QUESTIONS: tuple[Question, ...] = (
         default=lambda _answers: True,
         asked_when=_wants_metrics,
     ),
+    # Ranges no Docker bridge may take. Asked rather than discovered: the ones worth protecting are
+    # the ones this host does not route yet, which nothing on it can find.
+    Question(
+        "dast_docker_reserved_networks",
+        "Networks this host must keep reaching that it does not route yet — a camera wall, a lab "
+        "segment, anything behind a gateway or VPN that comes up later — space-separated CIDRs "
+        "(blank for none)",
+        _parse_list,
+        default=lambda _answers: "",
+        note="A Docker bridge placed on one of these swallows it: the bridge is on-link and beats "
+             "the default route, so those hosts go silent instead of refusing. The deploy refuses "
+             "the collision instead.",
+    ),
     Question(
         "apt_pins_strict",
         "Take the reproducible package slice — exact versions from the dated Kali snapshot mirror? "

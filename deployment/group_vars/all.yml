@@ -470,6 +470,34 @@ dast_edge_container_ca_certificate: /etc/caddy/step-root.crt
 # journald driver, so this one value is the whole retention policy.
 journal_system_max_use: 2G
 
+# Where Docker's container networks live. Left to itself the daemon hands out 172.17-172.31 in order,
+# avoiding only what the host routes AT THAT MOMENT — so a range the host reaches later, through a
+# gateway or a VPN that comes up afterwards, is taken and then swallowed: the bridge is on-link and a
+# /16 beats the default route, so every packet to that range enters the bridge and the hosts there go
+# silent rather than refuse. The range below is CGNAT (RFC 6598), outside RFC1918 entirely, so it
+# collides with no private estate. A host already running Tailscale, Headscale or NetBird uses
+# 100.64/10 itself and must be given a different base here.
+#
+# `base` writes these into the daemon's own configuration and `dast_compose` pins the two stack
+# networks; both roles read them, which is why they are here rather than in either role.
+dast_docker_address_pool_base: 100.64.0.0/11
+dast_docker_address_pool_size: 24
+# The default bridge, `docker0`. `default-address-pools` does not govern it — that is `bip`'s job —
+# and this address sits outside the pool so the daemon can never hand the same /24 out twice.
+dast_docker_default_bridge_cidr: 100.96.0.1/24
+# The two stack networks, pinned rather than allocated, so they are the same on a host whose daemon
+# configuration is not ours. Outside the pool, for the reason above.
+dast_compose_gateway_subnet: 100.96.1.0/24
+dast_compose_triage_subnet: 100.96.2.0/24
+
+# Ranges this host must keep reaching, which no Docker bridge may take. The deploy fails naming the
+# overlap rather than leaving the host unable to reach them. Declared, not discovered, because the
+# case worth catching is the range that is NOT in the route table yet: a camera wall or a lab segment
+# reached through a gateway that comes up after the deploy is exactly what the daemon's own avoidance
+# misses. The host's current non-Docker routes are checked beside this list, so leaving it empty
+# still guards what the host reaches today.
+dast_docker_reserved_networks: []
+
 # The level every process logs at, and the deployment name its records and metrics are labelled with.
 # Both stacks and the host runner read them, so they live here rather than in one of the three.
 dast_log_level: INFO

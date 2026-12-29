@@ -323,14 +323,26 @@ services:
       - no-new-privileges:true
 {% endif %}
 
+{#
+  Pinned rather than allocated. Left to pick, the daemon takes the next free range from its pool,
+  which on a host whose daemon configuration is not ours is 172.17-172.31 — and a bridge that lands
+  on a range the host must reach swallows it, because the bridge is on-link and beats the default
+  route. Declaring the subnet also makes the two stacks reproducible across hosts.
+#}
 networks:
 {% if 'gateway' in dast_compose_profiles %}
   dast-gateway-tls:
     driver: bridge
+    ipam:
+      config:
+        - subnet: "{{ dast_compose_gateway_subnet }}"
 {% endif %}
 {% if 'triage' in dast_compose_profiles %}
   dast-triage-tls:
     driver: bridge
+    ipam:
+      config:
+        - subnet: "{{ dast_compose_triage_subnet }}"
 {% endif %}
 
 {#

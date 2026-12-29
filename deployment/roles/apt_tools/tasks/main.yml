@@ -209,6 +209,36 @@
     # banner appears once the interpreter and its module index loaded. Measured as the tools user.
     - "printf 'exit\\n' | timeout 120 script -qec routersploit /dev/null 2>&1 | grep -aq 'Exploitation Framework for'"
     - "gvm-cli --version 2>&1 | grep -q 'API version'"
+    # Firmware tools: each one's failure mode is producing an empty result on a good image rather
+    # than being absent, so each line exercises the function the analysis depends on.
+    #
+    # binwalk is only useful if its signature database loaded; without it every image scans clean.
+    # A one-line gzip header is the smallest input that proves a signature matched.
+    - >-
+      printf '\x1f\x8b\x08\x00\x00\x00\x00\x00' > fw.bin && binwalk fw.bin 2>&1 | grep -qi gzip
+    - "unsquashfs -v 2>&1 | grep -qi 'unsquashfs version'"
+    # The patched reader for vendor LZMA SquashFS; the stock unsquashfs above cannot open those.
+    - "sasquatch -v 2>&1 | grep -qi squashfs"
+    - "jefferson --help 2>&1 | grep -qi jffs2"
+    # Round-trip rather than --version: the decompile direction is the one a bootloader analysis
+    # uses, and a dtc that cannot read back what it wrote reports a device tree as empty.
+    - >-
+      printf '/dts-v1/;/{ a = <1>; };' > t.dts && dtc -I dts -O dtb -o t.dtb t.dts 2>/dev/null
+      && dtc -I dtb -O dts t.dtb 2>/dev/null | grep -q 'a = <0x01>'
+    - "mkimage -V 2>&1 | grep -qi mkimage"
+    # Run it against a real binary: --version passes on a checksec whose ELF parsing is broken,
+    # and the column header alone proves it produced a hardening report.
+    - "checksec --file=/bin/ls 2>&1 | grep -q 'NX'"
+    - "rz-bin -v 2>&1 | grep -qi 'rz-bin'"
+    - "tshark -v 2>&1 | grep -qi tshark"
+    # The emulator is named explicitly on the command line (`qemu-aarch64 -L rootfs ...`), because
+    # the alternative — binfmt plus a chroot — needs root to run a vendor's binary on this host.
+    - "qemu-aarch64 -version 2>&1 | grep -qi 'qemu-aarch64 version'"
+    # The firmware check calls a payload encrypted only once every decompressor has refused it, so
+    # an absent zstd turns a compressed image into an encrypted one by silence.
+    - "zstd --version 2>&1 | grep -qi zstd"
+    # Confirm the multiarch build really carries the target architectures, not only the host's.
+    - "gdb-multiarch --batch -ex 'set architecture aarch64' 2>&1 | grep -qi aarch64"
     - "prips 10.0.0.0/30 | wc -l | grep -qx 4"
     - "ffmpeg -version 2>&1 | grep -q '^ffmpeg version' && ffprobe -version 2>&1 | grep -q '^ffprobe version'"
     # Rendering, not `--version`: an empty or non-PNG output is the failure mode.

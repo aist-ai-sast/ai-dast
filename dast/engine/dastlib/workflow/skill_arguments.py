@@ -477,6 +477,13 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         "the `values.asar_path` entry this run's preparation recorded",
         _prepared_value("asar_path"),
     ),
+    "firmware_path": ArgumentSource(
+        "the device firmware image under static analysis — the file as the vendor ships it, before "
+        "any carving, so the check reads the container header and the payload's own encryption "
+        "rather than someone's earlier extraction of it",
+        "the `values.firmware_path` entry this run's preparation recorded",
+        _prepared_value("firmware_path"),
+    ),
 }
 
 

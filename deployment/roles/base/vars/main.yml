@@ -3,6 +3,17 @@
 # before 0.9.78 the launcher does not start on the bounds below.
 base_minimum_firejail_version: "0.9.82"
 # The launcher takes 128 KiB of command in all and has no setting for that. These let one argument use it.
+# What the overlap check is handed: every range this deployment intends Docker to use, and every
+# range the host must keep reaching. Assembled here rather than in the task so the check reads one
+# shape and the address plan stays one statement in `group_vars/all.yml`.
+base_docker_network_plan:
+  planned:
+    - "{{ dast_docker_address_pool_base }}"
+    - "{{ dast_docker_default_bridge_cidr }}"
+    - "{{ dast_compose_gateway_subnet }}"
+    - "{{ dast_compose_triage_subnet }}"
+  reserved: "{{ dast_docker_reserved_networks }}"
+
 base_session_launcher_limits:
   arg-max-len: 131072
   arg-max-count: 4096

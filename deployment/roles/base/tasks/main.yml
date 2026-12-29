@@ -358,6 +358,78 @@
   notify: Restart journald
   tags: ["gateway", "triage", "backup"]
 
+# Where the daemon may allocate container networks, for the same reason the journal ceiling above is
+# here: it is host policy, and both product stacks inherit it. The daemon's own default avoids only
+# what the host routes when it allocates, so a range reached through a gateway that comes up later is
+# taken and then swallowed — the bridge is on-link, a /16 beats the default route, and the hosts in
+# that range stop answering instead of refusing. `group_vars/all.yml` states the address plan.
+#
+# Validated before it is put in place: a daemon.json the parser rejects leaves dockerd unable to
+# start and says nothing about why.
+- name: Ensure the Docker configuration directory exists
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: ["gateway", "triage", "backup"]
+
+- name: Keep Docker's container networks off the ranges this host must reach
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "0644"
+    validate: python3 -c "import json,sys; json.load(open(sys.argv[1]))" %s
+    content: |
+      {
+        "default-address-pools": [
+          {"base": "{{ dast_docker_address_pool_base }}", "size": {{ dast_docker_address_pool_size }}}
+        ],
+        "bip": "{{ dast_docker_default_bridge_cidr }}"
+      }
+  notify: Restart docker
+  tags: ["gateway", "triage", "backup"]
+
+# The handler restarts a unit that may not exist yet: `base` runs before `apt_tools`, and the gateway
+# role installs Docker in a later play. Handlers flush at the end of their own play, so on a host that
+# already runs Docker the unit is there and the restart happens; on a fresh one it is not, and the
+# first daemon to start reads the file above anyway.
+- name: Read whether this host already runs the Docker daemon
+  ansible.builtin.stat:
+    path: /lib/systemd/system/docker.service
+  register: base_docker_unit
+  tags: ["gateway", "triage", "backup"]
+
+# `default-address-pools` governs what the daemon allocates FROM NOW ON: a network that already holds
+# a colliding subnet keeps it until something recreates it, and `docker compose up` refuses to adopt a
+# network whose declared subnet no longer matches rather than recreating it. Tearing the stacks down
+# on every release to settle that would be worse than the collision, so the release stops here and
+# names what to run instead.
+- name: Read the Docker ranges this host plans and already holds
+  ansible.builtin.script:
+    cmd: docker_network_overlap.py '{{ base_docker_network_plan | to_json }}'
+    executable: /usr/bin/python3
+  register: base_docker_network_report
+  changed_when: false
+  tags: ["gateway", "triage", "backup"]
+
+- name: Require every Docker range to leave this host's own reachable ranges alone
+  ansible.builtin.assert:
+    that:
+      - (base_docker_network_report.stdout | from_json).overlaps | length == 0
+    fail_msg: >-
+      A Docker bridge range collides with a range this host must reach:
+      {{ (base_docker_network_report.stdout | from_json).overlaps }}.
+      Where the collision is in the plan, change dast_docker_address_pool_base or the pinned stack
+      subnets in group_vars/all.yml. Where an existing bridge holds it, that network predates this
+      address plan and only recreation moves it:
+      `docker compose -p <project> down && docker compose -p <project> up -d` in each stack's
+      deployment root, after which this release converges.
+    success_msg: "Docker ranges clear of this host's reachable ranges"
+  tags: ["gateway", "triage", "backup"]
+
 - name: Ensure PATH carries go/bin and .local/bin for login shells
   ansible.builtin.copy:
     dest: /etc/profile.d/pentest-toolpath.sh
