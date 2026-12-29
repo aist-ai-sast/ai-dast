@@ -10,7 +10,7 @@ from dastlib import aist_export
 from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.plan_models import PlanRow, PlanRowOrigin, PlanRowStatus
 from dastlib.domain.retest_models import RetestSubject
-from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.registry import targets as targets_mod
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.run.retest_admission import RetestAdmission, RetestRefused, RetestUnconfirmed
@@ -557,11 +557,40 @@ def test_a_production_finding_re_tested_elsewhere_still_awaits_production(found,
     runs_dir, _history = found
     subject = RetestSubject(finding_id="f-1", address=address, finding={"title": "Order read", "endpoints": [found_at]})
     answers = RetestAnswers(
-        runs_dir, targets_mod.production_surface(SPEC, {"site": tested}), RecordedCheckResults(rows=[]))
+        runs_dir, targets_mod.production_surface(SPEC, {"site": tested}), RecordedCheckResults(rows=[]), JobLedger())
 
     (answer,) = answers.to_wire([RetestedFinding(subject, PlanRow(id="R-1", target=address))])
 
     assert (answer["found_at"], answer["awaits_production"]) == (found_at, awaits)
+
+
+def test_a_production_finding_re_tested_from_this_hosts_own_report_still_awaits_production(found):
+    runs_dir, _history = found
+    recorded = Path(runs_dir) / FOUND_IN / "check_results.json"
+    rows = json.loads(recorded.read_text(encoding="utf-8"))
+    recorded.write_text(json.dumps([{**rows[0], "target": PROD_SITE, "verdict_id": "v-1"}]), encoding="utf-8")
+    report = {"title": "Order read", "endpoints": [{"protocol": "https", "host": "shop.example.com", "path": "orders"}]}
+    subject = RetestSubject(finding_id="f-1", address=SITE, finding=report)
+    row = PlanRow(id="R-1", target=SITE, source_run=FOUND_IN, source_verdict_id="v-1")
+    answers = RetestAnswers(
+        runs_dir, targets_mod.production_surface(SPEC, {"site": SITE}), RecordedCheckResults(rows=[]), JobLedger())
+
+    (answer,) = answers.to_wire([RetestedFinding(subject, row)])
+
+    assert (answer["found_at"], answer["awaits_production"]) == (PROD_SITE, True)
+
+
+def test_a_re_test_its_agent_never_finished_is_told_from_one_the_run_never_reached(found):
+    runs_dir, _history = found
+    ledger = JobLedger(jobs=[WorkflowJob(job_id="row-R-1", plan_rows=["R-1"], attempt=3, status="failed")])
+    answers = RetestAnswers(
+        runs_dir, targets_mod.production_surface(SPEC, {"site": SITE}), RecordedCheckResults(rows=[]), ledger)
+
+    tried, unreached = answers.to_wire([
+        RetestedFinding(RetestSubject(finding_id=name), PlanRow(id=name, target=SITE)) for name in ("R-1", "R-2")])
+
+    assert (tried["status"], unreached["status"]) == ("not-tested", "not-tested")
+    assert tried["reasoning"] != unreached["reasoning"]
 
 
 def test_a_stand_under_the_production_domain_does_not_answer_for_production(found):
@@ -571,7 +600,7 @@ def test_a_stand_under_the_production_domain_does_not_answer_for_production(foun
     subject = RetestSubject(finding_id="f-1", address=stage, finding={"title": "Order read", "endpoints": [apex]})
 
     production = targets_mod.production_surface(spec, {"site": stage})
-    (answer,) = RetestAnswers(runs_dir, production, RecordedCheckResults(rows=[])).to_wire(
+    (answer,) = RetestAnswers(runs_dir, production, RecordedCheckResults(rows=[]), JobLedger()).to_wire(
         [RetestedFinding(subject, PlanRow(id="R-1", target=stage))])
 
     assert answer["awaits_production"] is True

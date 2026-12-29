@@ -8,7 +8,9 @@ from dastlib.domain.check_result_models import RecordedCheckResults, VerdictStat
 from dastlib.domain.production_surface import ProductionSurface
 from dastlib.domain.report_models import FindingDisplayStatus
 from dastlib.domain.retest_models import RetestAnswer
+from dastlib.domain.workflow_models import JobLedger
 from dastlib.findings import check_publication as check_publication_mod
+from dastlib.ledger_view import projected_ledger
 from dastlib.registry import targets as targets_mod
 from dastlib.workflow.retested_finding import RetestedFinding, recorded_verdict
 
@@ -21,6 +23,7 @@ class RetestAnswers:
     #: The production the run was launched with, mapped against the addresses it tested.
     production: ProductionSurface
     results: RecordedCheckResults
+    ledger: JobLedger
 
     @classmethod
     def of_run(cls, runs_dir, run_id) -> RetestAnswers:
@@ -29,6 +32,7 @@ class RetestAnswers:
             targets_mod.production_surface(
                 targets_mod.launch_spec(runs_dir, run_id), targets_mod.tested_addresses(runs_dir, run_id)),
             check_publication_mod.recorded_results(runs_dir, run_id),
+            projected_ledger(runs_dir, run_id),
         )
 
     def to_wire(self, findings) -> list[dict]:
@@ -53,9 +57,13 @@ class RetestAnswers:
         rows = self.results.source_verdicts().rows if row else ()
         return next((result for result in rows if result.check_id == row.id), None)
 
-    @staticmethod
-    def _unanswered(row):
-        return (row.rationale if row else "") or "the run ended before this re-test"
+    def _unanswered(self, row):
+        if row and row.rationale:
+            return row.rationale
+        attempts = next((job.attempt for job in self.ledger.jobs if row and row.id in job.plan_rows), 0)
+        if attempts:
+            return f"the agent did not finish this re-test, attempts made: {attempts}"
+        return "the run ended before this re-test"
 
     def _found_at(self, finding):
         original = recorded_verdict(self.runs_dir, finding.row) if finding.row else None

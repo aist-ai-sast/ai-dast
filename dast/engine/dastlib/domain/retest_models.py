@@ -26,8 +26,11 @@ class RetestSubject(ArtifactModel):
 
     @property
     def found_at(self) -> str:
-        """The first address the requester's finding names, or blank when it names none."""
-        return str(next(iter(self.finding.get("endpoints") or ()), ""))
+        """The first address the requester's finding names, or blank when it names none.
+
+        A report this host stored lists its endpoints in parts; its verdict holds the address.
+        """
+        return next((address for address in self.finding.get("endpoints") or () if isinstance(address, str)), "")
 
     @classmethod
     def requested(cls, rows) -> tuple[RetestSubject, ...]:
