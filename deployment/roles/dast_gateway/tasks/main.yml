@@ -200,7 +200,8 @@
       or dast_gateway_checkout_moved.stdout | trim | length == 0
     fail_msg: >-
       {{ dast_gateway_checkout_moved.stdout | default('') | trim }}. In {{ dast_runner_project_root }}, push any
-      commit the checks repository does not have and check the corpus submodule out at the pinned commit, or declare `checks.library` in {{ dast_gateway_org_config }}.
+      commit the checks repository does not have and check the corpus submodule out at the pinned commit, or
+      declare `checks.library` in {{ dast_gateway_org_config }}.
     quiet: true
 
 # A spec shape the engine changes is migrated once, with no reader of the old shape left behind, so a release

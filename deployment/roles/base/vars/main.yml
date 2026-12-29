@@ -2,7 +2,6 @@
 # The series every session was proven in. 0.9.80 can refuse a session beside a container with many image layers, and
 # before 0.9.78 the launcher does not start on the bounds below.
 base_minimum_firejail_version: "0.9.82"
-# The launcher takes 128 KiB of command in all and has no setting for that. These let one argument use it.
 # What the overlap check is handed: every range this deployment intends Docker to use, and every
 # range the host must keep reaching. Assembled here rather than in the task so the check reads one
 # shape and the address plan stays one statement in `group_vars/all.yml`.
@@ -12,6 +11,16 @@ base_docker_network_plan:
     - "{{ dast_docker_default_bridge_cidr }}"
   reserved: "{{ dast_docker_reserved_networks }}"
 
+# What the daemon on this host is set to, and the two settings this deployment owns in the same file.
+base_docker_host_settings: >-
+  {{ base_docker_settings.content | b64decode | trim | default('{}', true) | from_json
+     if base_docker_settings_file.stat.exists else {} }}
+# One expression, so the size stays a number: the daemon refuses a quoted one.
+base_docker_address_plan: >-
+  {{ {'default-address-pools': [{'base': dast_docker_address_pool_base, 'size': dast_docker_address_pool_size | int}],
+      'bip': dast_docker_default_bridge_cidr} }}
+
+# The launcher takes 128 KiB of command in all and has no setting for that. These let one argument use it.
 base_session_launcher_limits:
   arg-max-len: 131072
   arg-max-count: 4096
