@@ -99,15 +99,20 @@ stays in their records.
 | `author_name`, `author_email` | who the instance's commits are by |
 | `credential_ref` | optional: the credentials-store record that may read and publish the checks |
 
-Without `credential_ref` the runner account's own GitHub login (`gh auth login`) reads and publishes them. It needs
-write access to the checks repository, and agent sessions of that account can use it too.
+Without `credential_ref` the runner account's own GitHub login (`gh auth login`) reads and publishes them, so it needs
+write access to the checks repository. Agent sessions of that account can use the same login to write to every
+repository it may write to. An account that does not administer the checks repository limits that.
 
 The credentials-store record is `{"secret": "github_pat_..."}`: a fine-grained token with write access to contents
 and pull requests of the checks repository and to nothing else, because what it writes, every instance runs.
-[Store it](#what-research-can-read) like any other record. Any agent session that reads the credentials store
-[can read it](../security/trust-boundaries.md) and could write to every branch the token may write to, so protect the
-accepted branch. The growth branch stays writable with it. With such a record, the GitHub login agents use for research
-is a different one, and needs no write access anywhere.
+[Store it](#what-research-can-read) like any other record; an agent session that reads the credentials store
+[can read it](../security/trust-boundaries.md). With such a record, the GitHub login agents use for research is a
+different one, and needs no write access anywhere.
+
+With either credential, an agent session can push to any branch of the checks that the credential may write to, past
+both the audit and the redaction, and other instances take the growth branch as described below. Protect the accepted
+branch. GitHub offers that for a private repository only on a paid plan; without it, a commit on the accepted branch
+does not prove that a person accepted it.
 
 `dast check-library` proves that the instance can read the repository, publish to the growth branch and list its
 pull requests, and changes nothing. It uses the GitHub client, which `deployment/deploy provision` installs. A release

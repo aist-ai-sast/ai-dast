@@ -229,7 +229,7 @@ several reports run beside each other and beside one investigating session.
 |---|---|
 | the target | probes, bounded by the rule the environment tier declares — read off the tier, never inferred from its name ([tiers](../architecture/targets-and-scenarios.md#tiers-and-what-a-run-may-do-on-each)) |
 | the durable repository | evidence and reports, with our own credentials already removed before they were written down, and an exclusion list deciding what is guaranteed not to travel ([data handling](data-handling.md)) |
-| the shared checks repository | the text of checks grown from confirmed findings, with our own credentials removed, once an independent audit accepted it; only where the organisation [declares one](../deployment/configuration.md#the-shared-checks) |
+| the shared checks repository | only where the organisation declares one: the text of checks grown from confirmed findings, which the engine publishes with our own credentials removed, once an independent audit accepted it. An agent session holding a credential that may write there [can bypass both](../deployment/configuration.md#the-shared-checks) |
 
 ## Things that are deliberately not defences
 
