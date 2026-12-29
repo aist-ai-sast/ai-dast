@@ -35,7 +35,7 @@ where `planned` counts rows that also appear in `by_status`, not a bucket beside
 reservation**, which is the rule that **one investigating session at
 a time**. Every such session reaches the same stand and the same callback channel, so two at once
 make either one's evidence impossible to attribute to a cause. Work that only reads what the run
-already recorded — writing reports, repairs, skill review — takes no part of that and runs in
+already recorded — writing reports, repairs, growing the checks — takes no part of that and runs in
 parallel.
 
 `revision=4` is the queue's version — the whole queue's, not a single row's, and not the revision a

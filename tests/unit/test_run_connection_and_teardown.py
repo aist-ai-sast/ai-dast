@@ -13,7 +13,6 @@ from dastlib.preparation.models import PreparationRequest
 from dastlib.run import (
     connection as connection_mod,
     host_release as host_release_mod,
-    skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
 from dastlib.secret_scrub import ProjectRedactor
@@ -412,7 +411,7 @@ def _closing_context(runs_dir, run_id, env_rules, root, attempt=CLOSER["attempt"
 def _close_payload(run_id, *resources):
     return ClosePayload.model_validate({
         "cleanup": {"resources": list(resources)},
-        "skill_growth": {"version": 1, "run_id": run_id, "proposals": []},
+        "skill_growth": {"version": 2, "run_id": run_id, "lessons": []},
     })
 
 
@@ -461,7 +460,7 @@ def test_an_accepted_close_stores_neither_artifact_with_a_credential_the_closer_
     configured_secret = "operator-configured-secret"
     jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz1234567890"
     runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": []})
-    skill = tmp_path / ".claude" / "commands" / "idor.md"
+    skill = tmp_path / ".claude" / "commands" / "checks" / "idor.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("Compare two accounts\n", encoding="utf-8")
     Path(run_folder.run_dir(runs_dir, run_id), "check_results.json").write_text(json.dumps(
@@ -471,8 +470,8 @@ def test_an_accepted_close_stores_neither_artifact_with_a_credential_the_closer_
     context.redactor = ProjectRedactor(((configured_secret, "credentials.cleanup"),), ())
     payload = ClosePayload.model_validate({
         "cleanup": {"resources": [{"resource": "server", "outcome": "failed", "detail": configured_secret}]},
-        "skill_growth": {"version": 1, "run_id": run_id, "proposals": [
-            {"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": f"Send {jwt}"}]},
+        "skill_growth": {"version": 2, "run_id": run_id, "lessons": [
+            {"skill": "idor", "check_ids": ["AUTHZ"], "lesson": f"Send {jwt}"}]},
     })
 
     teardown_mod.store_close_result(context, teardown_mod.validate_close_result(context, payload))
@@ -483,42 +482,6 @@ def test_an_accepted_close_stores_neither_artifact_with_a_credential_the_closer_
     assert "Send " in stored
     assert configured_secret not in stored
     assert jwt not in stored
-
-
-def test_a_proposed_body_is_read_from_the_closers_draft_and_nowhere_else(tmp_path):
-    """A check can be longer than one model answer, so its body travels as a file the session wrote."""
-    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": []})
-    path = ".claude/commands/checks/idor.md"
-    skill = tmp_path / path
-    skill.parent.mkdir(parents=True)
-    skill.write_text("Compare two accounts\n", encoding="utf-8")
-    Path(runs_dir, run_id, "check_results.json").write_text(json.dumps(
-        [{"target": "https://qa.example.test", "item": "AUTHZ", "check_id": "AUTHZ", "status": "vuln"}],
-    ), encoding="utf-8")
-    job = {"runs_dir": runs_dir, "project_root": str(tmp_path), "run_id": run_id, "job_id": "phase-9-skill-growth",
-           "path": path}
-
-    with pytest.raises(ValueError, match="no readable draft"):
-        skill_updates_mod.drafted_body(**job)
-    draft = Path(skill_updates_mod.open_draft(**job))
-    assert draft.read_text(encoding="utf-8") == "Compare two accounts\n"
-    assert ".claude" not in draft.relative_to(tmp_path).parts, "the client refuses edits below a .claude directory"
-    with pytest.raises(ValueError, match="is unchanged"):
-        skill_updates_mod.drafted_body(**job)
-    draft.unlink()
-    draft.symlink_to(skill)
-    with pytest.raises(ValueError, match="symlink"):
-        skill_updates_mod.drafted_body(**job)
-
-    draft.unlink()
-    body = "Compare three accounts\n" * 8000
-    draft.write_text(body, encoding="utf-8")
-    assert skill_updates_mod.drafted_body(**job) == body
-    # A close that failed stored its proposal; its next attempt may return the same draft.
-    Path(run_folder.skill_growth_file(runs_dir, run_id)).write_text(json.dumps(
-        {"version": 1, "run_id": run_id, "proposals": [{"path": path, "content": body, "check_id": "AUTHZ"}]},
-    ), encoding="utf-8")
-    assert skill_updates_mod.drafted_body(**job) == body
 
 
 def _created(resource, kind, resource_id, **fields):
@@ -558,44 +521,60 @@ def test_a_repeated_close_is_not_asked_about_what_the_first_one_removed(tmp_path
     assert not any(row.owes_operator for row in record.cleanup)
 
 
-@pytest.mark.parametrize("fault", ["no-draft", "unproved-check"])
-def test_a_cleanup_that_holds_outlives_the_refusal_of_the_proposal_beside_it(tmp_path, fault):
-    """The removal happened; only the proposal goes back, and no later attempt is asked to prove it again."""
+@pytest.mark.parametrize(("skill_named", "status"), [("no-such-check", "vuln"), ("idor", "safe")])
+def test_a_cleanup_that_holds_outlives_the_refusal_of_the_lesson_beside_it(tmp_path, skill_named, status):
+    """The removal happened; only the lesson goes back, and no later attempt is asked to prove it again."""
     runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": [
         _created("customer@test", "account", "c-1")]})
     write_closer_evidence(runs_dir, run_id, attempt=1, seq=10)
-    skill = tmp_path / ".claude" / "commands" / "idor.md"
+    skill = tmp_path / ".claude" / "commands" / "checks" / "idor.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("Compare two accounts\n", encoding="utf-8")
+    kernel_mod.jdump(run_folder.check_results_file(str(runs_dir), run_id), [
+        {"target": "qa.example.test", "item": "another customer's order", "status": status, "check_id": "AUTHZ"}])
     context = _closing_context(runs_dir, run_id, "full", tmp_path)
     payload = ClosePayload.model_validate({
         "cleanup": {"resources": [
             {"resource": "customer@test", "outcome": "cleaned", "ownership_verified": True, "evidence_seqs": [10]}]},
-        "skill_growth": {"version": 1, "run_id": run_id, "proposals": [
-            {"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": "Compare three accounts"}]},
+        "skill_growth": {"version": 2, "run_id": run_id, "lessons": [
+            {"skill": skill_named, "check_ids": ["AUTHZ"], "lesson": "Compare three accounts"}]},
     })
 
-    with pytest.raises(ValueError, match="no readable draft" if fault == "no-draft" else "not tied to a vulnerable"):
-        teardown_mod.validate_close_result(
-            context, payload, draft_fault="no readable draft of idor.md" if fault == "no-draft" else "")
+    with pytest.raises(ValueError):
+        teardown_mod.validate_close_result(context, payload)
 
     assert set(teardown_mod.removed_before(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=2)) == {"customer@test"}
     assert teardown_mod.removed_accounts(runs_dir, run_id, job_id=CLOSER["job_id"]) == ("customer@test",)
     assert not Path(run_folder.skill_growth_file(runs_dir, run_id)).exists()
 
 
+def test_two_lessons_for_one_check_go_back_to_be_combined(tmp_path):
+    runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": []})
+    skill = tmp_path / ".claude" / "commands" / "checks" / "idor.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Compare two accounts\n", encoding="utf-8")
+    kernel_mod.jdump(run_folder.check_results_file(str(runs_dir), run_id), [
+        {"target": "qa.example.test", "item": "another customer's order", "status": "vuln", "check_id": "AUTHZ"}])
+    payload = ClosePayload.model_validate({"cleanup": {"resources": []}, "skill_growth": {
+        "version": 2, "run_id": run_id, "lessons": [
+            {"skill": "idor", "check_ids": ["AUTHZ"], "lesson": lesson} for lesson in ("Compare", "Repeat")]}})
+
+    with pytest.raises(ValueError, match="idor"):
+        teardown_mod.validate_close_result(_closing_context(runs_dir, run_id, "full", tmp_path), payload)
+
+
 def test_a_re_test_closes_without_the_skill_change_its_closer_proposed(tmp_path):
-    """Neither the proposal nor a fault in its draft costs the close another turn, and no audit is owed."""
+    """A lesson that would be refused costs the close no further turn, and the run owes the checks nothing."""
     runs_dir, run_id = _run(tmp_path, mode="direct", env_rules="full", runbook={"resources": []})
     write_sealed_launch(runs_dir, run_id, prepared={"run_type": "retest"})
     context = _closing_context(runs_dir, run_id, "full", tmp_path)
     payload = ClosePayload.model_validate({"cleanup": {"resources": []}, "skill_growth": {
-        "version": 1, "run_id": run_id,
-        "proposals": [{"path": ".claude/commands/idor.md", "check_id": "AUTHZ", "content": "Compare three"}]}})
+        "version": 2, "run_id": run_id,
+        "lessons": [{"skill": "no-such-check", "check_ids": ["AUTHZ"], "lesson": "Compare three"}]}})
 
-    prepared = teardown_mod.validate_close_result(context, payload, draft_fault="no readable draft of idor.md")
+    prepared = teardown_mod.validate_close_result(context, payload)
 
-    assert prepared.skill_growth.proposals == []
+    assert prepared.skill_growth.lessons == []
 
 
 @pytest.mark.parametrize(("session_attempt", "accepted"), [(1, True), (2, False)])

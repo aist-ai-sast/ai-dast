@@ -42,9 +42,9 @@ from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
     engine_jobs as engine_jobs_mod,
     engine_models as engine_models_mod,
-    engine_review as engine_review_mod,
     facts as facts_mod,
     gate_resolution as gate_resolution_mod,
+    growth_jobs as growth_jobs_mod,
     handlers as handlers_mod,
     operations,
     queue_review as queue_review_mod,
@@ -75,7 +75,6 @@ DecisionKind = engine_models_mod.DecisionKind
 unbuildable_job_decision = engine_jobs_mod.unbuildable_job_decision
 work_order = engine_jobs_mod.work_order
 CORE_JOBS = engine_jobs_mod.CORE_JOBS
-SKILL_AUDIT_PHASE = engine_jobs_mod.SKILL_AUDIT_PHASE
 
 def advance(
     store, run_id, *, callables, facts, mode=LaunchMode.UNATTENDED, load_spec=None, stages=handlers_mod.STAGES,
@@ -385,7 +384,7 @@ def _refuse_a_run_this_dispatcher_did_not_drive(store, run_id, phase, stages, *,
     if not earlier:
         return
     ledger = store.ledger(run_id)
-    if any(engine_jobs_mod.stage_row(ledger, handler.handler_id) is not None for handler in earlier):
+    if any(ledger.job(handler.handler_id) is not None for handler in earlier):
         return
     raise RunNotDriven(
         f"run {run_id!r} announced phase {phase} with no stage of an earlier phase recorded, so it was "
@@ -400,7 +399,7 @@ def _stage_settled(store, run_id, handler):
     `ends_call` reads this: a stage already settled by an earlier call must not end this one, or a run
     whose canary is long verified would answer `WAIT_WORK` for ever.
     """
-    row = engine_jobs_mod.stage_row(store.ledger(run_id), handler.handler_id)
+    row = store.ledger(run_id).job(handler.handler_id)
     return row is not None and row.status == JobStatus.COMPLETED
 
 
@@ -852,15 +851,17 @@ def _mint_phase_jobs(store, run_id, phase, facts, *, mode, load_spec, callables,
     _mint_plan_jobs(store, run_id, phase)
     _mint_core_jobs(store, run_id, phase, facts)
     _mint_operator_objective_jobs(store, run_id, phase)
-    engine_review_mod.mint_review_loop_jobs(store, run_id, phase)
+    growth_jobs_mod.mint(store, run_id)
     return _mint_derived_queue_jobs(
         store, run_id, phase, facts, mode=mode, load_spec=load_spec, callables=callables, performed=performed
     )
 
 
 def _agent_jobs(store, run_id, phase, *, closing):
+    """The agent work this phase may hand out: a run being wound down owes only what its last phase requires."""
     ledger = store.ledger(run_id)
-    return [job for job in engine_jobs_mod.agent_jobs(ledger, phase) if not closing or job.phase == phase]
+    return [job for job in engine_jobs_mod.agent_jobs(ledger, phase)
+            if not closing or (job.phase == phase and job.required)]
 
 
 def _publication_decision(store, run_id, phase, jobs):
@@ -998,10 +999,6 @@ def _mint_operator_objective_jobs(store, run_id, phase):
             ),
         )
         declared.add(str(row["id"]))
-
-
-ReviewLoop = engine_review_mod.ReviewLoop
-REVIEW_LOOPS = engine_review_mod.REVIEW_LOOPS
 
 
 def _mint_plan_jobs(store, run_id, phase):

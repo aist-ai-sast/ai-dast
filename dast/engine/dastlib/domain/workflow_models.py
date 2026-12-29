@@ -387,35 +387,6 @@ def may_have_external_side_effects(agent_contract, env_rules, required_outputs=(
     )
 
 
-def answerable_attempts(handouts):
-    """The attempts of one job this run can account for, as a range over its handouts.
-
-    `attempt` counts handouts and a per-attempt artifact names the attempt that produced it, so this is
-    what decides which of those artifacts are answers the run itself produced. Stated once because three
-    readers ask it of the same ledger — the review loop that steps on them, the packet that carries the
-    last one back to the agent that wrote it, and the gate that lands what they settled — and because
-    what it bounds is the authorization for a write into the skills every later run executes.
-    """
-    return range(1, int(handouts or 0) + 1)
-
-
-def handouts_of(ledger_payload, job_id):
-    """How often the stored ledger says one job was handed out; zero for a job it never minted.
-
-    Reads the payload a caller already holds rather than reaching for the store, so a reader that opened
-    the run folder to replay it and one driving a live run ask the same question the same way.
-    """
-    rows = ledger_payload.get("jobs") if isinstance(ledger_payload, dict) else None
-    return next(
-        (
-            int(row.get("attempt") or 0)
-            for row in rows or ()
-            if isinstance(row, dict) and str(row.get("job_id") or "") == job_id
-        ),
-        0,
-    )
-
-
 #: The fields the workflow itself sets as it moves a job, as opposed to the fields its author declared.
 #: One list because two callers ask the same question of it: what an agent is not handed in a work order,
 #: and what is not part of "is this re-add the same work".
@@ -1061,11 +1032,6 @@ class WorkflowJob(ArtifactModel):
                     if self.attempt_outcome(attempt) == AttemptOutcome.ACCEPTED), default=0)
 
     @property
-    def draft_path(self) -> str:
-        """The skill whose draft this job works on, for a contract that `needs_draft`; `""` where it names none."""
-        return str(self.inputs[0]) if self.inputs else ""
-
-    @property
     def delegated_attempts(self) -> frozenset[int]:
         """The attempts that ended by handing the host a command, whose result the attempt after each resumes with."""
         return frozenset(operation.attempt for operation in self.operations)
@@ -1289,6 +1255,10 @@ class JobLedger(ArtifactModel):
     holds: Rows[QueueHold] = []
     operator_requests: Rows[QueueReceipt] = []
     annotations: Rows[RunAnnotation] = []
+
+    def job(self, job_id) -> WorkflowJob | None:
+        """The job with this id, or None when the run never raised it."""
+        return next((job for job in self.jobs if job.job_id == job_id), None)
 
     @property
     def waiting_questions(self) -> tuple[RejectedProposal, ...]:

@@ -52,7 +52,7 @@ from dastlib.workflow import (
 )
 from dastlib.workflow.engine_models import ENGINE_CLAIMANT, BootstrapOutcome, WaitReason
 from dastlib.workflow.queue_updates import QueueDelta
-from dastlib.workflow.stage_facts import SkillGrowthOutcome, StageFacts
+from dastlib.workflow.stage_facts import StageFacts
 
 from tests.conftest import instance_layout, write_closer_evidence, write_closing_run
 from tests.helpers.aws_cli import expired_sso_sessions
@@ -1702,7 +1702,6 @@ def _finalizable_run(runtime, run_id="2026-08-24_fixed_deep_finalize"):
 #: contract this argument carries and what these tests hold it to.
 STAGE_NAMES = (
     "record_coverage", "export_findings", "reindex_and_audit", "teardown", "publish",
-    "skill_growth_apply",
 )
 
 
@@ -1752,16 +1751,13 @@ def test_finalization_is_one_idempotent_logged_operator_not_three_gateway_recipe
         record_coverage=operation("coverage"),
         export_findings=operation("envelope"),
         publish=operation("durability"),
-        skill_growth_apply=operation("skill-growth"),
     )
 
     first = application.finalize_run(runtime, run_id, callables=callables, facts=StageFacts())
     second = application.finalize_run(runtime, run_id, callables=callables, facts=StageFacts())
 
     assert first["complete"] is True and second["complete"] is True
-    # The corpus may only grow from a run whose reports reached their durable destination, so the
-    # landing runs after the publish and never before it.
-    assert calls == ["coverage", "envelope", "durability", "skill-growth"]
+    assert calls == ["coverage", "envelope", "durability"]
     assert capsys.readouterr().out == ""
     ledger = json.loads((Path(runtime.layout.runs_dir) / run_id / "work" / "jobs.json").read_text(encoding="utf-8"))
     messages = [row["message"] for row in ledger["events"]]
@@ -1794,49 +1790,6 @@ def _green_facts():
     return StageFacts(
         scenario_counts_surface=False, envelope_assembled=True, run_report_published=True,
         durability_required=True, teardown_complete=True)
-
-
-def test_a_skill_landing_fault_leaves_the_security_verdict_of_the_run_where_its_findings_put_it(
-        tmp_path, monkeypatch):
-    """Growth that cannot land costs the run neither its verdict nor an operator action.
-
-    The landing runs inside the finalizer, after the publish, and a fault of its own — a torn proposal
-    artifact, a repository that refuses the commit — is a fault about the corpus, not about the target.
-    Its handler declares the run unaffected by it, so the fault reaches the operator log while the run
-    that found, reported and published everything is still delivered as the success it was.
-    """
-    monkeypatch.setattr(application.scenarios_registry_mod, "resolve", lambda _kind: _Scenario())
-    runtime = _runtime(tmp_path)
-
-    def stages(landing):
-        table = {name: (lambda: 0) for name in STAGE_NAMES}
-        table["skill_growth_apply"] = landing
-        return table
-
-    def land(facts):
-        facts.skill_growth = SkillGrowthOutcome.APPLIED
-        return 0
-
-    landed_facts = _green_facts()
-    landed = application.finalize_run(
-        runtime, _run_that_would_succeed(runtime, "2026-08-24_fixed_deep_landed"),
-        callables=stages(lambda: land(landed_facts)), facts=landed_facts)
-    assert landed["status"] == "succeeded", "the baseline run never reached the verdict under test"
-
-    def refuse_to_land():
-        raise ValueError("the repository has no committer identity")
-
-    faulted_id = _run_that_would_succeed(runtime, "2026-08-24_fixed_deep_faulted")
-    faulted = application.finalize_run(
-        runtime, faulted_id, callables=stages(refuse_to_land), facts=_green_facts())
-
-    assert faulted["operations"]["skill-growth"]["ok"] is False
-    assert faulted["status"] == "succeeded"
-    assert not faulted["terminal_outcome"].get("operator_action_ids")
-    ledger = json.loads(
-        (Path(runtime.layout.runs_dir) / faulted_id / "work" / "jobs.json").read_text(encoding="utf-8"))
-    assert any("no committer identity" in row["message"] for row in ledger["events"]), (
-        "the landing fault reached no operator log, so nothing says why the corpus did not grow")
 
 
 def test_filing_a_run_samples_its_tokens_again_as_a_run_that_is_over(tmp_path, monkeypatch):

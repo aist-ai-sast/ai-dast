@@ -27,6 +27,7 @@ class EngineSubcommand(StrEnum):
     WORKFLOW_REPAIR_COMMIT = "workflow-repair-commit"
     WORKFLOW_REPAIR_DIAGNOSE = "workflow-repair-diagnose"
     WORKFLOW_JOB = "workflow-job"
+    CHECK_LIBRARY = "check-library"
 
 
 def is_engine_executable(value: str) -> bool:

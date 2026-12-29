@@ -457,7 +457,7 @@ def _run_connected_session(request, services, cleanup):
             watch_for_stop=services.watch_for_stop,
         )
     try:
-        job = next((row for row in store.ledger(request.run_id).jobs if row.job_id == attribution.job_id), None)
+        job = store.ledger(request.run_id).job(attribution.job_id)
     except (OSError, ValueError, LookupError):
         # The claim settles through the store, which refuses a cancelled job; an unreadable ledger
         # here must not replace the outcome the session already produced.

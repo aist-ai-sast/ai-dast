@@ -3,22 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from enum import StrEnum
 
 from dastlib.domain.artifact_models import TrackerSyncStatus
-
-
-class SkillGrowthOutcome(StrEnum):
-    """What Phase 9 did with the growth this run proposed.
-
-    `PRESERVED` is the reduced effect: nothing reached the corpus, the proposal and the reason are
-    in the run's own record, and `dast apply-skill-growth` can land it later. `UNSETTLED` is the
-    absence of an effect, which is the stage not having run or not having finished.
-    """
-
-    UNSETTLED = "unsettled"
-    APPLIED = "applied"
-    PRESERVED = "preserved"
 
 
 @dataclasses.dataclass(slots=True)
@@ -52,6 +38,8 @@ class ArtifactFacts:
     #: Whether the coverage stage last measured from the analysed check ids the run holds now. A check
     #: reaching a verdict after it — work an agent or the operator added late in the run — makes it stale.
     coverage_current: bool = True
+    #: Whether a lesson of this run waits for the shared text it starts from, or an accepted text for its publication.
+    checks_await_library: bool = False
 
 
 @dataclasses.dataclass(slots=True)
@@ -95,11 +83,6 @@ class StageFacts(ArtifactFacts):
     #: exits 0 — for a production standing it cannot read, or a reports tree it cannot write — and the
     #: exit status is therefore not an answer: read as done, the run closes with no page at all.
     run_report_published: bool = False
-    #: Which of Phase 9's two skill-growth outcomes the stage reached. Not a boolean: a stage may
-    #: only continue past a reduced effect where its postcondition can tell that case from no effect
-    #: at all, and "the corpus was written" and "nothing was written, the proposal is preserved" are
-    #: exactly those two cases.
-    skill_growth: SkillGrowthOutcome = SkillGrowthOutcome.UNSETTLED
     teardown_complete: bool = False
     phase_nine_closed: bool | None = None
 

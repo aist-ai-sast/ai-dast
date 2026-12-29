@@ -41,12 +41,12 @@ from dastlib.observability import token_usage
 from dastlib.registry import targets
 from dastlib.run import session_registry
 from dastlib.workflow import (
+    check_namespace,
     facts,
     queue_decisions,
     queue_descriptor,
     queue_presentation,
     queue_subjects,
-    skill_arguments,
 )
 from dastlib.workflow.engine_models import WaitReason
 from dastlib.workflow.errors import JobInvalid
@@ -306,9 +306,9 @@ class WorkflowQueueProjectionMixin:
         surface — so the descriptor carries them once and each row's field names the key it uses.
         """
         resolve = {
-            queue_edit_fields.SKILL.name: lambda: skill_arguments.check_skill_names(self.project_root),
+            queue_edit_fields.SKILL.name: lambda: check_namespace.check_skill_names(self.project_root),
             queue_edit_fields.SCOPE.name: lambda: self.permitted_assets(run_id)[
-                :skill_arguments.MAX_ADVERTISED_CHECKS
+                :check_namespace.MAX_ADVERTISED_CHECKS
             ],
             queue_edit_fields.REPOSITORY.name: lambda: self._declared_repositories(run_id),
         }

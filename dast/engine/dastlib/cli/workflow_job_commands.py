@@ -69,7 +69,7 @@ def run_workflow_apply(args, runtime, *, services):
         ledger = services.workflow_store(runtime).ledger(args.run_id)
     except services.refusal_types as error:
         return services.workflow_refusal("workflow-apply", args.run_id, error)
-    row = next((job for job in ledger.jobs if job.job_id == args.job), None)
+    row = ledger.job(args.job)
     if row is None:
         print(f"workflow-apply: run {args.run_id} has no job {args.job!r}", file=sys.stderr)
         return 3
@@ -165,7 +165,7 @@ def run_workflow_job(args, runtime, *, services):
         ledger = store.ledger(args.run_id)
     except services.refusal_types as error:
         return services.workflow_refusal("workflow-job", args.run_id, error)
-    row = next((job for job in ledger.jobs if job.job_id == args.job), None)
+    row = ledger.job(args.job)
     if row is None:
         print(f"workflow-job: run {args.run_id} has no job {args.job!r}", file=sys.stderr)
         return 3

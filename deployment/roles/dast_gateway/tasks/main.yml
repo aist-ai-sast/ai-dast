@@ -129,8 +129,8 @@
       sudo systemctl disable --now dast-gateway.service
     quiet: true
 
-# Job sessions run from the scan runner's checkout: its hooks guard the engagement and its corpus is the
-# methodology. The deploy entry point fingerprints the release where its repository is (`checkout_state.sh`);
+# Job sessions run from the scan runner's checkout: its hooks guard the engagement and its contracts direct the
+# work. The deploy entry point fingerprints the release where its repository is (`checkout_state.sh`);
 # the same script reads the runner's checkout here, so a checkout holding another revision, an edit of its own
 # or a local settings file (which can switch the hooks off) stops the release before anything changes.
 - name: Preflight — require the release fingerprint the deploy entry point computes
@@ -161,15 +161,46 @@
   register: dast_gateway_checkout_edits
   changed_when: false
 
-- name: Require the scan runner's checkout to hold the release, its check corpus included
+- name: Require the scan runner's checkout to hold the release
   ansible.builtin.assert:
     that:
       - dast_gateway_checkout_fingerprint.stdout | trim == dast_release_fingerprint
       - dast_gateway_checkout_edits.stdout | trim | length == 0
     fail_msg: >-
-      {{ dast_runner_project_root }} does not hold exactly the engine, contracts and check corpus this release
-      ships: check out the release there, its corpus submodule at the pinned commit, with no edits of its own
+      {{ dast_runner_project_root }} does not hold exactly the engine and contracts this release ships: check out
+      the release there with no edits of its own
       ({{ dast_gateway_checkout_edits.stdout | default('') | trim }}), and run the release again.
+    quiet: true
+
+# With `checks.library` declared the runner moves the check corpus itself, before each run, so the pinned commit is
+# only where an instance starts. Without it the corpus changes with a release alone and must be the pinned one.
+- name: Preflight — prove the scan runner can read and publish the shared checks its organisation declares
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.command:
+    argv: ["python3", "{{ dast_runner_project_root }}/dast/engine/dast_engine.py", "check-library"]
+  environment: "{{ dast_gateway_runner_environment }}"
+  register: dast_gateway_check_library
+  changed_when: false
+
+- name: Preflight — read which submodules of the scan runner's checkout left the pinned commit
+  become: true
+  become_user: "{{ dast_runner_user }}"
+  ansible.builtin.script:
+    cmd: checkout_state.sh moved
+    chdir: "{{ dast_runner_project_root }}"
+    executable: /bin/bash
+  register: dast_gateway_checkout_moved
+  changed_when: false
+
+- name: Require the pinned check corpus where the instance does not share one
+  ansible.builtin.assert:
+    that: >-
+      (dast_gateway_check_library.stdout | from_json).shared
+      or dast_gateway_checkout_moved.stdout | trim | length == 0
+    fail_msg: >-
+      {{ dast_gateway_checkout_moved.stdout | default('') | trim }}. In {{ dast_runner_project_root }}, push any
+      commit the checks repository does not have and check the corpus submodule out at the pinned commit, or declare `checks.library` in {{ dast_gateway_org_config }}.
     quiet: true
 
 # A spec shape the engine changes is migrated once, with no reader of the old shape left behind, so a release

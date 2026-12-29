@@ -22,7 +22,6 @@ from dastlib.domain import (
     plan_models,
     runbook_artifact_models,
 )
-from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.launch_models import RunPreparation, WorkflowLaunch
 from dastlib.domain.workflow_models import (
     SESSION_OPEN_JOB_STATUSES,
@@ -34,14 +33,13 @@ from dastlib.layout import document_reference
 from dastlib.registry.target_bundles import reviewed_document_roots
 from dastlib.run.activity_writer import ActivityEvidence
 from dastlib.source_archives import archive_path, materialize_source_archive
-from dastlib.workflow import job_refusals as job_refusals_mod, skill_arguments
+from dastlib.workflow import check_namespace, job_refusals as job_refusals_mod, skill_arguments
 from dastlib.workflow.agent_input_models import (
     AgentInputBuildError,
     ArtifactReadState,
     AuthProjection,
     CheckOverlap,
     InFlightCheck,
-    PacketVerdict,
     PreparedResources,
     RecoveryActivity,
     RecoveryContext,
@@ -375,19 +373,6 @@ def check_overlap(verdicts, ledger, targets, job_id, *, limit=64):
     )
 
 
-def _findings_only(rows):
-    """The verdicts a closing judgement is made from: what was found, not what was cleared.
-
-    Skill growth is proposed from confirmed techniques and the leads left open, so a `safe` or
-    `not-tested` row contributes nothing to it and costs its whole reasoning text to carry.
-    """
-    return tuple(
-        PacketVerdict.of(row)
-        for row in check_result_models.RecordedCheckResults.from_list(rows).rows
-        if row.status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE)
-    )
-
-
 def _tracker_projection(payload, *, terms=()):
     """Return only tracker issues whose owned identities equal this job's item, key or asset."""
     if not isinstance(payload, dict):
@@ -507,8 +492,8 @@ def _tool_growth_projection(projection):
 def _skill_path(project_root, skill):
     """The skill file for one check assignment, resolved by the module that owns the namespace."""
     try:
-        return skill_arguments.skill_path(project_root, skill)
-    except skill_arguments.SkillArgumentError as error:
+        return check_namespace.skill_path(project_root, skill)
+    except check_namespace.UnsafeCheckName as error:
         raise AgentInputBuildError(str(error)) from None
 
 

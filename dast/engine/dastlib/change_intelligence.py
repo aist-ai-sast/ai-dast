@@ -1,12 +1,11 @@
 """Build change-intelligence artifacts for a run."""
 
 import os
-import subprocess
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from dastlib import kernel as kernel_mod, layout as layout_mod, run_folder
+from dastlib import git_command, kernel as kernel_mod, layout as layout_mod, run_folder
 from dastlib.domain import (
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
@@ -102,12 +101,7 @@ class ChangeIntelligence(ChangeModel):
 
 def _git_stdout(repo_dir, args):
     try:
-        proc = subprocess.run(
-            ["git", "-C", repo_dir, *args],
-            capture_output=True,
-            text=True,
-            timeout=kernel_mod.HANG_BACKSTOP_SECONDS,
-        )
+        proc = git_command.run(repo_dir, *args)
     except Exception:
         return ""
     if proc.returncode != 0:

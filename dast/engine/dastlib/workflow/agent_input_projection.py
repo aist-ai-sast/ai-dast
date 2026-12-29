@@ -19,24 +19,28 @@ from dastlib.domain import (
     resolved_target_models,
     runbook_artifact_models,
 )
-from dastlib.domain.agent_execution_models import SkillGrowthArtifact
 from dastlib.domain.analysis_models import DecisionTraceSet
 from dastlib.domain.workflow_models import JobLedger
 from dastlib.findings import check_publication
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     repair as repair_mod,
-    skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
-from dastlib.workflow import facts as facts_mod, queue_review, skill_arguments
+from dastlib.run.check_growth import GrowthStore
+from dastlib.workflow import (
+    check_namespace,
+    facts as facts_mod,
+    queue_review,
+    result_identity as result_identity_mod,
+    skill_arguments,
+)
 from dastlib.workflow.agent_input_context import (
     _assert_readable,
     _auth_projection,
     _change_facts,
     _discovery_facts,
     _evidence_for,
-    _findings_only,
     _in_flight_checks,
     _job_repository,
     _launch_payload,
@@ -65,6 +69,8 @@ from dastlib.workflow.agent_input_models import (
     ChangeContext,
     CheckContext,
     CloseContext,
+    ConfirmedVerdict,
+    DecidedVerdict,
     DecisionEvidence,
     DiscoveryContext,
     EarlierReview,
@@ -100,7 +106,7 @@ def project_recon(p, job):
     launch = _launch_payload(p)
     methodology = {
         "recon-phase-0": p.text(
-            os.path.join(skill_arguments.commands_dir(p.project_root), "recon-orchestrator.md"),
+            os.path.join(check_namespace.commands_dir(p.project_root), "recon-orchestrator.md"),
             required=True,
         )
     }
@@ -332,9 +338,9 @@ def project_discovery(p, job):
         row.model_dump(by_alias=True, exclude_unset=True)
         for row in parsed.all_rows()
     ]
-    _assert_readable(skill_arguments.checks_dir(p.project_root), p.boundary)
+    _assert_readable(check_namespace.checks_dir(p.project_root), p.boundary)
     try:
-        skill_catalog = skill_arguments.check_catalog(p.project_root)
+        skill_catalog = check_namespace.check_catalog(p.project_root)
     except OSError as error:
         # One job fails loudly. A discovery agent handed an empty catalog proposes leads naming
         # checks that do not resolve, and the run reads as having found nothing to invoke.
@@ -513,12 +519,21 @@ def _production(p, verdict):
     )
 
 
+def _skill_followed(p, check_id):
+    source = result_identity_mod.registered_check_source(p.runs_dir, p.run_id, check_id)
+    return source.skill if source is not None else ""
+
+
 def project_close(p, job):
     discovery = p.json(run_folder.discovery_file(p.runs_dir, p.run_id))
     removed = teardown_mod.removed_before(p.runs_dir, p.run_id, job_id=job.job_id, attempt=job.attempt)
     # A re-test has no findings of its own: its verdicts answer for the ones another run already learned from.
     findings = (
-        _findings_only(p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[]))
+        tuple(
+            ConfirmedVerdict(**row.model_dump(), skill=_skill_followed(p, row.check_id))
+            for row in _in_short(
+                p, (row for row in _recorded_results(p).rows if row.status == check_result_models.VerdictStatus.VULN))
+        )
         if facts_mod.run_work(p.runs_dir, p.run_id).skill_growth else ()
     )
     return ProjectionData(
@@ -535,53 +550,43 @@ def project_close(p, job):
     )
 
 
-def _proposal_under_audit(p, job):
-    """The proposal one audit-loop job addresses, its two bodies, and the verdicts it cites.
-
-    One reader for both halves of the loop: the auditor and the reviser are given the same proposal, and
-    two readers of one artifact are how they come to be given different bodies.
-    """
-    proposed_path = job.draft_path
+def _check_under_growth(p, job):
+    """The record of the check one author's or auditor's job works on, its lesson, and the verdicts that taught it."""
+    growths = GrowthStore(p.runs_dir, p.run_id)
     try:
-        proposal = skill_updates_mod.proposal_for(
-            SkillGrowthArtifact.model_validate(
-                p.json(run_folder.skill_growth_file(p.runs_dir, p.run_id), required=True)), proposed_path)
+        growth = growths.growing(job.skill)
     except ValueError as error:
         raise AgentInputBuildError(str(error)) from None
-    verdicts = p.json(run_folder.check_results_file(p.runs_dir, p.run_id), default=[])
-    return (
-        proposed_path,
-        proposal.content,
-        p.text(os.path.join(p.project_root, proposed_path), required=True),
-        [
-            row
-            for row in (verdicts if isinstance(verdicts, list) else [])
-            if isinstance(row, dict) and str(row.get("check_id") or "") == proposal.check_id
-        ],
+    lesson = growths.lesson(job.skill)
+    decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
+    return growth, lesson.lesson if lesson else "", tuple(
+        DecidedVerdict(verdict=PacketVerdict.of(row, without=_RELATIONS), decision=decisions.get(row.identity))
+        for row in _recorded_results(p).rows if lesson is not None and row.check_id in lesson.check_ids
     )
 
 
-def _last_skill_ruling(p, proposed_path):
-    """The last ruling answered on one proposal, or `{}` before the first: what both halves of the loop answer."""
-    answered = skill_updates_mod.answered_rulings(p.runs_dir, p.run_id, proposed_path)
-    # The packet is JSON an agent reads, so the ruling leaves its model here and nowhere earlier:
-    # every reader inside the engine asks the model, and only the serialization edge takes a dict.
-    return answered[-1].model_dump(mode="json") if answered else {}
+def _ruling_of(growth):
+    # The packet is JSON an agent reads, so the ruling leaves its model here and nowhere earlier.
+    return growth.ruling.model_dump(mode="json") if growth.ruling is not None else {}
+
+
+def _in_short(p, verdicts):
+    """Verdicts as rows a session chooses from; it opens a whole one with `dast verdict`."""
+    traces = DecisionTraceSet.from_dict(check_publication.load_decisions(p.runs_dir, p.run_id))
+    return tuple(
+        ReviewVerdict(
+            verdict_id=row.identity, check_id=row.check_id, target=row.target, status=row.status, item=row.item,
+            summary=trace.summary if (trace := traces.get(row.identity)) is not None else "",
+        )
+        for row in verdicts
+    )
 
 
 def project_queue_review(p, job):
     """The review's inputs as short rows; the session opens a full verdict with `dast verdict`."""
     ledger = JobLedger.model_validate(p.json(run_folder.workflow_jobs_file(p.runs_dir, p.run_id), required=True))
-    decisions = check_publication.load_decisions(p.runs_dir, p.run_id)
     given = set(job.inputs)
-    traces = DecisionTraceSet.from_dict(decisions)
-    rows = [
-        ReviewVerdict(
-            verdict_id=row.identity, check_id=row.check_id, target=row.target, status=row.status, item=row.item,
-            summary=trace.summary if (trace := traces.get(row.identity)) is not None else "",
-        )
-        for row in queue_review.reviewable(_recorded_results(p))
-    ]
+    rows = _in_short(p, queue_review.reviewable(_recorded_results(p)))
     return ProjectionData(QueueReviewContext(
         questions=tuple(
             ReviewQuestion(
@@ -599,45 +604,40 @@ def project_queue_review(p, job):
 
 
 def project_skill_audit(p, job):
-    """The one proposal this job rules on, whole, and what it changes in the file it would replace.
-
-    One job per proposal per round, so each is one body against one file.
-    """
-    proposed_path, proposed_body, current_body, source_verdict = _proposal_under_audit(p, job)
+    """The one text this job rules on, as a file, with what changed in it."""
+    growth, lesson, source_verdict = _check_under_growth(p, job)
     return ProjectionData(
         SkillAuditContext(
-            proposed_path=proposed_path,
-            proposed_body=proposed_body,
+            skill=growth.skill,
+            lesson=lesson,
             draft_file=p.draft_file,
-            changes=kernel_mod.text_diff(
-                current_body, proposed_body, before_name="current", after_name="proposed"),
-            replaces=kernel_mod.canonical_digest(current_body),
+            changes=_changes(growth.origin.text, growth.text),
+            changes_since_ruling=_changes(growth.ruled_text, growth.text) if growth.ruling is not None else "",
             source_verdict=source_verdict,
-            previous_ruling=_last_skill_ruling(p, proposed_path),
+            techniques=[row.model_dump(mode="json") for row in growth.techniques],
+            previous_ruling=_ruling_of(growth),
         )
     )
 
 
 def project_skill_revision(p, job):
-    """The rejected body as a file, and the ruling that rejected it, for the proposer to answer.
-
-    The dispatcher hands this job out only after that audit settled, and reopens it when a newer ruling
-    arrives, so the last ruling is the one this revision owes an answer to.
-    """
-    proposed_path, _proposed_body, _current_body, source_verdict = _proposal_under_audit(p, job)
-    ruling = _last_skill_ruling(p, proposed_path)
-    if not ruling:
-        raise AgentInputBuildError(
-            f"no ruling has been answered on {proposed_path!r}, so there are no defects to answer"
-        )
+    """The check to write the lesson into, and the last ruling where one was given."""
+    growth, lesson, source_verdict = _check_under_growth(p, job)
     return ProjectionData(
         SkillRevisionContext(
-            proposed_path=proposed_path,
+            skill=growth.skill,
+            lesson=lesson,
             draft_file=p.draft_file,
-            ruling=ruling,
+            conflicted=growth.conflicted,
+            changes=_changes(growth.origin.text, growth.text),
+            ruling=_ruling_of(growth),
             source_verdict=source_verdict,
         )
     )
+
+
+def _changes(before, after):
+    return kernel_mod.text_diff(before, after, before_name="before", after_name="now")
 
 
 def project_repair(p, job):

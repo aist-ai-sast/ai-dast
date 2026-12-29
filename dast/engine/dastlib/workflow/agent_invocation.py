@@ -181,7 +181,7 @@ class AgentInvocationBuilder:
                 else ""
             ),
             draft_file=(
-                self.services.job_draft(self.runs_dir, self.project_root, self.decision.run_id, self.job)
+                self.services.job_draft(self.runs_dir, self.decision.run_id, self.job)
                 if self.contract.needs_draft
                 else ""
             ),

@@ -327,7 +327,7 @@ def _reconcile_orphan(
         status=status,
         terminal_callback=terminal_callback,
     )
-    handle.stop_requested = os.path.exists(run_folder.stop_sentinel_file(runs_dir, run_id))
+    handle.stop_requested = run_folder.stop_requested(runs_dir, run_id)
 
     if handle.proc.poll() is None:
         try:

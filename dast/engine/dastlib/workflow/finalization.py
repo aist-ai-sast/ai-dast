@@ -25,7 +25,6 @@ from dastlib.domain.workflow_models import (
     OperatorClassification,
     OperatorImpact,
     SettlementOutcome,
-    UnrecoverablePolicy,
     WorkflowOperation,
 )
 from dastlib.findings.aist_models import ReportValidation
@@ -143,7 +142,7 @@ def terminal_stage(store, run_id, handler_id, function, facts):
             status=TerminalStageStatus.COMPLETED if outcome.ok else TerminalStageStatus.FAILED,
             detail=outcome.detail,
         )
-    row = next((value for value in store.ledger(run_id).jobs if value.job_id == handler_id), None)
+    row = store.ledger(run_id).job(handler_id)
     if row is not None and row.status == JobStatus.COMPLETED:
         return TerminalStageOutcome(status=TerminalStageStatus.COMPLETED, detail="already completed")
     holding = "; ".join(tuple(getattr(decision, "reasons", ()) or ()))
@@ -159,7 +158,7 @@ def terminal_stage(store, run_id, handler_id, function, facts):
 
 def recover_terminal_publication(runtime, store, run_id):
     """Settle an interrupted publication only when its durable tag proves completion."""
-    row = next((job for job in store.ledger(run_id).jobs if job.job_id == handlers_mod.PUBLISH_HANDLER_ID), None)
+    row = store.ledger(run_id).job(handlers_mod.PUBLISH_HANDLER_ID)
     if row is None:
         return None
     intent = store.publication_intent(run_id, row.job_id)
@@ -242,14 +241,12 @@ class TerminalOperationKey(StrEnum):
     AUDIT = "audit"
     TEARDOWN = "teardown"
     DURABILITY = "durability"
-    SKILL_GROWTH = "skill-growth"
 
 
 #: Local spellings, so the table below reads as the rows it is rather than as the module path repeated
 #: twice per row.
 _IMPACT = operator_actions_mod.OperatorImpact
 _CLASSIFICATION = operator_actions_mod.OperatorClassification
-_UNAFFECTED = UnrecoverablePolicy.UNAFFECTED
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,9 +284,6 @@ TERMINAL_OPERATIONS = {
         TerminalOperation(
             TerminalOperationKey.DURABILITY, handlers_mod.PUBLISH_HANDLER_ID,
             "publish terminal run tree", _IMPACT.DELIVERY, _CLASSIFICATION.DELIVERY),
-        TerminalOperation(
-            TerminalOperationKey.SKILL_GROWTH, handlers_mod.SKILL_GROWTH_HANDLER_ID,
-            "land the skill growth this run's audit accepted", _IMPACT.NONE),
     )
 }
 PREPUBLICATION_OPERATIONS = tuple(
@@ -342,14 +336,6 @@ class RunFinalizer:
         )
         self._write_terminal_metadata(report_state, preliminary_status, preliminary_summary)
         self._publish()
-        # After the publish, because the corpus may only grow from a run whose own reports reached
-        # their durable destination — which is the condition `land` reads, and which nothing before
-        # this point can satisfy. Its handler declares the run unaffected by it, so a fault of its own
-        # is neither required work that failed nor an operator action, and the terminal status stays
-        # the verdict on the run's own work.
-        self._run_operation(
-            TERMINAL_OPERATIONS[TerminalOperationKey.SKILL_GROWTH],
-            self._stage_callable(handlers_mod.SKILL_GROWTH_HANDLER_ID))
 
         final_issues = self._read_terminal_issues()
         final_summary = self._operator_summary()
@@ -505,10 +491,7 @@ class RunFinalizer:
             phase=RunPhase.AUDIT,
             duration_ms=max(int((time.monotonic() - started_at) * 1000), 1),
         )
-        if outcome.ok or handlers_mod.HANDLERS_BY_ID[handler_id].on_unrecoverable is _UNAFFECTED:
-            # The handler already states whether the run depends on this stage, and both consequences
-            # follow from that one statement: the row is not required work, and the fault raises no
-            # operator action. Reading it here is what keeps the two from being decided separately.
+        if outcome.ok:
             return
         self._record_terminal_issue(
             operator_actions_mod.OperatorAction(

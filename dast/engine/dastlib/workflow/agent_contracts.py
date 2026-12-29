@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from dastlib.domain import agent_execution_models as execution_models
@@ -56,14 +56,13 @@ class AgentContract:
     #: artifacts and must stay free of side effects; `build_agent_invocation` does the registering.
     needs_callback_channel: bool = False
 
-    #: Whether a job under this contract works on the skill body its first input names. The same caller then
-    #: opens the job's draft of it, for the same reason, and hands the projector the file. The host states that
-    #: skill as the answer's `path`, so a session has none to mistake for its draft's location.
+    #: Whether a job under this contract works on the text of the check it names. The same caller then opens
+    #: the job's draft of it, for the same reason, and hands the projector the file.
     needs_draft: bool = False
 
-    #: The rows of this contract's payload whose `content` the host reads from the session's drafts, for a
-    #: contract whose answer includes skill bodies. The session is not offered the field.
-    drafted_rows: Callable[[dict], Iterable] | None = None
+    #: Whether that draft is the answer: the host reads the payload's `content` from it, and the session is not
+    #: offered the field.
+    writes_draft: bool = False
 
     #: Payload fields this contract does not accept. Declared here so the schema the agent is given and
     #: the applicator that drops them read one answer — the same reason `withheld_result_fields` exists,
@@ -323,9 +322,6 @@ AGENT_CONTRACTS = {
         context_model=input_models.CloseContext,
         result_model=execution_models.CloseResult,
         applicator=result_publication_mod.CLOSE_APPLICATOR,
-        drafted_rows=result_publication_mod.proposed_rows,
-        result_repair=DRAFT_REPAIR,
-        withheld_payload_fields=("content",),
         mandatory=(
             "resources",
             "discovery_tool_growth",
@@ -339,9 +335,8 @@ AGENT_CONTRACTS = {
         context_model=input_models.SkillAuditContext,
         result_model=execution_models.SkillAuditResult,
         applicator=result_publication_mod.SKILL_AUDIT_APPLICATOR,
-        withheld_payload_fields=("path", "replaces"),
-        mandatory=("proposed_path", "proposed_body", "draft_file", "changes", "replaces"),
-        optional=("source_verdict",),
+        mandatory=("skill", "lesson", "draft_file", "changes"),
+        optional=("source_verdict", "changes_since_ruling", "techniques", "previous_ruling"),
         needs_draft=True,
     ),
     AgentContractName.SKILL_REVISION.value: AgentContract(
@@ -350,11 +345,11 @@ AGENT_CONTRACTS = {
         context_model=input_models.SkillRevisionContext,
         result_model=execution_models.SkillRevisionResult,
         applicator=result_publication_mod.SKILL_REVISION_APPLICATOR,
-        drafted_rows=lambda payload: (payload,),
+        writes_draft=True,
         result_repair=DRAFT_REPAIR,
-        withheld_payload_fields=("path", "content"),
-        mandatory=("proposed_path", "draft_file", "ruling"),
-        optional=("source_verdict",),
+        withheld_payload_fields=("content",),
+        mandatory=("skill", "lesson", "draft_file"),
+        optional=("source_verdict", "changes", "ruling", "conflicted"),
         needs_draft=True,
     ),
     AgentContractName.QUEUE_REVIEW.value: AgentContract(

@@ -716,9 +716,9 @@ def _settled_result(isolated_dast, run_id, decision):
         growth.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
                     "run_id": run_id,
-                    "proposals": [],
+                    "lessons": [],
                 }
             ),
             encoding="utf-8",

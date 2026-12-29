@@ -85,6 +85,40 @@ JWT recognition; it does not create another credential store or broaden masking
 to arbitrary long identifiers. Product-specific prefixes belong to the instance
 configuration and must be carried along when migrating that instance.
 
+### The shared checks
+
+Checks grow from what runs confirm. Instances that share one repository of checks declare it under
+`checks.library`; an instance without this block keeps the checks it was deployed with, and what its runs teach
+stays in their records.
+
+| Key | Holds |
+|---|---|
+| `accepted_branch` | the branch a person accepts changes into |
+| `growth_branch` | the branch every instance publishes its audited changes to; one pull request offers it to the person |
+| `author_name`, `author_email` | who the instance's commits are by |
+| `credential_ref` | the credentials-store record that may read and publish the checks |
+
+The credentials-store record is `{"secret": "github_pat_..."}`: a fine-grained token with write access to contents
+and pull requests of the checks repository and to nothing else, because what it writes, every instance runs.
+[Store it](#what-research-can-read) like any other record. Any agent session that reads the credentials store
+[can read it](../security/trust-boundaries.md) and could write to every branch the token may write to, so protect the
+accepted branch. The growth branch stays writable with it. The GitHub login agents use for research is a different
+one, and needs no write access anywhere.
+
+`dast check-library` proves that the instance can read the repository, publish to the growth branch and list its
+pull requests, and changes nothing. It uses the GitHub client, which `deployment/deploy provision` installs. A release
+that includes the gateway runs it before it changes the gateway, and stops if it fails.
+
+A run writes, audits and publishes its checks in its last phase, before it ends. When the repository does not answer,
+the run asks again under its ordinary retry policy, for about twenty minutes, then ends without publishing; its lessons
+and any accepted text stay in its records. Before a new run the runner moves to the latest version, whether or not a
+person has accepted it yet. It stays on its version and logs why when the checkout holds edits or commits the
+repository does not, when the repository does not answer, when a check in the latest version asks for an argument this
+engine cannot supply, when a target would stop being valid, or while another run on the host is live. An attended run uses the version on the host, and one that waits for its operator
+does not hold that version in place.
+The gateway validates targets against the checks of the last release, so ship a release that pins a new check before a
+target names it.
+
 ### The Atlassian readers
 
 They are ordinary engine operations, not agent connector calls.

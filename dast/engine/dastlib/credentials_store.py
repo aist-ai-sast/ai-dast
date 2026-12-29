@@ -108,6 +108,14 @@ def stored_records(refs, creds_path) -> dict:
     return {ref: store[ref] for ref in refs}
 
 
+def stored_secret(ref, creds_path) -> str:
+    """The `secret` of the record `ref` names. Raises `CredentialsUnavailable` when there is none to use."""
+    secret = str(stored_records([ref], creds_path)[ref].get("secret") or "").strip()
+    if not secret:
+        raise CredentialsUnavailable(f"the credentials store's record {ref} holds no `secret`")
+    return secret
+
+
 def _configured(creds_path):
     if not str(creds_path or "").strip():
         raise CredentialsUnavailable(

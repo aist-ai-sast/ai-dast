@@ -123,13 +123,13 @@ def cleanup_file(runs_dir, run_id):
 
 
 def skill_growth_file(runs_dir, run_id):
-    """The Phase-9 closer's skill-growth proposals, which the audit rules on and the landing reads."""
+    """What the Phase-9 closer says this run's findings taught the checks."""
     return artifact_file(runs_dir, run_id, "skill-growth.json")
 
 
-def skill_growth_outcome_file(runs_dir, run_id):
-    """What the landing did with this run's skill growth."""
-    return artifact_file(runs_dir, run_id, "skill-growth-apply.json")
+def check_growth_file(runs_dir, run_id):
+    """Every check this run teaches: the texts written for it, their rulings, and whose turn is next."""
+    return artifact_file(runs_dir, run_id, "check-growth.json")
 
 
 def workflow_jobs_file(runs_dir, run_id):
@@ -373,6 +373,11 @@ def integration_context_file(runs_dir, run_id):
 STOP_SENTINEL_FILENAME = ".stop-requested"
 
 
+def stop_requested(runs_dir, run_id):
+    """Whether this run was asked to stop."""
+    return os.path.exists(stop_sentinel_file(runs_dir, run_id))
+
+
 def stop_sentinel_file(runs_dir, run_id):
     """The cooperative-stop marker a running session checks at its next wave boundary.
 
@@ -498,16 +503,6 @@ def verification_file(runs_dir, run_id, job_id):
     return os.path.join(verify_dir(runs_dir, run_id), f"{job_id}.json")
 
 
-def skill_audit_dir(runs_dir, run_id):
-    """One file per attempt of the review that answered a ruling on a proposed skill body."""
-    return artifact_file(runs_dir, run_id, "skill-audit")
-
-
-def skill_revision_dir(runs_dir, run_id):
-    """One file per attempt of the author that answered a ruling's defects."""
-    return artifact_file(runs_dir, run_id, "skill-revision")
-
-
 def known_issues_file(runs_dir, run_id):
     """The mechanical Jira snapshot used by planning and de-duplication."""
     return artifact_file(runs_dir, run_id, "jira-known-issues.json")
@@ -576,13 +571,11 @@ RUN_ARTIFACTS = (
     RunArtifact("artifacts/cleanup.json", cleanup_file, ArtifactKind.JSON),
     RunArtifact("artifacts/operator-actions.json", operator_actions_file, ArtifactKind.JSON),
     RunArtifact("artifacts/skill-growth.json", skill_growth_file, ArtifactKind.JSON),
-    RunArtifact("artifacts/skill-growth-apply.json", skill_growth_outcome_file, ArtifactKind.JSON),
     RunArtifact("artifacts/teardown.json", teardown_file, ArtifactKind.JSON),
     RunArtifact("artifacts/jira-known-issues.json", known_issues_file, ArtifactKind.JSON, content_query=True),
     RunArtifact("artifacts/tracker-created.json", tracker_created_file, ArtifactKind.JSON),
     RunArtifact("artifacts/verify/", verify_dir, ArtifactKind.DIR),
-    RunArtifact("artifacts/skill-audit/", skill_audit_dir, ArtifactKind.DIR),
-    RunArtifact("artifacts/skill-revision/", skill_revision_dir, ArtifactKind.DIR),
+    RunArtifact("artifacts/check-growth.json", check_growth_file, ArtifactKind.JSON),
     RunArtifact("evidence/auto/", auto_evidence_dir, ArtifactKind.DIR),
     RunArtifact("logs/", logs_dir, ArtifactKind.DIR),
     RunArtifact(AIST_REPORT_FILENAME, aist_report_file, ArtifactKind.JSON),

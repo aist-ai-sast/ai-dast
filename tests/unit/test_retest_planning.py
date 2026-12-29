@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from dastlib import aist_export
+from dastlib import aist_export, run_folder
 from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.domain.plan_models import PlanRow, PlanRowOrigin, PlanRowStatus
 from dastlib.domain.retest_models import RetestSubject
@@ -477,16 +477,20 @@ def _retested(found, *, status, severity="", fixed_part="", run_type="retest"):
     return runs_dir
 
 
-@pytest.mark.parametrize(("run_type", "taught_by"), [("retest", 0), ("deep", 1)])
-def test_a_re_test_teaches_the_skills_nothing_as_its_finding_is_another_runs(found, run_type, taught_by):
-    runs_dir = _retested(found, status="vuln", run_type=run_type)
+@pytest.mark.parametrize(("run_type", "status", "taught_by"), [
+    ("retest", "vuln", 0), ("deep", "vuln", 1), ("deep", "inconclusive", 0)])
+def test_the_checks_learn_from_what_a_run_confirmed_itself(found, run_type, status, taught_by):
+    runs_dir = _retested(found, status=status, run_type=run_type)
     projection = _Projection(
         runs_dir=runs_dir, run_id=RETEST_RUN, project_root=str(Path(runs_dir).parent), reports_dir="", boundary=(),
         target_spec=SPEC)
 
     closing = project_close(projection, WorkflowJob(job_id="close", agent_contract="close"))
 
-    assert len(closing.context.current_findings) == taught_by
+    plan = Path(run_folder.check_plan_file(str(runs_dir), RETEST_RUN))
+    (planned,) = json.loads(plan.read_text(encoding="utf-8"))["retest"]
+    assert planned["skill"]
+    assert [row.skill for row in closing.context.current_findings] == [planned["skill"]] * taught_by
 
 
 @pytest.mark.parametrize(("status", "fixed_part", "shown"), [

@@ -9,7 +9,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from dastlib import kernel as kernel_mod
+from dastlib import git_command, kernel as kernel_mod
 from dastlib.domain.stand_models import StandCandidate, StandEligibilityPolicy
 from dastlib.integration_contract import DastTrigger, DastTriggerResolution, DastTriggerType
 
@@ -322,13 +322,7 @@ class LocalGitHistory:
         if repository is None or not (repository / ".git").exists():
             return None
         try:
-            return subprocess.run(
-                ["git", "-C", str(repository), *args],
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_seconds,
-                check=False,
-            )
+            return git_command.run(repository, *args, timeout=self._timeout_seconds)
         except (OSError, subprocess.TimeoutExpired):
             return None
 

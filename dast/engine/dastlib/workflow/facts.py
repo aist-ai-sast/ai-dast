@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import os
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, run_folder
 from dastlib.domain import (
     plan_models as plan_models_mod,
     policy as policy_mod,
@@ -17,7 +17,7 @@ from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.run_work import RunWork
 from dastlib.domain.target_context_models import EnvRules
-from dastlib.domain.workflow_models import DerivedQueueName, LaunchMode, ScopeRelations
+from dastlib.domain.workflow_models import DerivedQueueName, JobStatus, LaunchMode, ScopeRelations
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
@@ -75,6 +75,7 @@ def initial(runs_dir, run_id, scenario=None):
         needs_envelope=needs_envelope(runs_dir, run_id),
         report_tracker_required=report_tracker_required(runs_dir, run_id, scenario),
         coverage_current=coverage_current(runs_dir, run_id),
+        checks_await_library=checks_await_library(runs_dir, run_id),
     )
 
 
@@ -89,6 +90,24 @@ def coverage_current(runs_dir, run_id):
 
     counted = tuple(run_state_store_mod.load_run_state(runs_dir, run_id).coverage_counted)
     return counted == check_publication.projected_recorded_results(runs_dir, run_id).analysed_check_ids()
+
+
+def checks_await_library(runs_dir, run_id):
+    """Whether this run owes the shared checks an exchange. One stopped, or whose audit did not pass, owes none.
+
+    The lessons are final once the closing job has completed; until then a repeated close may replace them. An
+    accepted answer not yet written into its record comes first.
+    """
+    # Imported here: `check_growth` reaches the store, which imports this module.
+    from dastlib.run import check_growth
+
+    ledger = ledger_view_mod.projected_ledger(runs_dir, run_id)
+    closer = ledger.job(workflow_models_mod.CoreJob.SKILL_GROWTH)
+    return (closer is not None and closer.status == JobStatus.COMPLETED
+            and run_state_store_mod.load_run_state(runs_dir, run_id).audit_done
+            and not run_folder.stop_requested(runs_dir, run_id)
+            and all(job.status != JobStatus.PUBLICATION_PENDING for job in ledger.jobs)
+            and check_growth.GrowthStore(runs_dir, run_id).awaits_library())
 
 
 def run_work(runs_dir, run_id) -> RunWork:

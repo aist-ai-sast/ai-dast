@@ -32,7 +32,7 @@ from dastlib.onboarding.store import (
 from dastlib.run import runner_host, session_processes, session_sandbox
 from dastlib.run.stopped_session import SessionStopped
 from dastlib.shared_files import remove_tree
-from dastlib.workflow.skill_arguments import check_catalog
+from dastlib.workflow.check_namespace import check_catalog
 
 logger = logging.getLogger(__name__)
 

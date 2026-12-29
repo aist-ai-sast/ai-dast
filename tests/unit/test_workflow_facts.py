@@ -8,7 +8,7 @@ from dastlib.domain import launch_models
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.run import artifact_facts
 from dastlib.workflow import facts as facts_mod
-from dastlib.workflow.stage_facts import SkillGrowthOutcome, StageFacts
+from dastlib.workflow.stage_facts import StageFacts
 
 from tests.conftest import write_check_plan, write_sealed_launch
 
@@ -157,11 +157,11 @@ _EVERY_FACT_CHANGED = {
     "tracker_status": "partial",
     "report_tracker_required": True,
     "coverage_current": False,
+    "checks_await_library": True,
     "plan_rows": 7,
     "floor_rows": 3,
     "envelope_assembled": True,
     "run_report_published": True,
-    "skill_growth": SkillGrowthOutcome.APPLIED,
     "teardown_complete": True,
     "phase_nine_closed": True,
 }
@@ -188,7 +188,7 @@ def test_a_refresh_takes_the_artifact_facts_again_and_leaves_what_a_stage_record
     assert {name for name in declared if getattr(stale, name) == getattr(fresh, name)} == {
         "has_workflow_launch", "durability_required", "has_tracker",
         "needs_environment_preparation", "needs_envelope", "missing_account_refs",
-        "report_tracker_required", "coverage_current", "owes_research",
+        "report_tracker_required", "coverage_current", "checks_await_library", "owes_research",
         "owes_required_checks", "owes_coverage",
     }
 

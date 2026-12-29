@@ -194,7 +194,7 @@ def test_two_jobs_in_flight_are_refused_rather_than_ordered(monkeypatch, tmp_pat
 def test_work_that_reaches_no_target_does_not_make_the_asking_job_ambiguous(monkeypatch, tmp_path, capsys):
     """Only an investigating session asks this: a methodology resolving the target it is testing. The
     run holds one of those at a time whatever the session capacity is, while reports, repairs and the
-    skill review run beside it and read nothing from here. Counting those would mean a report landing
+    growth of the checks run beside it and read nothing from here. Counting those would mean a report landing
     mid-check takes the check's own target away from it."""
     jobs = [
         _job("in-flight", status=JobStatus.RUNNING),

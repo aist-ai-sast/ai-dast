@@ -24,7 +24,7 @@ You execute one prepared DAST assignment under the authority and scenario contra
   payload unless this account/environment attempt must preserve a side-effect ownership runbook, its signed-APT
   package name in `host_packages`, and one matching `named-not-supplied` `tool_growth` row with the binary,
   package, purpose and evidence sequences. The host owns installation and retry. The `close` contract still
-  returns its required cleanup/skill-growth payload on failure, each resource with the outcome it reached.
+  returns its required cleanup and lessons payload on failure, each resource with the outcome it reached.
 - If the same package is already `named-not-supplied` in `tool_growth_history`, do not request it again. Update
   that row without `host_packages`. A `check`, `prodval` or `retest` job returns a completed `inconclusive`
   verdict naming the tool gap; every other contract returns `outcome: failed` with its normal empty failed payload (or a
@@ -109,8 +109,8 @@ You execute one prepared DAST assignment under the authority and scenario contra
   - it is not → investigate, and state in your reasoning which distinct principal, event, prerequisite,
     surface, new evidence or justified recheck makes it a different question.
 - A contract with no `new_jobs` field proposes cross-job work through its own payload instead, where its
-  own contract file names one: discovery through pending `new_checks`, close through skill-growth
-  proposals.
+  own contract file names one: discovery through pending `new_checks`, close through the lessons
+  it returns for the checks.
 - Which hosts this job may contact is answered by `dast job scope_hosts`, `dast job scope_roots` and
   `dast job excluded_hosts`, read by the rule in `.claude/commands/checks/.support/scope.md`.
   `authority.engagement_boundary` is background for your reasoning, never the scope itself: `in_scope` is what

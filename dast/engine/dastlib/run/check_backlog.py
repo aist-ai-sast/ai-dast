@@ -338,7 +338,7 @@ def _take_up(conn, store, run_id, offer, *, target):
         return
 
     candidate = _carried_job(offer)
-    existing = next((job for job in ledger.jobs if job.job_id == offer.key), None)
+    existing = ledger.job(offer.key)
     if existing is None and offer.question is not None:
         _take_up_question(conn, store, run_id, candidate, offer, target=target)
         return

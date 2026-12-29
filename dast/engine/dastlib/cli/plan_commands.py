@@ -10,9 +10,9 @@ from dastlib.domain.policy import AnswerSource
 from dastlib.domain.run_phases import PHASES
 from dastlib.run import plan_queries, plan_state as plan_state_mod, run_state_mutations
 from dastlib.workflow import (
+    check_namespace as check_namespace_mod,
     gates as workflow_gates_mod,
     run_operations,
-    skill_arguments as skill_arguments_mod,
 )
 
 
@@ -54,7 +54,7 @@ def _run_plan_build(args, runtime):
         layout=runtime.layout,
         load_spec=runtime.load_spec,
         history_db=runtime.history_db(),
-        check_skill_path=lambda skill: skill_arguments_mod.check_skill_path(runtime.layout.project_root, skill),
+        check_skill_path=lambda skill: check_namespace_mod.check_skill_path(runtime.layout.project_root, skill),
     )
     if status:
         return status

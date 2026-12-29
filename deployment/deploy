@@ -300,8 +300,11 @@ working_revision="$(git -C "${REPOSITORY_ROOT}" rev-parse HEAD)"
 # checkout with it and compares: the release is fingerprinted here, where its repository is.
 CHECKOUT_STATE="${SCRIPT_DIR}/roles/dast_gateway/files/checkout_state.sh"
 release_fingerprint="$(cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" fingerprint)"
+# Assigned on their own lines, so a checkout git cannot read stops the script instead of reading as clean.
+working_tree_edits="$(cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" edits)"
+moved_submodules="$(cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" moved)"
 working_tree_dirty=false
-if [[ -n "$(cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" edits)" ]]; then
+if [[ -n "${working_tree_edits}${moved_submodules}" ]]; then
     working_tree_dirty=true
 fi
 
@@ -541,10 +544,15 @@ refuse_a_dirty_tree() {
     # What ships is the working tree; what the revision marker and the runner checkout are held to is the
     # commit. A tree carrying anything beyond its commits — the corpus submodule's included — would ship one
     # thing and record another.
-    if [[ "${working_tree_dirty}" == true ]]; then
+    if [[ -n "${moved_submodules}" ]]; then
+        echo "deploy: ${moved_submodules}" >&2
+        echo "Run \`git submodule update --init\`, or commit the new pin, and release again." >&2
+        exit 1
+    fi
+    if [[ -n "${working_tree_edits}" ]]; then
         echo "deploy: the working tree carries changes beyond its commits (submodules included); the revision" >&2
         echo "marker would name a commit that is not what ships. Commit or stash first:" >&2
-        (cd "${REPOSITORY_ROOT}" && bash "${CHECKOUT_STATE}" edits) | head -20 >&2
+        head -20 <<<"${working_tree_edits}" >&2
         exit 1
     fi
 }

@@ -7,7 +7,7 @@ Engine code has its own file: `.sdlc/coding-rules.md`. How a change is reviewed:
 ## Skill & doctrine file editing style
 
 Read `.claude/commands/skill-authoring.md`. It is the canonical editing contract shared by
-repository authors and the runtime skill-audit/revision loop.
+repository authors and the runtime sessions that write and audit a check.
 
 ## Writing prompts & agents
 

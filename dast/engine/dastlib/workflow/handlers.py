@@ -32,18 +32,11 @@ from dastlib import run_folder
 from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import JobPurpose, RepairWork, RestartPolicy, UnrecoverablePolicy
-from dastlib.workflow.stage_facts import SkillGrowthOutcome
 
 #: The stage whose completion means this run's reports and durable snapshot exist. Named once: it is
 #: the gate three other modules ask about, and a misspelling in any of them reads as "not published"
 #: with nothing failing.
 PUBLISH_HANDLER_ID = "phase-8-publish"
-
-#: The stage that writes this run's audited skill growth into the corpus. Terminal, not a phase
-#: stage: it may only write once the reports have reached their durable destination, which the
-#: publish above does, and which no point inside the dispatch loop has reached yet. The id spells
-#: what the stage used to do and stays because a ledger row addresses it.
-SKILL_GROWTH_HANDLER_ID = "phase-9-skill-growth-proposal-finalize"
 
 #: The stage that verifies Phase 9's cleanup and releases the connection; the finalizer drives it too.
 TEARDOWN_HANDLER_ID = "phase-9-teardown"
@@ -68,8 +61,8 @@ class StageCallable(StrEnum):
     EXPORT_FINDINGS = "export_findings"
     REINDEX_AND_AUDIT = "reindex_and_audit"
     PUBLISH = "publish"
+    EXCHANGE_CHECKS = "exchange_checks"
     TEARDOWN = "teardown"
-    SKILL_GROWTH_APPLY = "skill_growth_apply"
 
 
 def scenario_callable(handler_id) -> str:
@@ -308,22 +301,6 @@ def _repair_left_out_reports(store, run_id):
     )
 
 
-def _skill_growth_settled(state, context):
-    """Pass on either outcome, and say which — a reduced effect is not the absence of one."""
-    del state
-    if context.skill_growth == SkillGrowthOutcome.APPLIED:
-        return HandlerOutcome(ok=True)
-    if context.skill_growth == SkillGrowthOutcome.PRESERVED:
-        return HandlerOutcome(
-            ok=True,
-            detail="Phase 9 preserved this run's skill growth instead of writing it into the corpus",
-        )
-    return HandlerOutcome(
-        ok=False,
-        detail="Phase 9 skill growth was neither applied nor preserved for a later landing",
-    )
-
-
 def _changeset_built(state, context):
     """The drift artifact exists, which is what a reader acts on and what the plan's change-driven rows are
     built from. A run whose drift was never computed plans as if nothing changed."""
@@ -502,19 +479,23 @@ _DECLARED_HANDLERS = (
         restart=RestartPolicy.FAIL,
     ),
     Handler(
+        "phase-9-check-library",
+        phase=RunPhase.TEARDOWN,
+        objective="Read the shared checks and publish what this run taught them",
+        callable_name=StageCallable.EXCHANGE_CHECKS,
+        postcondition=None,
+        # Its answer is what the next author or auditor works on, and every accepted text asks for another exchange.
+        before_agent=True,
+        applies=lambda facts: facts.checks_await_library,
+        stale=lambda facts: facts.checks_await_library,
+        on_unrecoverable=UnrecoverablePolicy.UNAFFECTED,
+    ),
+    Handler(
         TEARDOWN_HANDLER_ID,
         phase=RunPhase.TEARDOWN,
         objective="Verify the cleanup result, disconnect, and record final teardown",
         callable_name=StageCallable.TEARDOWN,
         postcondition=_teardown_complete,
-    ),
-    Handler(
-        SKILL_GROWTH_HANDLER_ID,
-        phase=RunPhase.TEARDOWN,
-        objective="Apply the skill growth this run's audit accepted, and preserve what it held back",
-        callable_name=StageCallable.SKILL_GROWTH_APPLY,
-        postcondition=_skill_growth_settled,
-        on_unrecoverable=UnrecoverablePolicy.UNAFFECTED,
     ),
 )
 
@@ -523,7 +504,7 @@ _DECLARED_HANDLERS = (
 # registry so it still uses the canonical stage executor/restart policy, but never let the ordinary
 # phase dispatcher discover a second path to the same external effect.
 #: The stages the finalizer drives rather than the phase dispatcher, in the order it drives them.
-TERMINAL_HANDLER_IDS = (PUBLISH_HANDLER_ID, SKILL_GROWTH_HANDLER_ID)
+TERMINAL_HANDLER_IDS = (PUBLISH_HANDLER_ID,)
 TERMINAL_HANDLERS = tuple(
     handler for handler in _DECLARED_HANDLERS if handler.handler_id in TERMINAL_HANDLER_IDS
 )

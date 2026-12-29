@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from itertools import islice
 from urllib.parse import parse_qs, urlsplit
 
-from dastlib.credentials_store import CredentialsUnavailable, stored_records
+from dastlib.credentials_store import CredentialsUnavailable, stored_secret
 from dastlib.lookup.models import Document, Extent, LookupRefused, Source, SourceName
 
 #: Where the desktop and browser clients address a conversation, whatever the workspace.
@@ -50,10 +50,7 @@ class SlackSource(Source):
         from slack_sdk import WebClient
         from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 
-        ref = str(self._org["slack"]["credential_ref"])
-        token = stored_records([ref], self._org.get("creds_path"))[ref].get("secret")
-        if not token:
-            raise CredentialsUnavailable(f"the credentials record {ref} holds no secret")
+        token = stored_secret(str(self._org["slack"]["credential_ref"]), self._org.get("creds_path"))
         client = (self._connect or WebClient)(token=token)
         client.retry_handlers.append(RateLimitErrorRetryHandler(max_retry_count=RATE_LIMIT_RETRIES))
         return client

@@ -101,6 +101,13 @@ class DecisionEvidence(AgentContextModel):
     evidence: tuple[dict[str, JsonValue], ...]
 
 
+class DecidedVerdict(AgentContextModel):
+    """A verdict and what its verification decided about it, which corrects the verdict where the two differ."""
+
+    verdict: PacketVerdict
+    decision: dict[str, JsonValue] | None
+
+
 class VerdictEvidence(AgentContextModel):
     """A verdict and the activity rows it cites."""
 
@@ -343,11 +350,29 @@ class DiscoveryToolGrowth(AgentContextModel):
     tool_growth: tuple[dict[str, JsonValue], ...]
 
 
+class ReviewVerdict(AgentContextModel):
+    """One recorded verdict in short; the session opens the whole with `dast verdict`."""
+
+    verdict_id: str
+    check_id: str
+    target: str
+    status: check_result_models.VerdictStatus
+    item: str
+    summary: str
+
+
+class ConfirmedVerdict(ReviewVerdict):
+    """A confirmed verdict with the check its session followed, "" where the work named none."""
+
+    skill: str
+
+
 class CloseContext(AgentContextModel):
     #: What this run created, still has and may remove under its rules; empty is a run with nothing to clean.
     resources: tuple[runbook_artifact_models.PreparedResource, ...]
     discovery_tool_growth: DiscoveryToolGrowth
-    current_findings: tuple[PacketVerdict, ...]
+    #: What this run confirmed.
+    current_findings: tuple[ConfirmedVerdict, ...]
     skill_proposals: tuple[dict[str, JsonValue], ...]
 
 
@@ -372,17 +397,6 @@ class ReviewQuestion(AgentContextModel):
     earlier_review: EarlierReview | None = None
 
 
-class ReviewVerdict(AgentContextModel):
-    """One recorded verdict in short; the session opens the whole with `dast verdict`."""
-
-    verdict_id: str
-    check_id: str
-    target: str
-    status: check_result_models.VerdictStatus
-    item: str
-    summary: str
-
-
 class QueueReviewContext(AgentContextModel):
     """The questions and verdicts one review covers, and the verdicts earlier reviews already did."""
 
@@ -392,30 +406,36 @@ class QueueReviewContext(AgentContextModel):
 
 
 class SkillAuditContext(AgentContextModel):
-    """A replacement proposal, what it changes in the file it would replace, and the ruling carried into this audit."""
+    """A new text of a check, what it changes in the version it replaces, and the ruling carried into this audit."""
 
-    proposed_path: str
-    proposed_body: str
-    #: The same body as a file, for the checks that need one.
+    skill: str
+    #: What the finding taught, as the run's closing agent wrote it down.
+    lesson: str
+    #: The whole text, as a file.
     draft_file: str
-    #: The unified diff from the current file to the proposed body.
+    #: The unified diff from the version it replaces.
     changes: str
-    #: The digest of that current file, which the host keeps with the ruling: a body lands over no other version.
-    replaces: str
-    source_verdict: list[dict[str, JsonValue]]
+    #: The unified diff from the text of the previous ruling; empty on the first round.
+    changes_since_ruling: str
+    source_verdict: tuple[DecidedVerdict, ...]
+    #: The author's account of what the source verdicts teach.
+    techniques: list[dict[str, JsonValue]]
     previous_ruling: dict[str, JsonValue]
 
 
 class SkillRevisionContext(AgentContextModel):
-    """The rejected body as the file to revise, and the ruling that rejected it.
+    """A check as the file to edit, the lesson it is to hold, and what its audit last answered."""
 
-    The file the proposal would replace is at `proposed_path`.
-    """
-
-    proposed_path: str
+    skill: str
+    lesson: str
     draft_file: str
+    #: The draft holds two versions Git could not combine, marked where they differ.
+    conflicted: bool
+    #: The unified diff from the published version to the draft as it was opened.
+    changes: str
+    #: Empty before the first audit.
     ruling: dict[str, JsonValue]
-    source_verdict: list[dict[str, JsonValue]]
+    source_verdict: tuple[DecidedVerdict, ...]
 
 
 class RepairRecord(AgentContextModel):

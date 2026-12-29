@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "dast" / "engine"))
 
 from dastlib import (  # noqa: E402  (import follows sys.path setup)
     host_run_spool as spool,
+    layout as layout_mod,
     observability,
     run_folder,
     settings as settings_mod,
@@ -352,6 +353,24 @@ def _drive_workflow_run(
     return drive_workflow_run(dispatch_request, services)
 
 
+def _take_latest_checks(project_root: str) -> None:
+    """Move the shared checks to their latest version; a run goes on with the version here when they do not move."""
+    layout = layout_mod.resolve_project_layout({**os.environ, "DAST_PROJ": project_root})
+    try:
+        if any(_live_sessions_for_run(project_root, run_id, runs_dir=layout.runs_dir)
+               or _driver_is_active(project_root, run_id) for run_id in run_folder.run_ids(layout.runs_dir)):
+            logger.info("another run is live, so the shared checks stay at the version here")
+            return
+        status, answer = runner_engine_mod.engine_json(project_root, [EngineSubcommand.CHECK_LIBRARY, "--adopt"])
+    except (OSError, ValueError) as error:
+        status, answer = 1, None
+        logger.warning("the engine could not be asked for the latest checks: %s", error)
+    if status or not isinstance(answer, dict):
+        logger.warning("the shared checks could not be updated, so the next run uses the version here")
+    elif answer.get("held"):
+        logger.warning("the shared checks stay at %s: %s", answer["commit"][:12], answer["held"])
+
+
 def _end_run(
     runs_root: str, project_root: str, run_id: str, status: int, *, stopped: bool = False, run=subprocess.run
 ) -> int:
@@ -542,7 +561,10 @@ def serve(
         # Runs this service claimed but never finished are settled first, so a crash mid-run
         # cannot leave the provider's single run slot occupied forever.
         recovery.sweep()
-        for run_id in _pending_run_ids(runs_root):
+        pending = _pending_run_ids(runs_root)
+        if pending:
+            _take_latest_checks(project_root)
+        for run_id in pending:
             directory = spool.run_dir(runs_root, run_id)
             lease = driver_authority_mod.acquire(project_root, run_id)
             if lease is None:

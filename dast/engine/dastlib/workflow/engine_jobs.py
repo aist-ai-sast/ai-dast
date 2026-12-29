@@ -37,10 +37,8 @@ ENGINE_CLAIMANT = engine_models_mod.ENGINE_CLAIMANT
 #: same way, for work that likewise creates no plan row.
 OPERATOR_OBJECTIVE_PHASE = plan_models_mod.SECTION_PHASE[PlanSection.EXPLORE]
 
-#: The closing job that proposes skill growth. Its phase, `SKILL_AUDIT_PHASE`, is read from the row
-#: that declares it rather than restated, for `OPERATOR_OBJECTIVE_PHASE`'s reason. A proposed body is
-#: challenged in the phase that proposed it, so the ruling exists before the same phase's stage applies
-#: what it accepted.
+#: The closing job, which also returns the lessons the run's findings teach the checks. `SKILL_AUDIT_PHASE` is read
+#: from the row that declares it, for `OPERATOR_OBJECTIVE_PHASE`'s reason; the jobs that grow the checks carry it.
 SKILL_GROWTH_JOB = CoreJob.SKILL_GROWTH
 
 #: The mechanical checkpoint between two Phase-6 waves: the composition root supplies one callable that
@@ -56,7 +54,7 @@ def is_wave_barrier_id(stage_id):
 
 
 #: The callables the engine invokes outside a stage: announcing the phase the run has moved into,
-#: and two operations the dispatch loop performs itself rather than looking up by handler id. They
+#: and the operations the dispatch loop performs itself rather than looking up by handler id. They
 #: live in the mapping the loop already carries, because a facts structure is for what is true of a
 #: run, not for behaviour something injected into it.
 ANNOUNCE_PHASE = "announce_phase"
@@ -128,11 +126,6 @@ def agent_jobs(ledger, phase):
         ),
         key=priority,
     )
-
-
-def stage_row(ledger, handler_id):
-    """The ledger's row for one stage, or None where the stage has not been started."""
-    return next((job for job in ledger.jobs if job.job_id == handler_id), None)
 
 
 class CoreJobRow(WorkflowJob):
@@ -245,12 +238,12 @@ CORE_JOBS = (
         agent_contract=AgentContractName.CLOSE,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         # One Phase-9 agent keeps product-specific cleanup beside the runbook knowledge it requires and
-        # performs the final skill-growth judgement in the same context. Python subsequently validates the
+        # judges what the findings teach the checks in the same context. Python subsequently validates the
         # structured cleanup result and drops the connection; neither side writes the other's artifact.
         purpose=JobPurpose.CUSTOM,
         objective="Finish the run as `.claude/agents/dast-closer.md` states it: clean only resources "
         "the runbook ledger proves were created by this run, return each one's evidenced outcome, and "
-        "decide which CONFIRMED techniques merit skill growth",
+        "name what each CONFIRMED finding teaches the check it belongs to",
         phase=RunPhase.TEARDOWN,
         inputs=["artifacts/runbook.json", "artifacts/discovery.json", "artifacts/tool-growth/"],
         required_outputs=list(teardown_mod.CLOSER_OUTPUTS),

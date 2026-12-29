@@ -318,7 +318,7 @@ class WorkflowPersistenceMixin:
         try:
             with self._ledger_lock(run_id):
                 ledger = self._load_ledger(run_id)
-                job = next((row for row in ledger.jobs if row.job_id == job_id), None)
+                job = ledger.job(job_id)
                 if job is not None:
                     message = self._job_line(
                         f"{operation} rejected",

@@ -63,7 +63,7 @@ class WorkflowScopeMixin:
         """Resolve an omitted phase from the parent job, then from current run state."""
         if parent_job_id:
             ledger = self._load_ledger(run_id)
-            parent = next((row for row in ledger.jobs if row.job_id == parent_job_id), None)
+            parent = ledger.job(parent_job_id)
             if parent is not None and parent.phase:
                 return parent.phase
         return self.strict_state(run_id).phase

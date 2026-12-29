@@ -20,9 +20,8 @@ from dastlib.domain.artifact_models import TrackerSyncStatus
 from dastlib.domain.run_phases import PHASES
 from dastlib.domain.workflow_models import JobLedger, WorkflowJob
 from dastlib.registry.targets import TargetSpec
-from dastlib.run import run_state_mutations, skill_landing as skill_landing_mod
+from dastlib.run import run_state_mutations
 from dastlib.workflow import application as application_mod, engine as engine_mod, handlers as handlers_mod
-from dastlib.workflow.stage_facts import SkillGrowthOutcome
 from dastlib.workflow.store import HostRefusal, JobConflict, WorkflowStore
 
 from tests.conftest import (
@@ -343,14 +342,6 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
         "arm_snapshot",
         lambda _runtime, run_id: called.append(("arm_snapshot", {"run_id": run_id})),
     )
-    monkeypatch.setattr(
-        registry_mod.skill_landing_mod,
-        "land",
-        lambda **kwargs: (
-            called.append(("skill_growth_apply", {"run_id": kwargs["run_id"]}))
-            or skill_landing_mod.SkillGrowthResult(run_id=kwargs["run_id"])
-        ),
-    )
     runtime = _registry_runtime(tmp_path)
     run_id = "2026-08-20_qa_deep_x"
     _prepare_registry_run(runtime, run_id)
@@ -383,7 +374,6 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
         "_run_reindex",
         "_run_audit",
         "_run_publish",
-        "skill_growth_apply",
     ]
     # Each fact its own postcondition reads, established by the stage that learned it. Every value
     # here differs from the field's default, so deleting the stage's record turns the line red.
@@ -392,7 +382,6 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
     assert facts.tracker_status is TrackerSyncStatus.COMPLETE
     assert facts.changeset_built is True
     assert facts.account_preconditions_ready is True
-    assert facts.skill_growth is SkillGrowthOutcome.APPLIED
 
     # The other side of the coverage write. The walk above pins `record_coverage` to the no-surface
     # return, so on its own it is satisfied by a stage that writes `False` whatever it measured —
@@ -414,32 +403,6 @@ def test_every_stage_callable_calls_the_command_it_names_and_records_what_it_lea
 
     assert facts.changeset_built is False
     assert facts.tracker_status is TrackerSyncStatus.PARTIAL
-
-
-def test_a_preserved_landing_is_a_settled_phase_the_postcondition_can_tell_apart(monkeypatch, tmp_path):
-    """A run that preserved its growth has reached an outcome, and a different one from writing it.
-
-    The stage may carry on past the reduced effect only where its postcondition can tell that case
-    from no effect at all, so the fact it records is the outcome rather than a flag — and a run that
-    wrote nothing must not read like a run that updated the corpus.
-    """
-    from dastlib.cli import registry as registry_mod
-
-    runtime = _registry_runtime(tmp_path)
-    run_id = "2026-08-20_qa_deep_x"
-    _prepare_registry_run(runtime, run_id)
-    monkeypatch.setattr(
-        registry_mod.skill_landing_mod, "land",
-        lambda **_kwargs: skill_landing_mod.SkillGrowthResult(
-            run_id=run_id, skipped_reason="a proposed skill has uncommitted changes: x.md"),
-    )
-    callables, facts = registry_mod._stage_callables(runtime, run_id, "acme-web")
-
-    assert callables["skill_growth_apply"]() == 0
-    assert facts.skill_growth is SkillGrowthOutcome.PRESERVED
-    settled = handlers_mod.HANDLERS_BY_ID["phase-9-skill-growth-proposal-finalize"].postcondition(
-        None, facts)
-    assert settled.ok is True and "preserved" in settled.detail
 
 
 def test_audit_output_is_redacted_durable_and_never_leaks_to_protocol_stdout(monkeypatch, tmp_path, capsys):

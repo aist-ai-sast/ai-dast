@@ -16,7 +16,7 @@ from dastlib import (
     run_folder,
 )
 from dastlib.run import lifecycle as lifecycle_mod
-from dastlib.workflow import skill_arguments as skill_arguments_mod
+from dastlib.workflow import check_namespace as check_namespace_mod, skill_arguments as skill_arguments_mod
 
 
 def plan_time_values(runs_dir, run_id, layout, target_spec):
@@ -118,7 +118,7 @@ def performability_judge(layout):
     record yet, so it is retained with that reason rather than admitted unjudged, and plan-build offers
     it again once the record exists (`WorkflowStore.readmit_retained_proposals`).
     """
-    check_skill_path = functools.partial(skill_arguments_mod.check_skill_path, layout.project_root)
+    check_skill_path = functools.partial(check_namespace_mod.check_skill_path, layout.project_root)
 
     def judge(run_id, job):
         try:
@@ -145,7 +145,7 @@ def unperformable_reason(skill, check_skill_path, plan_values, repository=""):
         return "this row names no check, so no methodology can be bound to it"
     path = check_skill_path(skill)
     if not path:
-        return skill_arguments_mod.no_such_check_reason(skill)
+        return check_namespace_mod.no_such_check_reason(skill)
     try:
         return skill_arguments_mod.unsatisfiable_at_plan(kernel_mod.read_text(path), plan_values)
     except skill_arguments_mod.SkillArgumentError:

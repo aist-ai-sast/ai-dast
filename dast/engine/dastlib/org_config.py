@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from dastlib.credentials_store import CredentialsUnavailable, stored_records
+from dastlib.credentials_store import CredentialsUnavailable, stored_records, stored_secret
+from dastlib.domain.git_ref import valid_git_ref
 from dastlib.layout import resolve_instance_root
 
 try:
@@ -69,6 +70,35 @@ def check_budget_default(org):
         return None
 
 
+class LibrarySettings(BaseModel):
+    """How this instance shares the library: the `checks.library` block of its organisation file."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    #: The branch holding what a person accepted.
+    accepted_branch: str = Field(min_length=1)
+    #: The branch every instance adds its audited changes to.
+    growth_branch: str = Field(min_length=1)
+    #: Who the growth commits are by.
+    author_name: str = Field(min_length=1)
+    author_email: str = Field(min_length=1)
+    #: The credentials-store key of the record whose `secret` may read and publish the library.
+    credential_ref: str = Field(min_length=1)
+
+    @field_validator("accepted_branch", "growth_branch")
+    @classmethod
+    def _a_branch_is_a_git_ref(cls, value):
+        if not valid_git_ref(value):
+            raise ValueError("a branch of the check library must be a valid git ref")
+        return value
+
+
+def check_library_settings(org):
+    """How this instance shares its library of checks, or None when it keeps the checks it was deployed with."""
+    declared = ((org or {}).get("checks") or {}).get("library")
+    return LibrarySettings.model_validate(declared) if declared else None
+
+
 def integration_policy(org):
     """What this organisation declares about how integrators read the engine."""
     from dastlib.domain.integration_models import IntegrationPolicy
@@ -109,12 +139,7 @@ def oob_token(org):
     reason the server's answer does not name.
     """
     ref = oob_token_ref(org)
-    if not ref:
-        return ""
-    token = str(stored_records([ref], org.get("creds_path"))[ref].get("secret") or "")
-    if not token:
-        raise CredentialsUnavailable(f"the credentials store's record {ref} holds no `secret`")
-    return token
+    return stored_secret(ref, org.get("creds_path")) if ref else ""
 
 
 class RelayTransport(BaseModel):

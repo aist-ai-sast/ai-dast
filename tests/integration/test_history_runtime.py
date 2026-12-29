@@ -345,7 +345,7 @@ def test_run_files_answers_what_the_run_has_produced_without_listing_the_folder(
                                activity_writer.ActivityRow(command=command, exit_code=0),
                                evidence_text=f"$ {command}\n")
     # The artifacts a wait is actually about, as the agent that owes each one leaves it: one an agent
-    # writes, one directory that fills a file per candidate, and the Phase-9 proposal/result pair. Their
+    # writes, one directory that fills a file per candidate, and the Phase-9 lessons. Their
     # content is the agent's; only their presence and size are what this query reports.
     (folder / "artifacts" / "verify").mkdir(parents=True)
     (folder / "artifacts" / "verify" / "cand-a.json").write_text("{}")
@@ -353,10 +353,7 @@ def test_run_files_answers_what_the_run_has_produced_without_listing_the_folder(
     (folder / "artifacts" / "discovery.json").write_text(json.dumps([{"cve": "CVE-1"}, {"cve": "CVE-2"}]))
     (folder / "artifacts" / "runbook.json").write_text("{ truncated")
     (folder / "artifacts" / "skill-growth.json").write_text(json.dumps({
-        "version": 1, "run_id": RUN_ID, "proposals": [],
-    }))
-    (folder / "artifacts" / "skill-growth-apply.json").write_text(json.dumps({
-        "version": 1, "run_id": RUN_ID, "ok": True, "applied": [],
+        "version": 2, "run_id": RUN_ID, "lessons": [],
     }))
 
     listed = isolated_dast.run("run-files", RUN_ID)
@@ -376,10 +373,9 @@ def test_run_files_answers_what_the_run_has_produced_without_listing_the_folder(
     # run records hundreds of traces, and a caller told there is no query opens all of them for one.
     assert rows["decisions.json"]["queried"] is True
     assert "queried" not in rows["run-state.json"]
-    # A directory answers with how many files it holds; Phase-9 proposals have explicit artifact rows.
+    # A directory answers with how many files it holds.
     assert rows["artifacts/verify/"]["files"] == 2
     assert rows["artifacts/skill-growth.json"]["present"] is True
-    assert rows["artifacts/skill-growth-apply.json"]["present"] is True
     assert rows["artifacts/discovery.json"]["rows"] == 2
     # Present but unreadable is a third answer: a step checking that the artifact it owed has landed must
     # not read a half-written one as landed.

@@ -22,10 +22,7 @@ from dastlib.domain.agent_execution_models import AgentEngagementBoundary
 from dastlib.domain.runbook_artifact_models import PreparedResource
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.registry import spec_models as spec_models_mod
-
-#: Check-skill invocation namespace and repository root.
-COMMAND_NAMESPACE = "checks"
-COMMAND_ROOT = (".claude", "commands")
+from dastlib.workflow.check_namespace import COMMAND_NAMESPACE, UnsafeCheckName, check_catalog, skill_path
 
 #: Repository wordlists are passed to checks as an absolute directory.
 DICTIONARY_ROOT = (".claude", "dictionaries")
@@ -579,117 +576,6 @@ def target_shapes(target: str) -> tuple[str, str]:
     return host, f"{DEFAULT_SCHEME}://{authority}"
 
 
-def commands_dir(project_root: str) -> str:
-    """Return the shared command root used by composition and packet building."""
-    return os.path.join(project_root, *COMMAND_ROOT)
-
-
-def checks_dir(project_root: str) -> str:
-    """Return the directory backing the check invocation namespace."""
-    return os.path.join(commands_dir(project_root), COMMAND_NAMESPACE)
-
-
-#: The ceiling on the check names one response advertises, so an answer cannot grow with the skill
-#: directory past the gateway's response-size limit.
-MAX_ADVERTISED_CHECKS = 200
-
-
-#: What a skill file is. Declared beside the namespace and the root it lives under, so the one
-#: statement of "a check is a document in the check namespace" is here and nowhere else.
-SKILL_SUFFIX = ".md"
-REPOSITORY_DOCUMENTS = frozenset({"AGENTS.md", "CLAUDE.md", "README.md"})
-
-
-def check_catalog(project_root: str) -> tuple[dict[str, str], ...]:
-    """Every invocable check, as `{"name", "path"}` with the path relative to the project root.
-
-    The single reading of the check namespace. Three questions are answered from it — which checks
-    a packet may invoke, whether one name resolves, and which names an edit may offer — so they
-    cannot come to disagree about what is invocable.
-    """
-    if not project_root:
-        return ()
-    directory = checks_dir(project_root)
-    # A namespace that cannot be read raises, including when it is absent: this engine runs checks,
-    # so "there are none" is never the honest answer to a tree it could not look in, and a caller
-    # that can carry on without them says so by catching `OSError`.
-    entries = sorted(os.listdir(directory))
-    return tuple(
-        {"name": entry.removesuffix(SKILL_SUFFIX),
-         "path": os.path.relpath(os.path.join(directory, entry), project_root)}
-        for entry in entries
-        if entry.endswith(SKILL_SUFFIX) and entry not in REPOSITORY_DOCUMENTS
-        and os.path.isfile(os.path.join(directory, entry))
-    )
-
-
-def skill_path(project_root: str, skill: str) -> str:
-    """The file a check skill's name resolves to, refusing a name that is not one path segment."""
-    name = str(skill or "").strip()
-    if not name or Path(name).name != name:
-        raise SkillArgumentError("a check assignment needs one safe exact skill key")
-    filename = name if name.endswith(SKILL_SUFFIX) else f"{name}{SKILL_SUFFIX}"
-    return os.path.join(checks_dir(project_root), filename)
-
-
-def check_skill_path(project_root: str, skill: str) -> str:
-    """Resolve an invocable check-skill file, or return blank when it is absent.
-
-    Total by contract: it answers whether one name resolves, and a tree this engine cannot look in
-    resolves nothing. `validate_new_job` turns the blank into a refusal naming the skill, which is
-    recoverable work for the agent that proposed it; raising here would instead abort the whole
-    result application. The packet builder, which cannot carry on without the catalog, calls
-    `check_catalog` directly and refuses.
-    """
-    try:
-        skill_path(project_root, skill)
-    except SkillArgumentError:
-        return ""
-    wanted = str(skill).strip().removesuffix(SKILL_SUFFIX)
-    try:
-        catalog = check_catalog(project_root)
-    except OSError:
-        _logger().warning("checks.namespace.unreadable", directory=checks_dir(project_root))
-        return ""
-    found = next((row for row in catalog if row["name"] == wanted), None)
-    return os.path.join(project_root, found["path"]) if found else ""
-
-
-def check_skill_names(project_root: str, *, limit: int = MAX_ADVERTISED_CHECKS) -> tuple[str, ...]:
-    """The admissible values of a check's `skill`, bounded for one response.
-
-    A longer catalog is advertised truncated and recorded as such: the command path keeps accepting
-    every name the catalog holds, so a silent cut would publish a shorter admissible set than the
-    one enforced.
-    """
-    try:
-        names = tuple(row["name"] for row in check_catalog(project_root))
-    except OSError:
-        # A read of the queue is not the place a broken deployment should surface; the packet
-        # builder refuses, the gateway's start-up check refuses, and this offers no options.
-        _logger().warning("checks.namespace.unreadable", directory=checks_dir(project_root))
-        return ()
-    if len(names) > limit:
-        _logger().warning("checks.enum.truncated", advertised=limit, available=len(names))
-    return names[:limit]
-
-
-def _logger():
-    """The run logger, imported where it is used so this module stays import-light."""
-    from dastlib import observability
-
-    return observability.get_logger()
-
-
-def no_such_check_reason(skill: str) -> str:
-    """Explain an unresolved check using this module's namespace and directory."""
-    return (
-        f"no check skill named `{skill}`: a plan row's skill is invoked as "
-        f"`/{COMMAND_NAMESPACE}:{skill}`, and `{os.path.join(*COMMAND_ROOT, COMMAND_NAMESPACE)}/` "
-        f"holds no such file"
-    )
-
-
 def declared_arguments(skill_text: str) -> tuple[str, ...]:
     """Return declared argument names in runtime binding order."""
     return _names(skill_text, "arguments")
@@ -697,6 +583,21 @@ def declared_arguments(skill_text: str) -> tuple[str, ...]:
 
 #: The arguments that bind a check to the host it tests; a check declaring neither reads an artifact.
 HOST_ARGUMENTS = frozenset(name for name, source in ARGUMENT_SOURCES.items() if source.names_target)
+
+
+def unusable_checks(project_root: str) -> dict[str, str]:
+    """Each check of a project this engine could not run, with the reason."""
+    reasons = {}
+    for row in check_catalog(project_root):
+        try:
+            text = Path(skill_path(project_root, row["name"])).read_text(encoding="utf-8")
+            unsupplied = [name for name in declared_arguments(text) if name not in ARGUMENT_SOURCES]
+        except (OSError, UnicodeDecodeError, SkillArgumentError) as error:
+            reasons[row["name"]] = f"cannot be read: {error}"
+            continue
+        if unsupplied:
+            reasons[row["name"]] = f"asks for {', '.join(unsupplied)}"
+    return reasons
 
 
 def names_host(skill_text: str) -> bool:
@@ -714,7 +615,7 @@ def check_description(project_root: str, skill: str) -> str:
     try:
         with open(skill_path(project_root, skill), encoding="utf-8") as stream:
             return str(_front_matter(stream.read()).get("description") or "").strip()
-    except (OSError, SkillArgumentError):
+    except (OSError, SkillArgumentError, UnsafeCheckName):
         return ""
 
 

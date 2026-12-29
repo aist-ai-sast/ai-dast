@@ -25,9 +25,9 @@ from dastlib.registry.targets import load_target_spec
 from dastlib.run import (
     repair_staging as repair_staging_mod,
     session_sandbox as session_sandbox_mod,
-    skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
+from dastlib.run.check_growth import GrowthStore
 from dastlib.workflow import (
     run_operations,
     store as workflow_store_mod,
@@ -140,28 +140,22 @@ class AgentResultApplication:
     def _with_host_fields(self, decision, raw):
         """`raw` with what the host knows better than the session, and why a drafted body is not among it, or "".
 
-        The host knows the skill the session was given, and reads each body from the session's draft.
+        The host reads the text a session wrote from its draft.
         """
         from dastlib.workflow.agent_contracts import contract_for
 
         contract = contract_for(decision.agent_contract)
         if not isinstance(raw, dict) or not isinstance(raw.get("payload"), dict):
             return raw, ""
-        faults = []
-        filled = copy.deepcopy(raw)
-        payload = filled["payload"]
-        if contract.needs_draft and filled.get("outcome") == AgentOutcome.COMPLETED:
-            payload["path"] = decision.work_order.draft_path
-        for row in contract.drafted_rows(payload) if contract.drafted_rows else ():
-            if isinstance(row, dict) and isinstance(row.get("path"), str):
-                try:
-                    row["content"] = skill_updates_mod.drafted_body(
-                        runs_dir=self.layout.runs_dir, project_root=self.layout.project_root,
-                        run_id=decision.run_id, job_id=decision.job_id, path=row["path"])
-                except ValueError as error:
-                    row["content"] = ""
-                    faults.append(str(error))
-        return filled, "; ".join(faults)
+        if not contract.writes_draft or raw.get("outcome") != AgentOutcome.COMPLETED:
+            return raw, ""
+        filled, fault = copy.deepcopy(raw), ""
+        try:
+            filled["payload"]["content"] = GrowthStore(self.layout.runs_dir, decision.run_id).drafted(
+                decision.job_id, decision.work_order.skill)
+        except ValueError as error:
+            filled["payload"]["content"], fault = "", str(error)
+        return filled, fault
 
     def _application_store(self, redactor):
         return run_operations.workflow_store(

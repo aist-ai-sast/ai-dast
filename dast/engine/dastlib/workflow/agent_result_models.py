@@ -85,8 +85,7 @@ class ResultApplicationContext:
     job: WorkflowJob
     redactor: Callable[[str], str]
     ignored_runbook_fields: tuple[str, ...] = ()
-    #: Why a body this session drafted cannot be taken, or "". The contract refuses it once it has kept what
-    #: the answer proves without that body.
+    #: Why the text this session drafted cannot be taken, or "". The contract refuses the answer with it.
     draft_fault: str = ""
 
     @property

@@ -8,7 +8,6 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from dastlib.cli.job_query import load_job
 from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.policy import CONNECTION_MODES
 from dastlib.domain.retest_models import RetestSubject
@@ -19,7 +18,6 @@ from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     host_release as host_release_mod,
     operator_actions as operator_actions_mod,
-    skill_updates as skill_updates_mod,
 )
 from dastlib.workflow import (
     application as workflow_application_mod,
@@ -38,31 +36,6 @@ class WorkflowLifecycleServices:
     stage_callables: Callable
     publish_run_event: Callable
     query_refusal_types: tuple[type[BaseException], ...]
-
-
-def configure_skill_draft(parser):
-    parser.add_argument("path", help="the existing skill to propose a body for, as .claude/commands/….md")
-    parser.add_argument("--run", required=True)
-    parser.add_argument("--job", required=True)
-
-
-def run_skill_draft(args, runtime, *, services):
-    """Print the file in which a job drafts its replacement for one skill.
-
-    Exits 3 when the draft cannot be opened, and as `load_job` answers when the run has no such job: a draft
-    opened under a mistyped id is one the host never reads.
-    """
-    job = load_job(runtime, args.run, args.job, services.workflow_store)
-    if isinstance(job, int):
-        return job
-    try:
-        print(skill_updates_mod.open_draft(
-            runs_dir=runtime.layout.runs_dir, project_root=runtime.layout.project_root,
-            run_id=args.run, job_id=job.job_id, path=args.path))
-    except (OSError, ValueError) as error:
-        print(f"skill-draft: {error}", file=sys.stderr)
-        return 3
-    return 0
 
 
 def configure_workflow_release_connection(parser):

@@ -136,7 +136,7 @@ class ScopePublisher:
             )
             store_transitions_mod.grant_authority(candidate, granted)
             self._validate_scope(candidate, admitted)
-            existing = next((row for row in ledger.jobs if row.job_id == candidate.job_id), None)
+            existing = ledger.job(candidate.job_id)
             if existing is not None:
                 if self.declared_state(existing) != self.declared_state(candidate):
                     raise JobConflict(f"job id {candidate.job_id!r} already names different work")
@@ -160,7 +160,7 @@ class ScopePublisher:
 
     def _record_relation_events(self, ledger, added_relations):
         for relation in added_relations:
-            parent = next((row for row in ledger.jobs if row.job_id == relation.parent_job_id), None)
+            parent = ledger.job(relation.parent_job_id)
             message = self.short(
                 self.redact(
                     f"related asset admitted: {relation.asset} from seed {relation.seed_asset} — "

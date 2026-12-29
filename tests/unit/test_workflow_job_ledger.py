@@ -366,22 +366,24 @@ def test_a_failed_attempt_tells_a_person_the_reason_its_settling_site_gave(tmp_p
 
 
 def test_a_closer_whose_skill_growth_cannot_be_validated_does_not_complete(tmp_path):
-    """Skill growth lands in the corpus later, unattended; a proposal the validator refuses must stop the
-    closer here, where it can still be answered, rather than be stored as the run's growth."""
+    """The checks are grown from these lessons, so a lesson the validator refuses must stop the closer here, where
+    it can still be answered."""
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
     store.add_job(run_id, WorkflowJob(job_id="close", required_outputs=["artifacts/skill-growth.json"]))
     claim = store.claim(run_id, "agent", job_id="close")
     growth = pathlib.Path(run_folder.artifact_file(str(runs_dir), run_id, "skill-growth.json"))
     growth.parent.mkdir(parents=True, exist_ok=True)
+    confirmed = {"target": "qa.example.test", "item": "reflected input", "status": "vuln", "check_id": "XSS-1"}
+    pathlib.Path(run_folder.check_results_file(str(runs_dir), run_id)).write_text(json.dumps([confirmed]), "utf-8")
 
-    growth.write_text(json.dumps({"version": 1, "run_id": run_id, "proposals": [
-        {"path": "../outside/the/corpus.md", "content": "body\n"},
+    growth.write_text(json.dumps({"version": 2, "run_id": run_id, "lessons": [
+        {"skill": "../outside", "check_ids": ["XSS-1"], "lesson": "learned"},
     ]}), encoding="utf-8")
     with pytest.raises(JobInvalid, match="artifacts/skill-growth.json"):
         store.complete(run_id, claim.job_id, claim.claim_token, {"outcome": "settled"})
 
-    growth.write_text(json.dumps({"version": 1, "run_id": run_id, "proposals": []}), encoding="utf-8")
+    growth.write_text(json.dumps({"version": 2, "run_id": run_id, "lessons": []}), encoding="utf-8")
     assert store.complete(run_id, claim.job_id, claim.claim_token, {"outcome": "settled"}).status == "completed"
 
 

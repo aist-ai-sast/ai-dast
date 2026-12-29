@@ -44,8 +44,6 @@ from dastlib.workflow.agent_input_models import (
 
 AGENT_EXECUTION_VERSION = _workflow_models.AGENT_EXECUTION_VERSION
 SESSION_OPEN_JOB_STATUSES = _workflow_models.SESSION_OPEN_JOB_STATUSES
-answerable_attempts = _workflow_models.answerable_attempts
-handouts_of = _workflow_models.handouts_of
 may_have_external_side_effects = _workflow_models.may_have_external_side_effects
 
 for _public_type in (
@@ -98,14 +96,12 @@ def _job_work_dir(runs_dir, run_id, job):
     return path
 
 
-def _job_draft(runs_dir, project_root, run_id, job):
-    """This job's working copy of the skill body its first input names, opened."""
-    from dastlib.run import skill_updates as skill_updates_mod
+def _job_draft(runs_dir, run_id, job):
+    """This job's working copy of the check it writes or audits, opened."""
+    from dastlib.run.check_growth import GrowthStore
 
     try:
-        return skill_updates_mod.open_draft(
-            runs_dir=runs_dir, project_root=project_root, run_id=run_id, job_id=job.job_id,
-            path=job.draft_path)
+        return GrowthStore(runs_dir, run_id).draft(job.job_id, job.skill)
     except (OSError, ValueError) as error:
         raise AgentInputBuildError(f"this job's draft could not be opened: {error}") from None
 

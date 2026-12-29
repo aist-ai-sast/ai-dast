@@ -60,7 +60,7 @@ def test_a_close_accepted_before_the_update_is_published_after_it(tmp_path):
             "resources": [{"resource": "tenant", "resource_id": "t-1", "kind": "tenant", "created_this_run": False,
                            "outcome": "not-created", "detail": "left unchanged"}],
         },
-        "skill_growth": {"version": 1, "run_id": run_id, "proposals": []},
+        "skill_growth": {"version": 2, "run_id": run_id, "lessons": []},
     }))
 
     assert application.replay_agent_result(layout=layout, run_id=run_id, job_id=claim.job_id) == "completed"

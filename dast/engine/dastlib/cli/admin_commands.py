@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from dastlib import aist_export as aist_export_mod
 from dastlib.cli import commands as cli_commands
 from dastlib.domain.triage_models import StatusKind
 from dastlib.gateway import commands as integrator_commands_mod, supervisor as gateway_supervisor_mod
-from dastlib.run import skill_landing as skill_landing_mod
+from dastlib.run import check_library as check_library_mod
 from dastlib.triage import commands as triage_commands_mod
 
 
@@ -142,21 +143,28 @@ def run_request_stop(args, runtime):
     return gateway_supervisor_mod.cmd_request_stop(args, runs_dir=runtime.layout.runs_dir)
 
 
-def run_apply_skill_growth(args, runtime):
-    """Land a run whose own Phase-9 stage preserved its growth instead of writing it.
+def configure_check_library(parser):
+    parser.add_argument("--adopt", action="store_true",
+                        help="move this instance's checks to the library's latest version; only while no session runs")
 
-    A reason the corpus may not be written is an answer rather than a fault, so it prints like any
-    other result and exits non-zero: the operator asked for a landing and did not get one. A fault
-    exits the same way for the same reason — nothing landed — and says which it was, because the two
-    call for different work: a preserved landing waits on the tree, a fault waits on a fix.
+
+def run_check_library(args, runtime):
+    """Prove the shared checks can be read and published, or take their latest version.
+
+    Exits 1 when the library cannot answer. A version held back is an answer: the instance keeps the one it has.
     """
     try:
-        result = skill_landing_mod.land(layout=runtime.layout, run_id=args.run_id)
-    except skill_landing_mod.land_faults() as fault:
-        print(f"skill growth could not be settled: {type(fault).__name__}: {fault}", file=sys.stderr)
-        return 4
-    print(json.dumps(result.to_dict(), sort_keys=True))
-    return 4 if result.skipped_reason else 0
+        library = check_library_mod.of_instance(runtime.layout)
+        answer = {"shared": library is not None}
+        if library is not None and args.adopt:
+            answer |= dataclasses.asdict(library.adopt(runtime.unfit_checks))
+        elif library is not None:
+            library.rehearse()
+    except (check_library_mod.LibraryUnavailable, ValueError) as error:
+        print(f"check-library: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(answer, sort_keys=True))
+    return 0
 
 
 def configure_export_findings(parser):

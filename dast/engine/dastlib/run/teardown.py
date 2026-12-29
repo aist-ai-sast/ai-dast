@@ -26,7 +26,7 @@ from dastlib.run import (
 from dastlib.secret_scrub import ProjectRedactor
 
 #: What a Phase-9 closing job must leave, as the run-relative names its job declares and
-#: `closer_output_validators` judges: the cleanup record, then the skill-growth proposals.
+#: `closer_output_validators` judges: the cleanup record, then the lessons for the checks.
 CLOSER_OUTPUTS = (
     run_folder.artifact_name(run_folder.cleanup_file),
     run_folder.artifact_name(run_folder.skill_growth_file),
@@ -89,20 +89,20 @@ class ClosingJob:
         )
 
 
-def validate_close_result(context, payload, *, draft_fault="") -> PreparedAgentArtifacts:
+def validate_close_result(context, payload) -> PreparedAgentArtifacts:
     """One close result's two artifacts, checked against the job that produced them, as they are to be stored.
 
     Both routes a close result lands by take it: the applicator and the failed-close path. The typed payload
     becomes JSON here because redaction operates on the mapping and may change what it holds, so the artifacts
     are validated after it.
 
-    Each is judged on its own. A cleanup that holds is kept even when the answer goes back over a proposal:
+    Each is judged on its own. A cleanup that holds is kept even when the answer goes back over a lesson:
     what was removed stays removed, and `removed_before` reads it there for whichever attempt comes next.
     """
     job = ClosingJob.held_by(context)
     cleanup = _validated_cleanup(job, payload)
     try:
-        return PreparedAgentArtifacts(cleanup, _accepted_growth(job, payload, draft_fault))
+        return PreparedAgentArtifacts(cleanup, _accepted_growth(job, payload))
     except ValueError:
         _store_cleanup(job, cleanup)
         raise
@@ -127,18 +127,15 @@ def _validated_cleanup(job, payload) -> artifact_models_mod.CleanupArtifact:
     return artifact
 
 
-def _accepted_growth(job, payload, draft_fault) -> SkillGrowthArtifact:
-    """The proposals this run takes: none when it owes no skill growth, whatever the closer returned."""
-    from dastlib.run import skill_updates as skill_updates_mod
+def _accepted_growth(job, payload) -> SkillGrowthArtifact:
+    """The lessons this run takes: none when it owes no skill growth, whatever the closer returned."""
+    from dastlib.run import check_growth as check_growth_mod
 
     if not artifact_facts_mod.run_work(job.runs_dir, job.run_id).skill_growth:
         return SkillGrowthArtifact(run_id=job.run_id)
-    if draft_fault:
-        raise ValueError(draft_fault)
     growth = SkillGrowthArtifact.model_validate(job.redactor.payload(payload.skill_growth.model_dump(mode="json")))
-    skill_updates_mod.validate_proposals(
-        runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id, growth=growth,
-    )
+    check_growth_mod.accepted_lessons(
+        growth, runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id)
     return growth
 
 
@@ -381,22 +378,19 @@ def closer_output_validators(runs_dir, project_root):
     """The ledger's check of each artifact a Phase-9 closing job must leave, keyed by its run path.
 
     Both stated here, because the closer leaves both and a store composed anywhere is handed the same
-    pair: cleanup is verified by this module, skill growth by `skill_updates`.
+    pair: cleanup is verified by this module, the lessons by `check_growth`.
     """
 
     def cleanup_holds(run_id, job, _path):
         return verify_cleanup(runs_dir, run_id, job.env_rules, job_id=job.job_id, attempt=job.attempt).ok
 
     def skill_growth_holds(run_id, _job, _path):
-        from dastlib.run import skill_updates as skill_updates_mod
+        from dastlib.run import check_growth as check_growth_mod
 
         try:
-            skill_updates_mod.validate_proposals(
-                runs_dir=runs_dir,
-                project_root=project_root,
-                run_id=run_id,
-                growth=skill_updates_mod.stored_growth(runs_dir, run_id),
-            )
+            check_growth_mod.accepted_lessons(
+                check_growth_mod.GrowthStore(runs_dir, run_id).handed_in(),
+                runs_dir=runs_dir, project_root=project_root, run_id=run_id)
         except (OSError, ValueError):
             return False
         return True

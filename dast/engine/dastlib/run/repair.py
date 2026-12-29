@@ -427,7 +427,7 @@ def _job_record(store, run_id, job, reference) -> dict:
 
 def _load_repair_commit_state(store, run_id, job_id, attempt):
     ledger = store.ledger(run_id)
-    job = next((row for row in ledger.jobs if row.job_id == job_id), None)
+    job = ledger.job(job_id)
     if (
         job is None
         or job.status not in {JobStatus.PUBLICATION_PENDING, JobStatus.COMPLETED}
@@ -560,7 +560,7 @@ def record_terminal_diagnosis(store, run_id: str, job_id: str, attempt: int) -> 
     from dastlib.run import operator_actions as operator_actions_mod
 
     ledger = store.ledger(run_id)
-    job = next((row for row in ledger.jobs if row.job_id == job_id), None)
+    job = ledger.job(job_id)
     if (
         job is None
         or job.status != JobStatus.FAILED

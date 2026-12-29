@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+from dastlib import git_command
 
 
 @dataclass(frozen=True)
@@ -15,16 +16,9 @@ class GitDescriptions:
     timeout_seconds: float = 120
 
     def _git(self, directory, *arguments):
-        environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         try:
-            result = subprocess.run(
-                ["git", "-C", str(directory), "-c", "core.hooksPath=/dev/null", *arguments],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=environment,
-                timeout=self.timeout_seconds,
-            )
+            result = git_command.run(directory, *arguments, timeout=self.timeout_seconds)
+            result.check_returncode()
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             # Transport diagnostics may echo credential-bearing remote URLs.
             raise OSError(f"description Git operation {arguments[0]!r} failed") from error

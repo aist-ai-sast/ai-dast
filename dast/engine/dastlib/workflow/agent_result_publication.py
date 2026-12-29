@@ -15,6 +15,7 @@ from dastlib.domain import (
     check_result_models,
     runbook_artifact_models,
 )
+from dastlib.domain.agent_execution_models import SkillAuditPayload
 from dastlib.domain.workflow_models import (
     AgentContractName,
     EventLevel,
@@ -35,9 +36,9 @@ from dastlib.run import (
     activity_evidence as activity_evidence_mod,
     repair as repair_mod,
     repair_staging as repair_staging_mod,
-    skill_updates as skill_updates_mod,
     teardown as teardown_mod,
 )
+from dastlib.run.check_growth import GrowthStore, Turn
 from dastlib.workflow import (
     agent_check_admission as agent_check_admission_mod,
     agent_input_models as input_models_mod,
@@ -458,17 +459,10 @@ def _apply_report_result(context, payload, _prepared):
     return AppliedContractResult()
 
 
-def proposed_rows(payload):
-    """The rows of a close payload whose bodies the session drafted, before the payload is validated."""
-    growth = payload.get("skill_growth")
-    rows = growth.get("proposals") if isinstance(growth, dict) else None
-    return rows if isinstance(rows, list) else ()
-
-
 def prepared_close(context, payload, _additional_scope=()):
     """A close result validated for either outcome; a defect is one the session is asked to correct."""
     try:
-        return teardown_mod.validate_close_result(context, payload, draft_fault=context.draft_fault)
+        return teardown_mod.validate_close_result(context, payload)
     except ValueError as error:
         raise AgentResultInvalid(str(error)) from error
 
@@ -518,24 +512,15 @@ def _apply_queue_review(context, payload, ceded):
 
 
 def _prepared_skill_audit(context, payload, _additional_scope):
-    packet = agent_execution_models.AgentExecutionInput.model_validate_json(context.decision.agent_input)
-    replaces = input_models_mod.SkillAuditContext.handed(packet, "replaces")
-    return {**payload.model_dump(mode="json"), "replaces": replaces or ""}
+    return SkillAuditPayload.model_validate(context.redactor.payload(payload.model_dump(mode="json")))
 
 
-def _apply_skill_audit(context, payload, prepared):
-    # Named by the attempt that answered it, which the ledger assigned to this handout: the rulings are
-    # then the record of how many times the subject was judged, and an attempt that was interrupted
-    # before it answered leaves no file because it answered nothing.
-    store_redacted_json(
-        skill_updates_mod.ruling_file(context.layout.runs_dir, context.run_id, payload.path, context.job.attempt),
-        prepared,
-        context.redactor,
-    )
+def _apply_skill_audit(context, _payload, ruling):
+    _move_growth(context, Turn.AUDITOR, lambda growth: growth.ruled(ruling))
     _announce(
         context,
         WorkflowOperation.SKILL_AUDIT_RECORDED,
-        f"skill audit {payload.verdict}: {payload.path} — {payload.reason} (job {context.job_id})",
+        f"check audit {ruling.verdict}: {context.job.skill} — {ruling.reason} (job {context.job_id})",
     )
     return AppliedContractResult()
 
@@ -543,38 +528,34 @@ def _apply_skill_audit(context, payload, prepared):
 def _prepared_skill_revision(context, payload, _additional_scope):
     if context.draft_fault:
         raise AgentResultInvalid(context.draft_fault)
-    try:
-        body = context.redactor(payload.content)
-        # Judged before anything is written, so a body the host refuses goes back to its author as a reason.
-        skill_updates_mod.revised_proposals(
-            runs_dir=context.layout.runs_dir, project_root=context.layout.project_root,
-            run_id=context.run_id, path=payload.path, content=body)
-    except ValueError as error:
-        raise AgentResultInvalid(str(error)) from error
-    return {**payload.model_dump(mode="json"), "content": body}
+    growths = GrowthStore(context.layout.runs_dir, context.run_id)
+    if growths.lesson(context.job.skill) is not None and not payload.techniques:
+        raise AgentResultInvalid("`techniques` accounts for nothing the source verdicts of this lesson teach")
+    prepared = payload.model_validate(context.redactor.payload(payload.model_dump(mode="json")))
+    growth = growths.begun(context.job.skill)
+    if growth is not None and growth.turn() == Turn.AUTHOR and (
+            refused := growth.refused_text(prepared.content, prepared.techniques)):
+        raise AgentResultInvalid(refused)
+    return prepared
 
 
-def _apply_skill_revision(context, payload, prepared):
-    skill_updates_mod.replace_proposal_body(
-        runs_dir=context.layout.runs_dir,
-        project_root=context.layout.project_root,
-        run_id=context.run_id,
-        path=payload.path,
-        content=prepared["content"],
-    )
-    # Named by the attempt that answered, like the ruling it answers: it is what the loop reads to see
-    # that this side has caught up, and what tells an operator which defects the revision claims to close.
-    store_redacted_json(
-        skill_updates_mod.revision_file(context.layout.runs_dir, context.run_id, payload.path, context.job.attempt),
-        {"path": payload.path, "addressed": list(prepared["addressed"])},
-        context.redactor,
-    )
+def _apply_skill_revision(context, _payload, prepared):
+    _move_growth(context, Turn.AUTHOR, lambda growth: growth.written(prepared.content, prepared.techniques))
     _announce(
         context,
         WorkflowOperation.SKILL_REVISION_RECORDED,
-        f"skill revision: {payload.path} — addressed {', '.join(prepared['addressed'])} (job {context.job_id})",
+        f"check text written: {context.job.skill} — {', '.join(prepared.addressed)} (job {context.job_id})",
     )
     return AppliedContractResult()
+
+
+def _move_growth(context, turn, move):
+    """Record one side's answer. A result applied again after an interruption finds its turn already taken."""
+    growths = GrowthStore(context.layout.runs_dir, context.run_id)
+    growth = growths.begun(context.job.skill)
+    if growth is not None and growth.turn() == turn:
+        move(growth)
+        growths.save(growth)
 
 
 def _prepared_repair(context, payload, _additional_scope):

@@ -340,21 +340,20 @@ class InconclusiveReportPayload(_ClosedModel):
     tracker_record: TrackerRecord | None = None
 
 
-class SkillGrowthProposal(_ClosedModel):
-    """One replacement a closer proposes: `path` is the skill it replaces, never the draft that holds the body.
+class SkillLesson(_ClosedModel):
+    """Which check confirmed findings showed to be incomplete; its text is written later, by a session of its own."""
 
-    `content` is the host's: the session edits a draft, and the host reads the body from it.
-    """
-
-    path: str
-    content: str
-    check_id: str
+    skill: str = Field(description="The name of the check the lesson belongs to.")
+    check_ids: list[str] = Field(min_length=1, description=(
+        "The `check_id` of every confirmed verdict that taught it; the author reads each of them whole."))
+    lesson: str = Field(min_length=1, max_length=2000, description=(
+        "What the check as written would have missed, and which of the verdicts shows it."))
 
 
 class SkillGrowthArtifact(_ClosedModel):
-    version: Literal[1] = 1
+    version: Literal[2] = 2
     run_id: str
-    proposals: list[SkillGrowthProposal] = Field(default_factory=list)
+    lessons: list[SkillLesson] = Field(default_factory=list)
 
 
 class ClosePayload(_ClosedModel):
@@ -363,12 +362,10 @@ class ClosePayload(_ClosedModel):
 
 
 class SkillAuditVerdict(StrEnum):
-    """What a skill-growth proposal's audit came to. `UNAUDITED` is the engine's answer when no ruling
-    reached the proposal; an auditor rules only `ACCEPT` or `REJECT`."""
+    """What an auditor answers to a new text of a check."""
 
     ACCEPT = "accept"
     REJECT = "reject"
-    UNAUDITED = "unaudited"
 
 
 class SkillAuditDefect(_ClosedModel):
@@ -394,16 +391,12 @@ class SkillAuditDefect(_ClosedModel):
 
 
 class SkillAuditPayload(_ClosedModel):
-    """One auditor's ruling on one proposed replacement body.
+    """One auditor's ruling on one new text of a check.
 
-    `path` names the proposal ruled on, so a ruling cannot be read against a different one. `reject`
-    carries the defects that produced it; `accept` carries none, because a defect the auditor states and
+    `reject` carries the defects that produced it; `accept` carries none, because a defect the auditor states and
     accepts anyway is a ruling nobody can act on.
     """
 
-    path: str
-    #: The digest of the file this body was compared with, which the host adds; "" in a ruling stored without one.
-    replaces: str = ""
     #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
     verdict: Literal[SkillAuditVerdict.ACCEPT, SkillAuditVerdict.REJECT]
     reason: str
@@ -583,21 +576,36 @@ class SkillAuditResult(_AgentExecutionResult):
     payload: SkillAuditPayload | EmptyPayload
 
 
+class SkillTechnique(_ClosedModel):
+    """One thing the source verdicts show to work or to mislead, and what became of it in the text."""
+
+    technique: str = Field(min_length=1, description="What was sent or compared, and what its answer settled.")
+    section: str = Field(description="The section of the text that holds it; empty when it was left out.")
+    left_out: str = Field(description="The reason it was left out; empty when a section holds it.")
+
+    @model_validator(mode="after")
+    def _is_held_or_left_out(self):
+        if bool(self.section.strip()) == bool(self.left_out.strip()):
+            raise ValueError("a technique names either the section that holds it or why it was left out")
+        return self
+
+
 class SkillRevisionPayload(_ClosedModel):
-    """One revised body for the proposal an audit rejected.
+    """One text of a check, written from its lesson or in answer to an audit.
 
     `content` is the host's: the session edits the draft its packet names, because a check can be longer than
     one model answer and a revision usually changes a few lines of it, and the host reads the body from there.
     """
 
-    path: str
     content: str
     addressed: list[str] = Field(min_length=1)
+    #: Everything the source verdicts teach, so the auditor can tell a technique weighed from one overlooked.
+    techniques: list[SkillTechnique]
 
     @model_validator(mode="after")
     def _a_revision_says_what_it_changed(self):
         if any(not entry.strip() for entry in self.addressed):
-            raise ValueError("each addressed defect names the rubric question it answers")
+            raise ValueError("each entry says what the text now holds")
         return self
 
 

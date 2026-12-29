@@ -19,7 +19,7 @@ from dastlib.domain.workflow_models import (
     RequiredOutput,
     is_safe_job_id,
 )
-from dastlib.workflow import skill_arguments
+from dastlib.workflow import check_namespace
 from dastlib.workflow.errors import JobFieldInvalid, JobInvalid
 
 
@@ -32,11 +32,11 @@ def validate_new_job(job, ledger, *, project_root=""):
     _validate_parent(job, ledger)
     _validate_agent_check(job)
     if (project_root and job.purpose == JobPurpose.CHECK and job.skill
-            and not skill_arguments.check_skill_path(project_root, job.skill)):
+            and not check_namespace.check_skill_path(project_root, job.skill)):
         raise JobFieldInvalid(
-            skill_arguments.no_such_check_reason(job.skill),
+            check_namespace.no_such_check_reason(job.skill),
             field="skill",
-            allowed=skill_arguments.check_skill_names(project_root),
+            allowed=check_namespace.check_skill_names(project_root),
         )
 
 

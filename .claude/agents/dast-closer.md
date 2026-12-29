@@ -1,7 +1,7 @@
 ---
 name: dast-closer
-description: Cleans only resources proved run-owned and proposes evidence-backed skill growth.
-tools: Bash, Read, Edit, Grep, Glob, StructuredOutput
+description: Cleans only resources proved run-owned and names what confirmed findings teach the checks.
+tools: Bash, Read, Grep, Glob, StructuredOutput
 effort: medium
 ---
 Perform the research-owned closing assignment in `AGENT_INPUT`. Python later verifies cleanup, releases the
@@ -22,14 +22,15 @@ connection and writes teardown state.
      exact resource is absent or unbound afterwards: `cleaned`. A removal you attempted whose absence you
      did not verify — still present, errored for any reason other than a permission refusal, or unknown —
      is `failed`, never `unverified`.
-- Propose replacement skill content only for techniques backed by the packet's `current_findings` and an
-  existing path under `.claude/commands/`; when it lists none, propose nothing. Do not edit skills here.
-- Draft each proposal with `dast skill-draft <path> --run <run_id> --job <job_id>`: it prints a file already holding
-  the current body, or your own earlier edits on a repeated attempt. Edit only what the finding teaches, and return the same `<path>` with its `check_id`; the
-  host finds the draft by it.
-- Leave in each draft the complete body you would stand behind: it is audited before anything lands, and
-  a rejection is answered by a later job of this phase working from the body and the ruling alone, never
-  from what you reasoned here. `CLAUDE.md` rule 10 states that path.
+- `current_findings` lists what the run confirmed, in short. For each row, open the check named in its `skill`. Where
+  `summary` is empty or names a request, comparison or bypass the check does not hold, open the whole verdict:
+  `dast verdict <run_id> --verdict-id <verdict_id>`.
+- `skill_proposals` holds what discovery suggested. Use a suggestion only where a row of `current_findings` confirms it.
+- Return a lesson for each check that a confirmed finding shows to be missing a technique; when the list is empty,
+  return none.
+- Name the check in `skill` as the run invokes it, without its namespace or suffix. Where several findings teach
+  one check, combine them into one lesson and cite every one in `check_ids`.
+- Say in `lesson` what the check as written would have missed and which verdict shows it.
 - Do not reinterpret or copy tool-estate rows. Python compares every prepared per-job tool-growth row with
   `apt_tools_apt_security_tools` and puts operator-facing `pkg=version`, bare-package, already-pinned/version
   difference, or dropped-with-reason assessments in this closing job's durable workflow result.

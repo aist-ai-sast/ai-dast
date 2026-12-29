@@ -107,7 +107,6 @@ from dastlib.cli.workflow_job_commands import (
 )
 from dastlib.cli.workflow_lifecycle_commands import (
     WorkflowLifecycleServices,
-    configure_skill_draft,
     configure_workflow_bootstrap as _configure_workflow_bootstrap,
     configure_workflow_finalize,
     configure_workflow_release_connection as _configure_workflow_release_connection,
@@ -115,7 +114,6 @@ from dastlib.cli.workflow_lifecycle_commands import (
     configure_workflow_terminal_issue,
     finalize_run_identity,
     record_bootstrap_outcome,
-    run_skill_draft,
     run_workflow_bootstrap,
     run_workflow_finalize,
     run_workflow_release_connection,
@@ -130,7 +128,6 @@ from dastlib.run import (
     driver_authority as driver_authority_mod,
     plan_state as _plan_state_mod,
     repair as repair_mod,
-    skill_landing as _skill_landing_mod,
 )
 from dastlib.scenarios import registry as scenarios_registry_mod
 from dastlib.workflow import (
@@ -144,7 +141,6 @@ from dastlib.workflow import (
 from dastlib.workflow.engine_models import DecisionKind, DispatchRefusal
 
 plan_state_mod = _plan_state_mod
-skill_landing_mod = _skill_landing_mod
 
 
 @dataclass(frozen=True)
@@ -201,10 +197,6 @@ def _finding_command_services():
 
 def _run_workflow_apply(args, runtime):
     return run_workflow_apply(args, runtime, services=_workflow_job_services())
-
-
-def _run_skill_draft(args, runtime):
-    return run_skill_draft(args, runtime, services=_workflow_lifecycle_services())
 
 
 def _run_workflow_release_connection(args, runtime):
@@ -674,6 +666,10 @@ def _run_list_inconclusive_candidates(args, runtime):
     return run_list_inconclusive_candidates(args, runtime)
 
 
+def _run_check_library(args, runtime):
+    return admin_commands_mod.run_check_library(args, runtime)
+
+
 def _run_reconcile(args, runtime):
     return run_reconcile(args, runtime)
 
@@ -823,10 +819,6 @@ def _run_request_stop(args, runtime):
     return admin_commands_mod.run_request_stop(args, runtime)
 
 
-def _run_apply_skill_growth(args, runtime):
-    return admin_commands_mod.run_apply_skill_growth(args, runtime)
-
-
 _configure_export_findings = admin_commands_mod.configure_export_findings
 
 
@@ -859,12 +851,6 @@ def _run_workflow_finalize(args, runtime):
 CORE_SUBCOMMANDS = (
     Subcommand("queue", run_queue, configure_queue),
     Subcommand("init", cli_commands.cmd_init),
-    Subcommand(
-        "skill-draft",
-        _run_skill_draft,
-        configure_skill_draft,
-        help="open a closing job's draft of one skill, holding its current body, and print the file to edit",
-    ),
     Subcommand(
         "workflow-release-connection",
         _run_workflow_release_connection,
@@ -933,6 +919,8 @@ CORE_SUBCOMMANDS = (
                help="read the organisation's issues, pages and discussions through its configured credentials"),
     Subcommand("model-check", run_model_check, configure_model_check,
                help="validate the selected model configuration and required local authentication"),
+    Subcommand(EngineSubcommand.CHECK_LIBRARY, _run_check_library, admin_commands_mod.configure_check_library,
+               help="prove this instance can read and publish the shared checks its organisation file declares"),
     Subcommand("credentials", run_credentials, configure_credentials,
                help="trusted host credential storage; reads secret changes only from stdin"),
     Subcommand("reconcile", _run_reconcile, _run_id_only),
@@ -970,12 +958,6 @@ CORE_SUBCOMMANDS = (
         help="print the finding fields the AIST envelope carries, what belongs in each, and their limits",
     ),
     Subcommand("request-stop", _run_request_stop, _run_id_only),
-    Subcommand(
-        "apply-skill-growth",
-        _run_apply_skill_growth,
-        _run_id_only,
-        help="re-attempt the landing of a run whose Phase-9 stage preserved its audited growth",
-    ),
     Subcommand("arm-activity", _run_arm_activity, _configure_arm_activity),
     Subcommand("workflow-status", _run_workflow_status, _configure_workflow_status),
     Subcommand(

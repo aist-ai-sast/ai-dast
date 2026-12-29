@@ -58,7 +58,7 @@ class WorkflowControlMixin:
         current = ledger if ledger is not None else self.ledger(run_id)
         return bool(
             current.standing_operator_pauses
-            and not os.path.exists(run_folder.stop_sentinel_file(self.runs_dir, run_id))
+            and not run_folder.stop_requested(self.runs_dir, run_id)
         )
 
     @staticmethod
@@ -208,7 +208,7 @@ class WorkflowControlMixin:
 
     def _command_one_item(self, run_id, ledger, command):
         """Address the named item — a job, a retained proposal, or work not yet materialized."""
-        job = next((row for row in ledger.jobs if row.job_id == command.item_id), None)
+        job = ledger.job(command.item_id)
         if job is None:
             rejected = next((row for row in ledger.rejected_proposals
                              if row.proposal.job_id == command.item_id and not row.resolved_at), None)

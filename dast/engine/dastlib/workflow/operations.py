@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import uuid
 from datetime import timedelta
 
@@ -37,9 +36,7 @@ def _existing(job, attempt, request):
 def stop_requested(runs_dir, run_id, job):
     from dastlib.workflow.agent_contracts import contract_for
 
-    return contract_for(job.agent_contract).watches_stop and os.path.exists(
-        run_folder.stop_sentinel_file(runs_dir, run_id)
-    )
+    return contract_for(job.agent_contract).watches_stop and run_folder.stop_requested(runs_dir, run_id)
 
 
 def next_action(store, run_id, *, slot_free=True):

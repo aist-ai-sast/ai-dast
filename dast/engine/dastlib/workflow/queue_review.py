@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 
 from dastlib import run_folder
 from dastlib.domain import run_phases, workflow_models as workflow_models_mod
@@ -29,7 +28,7 @@ def advance(store, run_id, phase):
     phases = run_phases.PHASES
     if not phases.index(run_phases.RunPhase.DEPTH) <= phases.index(phase) < len(phases) - 1:
         return False
-    if os.path.exists(run_folder.stop_sentinel_file(store.runs_dir, run_id)):
+    if run_folder.stop_requested(store.runs_dir, run_id):
         return False
     results = check_publication_mod.recorded_results(store.runs_dir, run_id)
     questions, verdicts = unreviewed(store.ledger(run_id), results)

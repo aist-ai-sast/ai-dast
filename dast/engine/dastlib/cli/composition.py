@@ -50,9 +50,9 @@ def open_database(layout) -> sqlite3.Connection:
 
 def skills_dir(layout) -> str:
     """Where the agent contracts a target's `skill:` refs name live."""
-    from dastlib.workflow import skill_arguments
+    from dastlib.workflow import check_namespace
 
-    return skill_arguments.commands_dir(layout.project_root)
+    return check_namespace.commands_dir(layout.project_root)
 
 
 def check_skill_resolver(layout):
@@ -63,9 +63,9 @@ def check_skill_resolver(layout):
     live". A spec validated against that wider index certifies a row naming a reference skill, which
     no `/checks:<name>` invocation can reach.
     """
-    from dastlib.workflow import skill_arguments
+    from dastlib.workflow import check_namespace
 
-    return lambda skill: skill_arguments.check_skill_path(layout.project_root, skill)
+    return lambda skill: check_namespace.check_skill_path(layout.project_root, skill)
 
 
 def check_host_resolver(layout):
@@ -73,10 +73,10 @@ def check_host_resolver(layout):
     which `resolve_check_skill` already reports. A check whose file or front matter cannot be read raises
     `CheckUnreadable`, which the placement rule reports against the row that names it."""
     from dastlib.registry.spec_models import CheckUnreadable
-    from dastlib.workflow import skill_arguments
+    from dastlib.workflow import check_namespace, skill_arguments
 
     def names_host(skill):
-        path = skill_arguments.check_skill_path(layout.project_root, skill)
+        path = check_namespace.check_skill_path(layout.project_root, skill)
         if not path:
             return None
         try:
@@ -234,6 +234,22 @@ class EngineRuntime:
                 continue
             problems[name] = self.validate_spec_payload(payload)
         return problems
+
+    def unfit_checks(self, project_root) -> str:
+        """Why this instance could not work from the checks of another project root; blank when it could.
+
+        A target that is invalid already says nothing about the checks, so only one they would break counts.
+        """
+        from dastlib.workflow import skill_arguments
+
+        layout = replace(self.layout, project_root=project_root)
+        candidate = replace(self, settings=replace(self.settings, layout=layout),
+                            skill_index=lambda: read_skill_index(layout), check_skill=check_skill_resolver(layout))
+        names = targets_mod.list_target_names(self.layout.target_specs_dir)
+        now, then = self.target_file_problems(names), candidate.target_file_problems(names)
+        unusable = [f"{check} {reason}" for check, reason in skill_arguments.unusable_checks(project_root).items()]
+        broken = [f"target {name}: {then[name][0]}" for name in names if then[name] and not now[name]]
+        return "; ".join(unusable + broken)
 
     def history_db(self) -> history_store_mod.HistoryDatabase:
         """The history database as one value: where it is, and how to open it.

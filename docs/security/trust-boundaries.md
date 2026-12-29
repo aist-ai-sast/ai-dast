@@ -132,8 +132,8 @@ Teardown ends the server and every process in its namespace under every environm
 too. What a service creates outside it, such as a container, is a resource the run created. An attended job
 runs in the operator's own session, so the host keeps no server for it, and what that session itself starts is
 a resource the run created. The namespace is process ownership — not network isolation, and not filesystem
-isolation: a session whose scenario declares no mask sees the whole account except the host's own preparation
-state, `/tmp` and `/var/tmp`, including its cloud and SSH material and the credentials store for every target. It
+isolation: every session the runner starts, except a repair, sees the whole account except what its scenario hides, the host's own
+preparation state, `/tmp` and `/var/tmp`, including its cloud and SSH material and the credentials store for every target. It
 writes wherever the account may, except in `/etc` and `/usr`.
 
 ### The repair process is confined whatever the scenario says
@@ -229,6 +229,7 @@ several reports run beside each other and beside one investigating session.
 |---|---|
 | the target | probes, bounded by the rule the environment tier declares — read off the tier, never inferred from its name ([tiers](../architecture/targets-and-scenarios.md#tiers-and-what-a-run-may-do-on-each)) |
 | the durable repository | evidence and reports, with our own credentials already removed before they were written down, and an exclusion list deciding what is guaranteed not to travel ([data handling](data-handling.md)) |
+| the shared checks repository | the text of checks grown from confirmed findings, with our own credentials removed, once an independent audit accepted it; only where the organisation [declares one](../deployment/configuration.md#the-shared-checks) |
 
 ## Things that are deliberately not defences
 

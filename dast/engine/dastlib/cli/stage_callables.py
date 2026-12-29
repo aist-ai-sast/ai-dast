@@ -34,10 +34,11 @@ from dastlib.run import (
     access_preflight as access_preflight_mod,
     artifact_facts as artifact_facts_mod,
     check_backlog,
+    check_growth as check_growth_mod,
+    check_library as check_library_mod,
     host_release as host_release_mod,
     operator_actions as operator_actions_mod,
     run_state_mutations,
-    skill_landing as skill_landing_mod,
     teardown as teardown_mod,
 )
 from dastlib.scenarios import registry as scenarios_registry_mod
@@ -45,12 +46,12 @@ from dastlib.workflow import (
     application as workflow_application_mod,
     engine as workflow_engine_mod,
     facts as workflow_facts_mod,
+    growth_jobs as growth_jobs_mod,
     handlers as handlers_mod,
     report_withdrawal as report_withdrawal_mod,
     run_operations,
     store as workflow_store_mod,
 )
-from dastlib.workflow.stage_facts import SkillGrowthOutcome
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -113,6 +114,11 @@ class StageCallableBuilder:
     def withdraw_reports(self):
         report_withdrawal_mod.withdraw_replaced(self.event_store, self.run_id, layout=self.layout)
 
+    def exchange_checks(self):
+        growth_jobs_mod.exchange(check_growth_mod.GrowthStore(self.layout.runs_dir, self.run_id),
+                                 check_library_mod.of_instance(self.layout), announce=self._event)
+        return 0
+
     def _resolve_scenario(self):
         """This run's scenario, or nothing when its spec names one this engine does not have."""
         if self.spec is None:
@@ -148,7 +154,6 @@ class StageCallableBuilder:
             stage.SELFTEST: lambda: self.commands.selftest(
                 argparse.Namespace(), self.runtime
             ),
-            stage.SKILL_GROWTH_APPLY: self.skill_growth_apply,
             stage.CHANGESET: self.changeset,
             stage.TRACKER_SYNC: self.tracker_sync,
             stage.PLAN_BUILD: self.plan_build,
@@ -156,6 +161,7 @@ class StageCallableBuilder:
             stage.EXPORT_FINDINGS: self.export_findings,
             stage.REINDEX_AND_AUDIT: self.reindex_and_audit,
             stage.PUBLISH: self.publish,
+            stage.EXCHANGE_CHECKS: self.exchange_checks,
             workflow_engine_mod.WAVE_BARRIER: lambda: self.commands.sync(
                 argparse.Namespace(run=self.run_id), self.runtime
             ),
@@ -454,18 +460,6 @@ class StageCallableBuilder:
                 report_tree.run_index(self.layout.reports_dir, self.run_id)
             )
         return status
-
-    def skill_growth_apply(self):
-        """Land what this run's audit accepted, and record which of the two outcomes happened.
-
-        `land` answers both with a result: a run or a tree that may not be written now comes back
-        with `skipped_reason` and the proposal preserved. Only a fault leaves by raising, and a fault
-        is this stage failing — which is what keeps a broken commit from reading like a landed one.
-        """
-        result = skill_landing_mod.land(layout=self.layout, run_id=self.run_id, event=self._event)
-        self.facts.skill_growth = (
-            SkillGrowthOutcome.PRESERVED if result.skipped_reason else SkillGrowthOutcome.APPLIED)
-        return 0
 
     def _add_scenario_handlers(self, callables):
         if self.scenario is None:

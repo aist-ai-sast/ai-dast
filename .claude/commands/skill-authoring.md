@@ -22,6 +22,12 @@ When editing or adding to any skill/doctrine file (`.claude/agents/*.md`, `.clau
     - A value no argument supplies gets a new entry in `ARGUMENT_SOURCES`, never a path to where the engine keeps it. Respelling a reference the way the engine spells it today is not a fix.
     - What a check leaves behind is stated as its own action ("the marker stays, and the verdict names it for the owner"), never as what a later phase, job or agent does with it.
     - Test: if renaming a packet field, a run artifact, a phase or an agent in the engine would make a sentence of the check wrong, the sentence is a defect. Declared arguments, `context` fields, `dast` commands, the result fields a check returns (`host_packages`, `scope_relations`, `new_jobs`) and the doctrine in `CLAUDE.md` are the interface, and stay.
+17. **Growth writes a technique into a check as an experiment, and the executor writes the commands for its target.** A technique has four parts, each a sentence or a short list:
+    - Send: the request or action, with every value in it named by where the executor gets it (a declared argument, a step of this check, a shared methodology). Give the literal request when its exact form is the technique: a header, a payload, a byte sequence.
+    - Compare: the control sent beside it, and what the control rules out.
+    - Read: which answer proves the claim, which one clears it, and which answer looks like either and is something else.
+    - Stop: when the comparison settles nothing, and what the operating rules require before and after an action that changes state.
+    - Loops, files, variables, parsing and retries belong to the executor. Code the check already holds stays as it is; change a line of it when the technique makes that line wrong.
 
 ## Writing prompts & agents for current Claude models (4.x / 5-family)
 

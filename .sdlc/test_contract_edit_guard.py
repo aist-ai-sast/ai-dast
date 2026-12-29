@@ -51,7 +51,7 @@ def test_a_command_writing_a_contract_is_refused(command):
     f"sed -n '1,40p' {CONTRACT}",
     f"cat {CONTRACT} | head -20",
     f"cp {CONTRACT} /tmp/jwt-copy.md",                       # copying OUT is not a contract edit
-    "dast apply-skill-growth 2025-01-01_test_light_sample",  # the operator's own apply path
+    "dast check-library",                                    # proves the library answers, writes nothing
     # A check READS a shipped wordlist —
     # `$dictionaries_dir` binds to an absolute path ending `.claude/dictionaries` — and writes its own
     # work_dir. Refusing it denies a technique mid-run, and a denied step reads exactly like a clean one.

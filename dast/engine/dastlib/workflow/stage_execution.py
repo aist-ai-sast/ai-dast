@@ -59,23 +59,33 @@ def prepare_mechanical_job(
     """Materialize and recover one mechanical row without deciding what completion means.
 
     `reopen_completed` is the caller's judgement that a completed row's answer went stale. A failed row
-    within its retry bound is returned to pending; one that spent its bound stays failed and terminal,
-    with a person told, so `held_decision` answers for it and the stage is not performed again.
+    within its retry bound is returned to pending; one that spent its bound stays failed and terminal
+    and is not performed again. The caller decides whether it holds the run.
     """
-    row = stage_row(store.ledger(run_id), job.job_id)
+    row = store.ledger(run_id).job(job.job_id)
     if row is None:
         return store.add_job(run_id, job)
     if row.status == JobStatus.COMPLETED and reopen_completed:
         store.reopen(run_id, job.job_id)
-        row = stage_row(store.ledger(run_id), job.job_id)
+        row = store.ledger(run_id).job(job.job_id)
     if row is not None and row.status == JobStatus.RUNNING:
         store.recover(run_id, interrupted_before=interrupted_before, job_id=job.job_id)
-        row = stage_row(store.ledger(run_id), job.job_id)
+        row = store.ledger(run_id).job(job.job_id)
     if row is not None and row.spent_its_bound:
         return store.abandon_exhausted_retry(run_id, job.job_id)
     if row is not None and row.status == JobStatus.FAILED and not row.restart_blocked:
         row = store.requeue(run_id, job.job_id)
     return row
+
+
+def retry_delay_decision(store, run_id, row):
+    """The wait a failed mechanical row's retry delay holds dispatch with, or `None` when no delay is running."""
+    if row is None or row.status != JobStatus.FAILED or row.restart_blocked or job_is_due(row, store.now()):
+        return None
+    return Decision(
+        kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=row.phase, stage=row.job_id,
+        wait_reason=WaitReason.RETRY_BACKOFF, job_ids=(row.job_id,),
+        reasons=(f"{row.job_id} is performed again after its retry delay",))
 
 
 def held_decision(run_id, phase, row):
@@ -202,14 +212,9 @@ def stage_job(handler):
 
 
 def _prepare_stage(store, run_id, handler, invoked_at, facts):
-    current = stage_row(store.ledger(run_id), handler.handler_id)
-    if (handler.honours_retry_delay and current is not None and current.status == JobStatus.FAILED
-            and not current.restart_blocked and not job_is_due(current, store.now())):
-        return _StagePreparation(row=current, decision=Decision(
-            kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=handler.phase, stage=handler.handler_id,
-            wait_reason=WaitReason.RETRY_BACKOFF, job_ids=(current.job_id,),
-            reasons=("mechanical stage retry is delayed; its dependent repair cannot be regenerated yet",),
-        ))
+    current = store.ledger(run_id).job(handler.handler_id)
+    if handler.honours_retry_delay and (delayed := retry_delay_decision(store, run_id, current)) is not None:
+        return _StagePreparation(row=current, decision=delayed)
     job = stage_job(handler)
     row = prepare_mechanical_job(
         store,
@@ -219,6 +224,8 @@ def _prepare_stage(store, run_id, handler, invoked_at, facts):
         reopen_completed=handler.stale is not None and handler.stale(facts),
     )
     if row is not None and row.status == JobStatus.COMPLETED:
+        return _StagePreparation(row=row, should_perform=False)
+    if row is not None and row.spent_its_bound and handler.on_unrecoverable is UnrecoverablePolicy.UNAFFECTED:
         return _StagePreparation(row=row, should_perform=False)
     held = held_decision(run_id, handler.phase, row)
     if held is not None:
@@ -278,7 +285,7 @@ def _handle_failed_outcome(
     performed,
     claim_decision,
 ):
-    failed = stage_row(store.ledger(run_id), handler.handler_id)
+    failed = store.ledger(run_id).job(handler.handler_id)
     # A stage that spent its retry bound is not performed again, so a repair for it would answer nothing.
     repairable = callable(handler.failure_work) and not (failed is not None and failed.spent_its_bound)
     work = handler.failure_work(store, run_id) if repairable else None
@@ -286,6 +293,8 @@ def _handle_failed_outcome(
         return decision
     if settle_reduced(store, run_id, handler, outcome, facts, performed):
         return None
+    if handler.on_unrecoverable is UnrecoverablePolicy.UNAFFECTED:
+        return retry_delay_decision(store, run_id, failed)
     raise StageFailed(handler.handler_id, outcome.detail)
 
 
@@ -297,7 +306,7 @@ def settle_reduced(store, run_id, handler, outcome, facts, performed):
     """
     if handler.on_unrecoverable != UnrecoverablePolicy.CONTINUE:
         return False
-    failed = stage_row(store.ledger(run_id), handler.handler_id)
+    failed = store.ledger(run_id).job(handler.handler_id)
     if failed is not None and failed.spent_its_bound:
         return False
     postcondition = handler.check(state(store, run_id), exit_status=None, context=facts)
@@ -368,10 +377,6 @@ def perform(store, run_id, handler, *, callables, facts):
     if not executed.claimed:
         return handlers_mod.HandlerOutcome(ok=False, detail=f"{handler.handler_id} is claimed by another worker")
     return executed.outcome
-
-
-def stage_row(ledger, handler_id):
-    return next((job for job in ledger.jobs if job.job_id == handler_id), None)
 
 
 def state(store, run_id):

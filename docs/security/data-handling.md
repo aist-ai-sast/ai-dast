@@ -60,6 +60,7 @@ everything the backup was for.
 | The board's session-signing key | outside the shared tree, deliberately | never |
 | A caller's token | its hash, in the index | only once, in the one-time bundle at registration |
 | Findings, evidence, run history | the shared store | yes — to the durable repository, minus the exclusions |
+| The text of checks grown from confirmed findings | the run's record | yes, where the organisation shares its checks — to that repository |
 | The ingest token for log shipping | the credentials store; a root-only copy in the agent's environment file | never |
 | Structured records | the journal | yes, while log shipping is configured — to the log platform the deployment configuration names |
 

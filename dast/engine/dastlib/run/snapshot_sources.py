@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 
-from dastlib import kernel as kernel_mod, layout as layout_mod
+from dastlib import git_command, kernel as kernel_mod, layout as layout_mod
 from dastlib.domain import target_context_models as target_context_models_mod
 from dastlib.domain.source_models import SourceOrigin
 from dastlib.registry import spec_models
@@ -161,12 +161,7 @@ def checkout_and_verify(repository_path, target):
     findings to source it never read. `wanted` is the commit `target` names, which a ref-shaped
     `target` names only indirectly — and which a failed checkout never resolves.
     """
-    done = subprocess.run(
-        ["git", "-C", repository_path, "checkout", "--quiet", "--detach", target],
-        capture_output=True,
-        text=True,
-        timeout=kernel_mod.HANG_BACKSTOP_SECONDS,
-    )
+    done = git_command.run(repository_path, "checkout", "--quiet", "--detach", target)
     if done.returncode != 0:
         return CheckoutResult(error=f"git checkout {target} failed: {(done.stderr or done.stdout).strip()}")
     head = _head_at(repository_path)

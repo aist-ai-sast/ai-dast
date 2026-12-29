@@ -19,7 +19,7 @@ recipe for this adapter to execute:
   production cross-check, finding report, coverage or skill growth in any phase.
 - Phase 7 / 7b — independently validate candidates and, when applicable, cross-check production.
 - Phase 8 — author reports, calculate coverage, remediate audit failures and publish durably.
-- Phase 9 — clean only resources created by this run, verify cleanup, disconnect and record skill growth.
+- Phase 9 — clean only resources created by this run, verify cleanup, disconnect and record what confirmed findings teach the checks.
 
 The host runner owns movement through this map, and asks the dispatcher what is next. Never call
 `workflow-next` or a phase's internal operation from this adapter; perform the job the driver hands you and

@@ -287,7 +287,7 @@ class WorkflowTransitionsMixin:
         back from the file carries every field, so a set-key comparison would refuse the re-add of
         identical work that a retrying agent depends on.
         """
-        existing = next((row for row in ledger.jobs if row.job_id == candidate.job_id), None)
+        existing = ledger.job(candidate.job_id)
         if existing is None:
             return None
         if self._declared_state(existing) != self._declared_state(candidate):
@@ -897,6 +897,9 @@ class WorkflowTransitionsMixin:
         failure's own sentence — else the bound's notice. An unreadable refusal log costs that detail and
         nothing else; a failure to record the action is logged as a rejected operation on the ledger.
         """
+        if job.executor == JobExecutor.ENGINE and not job.required:
+            # The run does not depend on this stage, so its fault is the ledger's to report and asks nothing of anyone.
+            return
         notice = _EXHAUSTION_NOTICES[bound]
         try:
             detail = "; ".join(row.detail for row in self.refusals(run_id, job.job_id))

@@ -371,11 +371,11 @@ _CONTRACT = {
     ),
     AgentContractName.SKILL_AUDIT: VocabularyEntry(
         label="Skill audit", icon="pencil",
-        help="Rules on a proposed change to a methodology.",
+        help="Rules on the new text of a check.",
     ),
     AgentContractName.SKILL_REVISION: VocabularyEntry(
         label="Skill revision", icon="pencil",
-        help="Answers an audit's objections in the proposed methodology.",
+        help="Writes what the run learned into a check, and answers the audit of that text.",
     ),
     AgentContractName.QUEUE_REVIEW: VocabularyEntry(
         label="Queue review", icon="note",
@@ -504,7 +504,7 @@ _SERIAL_NOTE = (
     "callback channel, so two at once make either one's evidence impossible to attribute to a cause."
 )
 _PARALLEL_NOTE = (
-    "Work that only reads what the run already recorded — writing reports, repairs, skill review — "
+    "Work that only reads what the run already recorded — writing reports, repairs, growing the checks — "
     "takes no part of that reservation and runs alongside it."
 )
 

@@ -6,7 +6,12 @@ Updating a host that is already running. Placeholders are resolved in
 Agent sessions run from the runner's own engine checkout, not from what a release ships, so move that
 checkout first. With no unfinished run on the host, a stopped or paused one included, check out the revision
 there and run `git submodule update --init` in it: a check library older or newer than its engine loses the
-checks whose arguments the engine does not know. Run no `dast` command from the moved checkout until the release
+checks whose arguments the engine does not know. An instance that
+[shares its checks](configuration.md#the-shared-checks) moves on from that commit by itself before its next run.
+First run `git -C .claude/commands/checks fetch origin` there, then
+`git -C .claude/commands/checks log --oneline HEAD --not --remotes=origin`: commits it lists exist only on that host, so
+push them to a branch of the checks repository and offer them for review before the submodule moves.
+Run no `dast` command from the moved checkout until the release
 has finished: it would migrate the shared database before the release takes its backup.
 
 ```bash
