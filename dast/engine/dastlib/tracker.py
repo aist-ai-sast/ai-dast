@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from dastlib import (
     atlassian as atlassian_mod,
@@ -20,8 +20,10 @@ from dastlib import (
 from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.artifact_models import TrackerSyncStatus as _SYNC
 from dastlib.domain.check_result_models import ResultAddress, VerdictStatus
+from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.workflow_models import RequiredOutput
 from dastlib.findings import check_publication as check_publication_mod
+from dastlib.registry.spec_models import TrackerAssets, TrackerPublication
 from dastlib.run import lifecycle, scoped_assets as scoped_assets_mod
 from dastlib.scenarios import registry as scenarios_registry_mod
 
@@ -57,9 +59,87 @@ class TrackerRecordPublication:
 
 
 @dataclass(frozen=True)
+class TrackerMatch:
+    """One query that returned an issue, and the asset it was asked about; blank for the selecting query."""
+
+    asset: str
+    query_id: str
+    purposes: tuple[str, ...]
+
+    def to_wire(self) -> dict:
+        return {"asset": self.asset, "query_id": self.query_id, "purposes": list(self.purposes)}
+
+
+@dataclass(frozen=True)
+class TrackerIssue:
+    """One Jira issue and every query that returned it."""
+
+    key: str
+    summary: str
+    status: str
+    status_category: str
+    priority: str
+    updated: str
+    issue_type: str
+    project: str
+    labels: tuple[str, ...]
+    url: str
+    matches: tuple[TrackerMatch, ...]
+
+    @classmethod
+    def from_jira(cls, raw: dict, *, site_url: str, match: TrackerMatch) -> TrackerIssue:
+        """`match` comes from the exact asset-scoped JQL request that returned the issue. Inferring the asset
+        from the subset of Jira text fields retained in this artifact loses matches from comments and
+        environment, while binding a target-wide alias invents a concrete host."""
+        fields = _object(raw, "fields")
+        status = _object(fields, "status")
+        key = str(raw.get("key") or "")
+        return cls(
+            key=key,
+            summary=str(fields.get("summary") or ""),
+            status=str(status.get("name") or ""),
+            status_category=str(_object(status, "statusCategory").get("name") or ""),
+            priority=str(_object(fields, "priority").get("name") or ""),
+            updated=str(fields.get("updated") or ""),
+            issue_type=str(_object(fields, "issuetype").get("name") or ""),
+            project=str(_object(fields, "project").get("key") or ""),
+            labels=tuple(str(value) for value in fields.get("labels") or []),
+            url=atlassian_mod.issue_url(site_url, key) if key else "",
+            matches=(match,),
+        )
+
+    def also_matched(self, other: TrackerIssue) -> TrackerIssue:
+        return replace(self, matches=tuple(dict.fromkeys((*self.matches, *other.matches))))
+
+    def to_wire(self) -> dict:
+        return {
+            **asdict(self),
+            "labels": list(self.labels),
+            "matched_assets": kernel_mod.dedup_keep_order(match.asset for match in self.matches if match.asset),
+            "query_ids": kernel_mod.dedup_keep_order(match.query_id for match in self.matches),
+            "purposes": kernel_mod.dedup_keep_order(
+                purpose for match in self.matches for purpose in match.purposes),
+            "matches": [match.to_wire() for match in self.matches],
+        }
+
+
+class _IssueLedger(dict[str, TrackerIssue]):
+    """Issues by key, one entry per issue however many queries returned it."""
+
+    def add(self, issue: TrackerIssue) -> None:
+        known = self.get(issue.key)
+        self[issue.key] = known.also_matched(issue) if known else issue
+
+
+def _object(record: dict, name: str) -> dict:
+    value = record.get(name)
+    return value if isinstance(value, dict) else {}
+
+
+@dataclass(frozen=True)
 class TrackerQueryOutcome:
     record: dict
-    issues: tuple[dict, ...]
+    issues: tuple[TrackerIssue, ...]
     failures: tuple[str, ...]
 
 
@@ -87,21 +167,20 @@ def _selected_assets(*, runs_dir: str, run_id: str, source_file: str) -> list[st
 
 
 def _asset_inputs(
-    tracker: dict,
-    resolved: dict,
+    assets: TrackerAssets,
+    resolved: ResolvedTarget,
     *,
     runs_dir: str,
     run_id: str,
     selected_assets_file: str,
 ) -> tuple[list[str], list[tuple[str, str]]]:
-    assets = tracker.get("assets") if isinstance(tracker.get("assets"), dict) else {}
     bindings: list[tuple[str, str]] = []
-    if assets.get("include_resolved_hosts", True):
+    if assets.include_resolved_hosts:
         # Every host the run resolved: each asset's address on the tested tier, and the one host a run
         # without declared addresses was given.
-        resolved_hosts = (*(resolved.get("addresses") or {}).values(), str(resolved.get("target_host") or ""))
+        resolved_hosts = (*resolved.addresses.values(), resolved.target_host)
         bindings.extend((host, host) for host in kernel_mod.dedup_keep_order(map(_hostname, resolved_hosts)))
-    if assets.get("include_selected_assets"):
+    if assets.include_selected_assets:
         bindings.extend(
             (asset, asset)
             for asset in _selected_assets(
@@ -110,14 +189,12 @@ def _asset_inputs(
                 source_file=selected_assets_file,
             )
         )
-    aliases = [str(value).strip() for value in assets.get("aliases") or [] if str(value).strip()]
-    target_identity = _asset_identity(
-        str(resolved.get("target_host") or resolved.get("target_name") or "")
-    )
+    aliases = [str(value).strip() for value in assets.aliases if str(value).strip()]
+    target_identity = _asset_identity(resolved.target_host or resolved.target_name)
     # A target-wide alias can select relevant Jira issues, but on a dynamic perimeter it does not name
     # which concrete selected host the issue is about. Keep it in JQL without inventing the target name as
     # a host; concrete selected terms remain the only asset bindings.
-    alias_identity = "" if assets.get("include_selected_assets") else target_identity
+    alias_identity = "" if assets.include_selected_assets else target_identity
     bindings.extend((alias, alias_identity) for alias in aliases)
     bindings = list(dict.fromkeys(bindings))
     return kernel_mod.dedup_keep_order(term for term, _identity in bindings), bindings
@@ -139,71 +216,6 @@ def render_jql(template: str, asset_terms: list[str], *, keys: list[str] | None 
         "AND key in (" + ", ".join(f'"{_jql_quote(key)}"' for key in keys) + ")"
     )
     return template.replace(ASSET_CLAUSE, clause).replace(KEY_CLAUSE, key_clause).strip()
-
-
-def _normalise_issue(
-    raw: dict,
-    *,
-    site_url: str,
-    query: dict,
-    matched_identity: str,
-) -> dict:
-    fields = raw.get("fields") if isinstance(raw.get("fields"), dict) else {}
-    status = fields.get("status") if isinstance(fields.get("status"), dict) else {}
-    status_category = status.get("statusCategory") if isinstance(status.get("statusCategory"), dict) else {}
-    priority = fields.get("priority") if isinstance(fields.get("priority"), dict) else {}
-    issue_type = fields.get("issuetype") if isinstance(fields.get("issuetype"), dict) else {}
-    project = fields.get("project") if isinstance(fields.get("project"), dict) else {}
-    summary = str(fields.get("summary") or "")
-    key = str(raw.get("key") or "")
-    return {
-        "key": key,
-        "summary": summary,
-        "status": str(status.get("name") or ""),
-        "status_category": str(status_category.get("name") or ""),
-        "priority": str(priority.get("name") or ""),
-        "updated": str(fields.get("updated") or ""),
-        "issue_type": str(issue_type.get("name") or ""),
-        "project": str(project.get("key") or ""),
-        "labels": [str(value) for value in fields.get("labels") or []],
-        "url": atlassian_mod.issue_url(site_url, key) if key else "",
-        # This binding comes from the exact asset-scoped JQL request that returned the issue. Inferring it
-        # from the subset of Jira text fields retained in this artifact loses matches from comments and
-        # environment, while binding a target-wide alias invents a concrete host.
-        "matched_assets": [matched_identity] if matched_identity else [],
-        "query_ids": [str(query.get("id") or "")],
-        "purposes": list(query.get("purposes") or []),
-        "matches": [{
-            "asset": matched_identity,
-            "query_id": str(query.get("id") or ""),
-            "purposes": list(query.get("purposes") or []),
-        }],
-    }
-
-
-def _merge_issue(existing: dict, incoming: dict) -> dict:
-    for key in ("query_ids", "purposes", "matched_assets"):
-        existing[key] = kernel_mod.dedup_keep_order([*(existing.get(key) or []), *(incoming.get(key) or [])])
-    existing_matches = existing.setdefault("matches", [])
-    seen = {
-        (
-            str(match.get("asset") or ""),
-            str(match.get("query_id") or ""),
-            tuple(match.get("purposes") or []),
-        )
-        for match in existing_matches
-        if isinstance(match, dict)
-    }
-    for match in incoming.get("matches") or []:
-        identity = (
-            str(match.get("asset") or ""),
-            str(match.get("query_id") or ""),
-            tuple(match.get("purposes") or []),
-        )
-        if identity not in seen:
-            existing_matches.append(match)
-            seen.add(identity)
-    return existing
 
 
 def _request_groups(asset_bindings: list[tuple[str, str]]) -> list[tuple[str, list[str]]]:
@@ -228,8 +240,9 @@ def _run_tracker_query(
     issue_limit,
 ) -> TrackerQueryOutcome:
     query_id = str(query.get("id") or "")
+    match = TrackerMatch("", query_id, tuple(query.get("purposes") or ()))
     request_records = []
-    issues_by_key: dict[str, dict] = {}
+    issues = _IssueLedger()
     failures = []
     groups = (
         _request_groups(asset_bindings)
@@ -251,17 +264,11 @@ def _run_tracker_query(
         )
         selection_truncated = len(raw_issues) > issue_limit
         raw_issues = raw_issues[:issue_limit]
-        selected = [
-            _normalise_issue(raw, site_url=client.site_url, query=query, matched_identity="")
-            for raw in raw_issues
-        ]
-        selected = [issue for issue in selected if issue["key"]]
-        for issue in selected:
-            if issue["key"] in issues_by_key:
-                _merge_issue(issues_by_key[issue["key"]], issue)
-            else:
-                issues_by_key[issue["key"]] = issue
-        selected_keys = list(issues_by_key)
+        for raw in raw_issues:
+            issue = TrackerIssue.from_jira(raw, site_url=client.site_url, match=match)
+            if issue.key:
+                issues.add(issue)
+        selected_keys = list(issues)
         request_records.append({
             "kind": "selection",
             "asset": "",
@@ -295,28 +302,20 @@ def _run_tracker_query(
                 page_size=page_size,
                 limit=issue_limit + 1,
             )
-            normalised = [
-                _normalise_issue(
-                    raw,
-                    site_url=client.site_url,
-                    query=query,
-                    matched_identity=matched_identity,
-                )
-                for raw in raw_issues
-            ]
-            normalised = [
+            asset_match = replace(match, asset=matched_identity)
+            attributed = [
                 issue
-                for issue in normalised
-                if issue["key"] and issue["key"] in issues_by_key
+                for raw in raw_issues
+                if (issue := TrackerIssue.from_jira(raw, site_url=client.site_url, match=asset_match)).key in issues
             ]
-            for issue in normalised:
-                _merge_issue(issues_by_key[issue["key"]], issue)
+            for issue in attributed:
+                issues.add(issue)
             request_records.append({
                 "kind": "attribution",
                 "asset": matched_identity,
                 "jql_sha256": hashlib.sha256(jql.encode()).hexdigest(),
                 "status": _SYNC.COMPLETE.value,
-                "issue_count": len(normalised),
+                "issue_count": len(attributed),
                 "truncated": False,
             })
         except (atlassian_mod.AtlassianError, ValueError) as error:
@@ -340,11 +339,11 @@ def _run_tracker_query(
             "status": _SYNC.PARTIAL.value if query_failed and successful_requests else (
                 _SYNC.FAILED.value if query_failed else _SYNC.COMPLETE.value
             ),
-            "issue_count": len(issues_by_key),
+            "issue_count": len(issues),
             "truncated": any(record.get("truncated") for record in request_records),
             "requests": request_records,
         },
-        issues=tuple(issues_by_key.values()),
+        issues=tuple(issues.values()),
         failures=tuple(failures),
     )
 
@@ -532,8 +531,6 @@ def _issue_body(layout, run_id, finding, *, redactor, label):
     publication = (armed.get("tracker") or {}).get("publication")
     if not isinstance(publication, dict):
         raise ValueError("tracker.publication needs an explicit project_key and issue_type_id")
-    from dastlib.registry.spec_models import TrackerPublication
-
     policy = TrackerPublication.model_validate(publication)
     return redactor.payload({
         "fields": {
@@ -605,7 +602,8 @@ def cmd_tracker_sync(
 
     run_dir = run_folder.run_dir(runs_dir, args.run_id)
     armed = run_folder.armed_target_spec(runs_dir, args.run_id) or {}
-    resolved = kernel_mod.jload(run_folder.resolved_target_file(runs_dir, args.run_id), {})
+    resolved = ResolvedTarget.model_validate(
+        kernel_mod.jload(run_folder.resolved_target_file(runs_dir, args.run_id), {}))
     tracker = armed.get("tracker")
     if not os.path.isdir(run_dir) or not isinstance(tracker, dict) or not tracker.get("enabled"):
         print(f"tracker-sync: run {args.run_id!r} has no enabled armed target tracker", file=sys.stderr)
@@ -613,7 +611,7 @@ def cmd_tracker_sync(
 
     try:
         asset_terms, asset_bindings = _asset_inputs(
-            tracker,
+            TrackerAssets.model_validate(_object(tracker, "assets")),
             resolved,
             runs_dir=runs_dir,
             run_id=args.run_id,
@@ -626,7 +624,7 @@ def cmd_tracker_sync(
     page_size = int((org_tracker or {}).get("page_size") or DEFAULT_PAGE_SIZE)
     issue_limit = int((org_tracker or {}).get("max_issues_per_query") or DEFAULT_MAX_ISSUES_PER_QUERY)
     query_records = []
-    issues_by_key: dict[str, dict] = {}
+    issues = _IssueLedger()
     failures = []
     try:
         client = atlassian_mod.client_from_org(org, "jira")
@@ -646,10 +644,7 @@ def cmd_tracker_sync(
         )
         failures.extend(outcome.failures)
         for issue in outcome.issues:
-            if issue["key"] in issues_by_key:
-                _merge_issue(issues_by_key[issue["key"]], issue)
-            else:
-                issues_by_key[issue["key"]] = issue
+            issues.add(issue)
         query_records.append(outcome.record)
     usable_count = sum(record["status"] in _SYNC.usable() for record in query_records)
     status = _SYNC.COMPLETE.value if not failures else (
@@ -658,12 +653,12 @@ def cmd_tracker_sync(
     payload = {
         "version": 1,
         "run_id": args.run_id,
-        "target_name": str(resolved.get("target_name") or armed.get("name") or ""),
+        "target_name": resolved.target_name or str(armed.get("name") or ""),
         "status": status,
         "fetched_at": kernel_mod.now_utc_z(),
         "asset_terms": asset_terms,
         "queries": query_records,
-        "issues": sorted(issues_by_key.values(), key=lambda issue: issue["key"]),
+        "issues": [issues[key].to_wire() for key in sorted(issues)],
         "failures": failures,
     }
     redactor = secret_scrub_mod.project_redactor(project_root, database_path)
