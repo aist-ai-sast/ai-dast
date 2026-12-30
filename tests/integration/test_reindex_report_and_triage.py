@@ -73,6 +73,7 @@ def _checked(isolated_dast, run_id, check_id, item, status, *, seqs="", reasonin
     isolated_dast.run(
         "check", "--run-id", run_id, "--target", HOST, "--item", item, "--check-id", check_id,
         "--status", status, "--reasoning", reasoning, *(("--evidence-seqs", seqs) if seqs else ()),
+        *(("--severity", '{"label": "High"}') if status != "safe" else ()),
     )
 
 
@@ -113,7 +114,7 @@ FIXTURE_FINDING_JSON = json.dumps({
         {
             "action": "Open the logged snapshot command trail",
             "request": "Open the run report Command log for the linked sequence.",
-            "expect": "The linked sequence is rendered under the finding step.",
+            "meaning": "The linked sequence is rendered under the finding step.",
             "from_seqs": [1],
         }
     ],
@@ -494,7 +495,6 @@ def test_the_audit_looks_for_an_inconclusive_report_where_the_writer_stored_it(i
         "severity_estimate": "Medium",
         "summary": "The toy label handler may return another user's sample bookmark labels.",
         "business_impact": ["A sample user may read another sample user's private label."],
-        "why_not_confirmed": "No second tenant was provisioned on this stand.",
         "cwe": 200,
         "endpoints": [{"protocol": "https", "host": "api.acme.example.test", "path": "toy/bookmark-labels"}],
         "source_item": written["item"],

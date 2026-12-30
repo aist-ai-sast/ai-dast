@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Annotated, Any, TypeVar, get_args, get_origin
 
 from pydantic import (
@@ -93,13 +94,25 @@ def _rows_entry_types(annotation: Any, metadata: Any = ()) -> list:
     return found
 
 
-def _model_types(annotation: Any) -> list:
-    """Return artifact-model types nested anywhere in an annotation."""
-    if isinstance(annotation, type) and issubclass(annotation, ArtifactModel):
+class TraitsEnum(StrEnum):
+    """A vocabulary whose members each carry what the engine asks about them, declared as `NAME = "value", traits`."""
+
+    traits: Any
+
+    def __new__(cls, value, traits):
+        member = str.__new__(cls, value)
+        member._value_ = value
+        member.traits = traits
+        return member
+
+
+def model_types(annotation: Any, base: type[BaseModel]) -> list:
+    """The models derived from `base` that an annotation names, through its unions, collections and metadata."""
+    if isinstance(annotation, type) and issubclass(annotation, base):
         return [annotation]
     found = []
     for arg in get_args(annotation):
-        found.extend(_model_types(arg))
+        found.extend(model_types(arg, base))
     return found
 
 
@@ -301,7 +314,7 @@ class ArtifactModel(BaseModel):
             if any(isinstance(mark, _AddressRatherThanEvidence) for mark in field.metadata):
                 redacted[key] = value
                 continue
-            nested = _model_types(field.annotation)
+            nested = model_types(field.annotation, ArtifactModel)
             redacted[key] = redacted_value(value, redact, nested[0] if nested else None)
         return redacted
 

@@ -181,7 +181,7 @@ event on the run's ledger and does not undo it:
   the refusals those attempts collected, when there were any.
 - where the work may have left state on a target, the record says so, because no later attempt undoes
   it.
-- other work proceeds — only an operator's pause stops issuance — and retries use backoff rather than
+- other work proceeds — only a [pause](work-queue.md#pausing) stops issuance — and retries use backoff rather than
   an immediate dispatch loop.
 - the run does not finish clean: required work that ended failed makes the run itself fail.
 

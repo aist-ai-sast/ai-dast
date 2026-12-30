@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, AliasChoices, BeforeValidator, Field, StrictInt, WithJsonSchema, model_validator
 
+from dastlib.domain.authorship import stated_by
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import (
     ArtifactModel,
@@ -235,11 +236,13 @@ class DiscoveryArtifact(ArtifactModel):
     version_fingerprints: Annotated[Rows[DiscoveryVersionFingerprint], BeforeValidator(_fingerprint_rows)] = []
     cves_checked: Rows[DiscoveryCveCheck] = []
     new_checks: Rows[DiscoveryCheck] = []
-    candidate_findings: Annotated[Rows[DiscoveryCandidate], _rows_named_by("item")] = []
+    #: A session reports a candidate as a proposed check, which joins the run's waiting questions; so do the
+    #: `validation_candidates` below.
+    candidate_findings: stated_by(Annotated[Rows[DiscoveryCandidate], _rows_named_by("item")]) = []
     security_signals: Rows[DiscoverySecuritySignal] = []
     signal_correlations: Rows[DiscoverySignalCorrelation] = []
     advisory_correlations: Rows[DiscoveryAdvisoryCorrelation] = []
-    validation_candidates: Rows[DiscoveryValidationCandidate] = []
+    validation_candidates: stated_by(Rows[DiscoveryValidationCandidate]) = []
     skill_growth: Annotated[Rows[DiscoverySkillGrowth], _rows_named_by("skill")] = []
 
 

@@ -60,7 +60,6 @@ def run_report(args, runtime):
         decision_backfill_mod.backfill_decisions(
             args.run_id,
             runs_dir=runtime.layout.runs_dir,
-            reports_dir=runtime.layout.reports_dir,
             history_db=runtime.history_db(),
             target_spec=runtime.load_spec(target) if target else None,
             workspace_dir=runtime.layout.operator_workspace_dir,

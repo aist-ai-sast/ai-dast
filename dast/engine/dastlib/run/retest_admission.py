@@ -18,10 +18,6 @@ class RetestRefused(ValueError):
     """The findings cannot be re-tested by one run as asked, and the message says why."""
 
 
-class RetestUnconfirmed(RetestRefused):
-    """The findings can be re-tested once the request names the tier they are on."""
-
-
 @dataclass(frozen=True)
 class RetestEnvironment:
     """The one environment a re-test prepares, as the launch values an operator would have typed for it."""
@@ -57,23 +53,8 @@ class RetestAdmission:
     def spec(self) -> TargetSpec:
         return self.planner.spec
 
-    def admit(self, subjects, *, tier="", stand="") -> RetestEnvironment:
-        """The environment the run would prepare for these findings, or `RetestRefused`."""
-        environment = self.environment(subjects, tier=tier, stand=stand)
-        if refusal := self.unnamed_tier(environment, tier=tier):
-            raise RetestUnconfirmed(refusal)
-        return environment
-
-    def unnamed_tier(self, environment, *, tier) -> str:
-        """Why the run waits for its tier to be named, or `""`: naming a tier is the permission to test there,
-        and only the target's default one is tested without it."""
-        if tier or environment.tier in ("", self.spec.default_tier()):
-            return ""
-        return (f"these findings are on {environment.tier}; name `tier` {environment.tier!r} in the request to allow "
-                "a re-test there")
-
     def environment(self, subjects, *, tier="", stand="") -> RetestEnvironment:
-        """The one environment that serves these findings, whether or not its tier has been named."""
+        """The environment the run would prepare for these findings, or `RetestRefused`."""
         subjects = tuple(subjects)
         if not subjects:
             raise RetestRefused("a re-test names at least one finding")
@@ -84,67 +65,63 @@ class RetestAdmission:
             )
         rows = self.planner.rows(subjects)
         self._refuse_unperformable(rows)
-        return self._environment(rows, tier=tier, stand=stand)
+        targets = tuple(dict.fromkeys(
+            address for subject, row in zip(subjects, rows, strict=True)
+            for address in subject.addresses or [row.target]))
+        return self._environment(targets, tier=tier, stand=stand)
 
     @staticmethod
     def _refuse_unperformable(rows):
         repeated = [row for row_id, count in Counter(row.id for row in rows).items() if count > 1
                     for row in rows if row.id == row_id][:1]
         if repeated:
-            raise RetestRefused(f"{repeated[0].item!r} is named twice at {repeated[0].target}")
+            raise RetestRefused(f"{repeated[0].item!r} is named twice")
         refused = [f"{row.item or row.target or row.id}: {row.rationale}"
                    for row in rows if row.status == PlanRowStatus.CANNOT_PERFORM]
         if refused:
             raise RetestRefused("; ".join(refused))
 
-    def _environment(self, rows, *, tier, stand):
-        targets = tuple(dict.fromkeys(row.target for row in rows))
+    def _environment(self, targets, *, tier, stand):
         if not self.spec.declared_addresses():
             return RetestEnvironment(
                 tier=tier, stand=stand, scope=host_scope_mod.scope_naming(targets),
                 env_rules=self._rules(tier or self.spec.default_tier()))
-        declared = {target: places for target in targets if (places := self._declared_places(target, tier=tier))}
-        chosen = self._one_place(declared, tier=tier, stand=stand)
-        undeclared = [target for target in targets if target not in declared]
+        served = {target: self._places_of(target, tier=tier) for target in targets}
+        chosen = self._prepared_place(served.values(), tier=tier, stand=stand)
+        # Production needs nothing prepared: the session gets its addresses and accounts beside the prepared stand's,
+        # and the re-test contract states what it may do there.
+        joined = [target for target, places in served.items()
+                  if chosen not in places and not targets_mod.on_production_host(self.spec, target)]
+        narrowest = self._rules(chosen[0], *(place[0] for target in joined for place in served[target]))
         return RetestEnvironment(
             tier=chosen[0], stand=chosen[1],
-            hosts=self._hosts(chosen, undeclared, alone=not declared),
-            env_rules=self._rules(chosen[0]) if undeclared else "",
+            hosts=self._hosts(chosen, joined, alone=not any(served.values())),
+            # An environment prepared for its own addresses alone keeps the rules it declares.
+            env_rules=narrowest if joined else "",
         )
 
-    def _declared_places(self, target, *, tier):
+    def _places_of(self, target, *, tier):
         """The `(tier, stand)` places the spec declares for an address, or none.
 
-        A host that is only below a declared domain belongs there unless another tier is asked for: stands are
-        routinely addressed under the production domain, and the request says which one this is.
+        A host two tiers share is production's unless the request names the other: production's rules are narrower.
         """
         on_host = self.spec.environments_on_host(target)
-        tiers = tuple(dict.fromkeys(place[0] for place in on_host))
-        if not tier and len(tiers) > 1:
-            raise RetestUnconfirmed(f"{target} is on a host that {', '.join(tiers)} share; "
-                                    "name the `tier` it belongs to")
-        above = self.spec.environments_above(target)
-        return on_host or tuple(place for place in above if tier in ("", place[0]))
+        if not tier and len({place[0] for place in on_host}) > 1:
+            production = targets_mod.production_environment(self.spec)[0]
+            return tuple(place for place in on_host if place[0] == production) or on_host
+        return on_host or tuple(place for place in self.spec.environments_above(target) if tier in ("", place[0]))
 
-    def _one_place(self, declared, *, tier, stand):
-        """The `(tier, stand)` serving every declared address, the target's default tier first."""
-        if not declared:
-            tier = tier or self.spec.default_tier()
-            stands = self.spec.scannable_stand_ids(tier)
-            unlisted = not stands and self.spec.tier_addresses(tier)
-            if not stand and (len(stands) > 1 or unlisted):
-                known = f": {', '.join(stands)}" if stands else ""
-                raise RetestRefused(f"name the stand to prepare on tier {tier}{known}")
-            return tier, stand or next(iter(stands), "")
-        common = [place for place in next(iter(declared.values()))
-                  if all(place in places for places in declared.values())
-                  and tier in ("", place[0]) and stand in ("", place[1])]
-        if not common:
-            where = "; ".join(f"{target} is on {', '.join(self.spec.place_label(*place) for place in places)}"
-                              for target, places in declared.items())
-            asked = f" and {self.spec.place_label(tier, stand)} was asked for" if tier or stand else ""
-            raise RetestRefused(f"one run prepares one environment: {where}{asked}; launch one re-test for each")
-        return min(common, key=lambda place: place[0] != self.spec.default_tier())
+    def _prepared_place(self, served, *, tier, stand):
+        """The `(tier, stand)` that serves the most of the addresses, the target's default tier first."""
+        default = self.spec.default_tier()
+        places = [place for place in self.spec.places() if tier in ("", place[0]) and stand in ("", place[1])]
+        counts = Counter(place for found in served for place in found if place in places)
+        if counts:
+            return max(places, key=lambda place: (counts[place], place[0] == default))
+        tier = tier or default
+        if not stand and not self.spec.scannable_stand_ids(tier) and self.spec.tier_addresses(tier):
+            raise RetestRefused(f"name the stand to prepare on tier {tier}")
+        return tier, stand or next(iter(self.spec.scannable_stand_ids(tier)), "")
 
     def _hosts(self, place, undeclared, *, alone):
         """The run's hosts when some address is not declared: the tier's own stay, as sign-in may need them.
@@ -158,7 +135,11 @@ class RetestAdmission:
         moved = alone and len(own) == 1 and len(undeclared) == 1
         return tuple(dict.fromkeys([*(() if moved else own.values()), *undeclared]))
 
-    def _rules(self, tier):
-        """The rules at an address the spec does not vouch for: never wider than a production tier's."""
-        rules = self.spec.resolve_environment("", tier_override=tier).rules
-        return EnvRules.CONTROLLED_WRITE.value if not rules or targets_mod.wider_than_production(rules) else rules
+    def _rules(self, *tiers):
+        """The narrowest rules among `tiers`, never wider than a production tier's: a run has one set of rules, and
+        some of its addresses are not the prepared tier's."""
+        stated = {self.spec.resolve_environment("", tier_override=tier).rules for tier in tiers}
+        if EnvRules.OFF_LIMITS in stated:
+            raise RetestRefused("the target declares an environment of these addresses off-limits")
+        widest_first = list(EnvRules)
+        return max([EnvRules.CONTROLLED_WRITE, *filter(None, stated)], key=widest_first.index)

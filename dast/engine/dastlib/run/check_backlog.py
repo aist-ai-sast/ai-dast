@@ -169,7 +169,7 @@ def _carriable(store, run_id):
     for job in ledger.jobs:
         if job.status == JobStatus.DELAYED:
             yield job, job.disposition_reason, LeadOrigin.OPERATOR_DELAY, None
-    if store.strict_state(run_id).phase != run_phases.PHASES[-1]:
+    if store.strict_state(run_id).phase != run_phases.RunPhase.TEARDOWN:
         return
     planned = plan_persistence_mod.load_built_plan(store.runs_dir, run_id) is not None
     unplanned = (row for row in ledger.rejected_proposals
@@ -304,7 +304,7 @@ def _can_place(store, run_id, phase):
     current, phases = store.strict_state(run_id).phase, run_phases.PHASES
     if current not in phases or phase not in phases or phases.index(current) < phases.index(phase):
         return False
-    return current != phases[-1] or phase == phases[-1]
+    return current != run_phases.RunPhase.TEARDOWN or phase == run_phases.RunPhase.TEARDOWN
 
 
 def _leads_without_work_order(history_db, store, run_id, target):

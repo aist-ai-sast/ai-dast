@@ -93,22 +93,18 @@ class StatusProjector:
                     ledger,
                 )
             ),
-            checkpoint_recorded=state.phase == run_phases.PHASES[-1],
+            checkpoint_recorded=state.phase == run_phases.RunPhase.TEARDOWN,
             required_jobs_failed=self.required_jobs_failed(ledger),
             blocked_recoveries=self.blocked_recoveries(run_id, ledger),
             required_jobs_uncovered=sum(job.required and job.status in UNCOVERED_JOB_STATUSES for job in ledger.jobs),
-            # Only an operator pause is an undischarged obligation: a hold of another kind stops nothing,
-            # so counting it here would block a run on an obligation already met.
-            active_holds=len(ledger.standing_operator_pauses),
+            active_holds=len(ledger.standing_pauses),
         )
         outcome = (
             WorkflowProgress.COMPLETE if completion.complete
             else WorkflowProgress.BLOCKED if plan_summary.blocked
             else WorkflowProgress.RUNNING
         )
-        # Asked of the queue's own answer rather than of the hold count: completion counts every
-        # undischarged hold, including one that belongs to a single job, while what an operator reads
-        # as the run's state must mean only that an operator stopped it.
+        # `queue_state` also tells a pause that still waits for held work from one that has taken effect.
         paused = queue_projection.queue_state(ledger)
         if paused != QueueState.ACTIVE:
             outcome = paused

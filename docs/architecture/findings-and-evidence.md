@@ -75,6 +75,9 @@ callback, an inbox, a session type the run did not hold — it is recorded as in
 written up like any other finding: what the impact would be if confirmed, why it could not be
 settled during the run, what a person needs in order to settle it, and the reasoning so far.
 
+Whoever settles the verdict names what was missing in its `blocking_precondition`. The queue shows it on the
+check's card, and the engine puts the same text in the report.
+
 That gating artifact *is* the manual-testing instruction. It is why there is no separate document of
 things somebody should look at one day: those leads sit in the same place as everything else, on the
 same board, findable.
@@ -107,7 +110,9 @@ A finding report is written for the developer who owns the service and did not s
   the reader would otherwise assume it was
 - the concrete impact: what an attacker can do, to whom, and what follows
 - a severity, scored on the standard CVSS base metrics, and not inflated
-- the shortest reproduction that works, step by step
+- the shortest reproduction that works, step by step: a command to paste, what the target answered, and what
+  that answer means
+- for a finding not verified in full, what was missing to verify it
 - the proof: requests, responses, what was actually achieved
 - the changes to make, the one that closes the hole first
 

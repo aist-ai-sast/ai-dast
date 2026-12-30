@@ -98,7 +98,7 @@ def _fixture_finding_json(path: Path, **overrides) -> None:
                     {
                         "action": "Open the logged snapshot command trail",
                         "request": "Open the run report Command log for the linked sequence.",
-                        "expect": "The linked sequence is rendered under the finding step.",
+                        "meaning": "The linked sequence is rendered under the finding step.",
                         "from_seqs": [1],
                     }
                 ],
@@ -161,10 +161,9 @@ def _inconclusive_finding_json(path: Path) -> None:
                 "severity_estimate": "High",
                 "summary": "worker.py calls pickle.loads() on a payload it does not own.",
                 "business_impact": ["Remote code execution on the worker host if the queue is reachable."],
-                "why_not_confirmed": "No broker was reachable from this run.",
                 "blocking_precondition": ["A provisioned broker the worker consumes from"],
-                "setup_steps": [{"action": "Stand up a broker", "expect": "It answers on 5672"}],
-                "repro_steps": [{"action": "Publish a pickled payload", "expect": "The worker executes it"}],
+                "setup_steps": [{"action": "Stand up a broker", "meaning": "It answers on 5672"}],
+                "repro_steps": [{"action": "Publish a pickled payload", "meaning": "The worker executes it"}],
                 "citations": [
                     {
                         "file": "worker/worker.py",
@@ -257,7 +256,8 @@ def _logged_vuln(isolated_dast, run_id, *, command, output, evidence_text, findi
     )
     isolated_dast.run(
         "check", "--run-id", run_id, "--target", HOST, "--item", FIXTURE_FINDING_TITLE,
-        "--check-id", "AUTHZ", "--status", "vuln", "--reasoning", "the fictional owner's label was returned",
+        "--check-id", "AUTHZ", "--status", "vuln", "--severity", '{"label": "High"}',
+        "--reasoning", "the fictional owner's label was returned",
         "--evidence-seqs", str(logged.seq),
     )
     finding_json = isolated_dast.root / finding_name

@@ -51,6 +51,7 @@ _EDIT = Address("PATCH", "/runs/<run_id>/queue/<item_id>")
 QUEUE_ADDRESSES: dict[str, Address] = {
     "cancel": Address("POST", "/runs/<run_id>/queue/<item_id>/cancel"),
     "delay": Address("POST", "/runs/<run_id>/queue/<item_id>/delay"),
+    "rerun": Address("POST", "/runs/<run_id>/queue/<item_id>/rerun"),
     "edit": _EDIT,
     "admit": _EDIT,
     "pause": Address("POST", "/runs/<run_id>/queue/holds"),

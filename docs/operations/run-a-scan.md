@@ -106,7 +106,12 @@ dast queue cancel <run id> --item-id <job id> --request-id <request id> \
     --expected-revision <revision> --reason 'Withdraw this investigation'
 dast queue delay <run id> --item-id <job id> --request-id <request id> \
     --expected-revision <revision> --reason 'Continue in a compatible future run'
+dast queue rerun <run id> --item-id <job id> --request-id <request id> \
+    --expected-revision <revision> --reason 'The VPN access it lacked is in place'
 ```
+
+**Rerun** reaches only a completed check whose every verdict is `inconclusive`, until the run exports and audits its
+results.
 
 **Edit** reaches only unclaimed pending work. Scope and skill are revalidated — an edit never
 expands the run's authority — and a refusal names the input it refused. An inadmissible proposal is

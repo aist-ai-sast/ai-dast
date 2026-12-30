@@ -17,7 +17,13 @@ from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.domain.run_work import RunWork
 from dastlib.domain.target_context_models import EnvRules
-from dastlib.domain.workflow_models import DerivedQueueName, JobStatus, LaunchMode, ScopeRelations
+from dastlib.domain.workflow_models import (
+    AgentContractName,
+    DerivedQueueName,
+    JobStatus,
+    LaunchMode,
+    ScopeRelations,
+)
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
@@ -27,6 +33,7 @@ from dastlib.run import (
 )
 from dastlib.scenarios.base import AuditRequirement
 from dastlib.store import sync_runtime as sync_runtime_mod
+from dastlib.workflow.retested_finding import RetestedFindings
 from dastlib.workflow.stage_facts import ArtifactFacts, StageFacts
 
 
@@ -328,20 +335,40 @@ def accepted_relations(runs_dir, run_id):
     return tuple(row.asset for row in stored.relations if row.asset)
 
 
-def engagement_boundary(runs_dir, run_id, *, validation_asset=""):
+def work_addresses(runs_dir, run_id, job) -> tuple[str, ...]:
+    """Where this job sends its requests, which its `scope` states only for work done where its verdict is about."""
+    if job.validation_asset:
+        return (job.validation_asset,)
+    if job.agent_contract == AgentContractName.RETEST:
+        retested = RetestedFindings(runs_dir, run_id)
+        asked = tuple(address for row_id in job.plan_rows if (finding := retested.of(row_id))
+                      for address in finding.addresses)
+        return asked or tuple(job.scope)
+    return tuple(job.scope)
+
+
+def engagement_boundary(runs_dir, run_id, *, job=None):
     """The one statement of where this run may send traffic. Every job's authority carries it, the pre-tool
     guard enforces it, and relation admission and agent-proposed work ask its `exclusion_of`.
 
-    `in_scope` is what the run was armed with and the related assets it accepted, plus the production
-    `validation_asset` of the production-validation job it is stated to. `production` is every production
-    address the run's findings are re-tested at (`ProductionSurface.counterparts`). `excluded` is what the
+    `in_scope` is what the run was armed with, the related assets it accepted and the addresses it was launched to
+    re-test findings at, plus the production the job it is stated to tests: the assigned address for a production
+    validation, and every one for a re-test. `production` is every production address the run's findings are
+    re-tested at (`ProductionSurface.counterparts`). `excluded` is what the
     spec authorising the engagement excludes (`targets.engagement_exclusions`), which raises when that spec
     exists and cannot be read.
     """
-    in_scope = (*engagement_assets(runs_dir, run_id), *accepted_relations(runs_dir, run_id), validation_asset)
+    production = tuple(targets_mod.projected_production_surface(runs_dir, run_id).counterparts())
+    in_scope = [
+        *engagement_assets(runs_dir, run_id), *accepted_relations(runs_dir, run_id),
+        *(address for finding in RetestedFindings(runs_dir, run_id) for address in finding.addresses)]
+    if job is not None and job.agent_contract == AgentContractName.PRODVAL:
+        in_scope += work_addresses(runs_dir, run_id, job)
+    if job is not None and job.agent_contract == AgentContractName.RETEST:
+        in_scope += production
     return AgentEngagementBoundary(
         in_scope=list(kernel_mod.dedup_keep_order(in_scope)),
-        production=list(targets_mod.projected_production_surface(runs_dir, run_id).counterparts()),
+        production=list(production),
         excluded=list(targets_mod.engagement_exclusions(runs_dir, run_id)),
     )
 

@@ -1065,6 +1065,16 @@
             "title": "Capabilities",
             "type": "array"
           },
+          "card_fields": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/QueueDescriptor.CardField"
+              },
+              "type": "array"
+            },
+            "title": "Card Fields",
+            "type": "object"
+          },
           "client_hints": {
             "$ref": "#/components/schemas/QueueDescriptor.ClientHints"
           },
@@ -1117,7 +1127,8 @@
           "vocabulary",
           "enums",
           "run_actions",
-          "action_catalog"
+          "action_catalog",
+          "card_fields"
         ],
         "title": "QueueDescriptor",
         "type": "object"
@@ -1138,6 +1149,11 @@
           "icon": {
             "title": "Icon",
             "type": "string"
+          },
+          "in_list": {
+            "default": true,
+            "title": "In List",
+            "type": "boolean"
           },
           "short_verb": {
             "title": "Short Verb",
@@ -1244,6 +1260,35 @@
         "title": "Affordance",
         "type": "object"
       },
+      "QueueDescriptor.CardField": {
+        "additionalProperties": false,
+        "description": "One field of a queue row as a card shows it.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/QueueDescriptor.FieldKind",
+            "default": "text"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "vocabulary": {
+            "default": "",
+            "title": "Vocabulary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label"
+        ],
+        "title": "CardField",
+        "type": "object"
+      },
       "QueueDescriptor.ClientHints": {
         "additionalProperties": false,
         "description": "How the gateway asks to be read, so the cadence is its decision and not the consumer's.",
@@ -1339,6 +1384,17 @@
         ],
         "title": "ExecutionFacts",
         "type": "object"
+      },
+      "QueueDescriptor.FieldKind": {
+        "description": "What a consumer draws a row field as; one it does not know is shown as text.",
+        "enum": [
+          "text",
+          "term",
+          "tokens",
+          "sessions"
+        ],
+        "title": "FieldKind",
+        "type": "string"
       },
       "QueueDescriptor.MutationEnvelope": {
         "additionalProperties": false,
@@ -1831,6 +1887,16 @@
         "title": "Affordance",
         "type": "object"
       },
+      "QueuePage.CardDisplay": {
+        "description": "How a card first shows a group.",
+        "enum": [
+          "open",
+          "closed",
+          "note"
+        ],
+        "title": "CardDisplay",
+        "type": "string"
+      },
       "QueuePage.CardEntry": {
         "additionalProperties": false,
         "description": "The facts about one thing. Without a `title` they are about the row itself.",
@@ -1891,7 +1957,12 @@
         "additionalProperties": false,
         "description": "Entries that share a heading, which no other group of the section has; without one they stand directly\nunder the section's title.",
         "properties": {
+          "display": {
+            "$ref": "#/components/schemas/QueuePage.CardDisplay",
+            "default": "open"
+          },
           "entries": {
+            "default": [],
             "items": {
               "$ref": "#/components/schemas/QueuePage.CardEntry"
             },
@@ -1909,15 +1980,30 @@
             ],
             "default": null
           },
+          "row_fields": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePage.CardPlace"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "total": {
-            "title": "Total",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total"
           }
         },
-        "required": [
-          "total",
-          "entries"
-        ],
         "title": "CardGroup",
         "type": "object"
       },
@@ -1941,6 +2027,17 @@
         "title": "CardLink",
         "type": "object"
       },
+      "QueuePage.CardPlace": {
+        "description": "Where on a card the row's own fields are shown.",
+        "enum": [
+          "attempts",
+          "assignment",
+          "lead",
+          "pause"
+        ],
+        "title": "CardPlace",
+        "type": "string"
+      },
       "QueuePage.CardSection": {
         "additionalProperties": false,
         "description": "One block of a row's card, laid out as given.",
@@ -1952,13 +2049,26 @@
             "title": "Groups",
             "type": "array"
           },
+          "subtitle": {
+            "default": "",
+            "title": "Subtitle",
+            "type": "string"
+          },
+          "tags": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuePage.VocabularyEntry"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
           "title": {
+            "default": "",
             "title": "Title",
             "type": "string"
           }
         },
         "required": [
-          "title",
           "groups"
         ],
         "title": "CardSection",
@@ -2515,6 +2625,14 @@
             "title": "Cost Usd",
             "type": "number"
           },
+          "dependent_jobs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Dependent Jobs",
+            "type": "array"
+          },
           "history": {
             "default": [],
             "items": {
@@ -2916,6 +3034,14 @@
         "additionalProperties": false,
         "description": "One verdict a queue row is about, and what the run has concluded on it.\n\nA row names its verdict as an id, which says nothing to a reader. This is the same fact in the\nterms an operator steers by: which check, on which asset, what it answered, and the one line\nthe recorder wrote about why. Nothing here is stored \u2014 it is the run's own verdict and decision\nread at projection time, so it cannot drift from them.\n\nA subject that holds a verdict carries every field; one with the `assigned` role carries the\nslot's id and its asset, and nothing else, because there is nothing yet to report.",
         "properties": {
+          "blocking_precondition": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Precondition",
+            "type": "array"
+          },
           "conclusion": {
             "default": "",
             "title": "Conclusion",
@@ -3293,7 +3419,7 @@
             "type": "string"
           },
           "tier": {
-            "description": "The environment to re-test on. Naming one other than the target's default, such as production, is the permission to test there; its own rules still bind the run.",
+            "description": "The environment to prepare for the re-test; blank takes the one the findings are on.",
             "type": "string"
           }
         },
@@ -3305,14 +3431,12 @@
       "V2RetestSubjectSchema": {
         "additionalProperties": false,
         "properties": {
-          "address": {
-            "description": "Where to re-test it; blank keeps the address it was found at.",
-            "type": "string"
-          },
-          "finding": {
-            "additionalProperties": {},
-            "description": "The exported finding, which a finding this engine no longer has on record needs.",
-            "type": "object"
+          "addresses": {
+            "description": "Where to check it, when the requester wants to say; the agent reads them as context.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "finding_id": {
             "description": "The `unique_id_from_tool` this engine exported.",
@@ -3320,10 +3444,6 @@
           },
           "note": {
             "description": "What is known about the fix.",
-            "type": "string"
-          },
-          "source_run": {
-            "description": "The run that reported it; blank takes the latest one.",
             "type": "string"
           }
         },
@@ -5692,6 +5812,104 @@
           }
         ],
         "summary": "Delay Queue V2"
+      }
+    },
+    "/integrations/v2/runs/{run_id}/queue/{item_id}/rerun": {
+      "post": {
+        "operationId": "rerunRunQueueItemV2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMutation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReceiptView"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Authentication error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V2ErrorSchema"
+                }
+              }
+            },
+            "description": "Rate limited. `Retry-After` carries the seconds until the window reopens.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Rerun Queue V2"
       }
     },
     "/integrations/v2/runs/{run_id}/results": {

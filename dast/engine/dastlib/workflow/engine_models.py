@@ -85,6 +85,7 @@ class WaitReason(StrEnum):
     RESEARCH_ENVIRONMENT = "research-environment"
     SESSION_CAPACITY = "session-capacity"
     CONCURRENCY_KEY = "concurrency-key"
+    SOURCE_RERUN = "source-rerun"
 
 
 #: Waits the dispatcher clears by polling. Any other reason means the run needs someone else to act.
@@ -93,6 +94,7 @@ TRANSIENT_WAIT_REASONS = frozenset({
     WaitReason.OPERATION_WAIT,
     WaitReason.RETRY_BACKOFF,
     WaitReason.REPAIR_BLOCKED,
+    WaitReason.SOURCE_RERUN,
 })
 
 _WORK_ORDER_EXCLUDE = {**{field: True for field in LIFECYCLE_FIELDS}, "retry": True}

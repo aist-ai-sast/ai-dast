@@ -21,7 +21,7 @@ FIXTURE_FINDING_JSON = json.dumps(
         "severity": {"label": "High", "score": 8.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L"},
         "summary": "Fixture finding for the board's own HTTP routes.",
         "impact": ["The board indexes this report."],
-        "steps": [{"action": "Open the report", "request": "GET /", "expect": "200", "from_seqs": [1]}],
+        "steps": [{"action": "Open the report", "request": "GET /", "meaning": "200", "from_seqs": [1]}],
         "evidence": [{"label": "Fixture", "snippet": "Exercises the board page and the set route."}],
         "prod_status": "prod-safe",
         "remediation": "None; fixture.",

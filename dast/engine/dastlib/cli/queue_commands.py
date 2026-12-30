@@ -19,14 +19,12 @@ def configure_queue(parser):
     commands = parser.add_subparsers(dest="queue_action", required=True)
     #: Reads first, then the mutations, each named by the vocabulary that owns it.
     paged = (QueueRead.LIST, QueueRead.SHOW)
-    addressed = (QueueRead.SHOW, QueueAction.EDIT, QueueAction.CANCEL, QueueAction.DELAY)
     for action in (*QueueRead, *QueueAction):
         child = commands.add_parser(action)
         child.add_argument("run_id")
-        if action in addressed:
-            child.add_argument("--item-id", required=True)
-        if action is QueueAction.RESUME:
-            child.add_argument("--hold-id", dest="item_id", required=True)
+        if action is QueueRead.SHOW or action in set(QueueAction) and action.traits.names_item:
+            child.add_argument("--hold-id" if action is QueueAction.RESUME else "--item-id", dest="item_id",
+                               required=True)
         if action in paged:
             child.add_argument("--offset", type=int, default=0)
             child.add_argument("--limit", type=int, default=100)

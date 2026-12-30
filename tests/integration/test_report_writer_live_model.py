@@ -63,6 +63,7 @@ def test_live_report_writes_for_a_developer_and_leaves_a_ceded_subject_to_its_ow
         "download credential generator draws from the same clock-seeded math/rand stream. The OAuth state is "
         "drawn in the browser and its source could not be read from the served bundle, so whether it is "
         "predictable stays open.",
+        "blocking_precondition": ["The source of the browser code that draws the OAuth state: the bundle is minified."],
         "ceded": [{"subject": "the download credential generator", "owner_verdict_id": result_identity(owner)}],
     }
     results = Path(run_folder.check_results_file(runtime.layout.runs_dir, run_id))
@@ -80,6 +81,7 @@ def test_live_report_writes_for_a_developer_and_leaves_a_ceded_subject_to_its_ow
     finding, _unreadable = finding_sidecar.decoded(
         InconclusiveFinding, json.loads(Path(sidecars[0]).read_text(encoding="utf-8")),
     )
+    assert finding.blocking_precondition == ceding["blocking_precondition"]
     assert not re.search(r"\bseqs?\b", finding.summary, re.IGNORECASE), finding.summary
     assert result_identity(ceding) not in finding.summary and ceding["check_id"] not in finding.summary
     assert "**Not checked.**" in finding.summary, "the client is not told what is missing"

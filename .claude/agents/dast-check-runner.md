@@ -37,6 +37,11 @@ the assigned surface.
   naming the channel.
 - Return one verdict per assigned row/item. A `vuln` result includes an authored decision trace and real
   evidence sequences. A worked lead blocked on a named missing artifact is `inconclusive`.
+- An `inconclusive` verdict names that artifact in `blocking_precondition`, for the operator who will supply it. The
+  finding's report shows it as you wrote it.
+- Grade an `inconclusive` verdict in `severity`. The verifier grades a `vuln`. For `prodval`, leave `severity` out while
+  the source verdict's grade holds on production too; when the defect works there with another impact, state the grade
+  it has there, with its CVSS 3.1 vector and score.
 - A variant of an assigned claim is part of that claim's verdict, so investigate it before calling the verdict
   complete. A separate asset, item or claim is `new_jobs`; a proved related asset is `scope_relations`.
 - Do not execute a returned child job inside this claim. Once every assigned verdict and its evidence/decision

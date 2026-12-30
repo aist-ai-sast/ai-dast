@@ -17,33 +17,6 @@ from dastlib.run import (
 )
 
 
-def recorded_verdict(runs_dir, row) -> PublishedCheckResult | None:
-    """The verdict a planned re-test's finding was recorded by, when this host's run history holds it."""
-    if not row.source_run:
-        return None
-    return check_publication_mod.recorded_results(runs_dir, row.source_run).select(verdict_id=row.source_verdict_id)
-
-
-def with_its_report(subject, row, *, runs_dir, reports_dir) -> RetestSubject:
-    """`subject` carrying the finding as this host reported it, unless the requester sent the text itself.
-
-    Taken when the run is created, so every process of the run reads one frozen text whatever happens to the
-    report file later.
-    """
-    verdict = None if subject.finding else recorded_verdict(runs_dir, row)
-    if verdict is None:
-        return subject
-    stored = finding_sidecar_mod.for_result_identity(
-        finding_sidecar_mod.for_run(reports_dir, row.source_run),
-        item=verdict.item, target=verdict.target, verdict_id=verdict.identity,
-        results=check_publication_mod.recorded_results(runs_dir, row.source_run),
-    )
-    if len(stored) != 1:
-        return subject
-    with open(stored[0].path, encoding="utf-8") as handle:
-        return subject.model_copy(update={"finding": json.load(handle)})
-
-
 @dataclass(frozen=True)
 class RetestedFinding:
     """One finding a run was asked to re-test, with the plan row that re-tests it."""
@@ -53,8 +26,31 @@ class RetestedFinding:
     row: PlanRow | None
 
     @property
-    def address(self) -> str:
-        return self.row.target if self.row else self.subject.address
+    def addresses(self) -> tuple[str, ...]:
+        """Where it is re-tested: at the addresses the requester named, else where it was recorded."""
+        return tuple(self.subject.addresses) or ((self.row.target,) if self.row and self.row.target else ())
+
+    def verdict(self, runs_dir) -> PublishedCheckResult | None:
+        """The verdict it was recorded by, when this host's run history holds it."""
+        if self.row is None or not self.row.source_run:
+            return None
+        return check_publication_mod.recorded_results(runs_dir, self.row.source_run).select(
+            verdict_id=self.row.source_verdict_id)
+
+    def report(self, runs_dir, reports_dir) -> dict:
+        """It as this host reported it; empty for one it recorded and never wrote up."""
+        verdict = self.verdict(runs_dir)
+        if verdict is None:
+            return {}
+        stored = finding_sidecar_mod.for_result_identity(
+            finding_sidecar_mod.for_run(reports_dir, self.row.source_run),
+            item=verdict.item, target=verdict.target, verdict_id=verdict.identity,
+            results=check_publication_mod.recorded_results(runs_dir, self.row.source_run),
+        )
+        if len(stored) != 1:
+            return {}
+        with open(stored[0].path, encoding="utf-8") as handle:
+            return json.load(handle)
 
 
 class RetestedFindings:
@@ -63,12 +59,13 @@ class RetestedFindings:
     def __init__(self, runs_dir, run_id):
         subjects = artifact_facts_mod.launch(runs_dir, run_id).invocation.retest
         rows = plan_persistence_mod.load_plan(runs_dir, run_id).retest if subjects else ()
-        self._findings = tuple(
-            RetestedFinding(subject, retest_planning_mod.planned_row(subject, rows)) for subject in subjects)
+        planned = {row.id: row for row in rows}
+        self._by_row = {row_id: RetestedFinding(subject, planned.get(row_id))
+                        for subject in subjects for row_id in (retest_planning_mod.row_id(subject),)}
 
     def __iter__(self):
-        return iter(self._findings)
+        return iter(self._by_row.values())
 
     def of(self, row_id) -> RetestedFinding | None:
         """The finding re-tested by the plan row `row_id`."""
-        return next((finding for finding in self if finding.row and finding.row.id == row_id), None)
+        return self._by_row.get(row_id)

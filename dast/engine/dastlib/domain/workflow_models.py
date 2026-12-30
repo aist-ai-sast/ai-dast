@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
+from dastlib.domain.authorship import AgentContractName
 from dastlib.domain.domain_base import (
     ArtifactModel,
     Count,
@@ -28,7 +29,8 @@ from dastlib.domain.domain_base import (
 from dastlib.domain.file_models import RelativePath
 from dastlib.domain.operation_models import OwnedOperation
 from dastlib.domain.plan_models import GateDegradation, SurfaceCoverage
-from dastlib.domain.queue_control_models import HoldKind, QueueHold, QueueReceipt, QueueState, RunAnnotation
+from dastlib.domain.queue_card_fields import CardPlace, FieldKind, on_card
+from dastlib.domain.queue_control_models import QueueHold, QueueReceipt, QueueState, RunAnnotation
 from dastlib.domain.queue_review_models import QuestionDecision, QuestionGrounds, QuestionHistory
 from dastlib.domain.target_context_models import EnvRules
 
@@ -195,25 +197,6 @@ class GrantedAuthority:
     def job_fields(self) -> dict[str, str]:
         """The job fields this authority sets, as a job is constructed with them."""
         return {"env_rules": self.env_rules, "launch_mode": self.launch_mode}
-
-
-class AgentContractName(StrEnum):
-    RECON = "recon"
-    ACCOUNT_PROVISION = "account-provision"
-    ENVIRONMENT_PREPARATION = "environment-preparation"
-    CHANGE_ANALYSIS = "change-analysis"
-    CHECK = "check"
-    DISCOVERY = "discovery"
-    VERIFY = "verify"
-    PRODVAL = "prodval"
-    RETEST = "retest"
-    REPORT = "report"
-    CLOSE = "close"
-    SKILL_AUDIT = "skill-audit"
-    SKILL_REVISION = "skill-revision"
-    QUEUE_REVIEW = "queue-review"
-    REPAIR = "repair"
-    RESEARCH = "research"
 
 
 class DerivedQueueName(StrEnum):
@@ -397,6 +380,7 @@ LIFECYCLE_FIELDS = (
     "futile_attempts",
     "ended_attempts",
     "raised_for",
+    "answers_again",
     "not_before",
     "publication_failures",
     "operations",
@@ -919,14 +903,16 @@ class WorkflowJob(ArtifactModel):
     #: outside its enum loads rather than the whole ledger failing to parse. Of these, `job_validation`
     #: refuses only a new job's `status` and `phase` outside their sets; any other unknown value compares
     #: equal to no member. Each defaults to, and every comparison uses, a member.
-    executor: Identifier[Text] = JobExecutor.AGENT
+    executor: on_card(Identifier[Text], CardPlace.ATTEMPTS, "Run by") = JobExecutor.AGENT
     #: The closed execution contract selects one profile, input projection, result schema and applicator.
     #: It is explicit rather than inferred from purpose/phase/job id. Mechanical work leaves both fields at
     #: their zero values.
-    agent_contract: Identifier[Text] = ""
+    agent_contract: on_card(
+        Identifier[Text], CardPlace.ATTEMPTS, "Kind of work", kind=FieldKind.TERM, vocabulary="contract",
+    ) = ""
     agent_execution_version: Count = 0
     purpose: Identifier[Text] = JobPurpose.CUSTOM
-    objective: Text = ""
+    objective: on_card(Text, CardPlace.ASSIGNMENT, "Objective") = ""
     #: Context an operator added after the work was declared. It reaches the session that runs this
     #: job beside the run's annotations, and carries no authority: it replaces no part of the
     #: assignment, which is why work bound to a plan row or a source verdict still accepts it.
@@ -935,7 +921,7 @@ class WorkflowJob(ArtifactModel):
     #: The bounded subjects of this work.  For a check job these are concrete execution assets; for other
     #: purposes the purpose-specific contract owns their meaning.  A derived queue job keeps the source
     #: finding's asset here for ownership/disambiguation. They are never finding lookup keys.
-    scope: Identifier[Texts] = []
+    scope: on_card(Identifier[Texts], CardPlace.ASSIGNMENT, "Scope") = []
     #: The concrete production asset a PRODVAL queue job executes against. It is separate from ``scope``
     #: because that field continues to own the source finding on its original asset. It is not a catalog
     #: target id, finding identity or alternate lookup selector.
@@ -945,12 +931,12 @@ class WorkflowJob(ArtifactModel):
     #: Owner-addressed inputs: plan-row ids for an engine plan check, one exact ``item`` for an agent-authored
     #: check or derived queue job, and artifact paths where that artifact's owner says so.  Consumers must not
     #: reinterpret every input as either a check id or a finding identity.
-    inputs: Identifier[Texts] = []
+    inputs: on_card(Identifier[Texts], CardPlace.ASSIGNMENT, "Inputs") = []
     #: The plan rows this check job executes, as their ids. One entry for an ordinary row, several for rows a
     #: scenario grouped into one work unit. Non-empty is also what marks a job as addressed by the plan at all:
     #: an agent-authored check leaves it empty and is addressed by its own ``inputs`` item instead, so the two
     #: kinds cannot be told apart by ``inputs``, which carries row ids for one and an item for the other.
-    plan_rows: Identifier[OmitWhenBlank[Texts]] = []
+    plan_rows: on_card(Identifier[OmitWhenBlank[Texts]], CardPlace.ASSIGNMENT, "Plan rows") = []
     #: The plan address this job executes, as fields rather than as a sentence: `dast plan-row` takes the
     #: section and the id. `work_unit` is the scenario-defined grouping a job covers several rows under.
     plan_section: Identifier[Text] = ""
@@ -1005,6 +991,14 @@ class WorkflowJob(ArtifactModel):
         if self.attempt and all(row.attempt != self.attempt for row in self.ended_attempts):
             self.ended_attempts = [*self.ended_attempts, EndedAttempt(attempt=self.attempt, outcome=outcome)]
 
+    def start_over(self) -> None:
+        """Return a job that ended to pending as new work: a new session, with its retries whole."""
+        self.end_attempt(AttemptOutcome.ACCEPTED if self.status == JobStatus.COMPLETED else AttemptOutcome.FAILED)
+        self.status, self.not_before = JobStatus.PENDING, ""
+        self.session_attempt = self.wave = 0
+        self.failed_attempts = self.futile_attempts = self.publication_failures = 0
+        self.retry = self.retry.model_copy(update={"on_restart": RestartPolicy.REQUEUE})
+
     def attempt_outcome(self, attempt, *, run_over=False) -> AttemptOutcome | None:
         """How handout `attempt` ended, or None when this ledger does not record it.
 
@@ -1058,9 +1052,9 @@ class WorkflowJob(ArtifactModel):
         """Whether the dispatcher will hand this job out again without a person acting on it."""
         return self.status in OPEN_JOB_STATUSES or (self.awaits_retry and self.exhausted_bound is None)
 
-    required_outputs: Identifier[Texts] = []
+    required_outputs: on_card(Identifier[Texts], CardPlace.ASSIGNMENT, "Required outputs") = []
     validation_requirements: Rows[ValidationRequirement] = []
-    parent_job_id: Identifier[Text] = ""
+    parent_job_id: on_card(Identifier[Text], CardPlace.ASSIGNMENT, "Parent job") = ""
     deferred_from_run: Identifier[Text] = ""
     deferred_from_job: Identifier[Text] = ""
     origin: Identifier[Text] = JobOrigin.ENGINE
@@ -1070,7 +1064,7 @@ class WorkflowJob(ArtifactModel):
     queue_item: Identifier[Text] = ""
     source_verdict_id: Identifier[Text] = ""
     #: Opaque scenario-defined resource identity. Jobs with the same non-empty key do not overlap.
-    concurrency_key: Identifier[Text] = ""
+    concurrency_key: on_card(Identifier[Text], CardPlace.ASSIGNMENT, "Concurrency key") = ""
     status: Identifier[Text] = JobStatus.PENDING
     disposition: Identifier[Text] = ""
     disposition_reason: Text = ""
@@ -1091,8 +1085,12 @@ class WorkflowJob(ArtifactModel):
     ended_attempts: Rows[EndedAttempt] = []
     #: `verdict_queues.related_subjects` when this derived job was last raised: added, or reopened for others.
     #: It is reopened only when they differ from these, however it was settled, so each change raises it once.
-    #: None once its report was withdrawn: whatever the verdict owes then has to be written.
+    #: None once its report was withdrawn or its verdict was answered again: whatever the verdict owes then has to
+    #: be done.
     raised_for: dict[str, list[str]] | None = {}
+    #: The verdicts an operator had this completed job answer again, by identity; empty once it has, or once it
+    #: could not and its earlier answer stands. Work that rests on one of them waits.
+    answers_again: Identifier[Texts] = []
     #: Phase-6 dispatch wave assigned atomically with the first claim. Zero means not handed out yet.
     #: It is lifecycle bookkeeping, not an instruction the agent may choose or change.
     wave: Count = 0
@@ -1189,7 +1187,7 @@ class RejectedProposal(QuestionHistory):
     """
 
     proposal: WorkflowJob
-    reason: Text
+    reason: on_card(Text, CardPlace.LEAD, "Reason")
     #: Whether the run could perform it: it then waits for its place in the queue, and otherwise for a correction.
     admissible: Flag = False
     resolved_at: Text = ""
@@ -1273,12 +1271,9 @@ class JobLedger(ArtifactModel):
         return next((row for row in self.rejected_proposals if job_id and row.admitted_job_id == job_id), None)
 
     @property
-    def standing_operator_pauses(self) -> tuple[QueueHold, ...]:
-        """The operator pauses not yet released: the only holds that stop this run issuing work.
-
-        A hold of another kind stops nothing and is read only so the ledger that carries it loads.
-        """
-        return tuple(hold for hold in self.holds if hold.kind == HoldKind.OPERATOR and not hold.released_at)
+    def standing_pauses(self) -> tuple[QueueHold, ...]:
+        """The pauses not yet released, each of which stops this run issuing work."""
+        return tuple(hold for hold in self.holds if not hold.released_at)
 
 
 class ScopeRelation(ArtifactModel):

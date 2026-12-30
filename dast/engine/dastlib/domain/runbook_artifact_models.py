@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable, Iterator
 from typing import Annotated, Any
 
-from pydantic import BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BeforeValidator, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from dastlib.domain import runbook_legacy
 from dastlib.domain.domain_base import ArtifactModel, Bullets, EvidenceSeqs, Mapping, Rows, Text
 from dastlib.domain.resource_vocabulary import ResourceKind as ResourceKind, ResourceStatus as ResourceStatus
 from dastlib.domain.target_context_models import EnvRules
@@ -108,7 +108,14 @@ class PreparedResource(ResourceState):
 def _named_values(value: Any) -> dict[str, str]:
     if not isinstance(value, dict):
         return {}
-    return {str(key): runbook_legacy.as_text(entry) for key, entry in value.items()}
+    return {str(key): _as_text(entry) for key, entry in value.items()}
+
+
+def _as_text(value: Any) -> str:
+    """A recorded value as text: a string as itself, a structure as JSON."""
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
 class RunbookArtifact(ArtifactModel):
@@ -124,11 +131,6 @@ class RunbookArtifact(ArtifactModel):
     )
     spec_edits: Bullets = Field(default=[], description="Corrections the target spec needs, one sentence each.")
     notes: Bullets = Field(default=[], description="Facts for later phases that belong to no resource.")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reads_what_earlier_engines_wrote(cls, payload: Any) -> Any:
-        return runbook_legacy.current_shape(payload)
 
     def of_kind(self, *kinds: ResourceKind) -> tuple[PreparedResource, ...]:
         return tuple(row for row in self.resources if row.kind in kinds)
@@ -179,8 +181,8 @@ class RunbookArtifact(ArtifactModel):
 
     @classmethod
     def accepted_fields(cls) -> frozenset[str]:
-        """Every top-level field a runbook is read from, the ones earlier engines wrote included."""
-        return frozenset((*cls.model_fields, *runbook_legacy.FIELDS))
+        """Every top-level field a runbook is read from."""
+        return frozenset(cls.model_fields)
 
     def merged_with(self, update: RunbookArtifact) -> RunbookArtifact:
         """This record with a later job's delta applied; no resource the run created ever leaves it."""

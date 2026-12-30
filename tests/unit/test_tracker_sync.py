@@ -974,6 +974,7 @@ def test_partial_jira_input_stays_usable_and_visible_to_plan_audit_and_inventory
             reasoning="",
             evidence_seqs="1",
             evidence_files="",
+            severity=None,
             check_id="BOLA",
         )
     )

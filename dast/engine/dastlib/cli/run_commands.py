@@ -119,7 +119,6 @@ def _run_backfill_decisions(args, runtime):
     return decision_backfill_mod.cmd_backfill_decisions(
         args,
         runs_dir=runtime.layout.runs_dir,
-        reports_dir=runtime.layout.reports_dir,
         history_db=runtime.history_db(),
         load_spec=runtime.load_spec,
         workspace_dir=runtime.layout.operator_workspace_dir,

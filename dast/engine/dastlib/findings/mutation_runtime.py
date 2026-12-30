@@ -117,6 +117,7 @@ def _check_result_record(command_args, redact):
         reasoning=redact(command_args.reasoning or ""),
         evidence_seqs=command_args.evidence_seqs or "",
         evidence_files=command_args.evidence_files or "",
+        severity=command_args.severity,
         check_id=getattr(command_args, "check_id", "") or "",
     )
 

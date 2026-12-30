@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 from pydantic import BaseModel, ConfigDict
 
+from dastlib.domain.queue_card_fields import CardPlace
 from dastlib.domain.queue_descriptor_models import VocabularyEntry
 from dastlib.domain.spend_models import TokenSplit
 
@@ -89,6 +92,15 @@ class CardEntry(BaseModel):
     facts: list[CardFact]
 
 
+class CardDisplay(StrEnum):
+    """How a card first shows a group."""
+
+    OPEN = "open"
+    CLOSED = "closed"
+    #: Set apart from the rest of the card, for what a person has to act on.
+    NOTE = "note"
+
+
 class CardGroup(BaseModel):
     """Entries that share a heading, which no other group of the section has; without one they stand directly
     under the section's title."""
@@ -96,8 +108,11 @@ class CardGroup(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     heading: VocabularyEntry | None = None
-    total: int
-    entries: list[CardEntry]
+    total: int | None = None
+    entries: list[CardEntry] = []
+    display: CardDisplay = CardDisplay.OPEN
+    #: Shows the row's own fields declared for this place, which the descriptor lists once for every row.
+    row_fields: CardPlace | None = None
 
 
 class CardSection(BaseModel):
@@ -105,7 +120,10 @@ class CardSection(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    title: str
+    title: str = ""
+    #: A line under the title.
+    subtitle: str = ""
+    tags: list[VocabularyEntry] = []
     groups: list[CardGroup]
 
 

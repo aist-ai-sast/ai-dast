@@ -26,6 +26,11 @@ from tests.unit.test_production_jobs import run as prepared_run  # noqa: F401 - 
 from tests.unit.test_queue_control import ASSET, arm, queue  # noqa: F401 - pytest finds the run fixture here
 
 
+def _section(row, title):
+    (section,) = [section for section in row.presentation.sections if section.title == title]
+    return section
+
+
 @pytest.fixture
 def run(queue, tmp_path):  # noqa: F811 - pytest injects the imported fixture by name
     """A Phase 6 run with no work open, room for two checks and a way to propose, record and answer."""
@@ -219,7 +224,7 @@ def test_a_later_weaker_verdict_is_left_to_the_one_an_earlier_review_read(run):
     results = run.results()
     assert not results.owes_report(results.select(verdict_id=weak))
     rows = {row.item_id: row for row in run.store.queue_snapshot(run.run_id, limit=50).items}
-    (section,) = rows[claim.job_id].presentation.sections
+    section = _section(rows[claim.job_id], "Decisions")
     assert [group.heading.id for group in section.groups] == ["merged"]
 
 
@@ -283,7 +288,7 @@ def test_the_queue_shows_every_decision_with_its_reason(run):
 
     rows = {row.item_id: row for row in run.store.queue_snapshot(run.run_id, limit=50).items}
 
-    (section,) = rows[claim.job_id].presentation.sections
+    section = _section(rows[claim.job_id], "Decisions")
     shown = {group.heading.id: [entry.title for entry in group.entries] for group in section.groups}
     assert shown == {
         "added": [f"title of {kept}"], "not-needed": [f"title of {repeat}"], "merged": ["the open console"],
@@ -298,7 +303,7 @@ def test_the_queue_shows_every_decision_with_its_reason(run):
     assert {link.label for group in section.groups for entry in group.entries for fact in entry.facts
             for link in fact.links if link.item_id == kept} == {f"title of {kept}"}
     assert set(linked) <= set(rows)
-    ((group,),) = [section.groups for section in rows[kept].presentation.sections]
+    (group,) = _section(rows[kept], "Why this check").groups
     assert (group.heading, [entry.title for entry in group.entries]) == (None, [""])
 
 
@@ -463,7 +468,7 @@ def test_the_card_tells_a_waiting_question_and_a_disputed_finding_apart_from_set
 
     rows = {row.item_id: row for row in run.store.queue_snapshot(run.run_id, limit=50).items}
 
-    (section,) = rows[claim.job_id].presentation.sections
+    section = _section(rows[claim.job_id], "Decisions")
     shown = {group.heading.id: [fact.text for entry in group.entries for fact in entry.facts]
              for group in section.groups}
     assert set(shown) == {"waiting", "disputed"}

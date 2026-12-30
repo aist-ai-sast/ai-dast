@@ -50,14 +50,14 @@ from dastlib.workflow.errors import (
 
 class WorkflowControlMixin:
     def queue_blocked(self, run_id, *, ledger=None):
-        """Whether an operator pause stops new issuance.
+        """Whether a standing pause stops new issuance.
 
-        Only an operator pause does, because only an operator can lift one. A pause cannot prevent an
+        A pause cannot prevent an
         explicitly requested run stop and its cleanup.
         """
         current = ledger if ledger is not None else self.ledger(run_id)
         return bool(
-            current.standing_operator_pauses
+            current.standing_pauses
             and not run_folder.stop_requested(self.runs_dir, run_id)
         )
 
@@ -67,7 +67,9 @@ class WorkflowControlMixin:
 
     @staticmethod
     def _disposition_actions(job):
-        """How an operator may take this work out of the run."""
+        """How an operator may take this work out of the run; a check being run again already has its answer."""
+        if job.answers_again:
+            return []
         return [QueueAction.CANCEL, *([QueueAction.DELAY] if job.agent_contract in DEFERRABLE_CONTRACTS else [])]
 
     def acknowledge_stopped(self, run_id, job_id, claim_token):
@@ -126,16 +128,7 @@ class WorkflowControlMixin:
                 note=(command.changes.operator_note or "") if command.changes else "",
             )
             ledger.operator_requests.append(receipt)
-            ledger.events.append(
-                WorkflowEvent(
-                    event_id=uuid.uuid4().hex,
-                    timestamp=self.now(),
-                    level=EventLevel.INFO,
-                    operation=WorkflowOperation.QUEUE_CONTROL,
-                    job_id=item_id,
-                    message=f"{actor}: {command.action} {item_id} ({status}); {command.reason}",
-                )
-            )
+            self._record_control(ledger, item_id, f"{actor}: {command.action} {item_id} ({status}); {command.reason}")
             self._write_ledger(run_id, ledger)
             self.reconcile_dispositions(run_id, ledger=ledger)
             return QueueReceipt.model_validate(self._redacted(receipt.model_dump(mode="json")))
@@ -169,30 +162,44 @@ class WorkflowControlMixin:
     def _apply_queue_command(self, run_id, ledger, command, actor):
         """Apply one validated operator command and return `(item_id, receipt status)`."""
         if command.action is QueueAction.PAUSE:
-            return self._hold_queue(ledger, command, actor)
+            return self._hold_queue(ledger, actor=actor, reason=command.reason).hold_id, QueueReceiptStatus.APPLIED
         if command.action is QueueAction.RESUME:
             return self._release_hold(ledger, command, actor)
         if command.action is QueueAction.ANNOTATE:
             return self._annotate_run(ledger, command, actor)
         return self._command_one_item(run_id, ledger, command)
 
-    def _hold_queue(self, ledger, command, actor):
+    def _hold_queue(self, ledger, *, actor, reason, **kind):
         hold = QueueHold(
-            hold_id=f"hold-{uuid.uuid4().hex}", actor=actor, reason=command.reason, created_at=self.now()
-        )
+            hold_id=f"hold-{uuid.uuid4().hex}", actor=actor, reason=reason, created_at=self.now(), **kind)
         ledger.holds.append(hold)
-        return hold.hold_id, QueueReceiptStatus.APPLIED
+        return hold
+
+    def _record_control(self, ledger, item_id, message, *, level=EventLevel.INFO):
+        ledger.events.append(WorkflowEvent(
+            event_id=uuid.uuid4().hex, timestamp=self.now(), level=level,
+            operation=WorkflowOperation.QUEUE_CONTROL, job_id=item_id, message=message))
+
+    def hold_for_unavailable_target(self, run_id, reason):
+        """Pause the queue on the engine's own finding; a pause that already stands is returned as it is."""
+        with self._ledger_lock(run_id):
+            ledger = self._load_ledger(run_id)
+            if ledger.standing_pauses:
+                return ledger.standing_pauses[0]
+            hold = self._hold_queue(
+                ledger, actor=JobExecutor.ENGINE, reason=reason, kind=HoldKind.TARGET_UNAVAILABLE)
+            self._record_control(
+                ledger, hold.hold_id,
+                f"{hold.actor}: {QueueAction.PAUSE} {hold.hold_id}; {reason}; resume the queue once the target answers",
+                level=EventLevel.ERROR)
+            self._write_ledger(run_id, ledger)
+            return hold
 
     def _release_hold(self, ledger, command, actor):
         hold = next((row for row in ledger.holds if row.hold_id == command.item_id), None)
         if hold is None or hold.released_at:
             raise JobConflict("hold is absent or already released")
         hold.released_at, hold.released_by = self.now(), actor
-        if hold.kind == HoldKind.PUBLICATION:
-            # Releasing the hold releases the retry it paused; the accepted result is still there.
-            job = self._job(ledger, hold.job_id)
-            job.publication_failures = 0
-            job.not_before = ""
         return hold.hold_id, QueueReceiptStatus.APPLIED
 
     def _annotate_run(self, ledger, command, actor):
@@ -220,6 +227,11 @@ class WorkflowControlMixin:
         if command.action is QueueAction.EDIT:
             self._edit_pending(run_id, ledger, job, command)
             return job.job_id, QueueReceiptStatus.APPLIED
+        if command.action is QueueAction.RERUN:
+            self._run_again(run_id, ledger, job)
+            return job.job_id, QueueReceiptStatus.APPLIED
+        if job.answers_again:
+            raise JobConflict("this check is being run again, and its earlier verdict stands until it is answered")
         if command.action not in self._disposition_actions(job):
             raise JobInvalid(f"no later run takes up {job.agent_contract!s} work; cancel it instead")
         return job.job_id, self._request_disposition(ledger, job, action=command.action, reason=command.reason)

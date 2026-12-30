@@ -111,7 +111,11 @@ def test_assemble_finding_renders_text_fields_and_tags(isolated_dast):
                 "description": "redacted description",
                 "mitigation": "…",
                 "impact": ["redacted impact bullet one", "redacted impact bullet two"],
-                "steps_to_reproduce": [{"action": "do X", "request": "GET /x", "expect": "200"}],
+                "steps_to_reproduce": [{
+                    "action": "do X", "request": "GET /x", "response": "200\nid=7", "meaning": "It is served.",
+                    "from_seqs": [4],
+                }],
+                "blocking_precondition": ["An administrator account"],
                     "references": ["CWE-639", "CVE-2024-12345", "JIRA-123"],
                     "cwe": 639,
                     "vulnerability_ids": ["CVE-2024-12345"],
@@ -137,7 +141,11 @@ def test_assemble_finding_renders_text_fields_and_tags(isolated_dast):
     assert finding["references"] == "CWE-639\nCVE-2024-12345\nJIRA-123"
     assert finding["vulnerability_ids"] == ["CVE-2024-12345"]
     assert finding["impact"] == "- redacted impact bullet one\n- redacted impact bullet two"
-    assert finding["steps_to_reproduce"] == "1. do X\n   Request: `GET /x`\n   Expected: 200"
+    # The platform decides how a step looks; the run's own sequence numbers name nothing its reader can open.
+    assert finding["steps_to_reproduce"] == [
+        {"action": "do X", "request": "GET /x", "response": "200\nid=7", "meaning": "It is served."},
+    ]
+    assert finding["blocking_precondition"] == ["An administrator account"]
     assert finding["cvssv3_score"] == 6.5
     # A source location is not published: no finding field feeds one. `sast_source_*` would be a SAST
     # taint source/sink pair, which does not fit a `dynamic_finding=True` DAST result either.
@@ -430,7 +438,8 @@ def test_validate_generic_finding_accepts_every_field_the_format_spec_declares(i
         "prod_status": "prod-vulnerable",
         "impact": ["x"],
         "mitigation": "m",
-        "steps_to_reproduce": ["s"],
+        "steps_to_reproduce": [{"action": "s"}],
+        "blocking_precondition": ["An account"],
         "references": ["CVE-2026-0001"],
         "cwe": 79,
         "vulnerability_ids": ["CVE-2026-0001"],

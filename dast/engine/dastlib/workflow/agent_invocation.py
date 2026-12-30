@@ -358,7 +358,7 @@ class AgentInvocationBuilder:
             ),
             authority=execution_models.AgentAuthority(
                 engagement_boundary=facts.engagement_boundary(
-                    self.runs_dir, self.decision.run_id, validation_asset=self.job.validation_asset,
+                    self.runs_dir, self.decision.run_id, job=self.job,
                 ),
                 env_rules=self.job.env_rules,
                 degradation_caveats=list(getattr(self.decision.work_order, "caveats", ()) or ()),
@@ -400,7 +400,7 @@ class AgentInvocationBuilder:
             if retained is not None:
                 return retained
             kernel_mod.atomic_write(snapshot, encoded)
-        return self._invocation(encoded, packet.assignment)
+        return self._invocation(encoded, packet)
 
     def _snapshot_path(self):
         return run_folder.agent_input_file(
@@ -419,13 +419,13 @@ class AgentInvocationBuilder:
             self.decision.run_id, self.job.job_id, self.job.attempt, self.job.agent_contract,
         ):
             raise AgentInputBuildError("retained packet does not belong to this claim")
-        return self._invocation(encoded, retained.assignment)
+        return self._invocation(encoded, retained)
 
-    def _invocation(self, encoded, assignment):
+    def _invocation(self, encoded, packet):
         return BuiltAgentInvocation(
             agent_input=encoded,
             agent_profile=self.contract.profile,
-            result_schema=self.contract.result_schema(self.job.launch_mode, assignment),
+            result_schema=self.contract.result_schema(self.job.launch_mode, packet),
             snapshot_path=self._snapshot_path(),
         )
 

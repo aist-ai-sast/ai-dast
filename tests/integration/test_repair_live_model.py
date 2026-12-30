@@ -92,7 +92,7 @@ def _left_out_by(spoil, isolated_dast, monkeypatch) -> _LeftOut:
         "source_item": verdict["item"], "source_verdict_id": result_identity(verdict),
         "summary": "The broker accepts a STOMP connection without a login.",
         "severity": {"label": "Medium", "score": "6.4"}, "impact": ["**Access.** Anyone can open a session."],
-        "steps": [{"action": "Send the CONNECT frame to the broker.", "expect": "CONNECTED"}],
+        "steps": [{"action": "Send the CONNECT frame to the broker.", "meaning": "CONNECTED"}],
         "evidence": [{"label": "answer", "snippet": "CONNECTED"}], "cwe": 306,
         "endpoints": [{"protocol": "http", "host": HOST, "path": "ws"}], "service": "STOMP over WebSocket",
         "payload": "CONNECT\naccept-version:1.2\n\n^@", "remediation": "**Require a login.**",

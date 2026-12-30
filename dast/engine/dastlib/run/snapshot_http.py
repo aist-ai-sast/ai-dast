@@ -39,6 +39,35 @@ def host_probe_url(raw_host, default_scheme="https"):
     return urllib.parse.urlunsplit((parsed_url.scheme or default_scheme, parsed_url.netloc, "/", "", ""))
 
 
+#: How often and how far apart curl asks an address again before it counts as silent, so that a lost packet or
+#: a service restarting is not taken for a target that is down.
+ANSWER_RETRIES = 3
+ANSWER_RETRY_SECONDS = 5
+ANSWER_TIMEOUT_SECONDS = 10
+#: What curl's `%{http_code}` says when no HTTP response arrived.
+_NO_RESPONSE = "000"
+
+
+def unanswered_addresses(addresses):
+    """Those of `addresses` that return no HTTP response at all; any status, an error page included, is an answer.
+
+    Only an address that states `http` or `https` is asked: silence over HTTP says nothing about another service.
+    """
+    silent = []
+    for address in sorted(addresses):
+        if urllib.parse.urlsplit(address).scheme not in ("http", "https"):
+            continue
+        status = kernel_mod.sh(
+            ["curl", "-sk", "-m", str(ANSWER_TIMEOUT_SECONDS), "--retry", str(ANSWER_RETRIES),
+             "--retry-delay", str(ANSWER_RETRY_SECONDS), "--retry-connrefused",
+             "-o", "/dev/null", "-w", "%{http_code}", host_probe_url(address)],
+            timeout=(ANSWER_RETRIES + 1) * (ANSWER_TIMEOUT_SECONDS + ANSWER_RETRY_SECONDS),
+        )
+        if status == _NO_RESPONSE:
+            silent.append(address)
+    return silent
+
+
 def security_headers_from_response(raw_headers):
     headers_by_name = {}
     for header_line in raw_headers.splitlines():

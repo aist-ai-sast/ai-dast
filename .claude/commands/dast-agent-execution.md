@@ -114,7 +114,7 @@ You execute one prepared DAST assignment under the authority and scenario contra
 - Which hosts this job may contact is answered by `dast job scope_hosts`, `dast job scope_roots` and
   `dast job excluded_hosts`, read by the rule in `.claude/commands/checks/.support/scope.md`.
   `authority.engagement_boundary` is background for your reasoning, never the scope itself: `in_scope` is what
-  the run was armed with and the related assets it accepted, `production` the production addresses its findings
+  the run was armed with, the related assets it accepted and the addresses it re-tests findings at, `production` the production addresses its findings
   are re-tested at, `excluded` the target's exclude list.
 - The pre-tool guard refuses a call that names an excluded host and says why; continue the assignment
   elsewhere.

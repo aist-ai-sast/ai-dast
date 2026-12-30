@@ -2,27 +2,46 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dastlib.domain.check_result_models import VerdictStatus
-from dastlib.domain.domain_base import ArtifactModel, Count, Identifier, Text
+from dastlib.domain.domain_base import ArtifactModel, Count, Identifier, Text, TraitsEnum
+from dastlib.domain.queue_card_fields import CardPlace, FieldKind, on_card
 from dastlib.domain.queue_descriptor_models import Affordance
 from dastlib.domain.queue_presentation_models import QueuePresentation, QueueRowPresentation, QueueTokenSplit
 from dastlib.integration_contract import DastRunState
 
 
-class QueueAction(StrEnum):
+@dataclass(frozen=True)
+class ActionTraits:
+    """What the engine asks about a queue command, answered where the command is declared."""
+
+    #: Whether it acts on one queue item; any other acts on the run as a whole.
+    names_item: bool
+    #: Whether it settles a queue item without covering it. `store_control` maps each such command to a job status.
+    leaves_uncovered: bool = False
+    #: Whether a run that has ended still accepts it.
+    after_end: bool = False
+
+
+class QueueAction(TraitsEnum):
     """What one operator command does to a run's queue."""
 
-    PAUSE = "pause"
-    RESUME = "resume"
-    EDIT = "edit"
-    CANCEL = "cancel"
-    DELAY = "delay"
-    ANNOTATE = "annotate"
+    traits: ActionTraits
+
+    PAUSE = "pause", ActionTraits(names_item=False)
+    #: Releasing a pause neither restarts an ended run nor authorises work, and a hold left standing would stop
+    #: whoever reads the ledger next.
+    RESUME = "resume", ActionTraits(names_item=True, after_end=True)
+    EDIT = "edit", ActionTraits(names_item=True)
+    CANCEL = "cancel", ActionTraits(names_item=True, leaves_uncovered=True)
+    DELAY = "delay", ActionTraits(names_item=True, leaves_uncovered=True)
+    RERUN = "rerun", ActionTraits(names_item=True)
+    ANNOTATE = "annotate", ActionTraits(names_item=False)
 
 
 class QueueReceiptStatus(StrEnum):
@@ -73,17 +92,6 @@ class QueueRowStatus(StrEnum):
     QUESTION_WAITING = "question-waiting"
 
 
-#: Commands that name one queue item; the others act on the run as a whole.
-ITEM_ACTIONS = (QueueAction.RESUME, QueueAction.EDIT, QueueAction.CANCEL, QueueAction.DELAY)
-
-#: Commands that settle a queue item without covering it. `store_control` maps each to a job status.
-DISPOSITION_ACTIONS = (QueueAction.CANCEL, QueueAction.DELAY)
-
-#: The one command a run that has ended still accepts. Releasing a pause neither restarts the run
-#: nor authorises work, and a hold left standing would stop whoever reads the ledger next.
-FROZEN_ACTIONS = (QueueAction.RESUME,)
-
-
 def mutations_frozen(lifecycle) -> bool:
     """Whether this run's lifecycle refuses queue mutations.
 
@@ -93,9 +101,9 @@ def mutations_frozen(lifecycle) -> bool:
     return DastRunState(lifecycle).terminal
 
 
-def lifecycle_allows(action, *, frozen) -> bool:
-    """Whether the command path accepts this action at this lifecycle."""
-    return not frozen or action in FROZEN_ACTIONS
+def lifecycle_allows(affordance, *, frozen) -> bool:
+    """Whether the command path accepts what this affordance name sends at this lifecycle."""
+    return not frozen or affordance in [action for action in QueueAction if action.traits.after_end]
 
 
 class QueueState(StrEnum):
@@ -141,8 +149,8 @@ class QueueCommand(QueueMutation):
     def addressed(self):
         if not self.reason.strip() or not self.request_id.strip():
             raise ValueError("reason and request_id must be nonblank")
-        if (self.action in ITEM_ACTIONS) != bool(self.item_id):
-            raise ValueError(f"only {'/'.join(ITEM_ACTIONS)} require item_id")
+        if self.action.traits.names_item != bool(self.item_id):
+            raise ValueError(f"only {'/'.join(row for row in QueueAction if row.traits.names_item)} require item_id")
         if (self.action is QueueAction.EDIT) != (self.changes is not None):
             raise ValueError("edit requires changes; other commands do not accept changes")
         if self.action is QueueAction.EDIT and not self.changes.model_dump(exclude_none=True):
@@ -155,30 +163,24 @@ class QueueCommand(QueueMutation):
 class HoldKind(StrEnum):
     """Why a run is holding, and therefore what the hold stops.
 
-    An operator pause is the only one the engine mints, and the only one that stops anything: a run is
-    stopped when a person stopped it. The other two were engine holds that waited for someone to act,
-    which an unattended run has nobody to do; they remain here because ledgers written before they
-    were removed still carry them and must stay readable.
+    Either stops the whole queue, and only a person releases it.
     """
 
     OPERATOR = "operator"
-    #: No longer minted. Read-only, for ledgers that predate its removal.
-    RECONCILIATION = "reconciliation"
-    #: No longer minted: exhausted publication retries settle the job instead of holding the run.
-    PUBLICATION = "publication"
+    #: Placed by the engine where the target's `checks.on_target_unavailable` asks for a pause.
+    TARGET_UNAVAILABLE = "target-unavailable"
 
 
 class QueueHold(ArtifactModel):
     model_config = ConfigDict(frozen=False)
 
     hold_id: Identifier[Text]
-    actor: Text
-    reason: Text
-    created_at: Text
-    released_at: Text = ""
-    released_by: Text = ""
+    reason: on_card(Text, CardPlace.PAUSE, "Reason")
+    actor: on_card(Text, CardPlace.PAUSE, "Paused by")
+    created_at: on_card(Text, CardPlace.PAUSE, "Paused at")
+    released_at: on_card(Text, CardPlace.PAUSE, "Released at") = ""
+    released_by: on_card(Text, CardPlace.PAUSE, "Released by") = ""
     kind: HoldKind = HoldKind.OPERATOR
-    job_id: Identifier[Text] = ""
 
 
 class RunAnnotation(ArtifactModel):
@@ -297,6 +299,8 @@ class WorkSubject(BaseModel):
     #: written. The reasoning, the evidence and the report are not here: this page is for steering,
     #: and they are published where they belong.
     conclusion: str = ""
+    #: What an `inconclusive` verdict lacked, as its author stated it; empty on any other.
+    blocking_precondition: list[str] = []
 
 
 class QueueSession(BaseModel):
@@ -359,10 +363,12 @@ class QueueRow(BaseModel):
     work_subjects: list[WorkSubject] = []
     #: A job's most recently registered session rows, one per session and child agent; `session_count`
     #: counts them all and `cost_usd` and `tokens` add them all up. Empty for a row that is not a job.
-    sessions: list[QueueSession] = []
-    session_count: int = 0
+    sessions: on_card(list[QueueSession], CardPlace.ATTEMPTS, "Attempts", kind=FieldKind.SESSIONS) = []
+    session_count: on_card(int, CardPlace.ATTEMPTS, "Sessions") = 0
     cost_usd: float = 0.0
-    tokens: QueueTokenSplit = QueueTokenSplit()
+    tokens: on_card(QueueTokenSplit, CardPlace.ATTEMPTS, "Tokens", kind=FieldKind.TOKENS) = QueueTokenSplit()
+    #: The jobs of this queue that name this one as their parent.
+    dependent_jobs: on_card(list[str], CardPlace.ASSIGNMENT, "Dependent jobs") = []
 
 
 class QueueContinuation(BaseModel):

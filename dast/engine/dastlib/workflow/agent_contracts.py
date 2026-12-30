@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from typing import Any
 
 from dastlib.domain import agent_execution_models as execution_models
+from dastlib.domain.authorship import withheld_fields
+from dastlib.domain.finding_models import FINDING_BY_KIND
 from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import AgentContractName, LaunchMode
 from dastlib.scan_launch import CANDIDATE_REPAIR, DRAFT_REPAIR, RESULT_REPAIR
@@ -15,11 +18,6 @@ from dastlib.workflow import (
     agent_result_publication as result_publication_mod,
 )
 from dastlib.workflow.agent_result_models import AgentResultApplicator
-from dastlib.workflow.agent_result_policy import (
-    CHECK_WITHHELD_VERDICT_FIELDS,
-    DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
-    REVIEW_OWNED_VERDICT_FIELDS,
-)
 
 
 @dataclass(frozen=True)
@@ -64,10 +62,14 @@ class AgentContract:
     #: offered the field.
     writes_draft: bool = False
 
-    #: Payload fields this contract does not accept. Declared here so the schema the agent is given and
-    #: the applicator that drops them read one answer — the same reason `withheld_result_fields` exists,
-    #: applied a level down, where a payload model is shared with the stored artifact and cannot simply
-    #: drop the field. A result carrying one is settled by dropping the field and announcing the drop.
+    #: The payload fields the host states from the job's prepared context, or None. They choose which payload model
+    #: the schema offers, and fill the answer before it is validated.
+    stated_payload: Callable[[execution_models.AgentExecutionInput], Mapping[str, Any]] | None = None
+
+    #: Payload fields this contract does not accept, read from the marks its result model's fields carry
+    #: (`authorship.stated_by`) when the registry is built. The schema the agent is given and the applicator
+    #: that drops them read this one answer. A result carrying one is settled by dropping the field and
+    #: announcing the drop.
     withheld_payload_fields: tuple[str, ...] = ()
 
     #: Where a session corrects a refused answer: the result itself, or the files it left beside it.
@@ -88,8 +90,12 @@ class AgentContract:
         itself starts outlives it anyway, because it is not confined, and is a resource the run created."""
         return self.prepares_services and launch_mode == LaunchMode.UNATTENDED
 
-    def result_schema(self, launch_mode=LaunchMode.UNATTENDED, assignment=None):
-        """The exact schema an agent under this contract is handed for `assignment` in a run launched this way.
+    def host_payload(self, packet) -> Mapping[str, Any]:
+        """What the host states in the payload of the job `packet` was built for."""
+        return self.stated_payload(packet) if self.stated_payload and packet is not None else {}
+
+    def result_schema(self, launch_mode=LaunchMode.UNATTENDED, packet=None):
+        """The exact schema an agent under this contract is handed with `packet`, in a run launched this way.
 
         One expression, because what the agent is offered and what the applicator keeps are one claim:
         composed at the call site instead, the schema could quietly stop withholding a field while every
@@ -102,7 +108,8 @@ class AgentContract:
             self.withheld_payload_fields,
             outcomes=() if delegating else execution_models.SETTLING_OUTCOMES,
             withhold_models=() if self.waits_in_session(launch_mode) else (SessionWait,),
-            assignment=assignment,
+            assignment=packet.assignment if packet is not None else None,
+            stated=self.host_payload(packet),
         )
 
     def withheld_result_fields(self, launch_mode=LaunchMode.UNATTENDED) -> tuple[str, ...]:
@@ -121,6 +128,16 @@ class AgentContract:
             )
             if not permitted
         )
+
+
+def _stated_report(packet):
+    """What the verdict already settled about its report: which kind it is, and its grade."""
+    kind, severity = (input_models.ReportContext.handed(packet, name) for name in ("report_kind", "severity"))
+    if kind is None or severity is None:
+        raise ValueError("the report's prepared context states no kind or no severity")
+    model = FINDING_BY_KIND[kind]
+    graded = model.model_construct(**model.graded(severity))
+    return {"kind": kind.value, "finding": graded.model_dump(mode="json", exclude_unset=True)}
 
 
 AGENT_CONTRACTS = {
@@ -189,7 +206,6 @@ AGENT_CONTRACTS = {
         context_model=input_models.CheckContext,
         result_model=execution_models.CheckResult,
         applicator=result_publication_mod.CHECK_APPLICATOR,
-        withheld_payload_fields=CHECK_WITHHELD_VERDICT_FIELDS,
         mandatory=(
             "exact_assignment",
             "prepared_resources",
@@ -227,8 +243,6 @@ AGENT_CONTRACTS = {
             "prepared_resources",
             "skill_catalog",
         ),
-        # A discovery session reports a candidate as a proposed check, which joins the run's waiting questions.
-        withheld_payload_fields=DISCOVERY_WITHHELD_PAYLOAD_FIELDS,
         optional=("recon", "change", "recorded_results"),
         resolved_fields=(
             "stand",
@@ -268,7 +282,6 @@ AGENT_CONTRACTS = {
         context_model=input_models.ProdvalContext,
         result_model=execution_models.ProdvalResult,
         applicator=result_publication_mod.PRODVAL_APPLICATOR,
-        withheld_payload_fields=CHECK_WITHHELD_VERDICT_FIELDS,
         mandatory=("source_verdict_evidence", "validation_asset"),
         resolved_fields=("stand", "target_host", "env_rules", "auth_methods", "account_refs", "capabilities"),
         allow_new_jobs=True,
@@ -279,9 +292,8 @@ AGENT_CONTRACTS = {
         context_model=input_models.RetestContext,
         result_model=execution_models.CheckResult,
         applicator=result_publication_mod.RETEST_APPLICATOR,
-        withheld_payload_fields=REVIEW_OWNED_VERDICT_FIELDS,
-        mandatory=("finding", "address", "prepared_resources"),
-        optional=("original", "callback"),
+        mandatory=("finding", "addresses", "prepared_resources"),
+        optional=("original", "callback", "production"),
         resolved_fields=(
             "stand", "target_host", "env_rules", "component_type", "auth_methods", "account_refs", "sources",
             "source_pin", "depends_on", "capabilities",
@@ -294,9 +306,9 @@ AGENT_CONTRACTS = {
         context_model=input_models.ReportContext,
         result_model=execution_models.ReportResult,
         applicator=result_publication_mod.REPORT_APPLICATOR,
+        stated_payload=_stated_report,
         allow_new_jobs=True,
         allow_operation=False,
-        withheld_payload_fields=("tracker_record", "prod_status"),
         mandatory=(
             "report_kind",
             "verdict",
@@ -347,7 +359,6 @@ AGENT_CONTRACTS = {
         applicator=result_publication_mod.SKILL_REVISION_APPLICATOR,
         writes_draft=True,
         result_repair=DRAFT_REPAIR,
-        withheld_payload_fields=("content",),
         mandatory=("skill", "lesson", "draft_file"),
         optional=("source_verdict", "changes", "ruling", "conflicted"),
         needs_draft=True,
@@ -402,6 +413,11 @@ AGENT_CONTRACTS = {
         allow_new_jobs=True,
         allow_scope_relations=True,
     ),
+}
+
+AGENT_CONTRACTS = {
+    name: replace(contract, withheld_payload_fields=withheld_fields(contract.result_model, AgentContractName(name)))
+    for name, contract in AGENT_CONTRACTS.items()
 }
 
 if set(AGENT_CONTRACTS) != {name.value for name in AgentContractName}:

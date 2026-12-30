@@ -1,4 +1,4 @@
-"""The plan of a re-test run: one row per finding it was launched with, each on one address."""
+"""The plan of a re-test run: one row per finding it was launched with."""
 
 from __future__ import annotations
 
@@ -37,15 +37,12 @@ class RecordedFindings:
         "source_run", "source_date", "check_id", "item", "target", "source_verdict_id")
 
     def find(self, subject: RetestSubject) -> PlanRow | None:
-        """The newest record of the finding a subject names, from the run it names when it names one.
+        """The newest record of the finding a subject names.
 
         A re-test's own record answers only when no other run holds the finding: it carries no report, and what
         it rested on is the earlier attempt rather than the finding.
         """
-        return next(
-            (row for row in self._by_id.get(subject.finding_id, ()) if subject.source_run in ("", row.source_run)),
-            None,
-        )
+        return next(iter(self._by_id.get(subject.finding_id, ())), None)
 
     @functools.cached_property
     def _by_id(self) -> dict[str, list[PlanRow]]:
@@ -80,15 +77,9 @@ class RecordedFindings:
             connection.close()
 
 
-def planned_row(subject, rows) -> PlanRow | None:
-    """The plan row made from a request, or `None` in a run that ended before it planned one."""
-    return next((row for row in rows if row.id == row_id(subject, row.target)), None)
-
-
-def row_id(subject, address):
-    """The same finding at the same address keeps its row when the plan is built again."""
-    key = "\0".join((subject.finding_id, address))
-    return f"{plan_models_mod.PlanSection.RETEST}-{hashlib.sha256(key.encode()).hexdigest()[:12]}"
+def row_id(subject):
+    """The plan row that re-tests a finding, the same whenever the plan is built."""
+    return f"{plan_models_mod.PlanSection.RETEST}-{hashlib.sha256(subject.finding_id.encode()).hexdigest()[:12]}"
 
 
 @dataclass(frozen=True)
@@ -112,13 +103,10 @@ class RetestPlanner:
         return [self._row(subject) for subject in subjects]
 
     def _row(self, subject):
-        source = self.findings.find(subject)
-        address = subject.address or (source.target if source is not None else "")
-        refusal = self._refusal(subject, source, address)
-        described = PlanRow(item=subject.title)
-        return (source or described).model_copy(update={
-            "id": row_id(subject, address),
-            "target": address,
+        source = self.findings.find(subject) or PlanRow()
+        refusal = self._refusal(subject, source)
+        return source.model_copy(update={
+            "id": row_id(subject),
             "origin": PlanRowOrigin.RETEST,
             "status": PlanRowStatus.CANNOT_PERFORM if refusal else PlanRowStatus.PENDING,
             "rationale": refusal,
@@ -127,14 +115,16 @@ class RetestPlanner:
 
     def _original_work(self, source):
         """The check and the checkout the finding came from, so its re-test can read the same ones."""
-        work = source and result_identity_mod.registered_check_source(self.runs_dir, source.source_run, source.check_id)
+        work = result_identity_mod.registered_check_source(self.runs_dir, source.source_run, source.check_id)
         return {"skill": work.skill, "repository": work.repository} if work else {}
 
-    def _refusal(self, subject, source, address):
-        if source is None and not subject.title:
-            return f"no recorded finding {subject.finding_id!r} on this host; send the finding itself to re-test it"
-        if not address:
-            return "the finding is recorded against no address; name the one to re-test it at"
+    def _refusal(self, subject, source):
+        if not source.source_run:
+            return f"no recorded finding {subject.finding_id!r} on this host"
+        return next((refusal for address in (source.target, *subject.addresses)
+                     if (refusal := self._address_refusal(address))), "")
+
+    def _address_refusal(self, address):
         if not host_scope_mod.canonical_host(address):
             return f"{address!r} is not one address a client can reach"
         declared = dict(enumerate(address for _asset, address in self.spec.declared_addresses()))

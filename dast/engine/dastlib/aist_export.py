@@ -30,6 +30,7 @@ from dastlib.domain.aist_envelope import ExclusionCode, Refusal
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.launch_models import HostResolution
 from dastlib.domain.report_models import FindingDisplayStatus
+from dastlib.domain.retest_models import RetestAnswer
 from dastlib.domain.workflow_models import DerivedQueueName
 from dastlib.findings import (
     aist_validation as aist_validation_mod,
@@ -189,22 +190,10 @@ def _render_impact(impact):
     return "\n".join(f"- {line}" for line in impact)
 
 
-def _render_steps(steps):
-    """Render structured reproduction steps as Markdown."""
-    lines = []
-    for index, step in enumerate(steps, start=1):
-        if isinstance(step, dict):
-            action = step.get("action", "")
-            request = step.get("request", "")
-            expect = step.get("expect", "")
-            lines.append(f"{index}. {action}")
-            if request:
-                lines.append(f"   Request: `{request}`")
-            if expect:
-                lines.append(f"   Expected: {expect}")
-        else:
-            lines.append(f"{index}. {step}")
-    return "\n".join(lines)
+def _published_steps(steps):
+    """The reproduction steps as the importing platform stores them; it decides how each part is shown."""
+    published = set(finding_models_mod.ReproductionStep.model_fields)
+    return [step.model_dump(include=published) for step in steps]
 
 
 def curated_finding_to_generic(finding, verdict):
@@ -251,7 +240,7 @@ def assemble_finding(
     if finding.impact is not None:
         assembled["impact"] = _render_impact(finding.impact)
     if finding.steps_to_reproduce is not None:
-        assembled["steps_to_reproduce"] = _render_steps(finding.steps_to_reproduce)
+        assembled["steps_to_reproduce"] = _published_steps(finding.steps_to_reproduce)
 
     # The engine's own report is not linked: the finding's reader is outside the network that serves it.
     assembled["references"] = "\n".join(str(reference) for reference in finding.references or [])
@@ -726,12 +715,11 @@ def report_format():
                 "section is where that fact lives."
             ),
             "retests_in": (
-                "A run launched to re-test findings publishes `retests` beside an empty `findings`: one row per "
-                "finding and address, with the caller's `finding_id`, `status` "
-                f"({', '.join(sorted(RETEST_STATUSES))}), the `reasoning`, what a partial fix closed (`fixed_part`), "
-                "where the finding was found, and whether it was found on production and re-tested elsewhere "
-                "(`awaits_production`)."
+                "A run launched to re-test findings publishes `retests` beside an empty `findings`, one row per "
+                "finding; `retest_fields` states each field. A `status` is one of "
+                f"{', '.join(sorted(RETEST_STATUSES))}."
             ),
+            "retest_fields": {name: field.description for name, field in RetestAnswer.model_fields.items()},
         },
         "vocabularies": {
             "severity": list(finding_models_mod.GRADES),
@@ -741,12 +729,7 @@ def report_format():
             "prod_status": "Published as a tag rather than as an envelope field. The engine sets it from the run's "
             "recorded production verdict; a stated one is kept only by a run that names no production address.",
         },
-        "fields": aist_envelope_mod.contract(
-            {
-                finding_models_mod.ReportKind.CURATED: finding_models_mod.CuratedFinding,
-                finding_models_mod.ReportKind.INCONCLUSIVE: finding_models_mod.InconclusiveFinding,
-            }
-        ),
+        "fields": aist_envelope_mod.contract(finding_models_mod.FINDING_BY_KIND),
     }
 
 

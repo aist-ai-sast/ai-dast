@@ -15,7 +15,6 @@ from dastlib.integration_contract import DastRetestRequest
 from dastlib.run import snapshot_runtime as snapshot_runtime_mod
 from dastlib.run.retest_admission import RetestAdmission, RetestRefused
 from dastlib.run.retest_planning import RetestPlanner
-from dastlib.workflow.retested_finding import with_its_report
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,15 +43,10 @@ class RetestLaunch:
         self._refuse_other_scope(request)
         target = request.target or context.target
         admission = self._admission(target, request.run_id, context)
-        environment = admission.admit(
+        environment = admission.environment(
             subjects,
             tier=request.tier or (admitted.tier if admitted else ""),
             stand=request.stand or (admitted.stand if admitted else ""),
-        )
-        layout = self.runtime.layout
-        subjects = tuple(
-            with_its_report(subject, row, runs_dir=layout.runs_dir, reports_dir=layout.reports_dir)
-            for subject, row in zip(subjects, admission.planner.rows(subjects), strict=True)
         )
         return replace(
             request, retest=subjects, run_id=request.run_id or self._new_run_id(target, environment),
@@ -77,8 +71,7 @@ class RetestLaunch:
 
     @staticmethod
     def _agreed(request, recorded):
-        asked = [subject.model_dump(exclude={"finding"}) for subject in request.retest]
-        if asked and asked != [subject.model_dump(exclude={"finding"}) for subject in recorded.retest]:
+        if request.retest and list(request.retest) != list(recorded.retest):
             raise RetestRefused("the findings to re-test cannot change after run creation")
         return tuple(recorded.retest)
 

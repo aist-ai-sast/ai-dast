@@ -53,6 +53,7 @@ from dastlib.workflow.store_core import (
 )
 from dastlib.workflow.store_owed import WorkflowOwedWorkMixin
 from dastlib.workflow.store_persistence import WorkflowPersistenceMixin
+from dastlib.workflow.store_rerun import WorkflowRerunMixin
 from dastlib.workflow.store_scope import WorkflowScopeMixin
 from dastlib.workflow.store_transitions import WorkflowTransitionsMixin
 
@@ -67,7 +68,7 @@ def record_operator_issue(runs_dir, run_id, action, *, redactor):
 
 
 class WorkflowStore(WorkflowPersistenceMixin, WorkflowTransitionsMixin, WorkflowScopeMixin,
-                    WorkflowControlMixin, WorkflowOwedWorkMixin, WorkflowQueueProjectionMixin,
+                    WorkflowControlMixin, WorkflowRerunMixin, WorkflowOwedWorkMixin, WorkflowQueueProjectionMixin,
                     WorkflowOperationMixin):
     """The sole writer of the job ledger, and the reader that projects a run's status."""
 

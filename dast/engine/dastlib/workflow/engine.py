@@ -52,6 +52,7 @@ from dastlib.workflow import (
     scenario_steps as scenario_steps_mod,
     stage_execution as stage_execution_mod,
     store as workflow_store_mod,
+    target_availability,
 )
 from dastlib.workflow.store_core import job_is_due
 from dastlib.workflow.store_transitions import CLAIM_REFUSALS
@@ -183,7 +184,7 @@ def _close_phase(store, run_id, phase, remaining, invoked_at, callables, facts, 
     )
     if held is not None:
         return held
-    if phase == run_phases.PHASES[-1]:
+    if phase == RunPhase.TEARDOWN:
         return _done_decision(store, run_id, phase, performed)
     _announce_next_phase(store, run_id, phase, callables)
     return None
@@ -197,16 +198,20 @@ def _gate_decision(store, run_id, phase, performed, *, closing, operations_only,
     if operations_only:
         return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, wait_reason=WaitReason.NO_OPERATION_READY)
     if not closing and store.queue_blocked(run_id):
-        return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=phase,
-                        wait_reason=WaitReason.OPERATOR_HOLD,
-                        reasons=("operator hold: new work is paused",),
-                        performed=tuple(performed))
+        return _paused_decision(run_id, phase, store.ledger(run_id).standing_pauses).model_copy(
+            update={"performed": tuple(performed)})
     return None
+
+
+def _paused_decision(run_id, phase, holds):
+    return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=phase,
+                    wait_reason=WaitReason.OPERATOR_HOLD,
+                    reasons=tuple(f"{hold.kind} hold: {hold.reason}" for hold in holds))
 
 
 def _enter_closing_phase(store, run_id, callables, performed):
     current = _known_phase(run_id, store.strict_state(run_id).phase)
-    closing_phase = run_phases.PHASES[-1]
+    closing_phase = RunPhase.TEARDOWN.value
     if current == closing_phase:
         return
     status = callables[ANNOUNCE_PHASE](closing_phase)
@@ -820,6 +825,7 @@ def _phase_work(
         return gated
     _engine_operation(callables, RECONCILE_BACKLOG)
     _engine_operation(callables, WITHDRAW_REPORTS)
+    store.settle_unanswered_reruns(run_id, research_over=not run_phases.admits_research(phase))
     jobs = _agent_jobs(store, run_id, phase, closing=closing)
     publication = _publication_decision(store, run_id, phase, jobs)
     if publication is not None:
@@ -832,6 +838,9 @@ def _phase_work(
         return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=phase, wait_reason=WaitReason.RETRY_BACKOFF,
                         reasons=("retry delayed by the durable retry policy",),
                         job_ids=tuple(job.job_id for job in waiting_for_retry))
+    unavailable = None if closing else target_availability.pause_if_unavailable(store, run_id)
+    if unavailable is not None:
+        return _paused_decision(run_id, phase, (unavailable,))
     wave = _wave_work_if_owed(
         store, run_id, phase, jobs, closing=closing, callables=callables, performed=performed
     )

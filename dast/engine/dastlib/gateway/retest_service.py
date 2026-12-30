@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from dastlib.integration_contract import ContractErrorCode, DastContractError, DastRetestRequest
 from dastlib.registry import targets as targets_mod
-from dastlib.run.retest_admission import RetestAdmission, RetestEnvironment, RetestRefused, RetestUnconfirmed
+from dastlib.run.retest_admission import RetestAdmission, RetestEnvironment, RetestRefused
 from dastlib.run.retest_planning import RetestPlanner
 from dastlib.run.retest_preview import RetestPreview
 
@@ -22,9 +22,7 @@ class RetestService:
     def environment(self, request: DastRetestRequest, parameters) -> RetestEnvironment:
         """The environment the run would prepare; a request the target cannot serve is refused here."""
         try:
-            return self._admission(parameters).admit(request.findings, tier=request.tier, stand=request.stand)
-        except RetestUnconfirmed as unconfirmed:
-            raise DastContractError(ContractErrorCode.POLICY_DENIED, str(unconfirmed)) from unconfirmed
+            return self._admission(parameters).environment(request.findings, tier=request.tier, stand=request.stand)
         except RetestRefused as refused:
             raise DastContractError(ContractErrorCode.INVALID_REQUEST, str(refused)) from refused
 

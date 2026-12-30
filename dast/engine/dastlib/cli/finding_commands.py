@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from dastlib.domain.analysis_models import ORIGIN_AUTHORED, ORIGINS
 from dastlib.domain.check_result_models import PRODVAL_PREFIX, VerdictStatus
+from dastlib.domain.finding_models import GRADES, FindingSeverity
 from dastlib.domain.plan_models import CHECK_STATUSES
 from dastlib.findings import mutation_runtime as mutation_runtime_mod
 
@@ -20,6 +22,13 @@ class FindingCommandServices:
     triage_board_write: Callable
 
 
+def _severity(text):
+    severity = FindingSeverity.model_validate_json(text)
+    if not severity.label:
+        raise argparse.ArgumentTypeError(f"`label` must be one of {', '.join(GRADES)}")
+    return severity
+
+
 def configure_check(parser):
     parser.add_argument("--run-id", dest="run_id", default="")
     parser.add_argument("--target", required=True)
@@ -29,6 +38,10 @@ def configure_check(parser):
     parser.add_argument("--reasoning", default="")
     parser.add_argument("--evidence-seqs", dest="evidence_seqs", default="")
     parser.add_argument("--evidence-files", dest="evidence_files", default="")
+    parser.add_argument(
+        "--severity", type=_severity, default=None,
+        help=f"JSON object with {', '.join(FindingSeverity.model_fields)}; the finding's report needs a label",
+    )
     parser.add_argument(
         "--check-id",
         dest="check_id",

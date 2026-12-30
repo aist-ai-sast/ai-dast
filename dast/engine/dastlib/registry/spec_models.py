@@ -631,10 +631,17 @@ class Build(OpenSpecModel):
     )
 
 
-class Checks(StrictClosedSpecModel):
-    """How many checks one run of this target populates.
+class TargetUnavailablePolicy(StrEnum):
+    """What a run does when an address its remaining work needs stops answering."""
 
-    Declared on the base spec because every scenario populates a worklist. This is a target's own
+    CONTINUE = "continue"
+    PAUSE = "pause"
+
+
+class Checks(StrictClosedSpecModel):
+    """How many checks one run of this target populates, and what it does when the target stops answering.
+
+    Declared on the base spec because every scenario populates a worklist. `max_per_run` is a target's own
     override of the organisation default (`org.yaml` `checks.max_per_run`); absent, that default — and
     failing it, the engine's built-in — applies. A single run overrides both through its
     `integration.parameters` `max_per_run` launch parameter.
@@ -644,6 +651,9 @@ class Checks(StrictClosedSpecModel):
     #: discovery leads together. The limit outranks the floor: overflow, floor rows included, waits
     #: for a later run, whose plan derives the rows again.
     max_per_run: int | None = Field(default=None, ge=1)
+    #: `pause` holds the whole queue until an operator resumes it. For a target the tests themselves can take
+    #: down, or one that a person has to bring back.
+    on_target_unavailable: TargetUnavailablePolicy = TargetUnavailablePolicy.CONTINUE
 
 
 class TrackerAssets(StrictClosedSpecModel):

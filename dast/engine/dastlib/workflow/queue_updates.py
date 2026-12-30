@@ -31,9 +31,11 @@ from dastlib.workflow.errors import JobConflict, JobInvalid
 
 def _answered(jobs, queue_name, results):
     """Each completed job of this queue whose verdict still owes the work, with that verdict and what the work takes
-    from others now. It is up to date when that is what it was raised for."""
+    from others now. It is up to date when that is what it was raised for. One that failed is among them
+    once its verdict was given anew, which leaves it raised for nothing."""
     for job in jobs:
-        if job.queue_name != queue_name or job.status != JobStatus.COMPLETED:
+        ended = job.status == JobStatus.COMPLETED or job.status == JobStatus.FAILED and job.raised_for is None
+        if job.queue_name != queue_name or not ended:
             continue
         identity = results.identity_of(result_identity.job_result_address(job))
         verdict = results.select(verdict_id=identity) if identity else None
@@ -67,6 +69,8 @@ class _DerivedQueue:
     #: The audit requirement that must hold for this run to owe the queue at all. `None` means always,
     #: which is the answer for every queue a scenario does not gate.
     gated_by: AuditRequirement | None = None
+    #: The other queues whose answers on a verdict this queue's work on it is written from.
+    written_from: tuple[DerivedQueueName, ...] = ()
 
 
 _QUEUE_JOBS = {
@@ -79,7 +83,8 @@ _QUEUE_JOBS = {
         gated_by=AuditRequirement.PROD_VALIDATION),
     DerivedQueueName.REPORT: _DerivedQueue(
         JobPurpose.REPORT, RunPhase.AUDIT, "Author the queued report for {item}", AgentContractName.REPORT,
-        (RequiredOutput.FINDINGS_INPUTS,)),
+        (RequiredOutput.FINDINGS_INPUTS,),
+        written_from=(DerivedQueueName.VERIFY, DerivedQueueName.PRODVAL)),
 }
 #: Every derived queue, from the vocabulary that declares them — not from the table above, which is
 #: hand-written. Derived from the table, a member added to `DerivedQueueName` and not to it was absent
@@ -102,6 +107,18 @@ if set(_QUEUE_JOBS) != set(DerivedQueueName):
         "every derived queue needs one declared job shape: "
         f"{sorted(str(name) for name in set(_QUEUE_JOBS) ^ set(DerivedQueueName))}"
     )
+
+
+def work_resting_on(jobs, answered_by, verdict_ids):
+    """The derived jobs about these verdicts whose work rests on what `answered_by` says about them.
+
+    All of them rest on the check that gave the verdict; on a derived job, only those written from its queue.
+    """
+    return [
+        job for job in jobs if job.queue_name in _QUEUE_JOBS and job.source_verdict_id in verdict_ids
+        and (answered_by.queue_name not in _QUEUE_JOBS
+             or answered_by.queue_name in _QUEUE_JOBS[job.queue_name].written_from)
+    ]
 
 
 def owed_queues(runs_dir, run_id, scenario, spec):
@@ -238,15 +255,15 @@ class QueueUpdater:
 
     @staticmethod
     def _unsettled_before_report(ledger, results):
-        """The verdicts whose verification or production re-test is still open.
+        """The verdicts whose verification or production re-test is still open, or which are being answered again.
 
         A report is written from both, as phase order gives the normal path; a verdict that verification
         refutes then owes no report at all.
         """
         return {
             results.identity_of(result_identity.job_result_address(job)) for job in ledger.jobs
-            if job.queue_name in (DerivedQueueName.VERIFY, DerivedQueueName.PRODVAL) and job.handed_out_again
-        }
+            if job.queue_name in _QUEUE_JOBS[DerivedQueueName.REPORT].written_from and job.handed_out_again
+        } | {verdict_id for job in ledger.jobs for verdict_id in job.answers_again}
 
     def planned(self, run_id, ledger, queue_name, *, report_tracker_required=False, results=None):
         """Unmaterialized derived obligations, using the same constructor as explicit admission."""

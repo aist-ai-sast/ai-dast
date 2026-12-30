@@ -140,16 +140,25 @@ class AgentResultApplication:
     def _with_host_fields(self, decision, raw):
         """`raw` with what the host knows better than the session, and why a drafted body is not among it, or "".
 
-        The host reads the text a session wrote from its draft.
+        The contract names the fields the job's packet settles, and the host reads the text a session wrote from
+        its draft.
         """
         from dastlib.workflow.agent_contracts import contract_for
 
         contract = contract_for(decision.agent_contract)
         if not isinstance(raw, dict) or not isinstance(raw.get("payload"), dict):
             return raw, ""
-        if not contract.writes_draft or raw.get("outcome") != AgentOutcome.COMPLETED:
+        if raw.get("outcome") != AgentOutcome.COMPLETED:
             return raw, ""
         filled, fault = copy.deepcopy(raw), ""
+        if contract.stated_payload is not None:
+            payload = filled["payload"]
+            packet = agent_execution_models.AgentExecutionInput.model_validate_json(decision.agent_input)
+            for name, value in contract.host_payload(packet).items():
+                merges = isinstance(value, dict) and isinstance(payload.get(name), dict)
+                payload[name] = {**payload[name], **value} if merges else value
+        if not contract.writes_draft:
+            return filled, ""
         try:
             filled["payload"]["content"] = GrowthStore(self.layout.runs_dir, decision.run_id).drafted(
                 decision.job_id, decision.work_order.skill)

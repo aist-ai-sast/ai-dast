@@ -21,6 +21,8 @@ from dastlib.domain import (
     verify_artifact_models,
     workflow_models,
 )
+from dastlib.domain.authorship import stated_by
+from dastlib.domain.domain_base import Bullets
 from dastlib.domain.operation_models import DelegatedOperationRequest, OperationPolicy, OwnedOperation, SessionWait
 from dastlib.domain.target_context_models import EnvRules
 from dastlib.domain.workflow_models import AgentOutcome  # declared beside the job results that record it
@@ -79,12 +81,12 @@ class AgentAssignment(_ClosedModel):
 class AgentEngagementBoundary(_ClosedModel):
     """Where this job may send traffic, stated to the agent before it acts.
 
-    `in_scope` is what the run was armed with and the related assets it accepted, plus — for a
-    production-validation job only — the production address that job re-tests a finding at. `production`
-    is every production address the run's findings are re-tested at: no job but the one validating there
-    tests one, and none is ever excluded. `excluded` is the target's `exclude` list, which no work of this
-    run targets (`.claude/commands/checks/.support/scope.md` states the contact it allows). An `in_scope` or
-    `production` host outranks any `excluded` entry.
+    `in_scope` is what the run was armed with, the related assets it accepted and the addresses it re-tests findings
+    at, plus the production a production validation or a re-test checks. `production` is every production address the
+    run's findings are re-tested at: only the job validating there and a re-test test one, and none is ever excluded.
+    `excluded` is the target's `exclude` list, which no work of this run targets
+    (`.claude/commands/checks/.support/scope.md` states the contact it allows). An `in_scope` or `production` host
+    outranks any `excluded` entry.
     """
 
     in_scope: list[str] = Field(default_factory=list)
@@ -318,6 +320,15 @@ class VerifyPayload(_ClosedModel):
     #: Members as a `Literal`, for `ValidationOutcome.outcome`'s reason.
     ruling: Literal[VerifyRuling.CONFIRMED, VerifyRuling.FALSE_POSITIVE, VerifyRuling.NEEDS_MORE]
     decision: analysis_models.DecisionTrace | None = None
+    blocking_precondition: Bullets = Field(
+        default=[],
+        description=check_result_models.RecordedCheckResult.model_fields["blocking_precondition"].description,
+    )
+    severity: finding_models.FindingSeverity | None = Field(
+        default=None, description="Your grade of what still stands, which the report is published with. `CONFIRMED` "
+        "states `label`, `cvss_vector` and `score`; `NEEDS-MORE` states `label` alone, as the realistic estimate; "
+        "`FALSE-POSITIVE` states none.",
+    )
 
 
 class TrackerRecord(_ClosedModel):
@@ -327,17 +338,16 @@ class TrackerRecord(_ClosedModel):
 
 
 class CuratedReportPayload(_ClosedModel):
-    kind: Literal[finding_models.ReportKind.CURATED]
+    #: The source verdict's status decides it; the host states it before the result is validated.
+    kind: stated_by(Literal[finding_models.ReportKind.CURATED])
     finding: finding_models.AuthoredFinding[finding_models.CuratedFinding]
-    decision: analysis_models.DecisionTrace | None = None
-    tracker_record: TrackerRecord | None = None
+    tracker_record: stated_by(TrackerRecord | None) = None
 
 
 class InconclusiveReportPayload(_ClosedModel):
-    kind: Literal[finding_models.ReportKind.INCONCLUSIVE]
+    kind: stated_by(Literal[finding_models.ReportKind.INCONCLUSIVE])
     finding: finding_models.AuthoredFinding[finding_models.InconclusiveFinding]
-    decision: analysis_models.DecisionTrace | None = None
-    tracker_record: TrackerRecord | None = None
+    tracker_record: stated_by(TrackerRecord | None) = None
 
 
 class SkillLesson(_ClosedModel):
@@ -597,7 +607,7 @@ class SkillRevisionPayload(_ClosedModel):
     one model answer and a revision usually changes a few lines of it, and the host reads the body from there.
     """
 
-    content: str
+    content: stated_by(str)
     addressed: list[str] = Field(min_length=1)
     #: Everything the source verdicts teach, so the auditor can tell a technique weighed from one overlooked.
     techniques: list[SkillTechnique]
@@ -639,7 +649,7 @@ class ResearchResult(_AgentExecutionResult):
 def closed_json_schema(
     model: type[BaseModel], withhold: Iterable[str] = (), withhold_payload: Iterable[str] = (),
     *, outcomes: Iterable[str] = (), withhold_models: Iterable[type[BaseModel]] = (),
-    assignment: AgentAssignment | None = None,
+    assignment: AgentAssignment | None = None, stated: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the generation schema with every model-shaped object closed recursively.
 
@@ -652,17 +662,24 @@ def closed_json_schema(
     that legitimately still reads the field. `outcomes` narrows the outcomes the schema offers.
     `withhold_models` drops one alternative of a union wherever it is offered. `assignment` is what the packet
     tells the agent it owes: the schema demands a row for each requirement and each verdict in it, and the
-    applicator checks that none repeats. A field or outcome the contract refuses cannot be composed at all.
+    applicator checks that none repeats. `stated` is what the host states in this job's payload: a payload
+    model that fixes one of those fields to another value is not offered, and neither is a field of a nested
+    object the host fills. A field or outcome the contract
+    refuses cannot be composed at all.
     """
     schema = model.model_json_schema()
     _withhold_envelope(schema, withhold, outcomes)
     requirements, slots = (assignment.validation_requirements, assignment.result_slots) if assignment else ((), ())
     _demand_requirements(schema, tuple(row.id for row in requirements))
     _demand_verdicts(schema, tuple(dict.fromkeys(row.check_id for row in slots)))
-    withheld_refs = {f"#/$defs/{withheld.__name__}" for withheld in withhold_models}
-    for withheld in withhold_models:
-        schema.get("$defs", {}).pop(withheld.__name__, None)
-    payload_fields = tuple(withhold_payload)
+    definitions = schema.get("$defs", {})
+    withheld_names = {withheld.__name__ for withheld in withhold_models}
+    withheld_names.update(name for name, part in definitions.items() if _contradicts(part, stated or {}))
+    withheld_refs = {f"#/$defs/{name}" for name in withheld_names}
+    for name in withheld_names:
+        definitions.pop(name, None)
+    filled = (value for value in (stated or {}).values() if isinstance(value, Mapping))
+    payload_fields = (*withhold_payload, *(name for part in filled for name in part))
 
     def close(value) -> None:
         if isinstance(value, Mapping):
@@ -728,6 +745,13 @@ def _demand_verdicts(schema, check_ids) -> None:
     verdict["properties"]["check_id"]["enum"] = list(check_ids)
     schema["$defs"][CheckPayload.__name__]["properties"]["results"].update(
         minItems=len(check_ids), maxItems=len(check_ids))
+
+
+def _contradicts(part, stated) -> bool:
+    """Whether a model's schema fixes a field the host states to a value other than the stated one."""
+    properties = part.get("properties", {})
+    return any("const" in properties.get(name, {}) and properties[name]["const"] != value
+               for name, value in stated.items())
 
 
 def _drop_alternatives(value, withheld_refs) -> None:

@@ -84,12 +84,13 @@ single exemption from the IP check, and it starts nothing.
 **R5 — An integrator never declares its own authorisation.** `observed`
 Permitted networks, permitted targets and policy are written by the operator at registration.
 *If it breaks:* a caller widens its own access.
-A re-test that names a tier, production included, asks to be tested there, and naming it is the permission: the
-operator ruled that no second setting gates it. It widens nothing else — the permitted target, its exclusions and
-that tier's own rules still bind, and an address on production without the tier named is refused, unless
-production is the target's own default tier.
-*Checked by:* no request field may set or alter permissions; `run/retest_admission.py` refuses a production address
-whose tier the request leaves out.
+A re-test reaches the production its target declares without naming it, by operator ruling: the declaration is the
+permission, and the request's note may leave production out. An address the request names joins the run. It widens
+nothing else: the target's exclusions refuse an address, an off-limits environment refuses the run, and the run works
+under the narrowest rules among the environments it prepares or joins. Production reached beside a prepared stand is
+not counted: what a re-test may do there is stated in its contract.
+*Checked by:* no request field may set or alter permissions; `run/retest_admission.py` refuses an excluded address and
+an off-limits environment.
 
 **R6 — Wire dictionaries cross the boundary only through explicit adapters.** `observed`
 Everything past the boundary exchanges typed values.
@@ -246,7 +247,7 @@ named host no address serves is that asset at another place; any other host no a
 beside them, owed no asset's floor; a host the target excludes is refused, whoever names it. Neither has to
 name anything. Naming a host is not an authorisation in R5's sense: the target a run is armed against, its
 exclusions and the integrator's permitted targets stay what the operator registered, and no request field
-changes them. Naming a tier for a re-test is the one permission a request carries (R5).
+changes them.
 An operator-input gate is the one thing the mode
 answers, and every such gate declares the policy key an unattended run reads, so an unattended run passes the
 operator-confirmation gate from the approval its integrator registered (`stand_confirmation.mode`) — a

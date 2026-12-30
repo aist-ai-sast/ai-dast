@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import BeforeValidator
+from pydantic import BeforeValidator, Field
 
 from dastlib.domain.domain_base import (
     ArtifactModel,
@@ -81,10 +81,13 @@ class DecisionFlowStep(ArtifactModel):
 
 
 class DecisionTrace(ArtifactModel):
-    verdict: Text = ""
-    summary: Text = ""
-    flow: Rows[DecisionFlowStep] = []
-    conclusion: Text = ""
+    """What was tried, what it showed and why that settles the verdict."""
+
+    verdict: Text = Field(default="", description="The status the trace explains.")
+    summary: Text = Field(default="", description="In a sentence or two, what was asked and how it was answered.")
+    flow: Rows[DecisionFlowStep] = Field(
+        default=[], description="The actions that led to the answer, in order, each with what it showed.")
+    conclusion: Text = Field(default="", description="Why those answers settle the verdict; more than its status word.")
     #: The four above are written whenever the caller named them, empty or not: a `conclusion` present and empty
     #: is a trace the audit reads as inadequate, which is the finding. These two say nothing when blank.
     origin: OmitWhenBlank[Text] = ""

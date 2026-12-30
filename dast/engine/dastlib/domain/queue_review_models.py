@@ -7,7 +7,8 @@ from typing import Literal
 
 from pydantic import Field
 
-from dastlib.domain.domain_base import ArtifactModel, Count, Rows, Text, Texts
+from dastlib.domain.domain_base import ArtifactModel, Count, Rows, Text, Texts, TraitsEnum
+from dastlib.domain.queue_presentation_models import CardDisplay
 
 
 class QuestionDecision(StrEnum):
@@ -26,16 +27,19 @@ class QuestionGrounds(StrEnum):
     COVERAGE = "coverage"
 
 
-class ReviewOutcome(StrEnum):
-    """What became of one subject a review decided, in the order a reader is shown them."""
+class ReviewOutcome(TraitsEnum):
+    """What became of one subject a review decided, in the order a reader is shown them, each with how its group on
+    the review's card opens. The checks a review added are read first; the rest is opened on demand."""
 
-    ADDED = "added"
-    WAITING = "waiting"
-    REFUSED = "refused"
-    NOT_NEEDED = "not-needed"
-    MERGED = "merged"
-    SEPARATE = "separate"
-    DISPUTED = "disputed"
+    traits: CardDisplay
+
+    ADDED = "added", CardDisplay.OPEN
+    WAITING = "waiting", CardDisplay.CLOSED
+    REFUSED = "refused", CardDisplay.CLOSED
+    NOT_NEEDED = "not-needed", CardDisplay.CLOSED
+    MERGED = "merged", CardDisplay.CLOSED
+    SEPARATE = "separate", CardDisplay.CLOSED
+    DISPUTED = "disputed", CardDisplay.CLOSED
 
 
 class QuestionReview(ArtifactModel):

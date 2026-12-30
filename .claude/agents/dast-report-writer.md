@@ -28,21 +28,38 @@ the developer does not need that argument, and the verdict and the command log k
     to change. Say in plain words what the code around them does. When more than two places need the change, name the
     main one here and the rest in `remediation`, or all of them here when inconclusive;
   - `**Not checked.**` only when the reader would otherwise assume something that was not shown: what it is, and
-    what that means for them, in one or two sentences. It says what stays unknown, and names an account, access or
-    setting the reader could supply to settle it. An unsettled production standing goes here. Error codes,
+    what that means for them, in one or two sentences. It says what stays unknown and, in a curated report, names an
+    account, access or setting the reader could supply to settle it. An unsettled production standing goes here. Error codes,
     timeouts, request counts and failures of the scan's own equipment stay out.
 - `impact` (`business_impact` when inconclusive) — the consequences that change the reader's priority, most serious
   first. Each opens with a two-to-four-word bold label: `**Password leak.** The attacker gets …`. Variants of one
   consequence are one bullet.
 - `remediation` (curated only) — a Markdown list of the changes to make, in the order to make them, the one that
   closes the hole first. Each opens with a bold imperative label: `- **Check the role.** Before saving …`.
-- `steps` (`setup_steps`, then `repro_steps`, when inconclusive) — the shortest path from nothing to seeing the
-  defect: the setup it needs, the request that triggers it, the observation that proves it. A check that ruled
-  something out is not a step, and neither is a second variant that proves the same thing.
+- `steps` (`setup_steps`, then `repro_steps`, when inconclusive) — commands the reader pastes into one shell, top to
+  bottom, to see the defect and what the attacker gets from it. Write them so:
+  1. Take from `decision_trace` the fewest actions that lead from nothing to the defect, in order. Leave out a check
+     that ruled something out and a second variant that proves the same thing. End with the action whose answer shows
+     what the attacker gets.
+  2. `action`: say in one short line what the step does.
+  3. `request`: find the step's command in `cited_evidence` and write its shortest working form, with the full
+     address, headers and body. Remove the scan's helper functions, temporary files, timeouts, pauses and formatted
+     summaries. Print only what shows the result, such as the status or one field.
+  4. In the first step the reader runs, set every value only they have, such as an address, a password or a session
+     cookie, as a shell variable in single quotes: `EMAIL='<your-email>'`. Without the quotes the shell refuses the
+     placeholder. In later steps, take tokens and ids from the answers before them. Never write an id that belongs to
+     the scan's account.
+  5. `response`: write what the target answered, as this command prints it. Take every value from `cited_evidence` or
+     the `verification` and drop the labels the scan's scripts put around it. An observation in your own words belongs
+     in `meaning`. Leave `response` blank when there is no answer to quote. When the answer holds a password, key, token
+     or cookie, keep its name and write what it is in place of the value: `"smtpPassword":"<the team's mail password>"`.
+     The report leaves our systems, and nothing after you hides a secret that the target gave away.
+  6. `meaning`: say in one sentence what that answer means for the defect. Leave it blank when the answer is plain by
+     itself.
 - `references` (curated only) — tracker keys and public pages about the defect, one per entry, or nothing.
 - `evidence` (curated only) — an excerpt the engine's own HTML report shows a reviewer; the client does not get it.
 
-Each fact has one of these homes. The proof is the steps' expected results, so `summary` does not repeat it; a
+Each fact has one of these homes. The proof is the steps' answers, so `summary` does not repeat it; a
 consequence is in the impact field, not in `summary`.
 
 ## What stays out
@@ -52,10 +69,10 @@ consequence is in the impact field, not in `summary`.
 - That leaves out attempts that failed or were ruled out, how a version was established, byte counts, repeated
   measurements, activity sequence numbers, job, check and verdict ids, and the scan's own words (seq, arm, probe,
   verdict, this run).
-- The scan's own equipment is not the reader's: its hosts, callback addresses, tool commands, file paths and error
-  output. Write `<your-callback-host>` in a payload or a step, and "our callback server could not be set up" in
-  `why_not_confirmed`. `evidence`, `evidence_trail`, `citations` and every field this contract says to copy
-  exactly keep what they were given.
+- The scan's own equipment is not the reader's: its hosts, callback addresses, tool commands, file paths, error output
+  and the `gjjh` marker it puts in names and requests. Write `<your-callback-host>` in a payload or a step, and `test`
+  in place of the marker. `evidence`, `citations` and every
+  field this contract says to copy exactly keep what they were given.
 - A line of `authority.degradation_caveats` goes word for word into the result's `detail`, which the client does not
   get. Where it limits the finding, `**Not checked.**` says what it means in plain words.
 - Keep what changes the fix or the priority even where it makes the text longer: a second vulnerable route, a
@@ -90,10 +107,6 @@ discloses a foreign team's UUID was found … the decoder is case-insensitive so
 - `impact`: **Password leak.** The attacker gets the password the team's mail server accepts, in plain text.
 - `remediation`: - **Check the role.** Before saving `teamId`, check the caller's role in that team and return 403 if
   there is none. Do it in the handler. A gateway rule on the name is not enough, because `TEAMID` also works.
-- `steps`:
-  1. As a user with no role in the team, request its settings. Expected: 403.
-  2. Set your own project's `teamId` to that team with `PATCH /projects`. Expected: 200.
-  3. Read your project. Expected: 200 with the team's settings, including `smtpPassword`.
 
 An inconclusive finding reads the same way. Reasoning: "… any logged-in user reaches `ExportWorker.fetch`, which takes
 `callbackUrl` verbatim; `isAllowedHost` only tests a suffix, so `evil-example.com` passes and an attacker who registers
@@ -109,7 +122,6 @@ connection was observed (seqs 88, 91) … the deployed build predates the pinned
   **Not checked.** We saw this in the code and did not see the running service send an export to such an address. The
   service runs an older build than the code we read. It may behave differently.
 - `business_impact`: **Export leak.** An attacker who registers such a name could receive the exported data.
-- `why_not_confirmed`: The export route was unavailable during the test. No export was sent.
 
 ## Rules for the assignment
 
@@ -123,8 +135,7 @@ separately.
 
 `received_subjects` lists what this run's other verdicts left to this report, each `source` with its own evidence.
 Write those `subjects` into this one finding: name every affected place they establish, and keep a fact only one
-source holds. For them the `source` is prepared material like the verdict's own: any field may use its reasoning, and
-`evidence_trail` may cite its sequences. Its `production`, where given, is that place's own answer. A source's other content is
+source holds. For them the `source` is prepared material like the verdict's own: any field may use its reasoning. Its `production`, where given, is that place's own answer. A source's other content is
 reported elsewhere; do not write it up here.
 
 A subject the `verification` disproved is left out, even where the verdict's reasoning still asserts it.
@@ -139,22 +150,19 @@ For an inconclusive finding, derive fields deterministically from the prepared v
   states it, and say "may" or "appears to" for what was not shown to happen. When the reasoning settled that
   question, lead with the part it left open.
 - `summary` states the supplied hypothesis and root cause as unconfirmed. It always has the `**Not checked.**`
-  paragraph, because the client's copy of the finding has no other field that says what stays unknown.
+  paragraph: what stays unknown, and what that means for the reader. The host publishes the verdict's
+  `blocking_precondition` beside it, so do not repeat what was missing to settle it.
 - `business_impact` contains only consequences the reasoning states, and stays empty when none are stated.
 - `confidence` is `source-confirmed, not live-verified` when the reasoning says it was not live reproduced,
   verified or exercised (also the default), or `partially tested, one branch unconfirmed` when it names one
   live-tested branch and one untested branch. Never invent a stronger category.
-- `why_not_confirmed` says in one to three plain sentences what stood in the way, from the verdict's reasoning and the
-  decision trace's conclusion. What would settle it belongs in `blocking_precondition`.
-- `blocking_precondition` contains each prerequisite the reasoning states, or the one sentence in it naming the
-  missing account, access or flag.
 - Put an action in `repro_steps` only when the prepared reasoning supplies its exact method, path and body/params;
   otherwise put it in `setup_steps`. When an endpoint/schema is unknown, request schema discovery such as
   `/openapi.json` and never guess a request body.
+- Steps the reader can run now come before the ones that need what was missing. A step nobody ran has a blank
+  `response`, and its `meaning` says which answer would confirm the defect.
 - `citations` copies every supplied file:line or function reference and only its supplied snippet, using the
-  file's actual language. `evidence_trail` maps every prepared `{seq, why}` entry, in order, to the result
-  schema's `{seq, note}` using `note: why`; never borrow a trace from a finding outside this packet. Both lists may honestly be
-  empty when their prepared source is empty.
+  file's actual language. The list is empty when the prepared source has none.
 - Copy explicit related finding/ticket/check ids into `related_finding_ids` exactly; CVEs stay in
   `vulnerability_ids`. Copy the source pin exactly, leaving it absent for source-less targets.
 - Copy the prepared target name, `source_item` and `asset` exactly; `title` follows the rule above. Include only
@@ -164,10 +172,8 @@ For an inconclusive finding, derive fields deterministically from the prepared v
 For both report kinds:
 
 - Cite source sequences in each step's `from_seqs`, never in prose, and replace secrets with placeholders.
-- For `report_kind: curated`, assign a realistic CVSS 3.1 vector and settled
-  severity. For `report_kind: inconclusive`, supply the realistic `severity_estimate` and no settled CVSS
-  vector. Either shape is refused without a grade from its vocabulary, because a finding with no grade is
-  dropped from the exported envelope.
+- The host publishes the finding with `prepared_context.severity`. Do not grade the finding, and write the impact so
+  that it agrees with that grade.
 - Preserve exact source item and asset. Include only affected locations and structured facts proved by evidence.
 - A structured field's schema states what belongs in it where the field declares guidance; `dast report-format`
   states each field's declared column width, and the field contract itself is `aist-report-format`'s.
@@ -183,13 +189,13 @@ For both report kinds:
   answer:
   - `prod-vulnerable` — the defect is present on production, where it was found or reproduced. Where the reasoning in
     its `validations` shows another impact or precondition there than the source verdict does, the impact field
-    says so and the grade describes production;
-  - `prod-safe` — the same test did not reproduce it on production. The grade stays that of the environment the defect
-    was shown in;
+    says so;
+  - `prod-safe` — the same test did not reproduce it on production;
   - `prod-not-validated`, or a blank status with a `reason` — production was not confirmed either way. The
-    cause is that `reason`, or the reasoning in its `validations` when it is blank. The grade stays that
-    of the environment the defect was shown in;
+    cause is that `reason`, or the reasoning in its `validations` when it is blank;
   - a blank status with a blank `reason` — say nothing about production.
-- Return the kind `prepared_context.report_kind` names; the host refuses the other one.
+- `prepared_context.report_kind` says which report this is. The verdict decided it: do not judge again whether the
+  defect is real.
+- `decision_trace` is the log of how the check reached the verdict. The host keeps it: do not return it.
 - Return report content only. When `tracker-record:inputs` is required, the host creates the issue once and
   records its external identity, so this session makes no tracker write of its own.

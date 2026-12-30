@@ -2,35 +2,20 @@
 
 from __future__ import annotations
 
+from pydantic import Field
+
 from dastlib.domain.check_result_models import VerdictStatus
-from dastlib.domain.domain_base import ArtifactModel, Flag, Mapping, Text
+from dastlib.domain.domain_base import ArtifactModel, Rows, Text, Texts
 
 
 class RetestSubject(ArtifactModel):
-    """One finding a re-test run is asked about."""
+    """One finding a re-test run is asked about. What it is and where it was found, this engine has on record."""
 
-    #: The id this engine exported the finding under (`unique_id_from_tool`); its answer carries it back.
-    finding_id: Text = ""
-    #: The run that reported it; blank takes the latest one.
-    source_run: Text = ""
-    #: Where to re-test it; blank keeps the address it was found at.
-    address: Text = ""
-    #: What the requester knows about the fix: context for the check, never authority.
-    note: Text = ""
-    #: The finding as it was exported, for one this host's run history does not hold.
-    finding: Mapping = {}
-
-    @property
-    def title(self) -> str:
-        return str(self.finding.get("title") or "")
-
-    @property
-    def found_at(self) -> str:
-        """The first address the requester's finding names, or blank when it names none.
-
-        A report this host stored lists its endpoints in parts; its verdict holds the address.
-        """
-        return next((address for address in self.finding.get("endpoints") or () if isinstance(address, str)), "")
+    #: `unique_id_from_tool` in the export; the answer carries it back.
+    finding_id: Text = Field(default="", description="the id the finding was exported under")
+    addresses: Texts = Field(default=[], description="where to check it; without them, where it was found")
+    #: Context for the check, never authority.
+    note: Text = Field(default="", description="what is known about the fix, and any place not to test")
 
     @classmethod
     def requested(cls, rows) -> tuple[RetestSubject, ...]:
@@ -41,30 +26,31 @@ class RetestSubject(ArtifactModel):
             unknown = not isinstance(row, dict) or set(row) - set(cls.model_fields)
             if unknown or not isinstance(row.get("finding_id"), str) or not row["finding_id"].strip():
                 raise ValueError(f"each finding needs a finding_id and only {', '.join(sorted(cls.model_fields))}")
-            finding = row.get("finding", {})
-            if not isinstance(finding, dict):
-                raise ValueError("`finding` must be the exported finding object")
-            endpoints = finding.get("endpoints", [])
-            if not isinstance(finding.get("title", ""), str) or not isinstance(endpoints, list) or not all(
-                    isinstance(address, str) for address in endpoints):
-                raise ValueError("a finding's `title` is text and its `endpoints` are a list of addresses")
+            addresses = row.get("addresses", [])
+            if not isinstance(addresses, list) or not all(
+                    isinstance(address, str) and address.strip() for address in addresses):
+                raise ValueError("a finding's `addresses` are a list of addresses")
         return tuple(cls.model_validate(row) for row in rows)
+
+
+class AddressAnswer(ArtifactModel):
+    """What a re-test says about one address of the finding."""
+
+    address: Text = ""
+    #: As `RetestAnswer.status`.
+    status: Text = ""
 
 
 class RetestAnswer(ArtifactModel):
     """What the run says about one finding it was asked about, as its report carries it in `retests`."""
 
-    finding_id: Text = ""
-    #: Where it was re-tested.
-    address: Text = ""
-    #: Where it was found.
-    found_at: Text = ""
-    #: Whether it was found on production and re-tested elsewhere, so production is still unanswered.
-    awaits_production: Flag = False
+    finding_id: Text = Field(default="", description="The id the caller asked about.")
+    addresses: Rows[AddressAnswer] = Field(
+        default=[], description="Each `address` it was checked at, with the `status` seen there.")
     #: What `FindingDisplayStatus.of` returns: a display status, or the verdict's own status where it has none.
-    status: Text = ""
-    reasoning: Text = ""
-    fixed_part: Text = ""
+    status: Text = Field(default="", description="What became of the finding as a whole.")
+    reasoning: Text = Field(default="", description="What was tested and seen, as Markdown for the finding's reader.")
+    fixed_part: Text = Field(default="", description="What a partial fix closed; blank for any other answer.")
 
     @property
     def answered(self) -> bool:

@@ -16,6 +16,7 @@ from dastlib.domain import (
     runbook_artifact_models,
 )
 from dastlib.domain.agent_execution_models import SkillAuditPayload
+from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.workflow_models import (
     AgentContractName,
     EventLevel,
@@ -54,6 +55,7 @@ from dastlib.workflow.agent_result_evidence import (
     prepare_discovery,
     prepare_verification,
     refresh_production_status,
+    refuse_incomplete_regrade,
     refuse_unproven_retest,
     reserved_revisions,
     store_redacted_json,
@@ -290,9 +292,9 @@ def _apply_change(context, payload, _prepared):
     return AppliedContractResult()
 
 
-def _prepared_check(context, payload, _additional_scope):
+def _prepared_verdicts(context, payload, *, graded=()):
     """Validate the verdicts and resolve the revisions they replace, before any write."""
-    validate_check_payload(context.layout.runs_dir, context.run_id, context.job, payload.results)
+    validate_check_payload(context.layout.runs_dir, context.run_id, context.job, payload.results, graded=graded)
     for entry in payload.results:
         try:
             check_publication_mod.validate_check(
@@ -308,11 +310,23 @@ def _prepared_check(context, payload, _additional_scope):
     return reserved_revisions(context.decision.agent_input, payload.results)
 
 
-def _prepared_retest(context, payload, additional_scope):
+def _prepared_check(context, payload, _additional_scope):
+    """The verifier grades what a check confirms, so the check grades only what it leaves open."""
+    return _prepared_verdicts(context, payload, graded=(VerdictStatus.INCONCLUSIVE,))
+
+
+def _prepared_prodval(context, payload, _additional_scope):
+    """The source verdict's grade stands for production unless the re-test states another."""
+    for entry in payload.results:
+        refuse_incomplete_regrade(entry.verdict)
+    return _prepared_verdicts(context, payload)
+
+
+def _prepared_retest(context, payload, _additional_scope):
     """A re-test closes a finding or says what of it remains, so its answer is held to more than a check's."""
     for entry in payload.results:
         refuse_unproven_retest(entry.verdict, entry.decision)
-    return _prepared_check(context, payload, additional_scope)
+    return _prepared_verdicts(context, payload, graded=(VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE))
 
 
 def _apply_check(context, payload, prepared):
@@ -415,14 +429,7 @@ def _apply_verify(context, payload, prepared):
 
 
 def _prepared_report(context, payload, _additional_scope):
-    validate_report(
-        context.layout,
-        context.run_id,
-        context.job,
-        payload,
-        context.redactor,
-        context.decision.agent_input,
-    )
+    validate_report(context.job, payload, context.redactor)
 
 
 def _apply_report_result(context, payload, _prepared):
@@ -614,9 +621,8 @@ CHANGE_APPLICATOR = AgentResultApplicator(_prepared_change, _apply_change)
 CHECK_APPLICATOR = AgentResultApplicator(_prepared_check, _apply_check)
 DISCOVERY_APPLICATOR = AgentResultApplicator(_prepared_discovery_result, _apply_discovery_result)
 VERIFY_APPLICATOR = AgentResultApplicator(_prepared_verify, _apply_verify)
-#: Every verdict-authoring contract applies through `_apply_check`; a re-test's answer is prepared by its own
-#: stricter check.
-PRODVAL_APPLICATOR = AgentResultApplicator(_prepared_check, _apply_check)
+#: Every verdict-authoring contract applies through `_apply_check`; what its answer must state is its own.
+PRODVAL_APPLICATOR = AgentResultApplicator(_prepared_prodval, _apply_check)
 RETEST_APPLICATOR = AgentResultApplicator(_prepared_retest, _apply_check)
 REPORT_APPLICATOR = AgentResultApplicator(_prepared_report, _apply_report_result)
 CLOSE_APPLICATOR = AgentResultApplicator(prepared_close, _apply_close)

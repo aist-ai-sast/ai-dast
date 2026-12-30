@@ -44,7 +44,7 @@ def test_curated_finding_dataclass_preserves_existing_json_shape(isolated_dast):
             {
                 "action": "Open the logged snapshot command trail",
                 "request": "Open the run report Command log for the linked sequence.",
-                "expect": "The linked sequence is rendered under the finding step.",
+                "meaning": "The linked sequence is rendered under the finding step.",
                 "from_seqs": [1],
             }
         ],

@@ -65,6 +65,16 @@ def production_environment(spec):
     return tier, environment
 
 
+def on_production_host(spec, address) -> bool:
+    """Whether `address` is on a host that the target declares for its production tier alone, on any port or scheme.
+
+    Asked of an address nothing has tested yet; whether a verdict's target is on production is
+    `ProductionSurface.holds`. A host merely below a production domain is not, as stands are routinely there.
+    """
+    tier = production_environment(spec)[0]
+    return bool(tier) and {place[0] for place in spec.environments_on_host(address)} == {tier}
+
+
 def production_surface(spec, tested=None):
     """The production addresses `spec` declares, mapped against the addresses a run `tested`."""
     environment = production_environment(spec)[1]

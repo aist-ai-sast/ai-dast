@@ -59,7 +59,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
             hypothesis="initial hypothesis",
             reasoning="initial reasoning",
             evidence_seqs="1,2",
-            evidence_files="",
+            evidence_files="", severity=None,
             check_id="AUTHN",
         )
     )
@@ -72,7 +72,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
             hypothesis="updated hypothesis",
             reasoning="updated reasoning",
             evidence_seqs="3",
-            evidence_files="",
+            evidence_files="", severity=None,
             check_id="AUTHN",
         )
     )
@@ -85,7 +85,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
             hypothesis="novel hypothesis",
             reasoning="novel reasoning",
             evidence_seqs="4",
-            evidence_files="",
+            evidence_files="", severity=None,
             check_id="AGENT-novel",
         )
     )
@@ -98,7 +98,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
             hypothesis="novel hypothesis 2",
             reasoning="novel reasoning 2",
             evidence_seqs="5",
-            evidence_files="",
+            evidence_files="", severity=None,
             check_id="AGENT-novel",
         )
     )
@@ -114,7 +114,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
             hypothesis="tls hypothesis",
             reasoning="tls reasoning",
             evidence_seqs="6",
-            evidence_files="",
+            evidence_files="", severity=None,
             check_id="NET-prodstand-tls",
         )
     )
@@ -124,7 +124,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
     assert len(rows) == 3, f"a check_id on a different item superseded an unrelated row: {rows}"
     floor_row = next(row for row in rows if row["check_id"] == "AUTHN")
     extra_row = next(row for row in rows if row["check_id"] == "AGENT-novel")
-    # The whole row, not three of its keys. `_check_result_record` names eight keyword arguments, and a model
+    # The whole row, not three of its keys. `_check_result_record` names its keyword arguments, and a model
     # accepts a mis-keyed one where the dataclass refused it — so `reasoning=args.hypothesis` would leave one field
     # blank, write a stray key, and pass every per-key assertion that does not name it.
     assert floor_row.pop("publication")["revision"] == 2
@@ -138,6 +138,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
         "reasoning": "updated reasoning",
         "evidence_seqs": "3",
         "evidence_files": "",
+        "severity": None,
         "check_id": "AUTHN",
     }
     assert extra_row.pop("publication")["revision"] == 2
@@ -151,6 +152,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
         "reasoning": "novel reasoning 2",
         "evidence_seqs": "5",
         "evidence_files": "",
+        "severity": None,
         "check_id": "AGENT-novel",
     }
 
@@ -263,7 +265,7 @@ def test_check_with_check_id_auto_marks_matching_plan_row_done(isolated_dast):
             hypothesis="",
             reasoning="",
             evidence_seqs="",
-            evidence_files="",
+            evidence_files="", severity=None,
             check_id="AUTHZ-cross-tenant",
         )
     )
@@ -301,7 +303,7 @@ def test_check_identity_allows_a_human_label_but_rejects_an_unassigned_asset(iso
             hypothesis="",
             reasoning="rejected the forged header",
             evidence_seqs="",
-            evidence_files="",
+            evidence_files="", severity=None,
             check_id="agent-owned-check",
         ))
 
@@ -341,7 +343,7 @@ def test_prodval_accepts_only_the_armed_controlled_write_production_asset(isolat
             hypothesis="",
             reasoning="the forged header was tried",
             evidence_seqs="",
-            evidence_files="evidence/re-test.txt",
+            evidence_files="evidence/re-test.txt", severity=None,
             check_id=check_id,
         ))
 
@@ -391,7 +393,7 @@ def test_prodval_rejects_rechecking_a_source_verdict_already_on_production(isola
         hypothesis="",
         reasoning="source verdict was already recorded on production",
         evidence_seqs="",
-        evidence_files="",
+        evidence_files="", severity=None,
         check_id="PRODVAL-AUTHZ",
     ))
 
@@ -423,7 +425,7 @@ def test_the_verb_a_check_prints_is_what_the_holder_actually_superseded(isolated
         capsys.readouterr()
         isolated_dast.load_command("check")(Namespace(
             run_id=run_id, target="prodstand", item=item, status=status,
-            hypothesis="", reasoning="", evidence_seqs="", evidence_files="", check_id=check_id,
+            hypothesis="", reasoning="", evidence_seqs="", evidence_files="", severity=None, check_id=check_id,
         ))
         return capsys.readouterr().out
 
@@ -486,7 +488,7 @@ def _curated_finding_payload():
         "steps": [{
             "action": "authenticate",
             "request": f"curl -u admin:{SECRET} https://qa.example/api/orders/2",
-            "expect": "200",
+            "meaning": "200",
             "from_seqs": [1],
         }],
         "evidence": [{"label": "response", "snippet": f"session=1; password={SECRET}"}],
@@ -505,7 +507,6 @@ def _inconclusive_finding_payload():
         "severity_estimate": "High",
         "summary": f"The handler authenticates with {SECRET} before the tenant check.",
         "business_impact": ["Cross-tenant exposure if reachable."],
-        "why_not_confirmed": "No second tenant provisioned.",
         "citations": [{"file": "orders.py", "line": "42", "snippet": f"auth('{SECRET}')", "why": "the call"}],
         "cwe": 639,
         "endpoints": [{"protocol": "https", "host": "qa.example", "path": "api/orders/{id}"}],
@@ -535,7 +536,7 @@ def test_every_agent_written_artifact_this_layer_writes_is_redacted_before_it_la
     isolated_dast.load_command("check")(Namespace(
         run_id=run_id, target="prodstand", item="Header trust", status="safe",
         hypothesis=f"authenticated as admin:{SECRET}", reasoning=f"server echoed {SECRET}",
-        evidence_seqs="", evidence_files="", check_id="AUTHN",
+        evidence_seqs="", evidence_files="", severity=None, check_id="AUTHN",
     ))
     verdicts = _json_body(isolated_dast.history_dir / "runs" / run_id / "check_results.json")
     assert SECRET not in verdicts, "cmd_check wrote the credential into check_results.json"
@@ -605,7 +606,7 @@ def test_a_writer_says_so_when_the_credential_store_could_not_be_read(isolated_d
     capsys.readouterr()
     isolated_dast.load_command("check")(Namespace(
         run_id=run_id, target="prodstand", item="Header trust", status="safe",
-        hypothesis="h", reasoning="r", evidence_seqs="", evidence_files="", check_id="AUTHN",
+        hypothesis="h", reasoning="r", evidence_seqs="", evidence_files="", severity=None, check_id="AUTHN",
     ))
     out = capsys.readouterr().out
     assert "the credentials store could not be read" in out, out
@@ -628,7 +629,7 @@ def test_two_findings_sharing_related_ids_are_flagged_on_the_board_for_a_human(i
         path = isolated_dast.root / f"{title}.json"
         path.write_text(json.dumps({
             "target": "prodstand", "title": title, "confidence": "medium",
-                "severity_estimate": "Medium", "summary": "…", "why_not_confirmed": "…",
+                "severity_estimate": "Medium", "summary": "…",
                 "related_finding_ids": related, "cwe": 639, "source_item": title,
                 "asset": "api.example.test",
                 "endpoints": [{
@@ -770,7 +771,7 @@ def _run_with_stand(isolated_dast, run_id, *, tier, env_rules, status="vuln", as
     isolated_dast.run(
         "check", "--run-id", run_id, "--target", asset, "--item", "Cross-tenant read",
         "--check-id", "XTENANT", "--status", status,
-        "--reasoning", "a tenant read another tenant's record",
+        "--severity", '{"label": "High"}', "--reasoning", "a tenant read another tenant's record",
     )
     return run_dir
 
@@ -906,6 +907,20 @@ def test_a_report_writer_is_handed_the_production_answer_the_report_is_published
         "the same request on production was refused"]
 
 
+def test_a_report_on_a_verdict_nobody_graded_fails_as_a_job(isolated_dast):
+    """The dispatcher fails one job on this refusal; any other error ends the whole run."""
+    from dastlib.workflow.agent_input_models import AgentInputBuildError
+
+    isolated_dast.run("init")
+    run_dir = _cross_validated(isolated_dast, "ungraded-run", status="safe")
+    recorded = pathlib.Path(run_folder.check_results_file(str(run_dir.parent), run_dir.name))
+    rows = json.loads(recorded.read_text(encoding="utf-8"))
+    recorded.write_text(json.dumps([{**row, "severity": None} for row in rows]), encoding="utf-8")
+
+    with pytest.raises(AgentInputBuildError, match="carries no severity"):
+        _report_context(isolated_dast, run_dir)
+
+
 def test_a_re_test_citing_a_command_the_run_never_logged_does_not_cost_the_finding_its_report(isolated_dast):
     """The re-test is quoted beside the finding; the report is written from the finding's own evidence."""
     isolated_dast.run("init")
@@ -968,7 +983,7 @@ def test_a_re_test_naming_no_recorded_finding_keeps_the_answer_already_recorded(
     refused = isolated_dast.load_command("check")(Namespace(
         run_id="misspelt-run", target="https://live.example", item=item,
         check_id="PRODVAL-XTENANT", status="safe", hypothesis="", reasoning="refused", evidence_seqs="",
-        evidence_files="evidence/re-test.txt",
+        evidence_files="evidence/re-test.txt", severity=None,
     ))
 
     assert refused == 3 and "Cross-tenant read" in capsys.readouterr().err
@@ -987,7 +1002,7 @@ def test_a_re_test_without_evidence_does_not_change_the_published_status(isolate
     refused = isolated_dast.load_command("check")(Namespace(
         run_id="unproven-run", target="https://live.example", item="Cross-tenant read",
         check_id="PRODVAL-XTENANT", status="vuln", hypothesis="", reasoning="seen in a browser",
-        evidence_seqs="9999", evidence_files="",
+        evidence_seqs="9999", evidence_files="", severity=None,
     ))
 
     assert refused == 3 and "9999" in capsys.readouterr().err
@@ -1017,7 +1032,7 @@ def test_a_re_test_of_a_component_production_does_not_run_is_refused_rather_than
     refused = isolated_dast.load_command("check")(Namespace(
         run_id="no-counterpart-run", target="https://hooks.live.example", item="Hook read",
         check_id="PRODVAL-HOOKS", status="vuln", hypothesis="", reasoning="reproduced", evidence_seqs="",
-        evidence_files="",
+        evidence_files="", severity=None,
     ))
 
     assert refused == 3 and "address" in capsys.readouterr().err
@@ -1033,7 +1048,8 @@ def test_republishing_a_report_keeps_its_status_when_the_run_names_no_production
     isolated_dast.arm("no-prod-run", "prodstand", tier="test", env_rules="full")
     isolated_dast.run(
         "check", "--run-id", "no-prod-run", "--target", "https://qa.example", "--item", "Cross-tenant read",
-        "--check-id", "XTENANT", "--status", "vuln", "--reasoning", "a tenant read another tenant's record",
+        "--check-id", "XTENANT", "--status", "vuln", "--severity", '{"label": "High"}',
+        "--reasoning", "a tenant read another tenant's record",
     )
 
     stored = _store_curated(isolated_dast, "no-prod-run", "kept", asset="https://qa.example",

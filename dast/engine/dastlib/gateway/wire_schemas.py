@@ -31,11 +31,9 @@ class V2RetestSubjectSchema(Schema):
         unknown = RAISE
 
     finding_id = String(required=True, metadata={"description": "The `unique_id_from_tool` this engine exported."})
-    source_run = String(metadata={"description": "The run that reported it; blank takes the latest one."})
-    address = String(metadata={"description": "Where to re-test it; blank keeps the address it was found at."})
+    addresses = List(String(), metadata={
+        "description": "Where to check it, when the requester wants to say; the agent reads them as context."})
     note = String(metadata={"description": "What is known about the fix."})
-    finding = Dict(metadata={
-        "description": "The exported finding, which a finding this engine no longer has on record needs."})
 
 
 class V2RetestSchema(Schema):
@@ -44,8 +42,7 @@ class V2RetestSchema(Schema):
 
     findings = List(Nested(V2RetestSubjectSchema), required=True)
     tier = String(metadata={
-        "description": "The environment to re-test on. Naming one other than the target's default, such as "
-        "production, is the permission to test there; its own rules still bind the run."})
+        "description": "The environment to prepare for the re-test; blank takes the one the findings are on."})
     stand = String()
 
 

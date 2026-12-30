@@ -113,5 +113,6 @@ class SubjectResolver:
             status=_status(row.status),
             conclusion=kernel_mod.one_line(trace.summary or trace.conclusion, MAX_CONCLUSION_CHARS)
             if trace else "",
+            blocking_precondition=row.blocking_precondition,
         )
 

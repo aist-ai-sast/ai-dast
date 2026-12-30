@@ -175,7 +175,7 @@ def test_the_same_item_on_two_assets_keeps_two_verdict_rows(isolated_dast):
                 hypothesis="",
                 reasoning="",
                 evidence_seqs=seqs,
-                evidence_files="",
+                evidence_files="", severity=None,
                 check_id="NET-twostand-authn",
             )
         )
@@ -209,7 +209,7 @@ def test_re_recording_an_item_under_other_registered_work_keeps_both_results(iso
                 hypothesis="",
                 reasoning="",
                 evidence_seqs=seqs,
-                evidence_files="",
+                evidence_files="", severity=None,
                 check_id=check_id,
             )
         )
@@ -246,7 +246,7 @@ def test_the_same_item_under_two_assets_stays_separate_despite_different_provena
                 hypothesis="",
                 reasoning="",
                 evidence_seqs=seqs,
-                evidence_files="",
+                evidence_files="", severity=None,
                 check_id=check_id,
             )
         )

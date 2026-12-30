@@ -625,7 +625,7 @@ assets:
         # bytes, their hash, the diff — is produced by a different call than the curated one's.
         (
             "inconclusive",
-            {"severity_estimate": "High", "why_not_confirmed": "the callback never arrived"},
+            {"severity_estimate": "High"},
             "_inconclusive_",
             report_tree.INCONCLUSIVE_SUFFIX,
         ),
@@ -642,7 +642,8 @@ def test_workflow_repair_commit_recovers_the_primary_through_its_real_owner(
     run_directory = isolated_dast.arm(run_id, "cams")
     isolated_dast.run(
         "check", "--run-id", run_id, "--target", asset, "--item", source_item, "--check-id", "AUTHZ",
-        "--status", "vuln", "--reasoning", "reader-a received reader-b's sample bookmark label",
+        "--status", "vuln", "--severity", '{"label": "High"}',
+        "--reasoning", "reader-a received reader-b's sample bookmark label",
     )
 
     candidate = {

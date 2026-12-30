@@ -113,15 +113,16 @@ A **re-test** is a run asked one question about findings that were already repor
 starts only on request, with the list of findings to check, from the command line
 (`dast workflow-bootstrap --retest <file>`) or through the [integration gateway](integration-gateway.md).
 
-- The environment is prepared once for the whole list, as for any run of the target. Then each finding is
-  checked on its own, at the address it was found on or at the one the request names instead.
-- One run prepares one environment, so findings from different environments are separate requests.
+- The request names each finding by the id DAST exported it under. The finding itself comes from this host's
+  own record; one it does not hold is refused.
+- Addresses and a note from the request go to the agent as context. Without them it checks the finding as it was
+  reported, production included.
+- The environment is prepared once for the whole list, as for any run of the target: the one that serves most of
+  the addresses to check, unless the request names another. Then each finding is checked on its own.
 - There is no floor, no exploration, no discovery and no coverage figure, no new report is written, and the
   run proposes no change to the check skills.
 - Each finding is answered **fixed**, **partly fixed**, **open** or **not settled**, with the steps that let
-  a person repeat the check. At the address it was found on, the status changes on the finding itself; at
-  another address the answer is recorded for that address, and whoever asked decides what it means for the
-  original.
+  a person repeat the check and what was seen at each address it was checked at.
 - *Fixed* has to be shown: the protection answers, or what was vulnerable is gone while the rest of the
   application still answers the same client. A request that merely failed does not show it.
 - One session answers for each finding. Independent verification and production validation are not repeated:
@@ -129,10 +130,8 @@ starts only on request, with the list of findings to check, from the command lin
   still checks every answer against the command log.
 - The audit fails the run when a requested finding has no answer. A re-test that is stopped and still
   delivers its report answers for each: a finding it did not reach is *not settled*, with the reason.
-- Production is tested only when the request names it, or when it is the target's default environment. Naming
-  it is the permission.
-- A finding found on production and re-tested elsewhere is marked in the gateway's report as still unchecked
-  there.
+- On production the check keeps to production's own rules and accounts. A request that wants production left out
+  says so in the note.
 
 ## What a run leaves behind
 

@@ -1,16 +1,13 @@
-"""Backfill finding decisions from authored artifacts."""
+"""Backfill the decision traces of verdicts that carry none."""
 
 from __future__ import annotations
 
-import glob
 import os
-import re
 
-from dastlib import kernel as kernel_mod, report_tree, run_folder
+from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     check_result_models,
-    finding_models as finding_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.findings import agent_attribution as agent_attribution_mod, check_publication
@@ -52,80 +49,6 @@ def _backfill_seqs_for_verdict(evidence_seqs, asset, item, check_id, agent_index
         return flagged[:6]
     probes = agent_attribution_mod.verdict_evidence_seqs(asset, item, check_id or None, agent_index)
     return [str(seq) for seq in probes][:5]
-
-
-def _plain(markdown):
-    """The first paragraph of an authored Markdown field as text, for a trace its readers print verbatim."""
-    return re.sub(
-        r"`([^`]+)`|\*\*(.+?)\*\*",
-        lambda span: span[1] or span[2].replace("`", ""),
-        markdown.strip().split("\n\n")[0],
-    )
-
-
-def _authored_trace_from_finding(finding):
-    """Turn a curated finding report (hand-authored steps) into an authored-quality decision trace.
-    The report's numbered steps ARE a threadFlow: action=why, from_seqs=seq, expect=observed.
-    `finding` is a finding_models.CuratedFinding."""
-    flow = []
-    for step in finding.steps:
-        seqs = [seq for seq in step.from_seqs if isinstance(seq, int) or str(seq).isdigit()]
-        if not seqs:
-            continue
-        flow.append(
-            analysis_models_mod.DecisionFlowStep(
-                seq=int(seqs[0]),
-                why=_plain(step.action)[:200],
-                observed=_plain(step.expect).replace("|", " ")[:140],
-            )
-        )
-        if len(flow) >= 8:
-            break
-    if not flow:
-        return None
-    label = finding.severity.label.strip()
-    summary = _plain(finding.summary)
-    impact_line = _plain(finding.impact[0]) if finding.impact else summary
-    conclusion = (f"{label} — {impact_line}" if label else impact_line)[:280] or "confirmed"
-    return analysis_models_mod.DecisionTrace(
-        verdict=VerdictStatus.VULN,
-        summary=summary[:220],
-        flow=flow,
-        conclusion=conclusion,
-        origin=analysis_models_mod.ORIGIN_AUTHORED,
-    )
-
-
-def _authored_traces_from_reports(reports_dir, run_id, traces, results):
-    """Backfill AUTHORED traces from this run's curated finding reports (design doc §5).
-    Upgrades missing/synthesized entries; never overwrites an already-adequate authored trace."""
-    upgraded = 0
-    sidecar_glob = report_tree.finding_sidecar(reports_dir, "*", run_id + "_*")
-    for finding_path in sorted(glob.glob(sidecar_glob)):
-        finding = finding_models_mod.CuratedFinding.model_validate(kernel_mod.json_file_or_default(finding_path, {}))
-        source_item = (finding.source_item or finding.title).strip()
-        if not source_item:
-            continue
-        target = finding.target.strip()
-        key = next(
-            (
-                identity
-                for asset in (target, finding.asset)
-                if (identity := results.identity_of(check_result_models.ResultAddress(
-                    verdict_id=finding.source_verdict_id, item=source_item, target=asset,
-                )))
-            ),
-            check_publication.decision_trace_key(target, source_item),
-        )
-        existing = traces.get(key)
-        if existing and existing.is_adequate_for_finding():
-            continue  # keep the already-adequate authored trace
-        trace = _authored_trace_from_finding(finding)
-        if trace is None:
-            continue
-        traces.set(key, trace)
-        upgraded += 1
-    return upgraded
 
 
 def _first_sentence(text, limit=280):
@@ -189,36 +112,21 @@ def backfill_decisions(
     run_id,
     *,
     runs_dir,
-    reports_dir,
     history_db,
     from_reasoning=False,
     target_spec=None,
     workspace_dir="",
 ):
-    """Populate a seq-linked white-box trace for every verdict lacking an adequate one.
+    """Derive a seq-linked white-box trace for every verdict that has none, and derive anew each derived one.
 
-    Returns (authored, synthesized) — how many traces each half of the pass produced. Preserves
-    already-adequate hand-authored traces, and labels legacy ones that predate the `origin` field so
-    the report shows their provenance rather than leaving it blank.
+    Returns (authored, synthesized) — how many traces each half of the pass produced. An authored trace is kept.
 
     `target_spec` and `workspace_dir` are what the run's scenario needs to say which asset each verdict is on,
     so a trace cites the probes the audit credited. Without them every row falls to agent attribution, which
     is a trace with fewer steps rather than a trace citing the wrong ones.
     """
     traces = analysis_models_mod.DecisionTraceSet.from_dict(check_publication.load_decisions(runs_dir, run_id))
-    # Legacy hand-authored traces predate the origin field: label the adequate ones so the
-    # report/triage white-box shows an explicit "authored" provenance chip.
-    for existing_key, existing_trace in list(traces.items()):
-        if not existing_trace.origin and existing_trace.is_adequate_for_finding():
-            # `model_copy`, not `dataclasses.replace`: a trace is an artifact model. `update` also marks the
-            # field as set, so `exclude_unset` writes the label this loop exists to add.
-            traces.set(
-                existing_key,
-                existing_trace.model_copy(update={"origin": analysis_models_mod.ORIGIN_AUTHORED}),
-            )
-    # Refusing: the traces this pass resolves against these verdicts are written into `decisions.json`.
-    results = check_publication.recorded_results(runs_dir, run_id)
-    authored = _authored_traces_from_reports(reports_dir, run_id, traces, results)
+    authored = 0
     seq_meta = _activity_seq_meta(runs_dir, run_id)
     agent_index = agent_attribution_mod.agent_index(runs_dir, run_id)
     connection = history_db.connect()
@@ -230,16 +138,14 @@ def backfill_decisions(
         [(row[0], row[3]) for row in verdict_rows], target_spec=target_spec, workspace_dir=workspace_dir
     )
     if from_reasoning:
-        authored += _authored_traces_from_reasoning(runs_dir, history_db, run_id, traces, assets)
+        authored = _authored_traces_from_reasoning(runs_dir, history_db, run_id, traces, assets)
     synthesized = 0
     for target, item, status, check_id, reasoning, evidence_seqs, key in verdict_rows:
         if status not in (VerdictStatus.VULN, VerdictStatus.SAFE, VerdictStatus.INCONCLUSIVE):
             continue
         existing = traces.get(key)
-        if existing and (existing.is_adequate_for_finding() or existing.origin == analysis_models_mod.ORIGIN_AUTHORED):
-            continue  # keep adequate / hand-authored traces
-        # (re)synthesize: no trace yet, OR an old-format stub (degenerate conclusion, no provenance)
-        # gets refreshed to the new shape (origin=synthesized, observed excerpts, no status-word conclusion).
+        if existing and existing.origin != analysis_models_mod.ORIGIN_SYNTHESIZED:
+            continue
         flow = []
         for seq in _backfill_seqs_for_verdict(
             evidence_seqs, assets.get(((target or ""), (check_id or "")), ""), item, check_id, agent_index
@@ -270,32 +176,23 @@ def backfill_decisions(
         latest = analysis_models_mod.DecisionTraceSet.from_dict(check_publication.load_decisions(runs_dir, run_id))
         for key, candidate in traces.items():
             current = latest.get(key)
-            if current and current.is_adequate_for_finding():
-                if not current.origin:
-                    latest.set(
-                        key,
-                        current.model_copy(update={"origin": analysis_models_mod.ORIGIN_AUTHORED}),
-                    )
-                continue
-            if current and current.origin == analysis_models_mod.ORIGIN_AUTHORED:
-                continue
-            latest.set(key, candidate)
+            if not current or current.origin == analysis_models_mod.ORIGIN_SYNTHESIZED:
+                latest.set(key, candidate)
         check_publication.store_decision_view(runs_dir, run_id, latest.to_dict())
     return authored, synthesized
 
 
-def cmd_backfill_decisions(args, *, runs_dir, reports_dir, history_db, load_spec=None, workspace_dir=""):
+def cmd_backfill_decisions(args, *, runs_dir, history_db, load_spec=None, workspace_dir=""):
     target_name = run_folder.meta(runs_dir, args.run_id).get("target") or ""
     authored, synthesized = backfill_decisions(
         args.run_id,
         runs_dir=runs_dir,
-        reports_dir=reports_dir,
         history_db=history_db,
         from_reasoning=getattr(args, "from_reasoning", False),
         target_spec=load_spec(target_name) if (load_spec and target_name) else None,
         workspace_dir=workspace_dir,
     )
     print(
-        f"backfill-decisions {args.run_id}: {authored} authored (report/reasoning) + {synthesized} synthesized "
+        f"backfill-decisions {args.run_id}: {authored} authored (reasoning) + {synthesized} synthesized "
         f"trace(s) (already-adequate authored traces preserved)"
     )

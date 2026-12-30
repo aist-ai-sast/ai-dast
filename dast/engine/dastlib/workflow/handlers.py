@@ -511,5 +511,9 @@ TERMINAL_HANDLERS = tuple(
 STAGES = tuple(
     handler for handler in _DECLARED_HANDLERS if handler.handler_id not in TERMINAL_HANDLER_IDS
 )
+#: The stages that run once the report phase has no work left, in the dispatcher's own passes.
+REPORT_CLOSING_STAGES = tuple(
+    handler.handler_id for handler in STAGES if handler.phase == RunPhase.AUDIT and not handler.before_agent
+)
 HANDLERS_BY_ID = {handler.handler_id: handler for handler in _DECLARED_HANDLERS}
 CALLABLE_NAMES = tuple(dict.fromkeys(handler.callable_name for handler in _DECLARED_HANDLERS))

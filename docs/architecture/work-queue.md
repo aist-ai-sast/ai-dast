@@ -1,7 +1,7 @@
 # The work queue
 
 A run owes a list of work: checks it is running right now, checks it has declared but not started,
-pauses an operator placed, and leads an agent raised that the run would not accept. That whole list
+pauses that stand on it, and leads an agent raised that the run would not accept. That whole list
 is the queue. An operator reads it with `dast queue`, and an authorised external service reads and
 commands the same thing over HTTPS at `/integrations/v2/runs/{run_id}/queue`.
 
@@ -140,6 +140,7 @@ the slot it owes against production, which becomes an `outcome` once it records.
 A subject that holds a verdict carries the check's own name, the asset, the verdict's status and
 one line of the recorder's summary of the decision. An `assigned` subject carries the registered
 slot's id and the asset it is owed on, and nothing else, because there is nothing yet to report.
+An `inconclusive` verdict's subject also carries `blocking_precondition`: what was missing, in its author's words.
 Nothing is stored twice: both are read from the run's own recorded verdicts and decision traces
 when the page is projected, so a row cannot say something the run does not. The reasoning, the
 evidence and the report are not here — this page is for steering, and a full answer is published
@@ -150,7 +151,11 @@ Work that names no verdict — reconnaissance, setup, a pause, a retained lead �
 A row's `presentation.sections` are the blocks its card shows: each has a `title` and `groups`. A group has an
 optional `heading` worded like a vocabulary entry, the `total` of its entries, and `entries`; no two groups of a section
 share a heading. An entry has an `id` unique in its section, an optional `title` and labelled `facts` with a text, links
-to other rows of the queue, or both. A consumer lays them out as given. `workflow/queue_decisions.py` writes them for a
+to other rows of the queue, or both. A section may also carry a `subtitle` and `tags`. A group's `display` says how it is
+first shown: `open`, `closed`, or `note`, set apart as what a person has to act on. A group with `row_fields` shows the
+row's own fields, which the descriptor lists once under that name in `card_fields`: each with its label and how it is
+drawn. Those are declared on the row models themselves with `on_card`. A consumer lays a card out as given, and offers
+an action whose catalogue entry says `in_list: false` on the card alone. `workflow/queue_decisions.py` writes them for a
 queue review — every decision of it that was recorded, once it has finished, grouped by what became of its subject — and for a check
 or a retained lead such a review ruled on, whose one section says why it has its place.
 
@@ -270,6 +275,13 @@ requested run stop and its required cleanup still proceed. It does not stop an e
 running: the queue reads pausing while work already handed out finishes, then paused. `cancel` is
 what stops an experiment already running.
 
+The engine places a pause itself in one case: the target declares `checks.on_target_unavailable: pause`,
+and an address the waiting work needs stops answering HTTP. The addresses are asked before work is
+handed out, several times a few seconds apart. The pause names each address that did not answer, and only an
+operator lifts it. Lifted while the address is still down, it is placed again before the next handout; cancel
+the work on that address to go on without it. Any HTTP response counts as an answer, an error page or a VPN
+notice included, and an address that does not state `http` or `https` is not asked.
+
 Each pause is released individually, and lifting one does not lift the others. On a terminal run it
 releases the pause without restarting the run or authorising new work.
 
@@ -287,6 +299,18 @@ What can stop answering is access, which [the integration gateway](integration-g
 old run can start answering `UNKNOWN_RUN` or `POLICY_DENIED` long after it finished. That is
 expected, and a consumer renders it as "this run's queue is no longer available" rather than as an
 error.
+
+## Running a check again
+
+`rerun` has a completed check whose every verdict is `inconclusive` answered again, once what it lacked is there. It
+starts over in a new session. It is offered from the checks phase until the report phase starts to export and audit,
+never during cleanup, and not while work on that verdict is running.
+
+- The earlier verdict stands until a new one replaces it. If the check cannot be answered, or the run reaches cleanup
+  first, it stays, and the check is completed as before.
+- Work that rests on the verdict waits for it. Verification, the production re-test and the report are raised anew from
+  the new verdict when it owes them; a report already written is written once more.
+- Nothing asks for a second answer by itself: each one is an operator's command, on record like the others.
 
 ## Cancelling and deferring
 

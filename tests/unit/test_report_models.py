@@ -79,7 +79,7 @@ def test_reporting_models_preserve_run_and_hub_payload_shapes(isolated_dast):
         for row in run_data["verdicts"]
         if row["target"] == _SPARSE_TARGET and row["item"] == _SPARSE_ITEM
     )
-    assert sparse_verdict["decision"] == {"verdict": "safe"}
+    assert sparse_verdict["decision"] == {"verdict": "safe", "origin": "authored"}
 
     assert hub_data["engagement"] == runtime.settings.report_engagement
     hub_run = next(run for run in hub_data["runs"] if run["run_id"] == _REPORT_RUN_ID)

@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 from pydantic import AfterValidator, BaseModel, ConfigDict
 
+from dastlib.domain.queue_card_fields import CardField
 from dastlib.integration_contract import DastRunState
 
 
@@ -69,6 +70,7 @@ class Affordance(BaseModel):
 ICON_TOKENS = frozenset({
     "clock", "play", "check", "x", "ban", "forward", "pause", "bulb", "pencil", "note", "hourglass",
     "upload", "alert", "server", "list", "search", "shield", "globe", "broom",
+    "exclamation", "refresh",
 })
 
 #: Advisory emphasis only. It tells a reader where to look and never decides what a caller may do.
@@ -113,6 +115,8 @@ class ActionCatalogEntry(BaseModel):
     short_verb: str
     icon: Annotated[str, AfterValidator(_one_of(ICON_TOKENS, "icon"))]
     danger: bool = False
+    #: Whether a row of the list offers it too, or only the row's card, where what it acts on can be read first.
+    in_list: bool = True
     #: The operator-facing consequence, worded here and served from here. `work-queue.md` carries
     #: the same sentences for a reader, deliberately and by hand, so a change to one is a change to
     #: both; `integration-gateway.md` says so where it sends a reader to that page.
@@ -199,3 +203,5 @@ class QueueDescriptor(BaseModel):
     #: Actions addressed at the run rather than at one row, emitted per capability held.
     run_actions: list[Affordance]
     action_catalog: dict[str, ActionCatalogEntry]
+    #: What a card shows of the row's own fields, by the place a card's group names in `row_fields`.
+    card_fields: dict[str, list[CardField]]

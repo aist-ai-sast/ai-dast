@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, SerializeAsAny, Ty
 
 from dastlib.domain import check_result_models, runbook_artifact_models, target_context_models, workflow_models
 from dastlib.domain.analysis_models import ProdStatus
+from dastlib.domain.finding_models import FindingSeverity, ReportKind
 from dastlib.domain.queue_review_models import QuestionGrounds
 from dastlib.domain.workflow_models import JobStatus
 from dastlib.run_folder import DECISIONS_FILE
@@ -257,12 +258,23 @@ class RecordedFindingEvidence(DecisionEvidence):
     verdict: PacketVerdict
 
 
+class ProductionContext(AgentContextModel):
+    """Where production is and how to sign in there, for a run that itself prepared another tier."""
+
+    #: Production's address of each asset.
+    addresses: dict[str, str]
+    auth_methods: tuple[JsonValue, ...]
+    account_refs: tuple[str, ...]
+
+
 class RetestContext(SourceResearchContext):
     prepared_resources: PreparedResources
     #: The finding as reported.
     finding: dict[str, JsonValue]
-    #: Where it is re-tested, which need not be where it was found.
-    address: str
+    #: Where the requester says to check it; empty leaves it to the finding.
+    addresses: tuple[str, ...]
+    #: Absent when the target declares no production, or the run is on it.
+    production: ProductionContext | None
     note: str
     callback: dict[str, JsonValue]
     #: Absent for a finding this host's run history does not hold.
@@ -326,7 +338,7 @@ class ReportedProduction(AgentContextModel):
 
 
 class ReportContext(AgentContextModel):
-    report_kind: str
+    report_kind: ReportKind
     #: The verdict this report is written from, without its relations: those that hold are
     #: `ceded_subjects` and `received_subjects`.
     verdict: PacketVerdict
@@ -338,6 +350,8 @@ class ReportContext(AgentContextModel):
     #: The status the host publishes the report with: over the verdict's own place and that of each finding this
     #: report states in another verdict's stead.
     published_production: ProdStatus = ""
+    #: The severity the host publishes the report with.
+    severity: FindingSeverity
     tracker: dict[str, JsonValue]
     #: Subjects another of this run's reports owns, so this one does not write them up again.
     ceded_subjects: tuple[CededToReportedVerdict, ...] = ()

@@ -557,6 +557,15 @@ def delay_queue_v2(run_id, item_id, json_data):
     return _queue_mutation(run_id, QueueAction.DELAY, json_data, item_id)
 
 
+@app.route(QUEUE_ADDRESSES[QueueAction.RERUN].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.RERUN].method])
+@app.doc(operation_id="rerunRunQueueItemV2", security="BearerAuth")
+@app.input(QueueMutation)
+@app.output(QueueReceiptView)
+@limiter.limit("10 per minute")
+def rerun_queue_v2(run_id, item_id, json_data):
+    return _queue_mutation(run_id, QueueAction.RERUN, json_data, item_id)
+
+
 @app.route(
     QUEUE_ADDRESSES[QueueAction.ANNOTATE].full_rule, methods=[QUEUE_ADDRESSES[QueueAction.ANNOTATE].method]
 )

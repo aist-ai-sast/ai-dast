@@ -111,7 +111,8 @@ class GenericFinding(domain_base_mod.ArtifactModel):
     prod_status: str | None = None
     impact: list | None = None
     mitigation: str | None = None
-    steps_to_reproduce: list | None = None
+    steps_to_reproduce: list[finding_models_mod.ReproductionStep] | None = None
+    blocking_precondition: list[str] | None = None
     references: list | None = None
     cwe: int | None = None
     vulnerability_ids: list[finding_models_mod.CveId] | None = None
@@ -127,9 +128,9 @@ class GenericFinding(domain_base_mod.ArtifactModel):
 
 GENERIC_FINDING_FIELDS = frozenset(GenericFinding.model_fields)
 
-#: The two finding shapes. Their part models are not listed: every reader of the declarations finds
+#: The finding shapes. Their part models are not listed: every reader of the declarations finds
 #: them through the field that holds them, so a new part is declared in one place.
-_FINDING_SHAPES = (finding_models_mod.CuratedFinding, finding_models_mod.InconclusiveFinding)
+_FINDING_SHAPES = tuple(finding_models_mod.FINDING_BY_KIND.values())
 
 #: Every envelope field a finding field declares it feeds. Asserted against `GENERIC_FINDING_FIELDS` at
 #: import, because a declaration naming a field this model does not carry would pass every projection

@@ -16,7 +16,7 @@ from dastlib.source_archives import SourceArchive
 
 
 class EnvRules(StrEnum):
-    """What a run may do to one environment tier, as the target spec declares it and a job carries it."""
+    """What a run may do to one environment tier, as the target spec declares it and a job carries it, widest first."""
 
     FULL = "full"
     CONTROLLED_WRITE = "controlled-write"

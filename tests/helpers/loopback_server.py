@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 @contextmanager
-def json_server(answer):
+def json_server(answer, *, host="127.0.0.1"):
     """Serve each GET with `answer(path, headers)`, a status and a JSON body; yield the base URL."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -23,11 +23,11 @@ def json_server(answer):
         def log_message(self, *_args):
             """Keep the request log out of the test's output."""
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer((host, 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}"
+        yield f"http://{host}:{server.server_port}"
     finally:
         server.shutdown()
         server.server_close()

@@ -180,6 +180,7 @@ CLAIM_REFUSALS = {
     WaitReason.RESEARCH_ENVIRONMENT: "shared research environment is held by another job",
     WaitReason.SESSION_CAPACITY: "model session capacity is occupied",
     WaitReason.CONCURRENCY_KEY: "job concurrency key is occupied",
+    WaitReason.SOURCE_RERUN: "the check this work rests on is being run again",
 }
 
 
@@ -210,6 +211,10 @@ def claim_obstacle(ledger, job, *, blocked, running, capacity):
     """
     if blocked:
         return WaitReason.OPERATOR_HOLD
+    if job.source_verdict_id and any(
+        job.source_verdict_id in row.answers_again for row in ledger.jobs if row.job_id != job.job_id
+    ):
+        return WaitReason.SOURCE_RERUN
     if not execution_compatible(ledger, job):
         return WaitReason.RESEARCH_ENVIRONMENT
     if job.executor != JobExecutor.AGENT:
@@ -723,6 +728,7 @@ class WorkflowTransitionsMixin:
                 job.claimed_at = ""
                 job.error_ref = ""
                 job.updated_at = finished_at
+                self._raise_work_on_new_answer(ledger, job)
                 self._record_transition(
                     ledger,
                     WorkflowOperation.PUBLICATION_PENDING
@@ -957,9 +963,10 @@ class WorkflowTransitionsMixin:
             raise
 
     def reopen(self, run_id, job_id, *, expected_revision=None, raised_for=None):
-        """Return completed, now-stale work to pending without taking a live claim.
+        """Return ended, now-stale work to pending without taking a live claim.
 
-        The session that answered is asked again: it holds what the answer was made from. `raised_for` replaces
+        The session that answered is asked again: it holds what the answer was made from. Failed work owed anew
+        starts over in a new one. `raised_for` replaces
         what a derived job was raised for.
         """
         try:
@@ -968,10 +975,13 @@ class WorkflowTransitionsMixin:
                 if expected_revision is not None and ledger.revision != expected_revision:
                     raise JobConflict(f"ledger revision is {ledger.revision}, expected {expected_revision}")
                 job = self._job(ledger, job_id)
-                if job.status != JobStatus.COMPLETED:
+                if job.status == JobStatus.FAILED and job.raised_for is None:
+                    job.start_over()
+                elif job.status == JobStatus.COMPLETED:
+                    job.end_attempt(AttemptOutcome.ACCEPTED)
+                    job.status = JobStatus.PENDING
+                else:
                     raise JobConflict(f"job {job_id!r} is not completed, so there is nothing to reopen")
-                job.end_attempt(AttemptOutcome.ACCEPTED)
-                job.status = JobStatus.PENDING
                 if raised_for is not None:
                     job.raised_for = raised_for
                 job.updated_at = self.now()

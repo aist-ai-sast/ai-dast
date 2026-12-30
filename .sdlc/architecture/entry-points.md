@@ -42,6 +42,7 @@ not a second path-to-reviewer mapping.
 | `POST /integrations/v2/runs/<id>/queue/holds` | C7 | durable pause; revision and idempotency key; `queue:control` |
 | `DELETE /integrations/v2/runs/<id>/queue/holds/<hold_id>` | C7 | release exactly one hold; `queue:control` |
 | `PATCH /integrations/v2/runs/<id>/queue/<item_id>` | C7 | allowlisted pending-work correction; `queue:control` |
+| `POST /integrations/v2/runs/<id>/queue/<item_id>/rerun` | C7 | ask an inconclusive check again in this run; `queue:control` |
 | `POST /integrations/v2/runs/<id>/queue/<item_id>/cancel` | C7 | durable cancellation or acknowledged process stop; `queue:control` |
 | `POST /integrations/v2/runs/<id>/queue/<item_id>/delay` | C7 | compatible-run handoff, without launching a run; `queue:control` |
 | `POST /integrations/v2/runs/<id>/annotations` | C7 | append context for subsequent packets; `run:annotate` |
@@ -93,7 +94,7 @@ Subcommand inventory — **derived from `cli.registry.build_parser()`, not maint
 
 **90 top-level:** `activity arm-activity assert-synced audit backfill-decisions canary canary-selfcheck changeset check check-library credentials dashboard decision diff explore-plan export-findings gate-answer gate-degraded ingest-agents init integrator job list list-inconclusive-candidates lookup model-check onboarding oob perimeter-assets perimeter-discover perimeter-external-view perimeter-reachable perimeter-select perimeter-view pin-source plan-build plan-mark plan-row plan-rows publish queue reconcile record-coverage recorded reindex relink report report-format request-stop reset resolve-stand restore retract-finding run-files schema scope selftest set-analysis set-decision set-finding set-inconclusive-finding set-recon snapshot state-set subagent-canary sync targets tokens tracker-issues tracker-record tracker-sync triage verdict verify-backup workflow-add-job workflow-add-scope workflow-apply workflow-bootstrap workflow-complete workflow-fail workflow-finalize workflow-job workflow-next workflow-operation workflow-release-connection workflow-repair-commit workflow-repair-diagnose workflow-retry-stage workflow-status workflow-terminal-issue`
 
-**Nested, 36 pairs:** `integrator` (list register revoke rotate show-policy update); `lookup` (open search); `onboarding` (attach check-hand-in publish-pending start-draft work); `queue` (annotate cancel delay descriptor edit list pause resume show); `triage` (board dup export import link list refresh set show status-add status-list useradd userdel userlist)
+**Nested, 37 pairs:** `integrator` (list register revoke rotate show-policy update); `lookup` (open search); `onboarding` (attach check-hand-in publish-pending start-draft work); `queue` (annotate cancel delay descriptor edit list pause rerun resume show); `triage` (board dup export import link list refresh set show status-add status-list useradd userdel userlist)
 
 ## Long-running processes and schedules
 

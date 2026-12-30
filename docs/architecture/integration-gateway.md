@@ -47,8 +47,8 @@ proposal itself, such as a target that changed since, needs a new proposal; afte
 operator can also resolve the reason and retry the unchanged approved proposal.
 
 - **An integrator never declares its own authorisation.** What it sends is a request; authority stays
-  on this side of the boundary. The one exception is a [re-test](how-a-run-works.md#a-re-test): naming
-  production in the request is the permission to re-test there, within that environment's own rules.
+  on this side of the boundary. That holds for a [re-test](how-a-run-works.md#a-re-test) too: it reaches
+  production by the target's declaration and keeps to that environment's own rules.
 - Registration produces a one-time bundle: the gateway address, the public certificate material
   needed to trust it, and the token. Nothing private to the certificate authority is in it.
 - Tokens rotate as a deliberate action, never as a side effect of a deployment.
@@ -160,7 +160,7 @@ so a new status or a new editable field on this side is not a change on its side
 CLI and HTTP drive the same service, the descriptor included — though the CLI is an operator who
 holds every capability, so its descriptor always reports all three and offers every run-level
 control the run's lifecycle still allows. [The work queue](work-queue.md) owns what pause,
-resume, edit, admit, cancel, delay and
+resume, edit, admit, cancel, delay, rerun and
 annotate mean — including the difference between a stop being *accepted* and a process
 having *stopped*; [Queue operations](../operations/run-a-scan.md#inspect-and-control-the-queue) owns
 the commands that send them. The authenticated API description owns the schemas.

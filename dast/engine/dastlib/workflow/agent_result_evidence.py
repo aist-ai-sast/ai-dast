@@ -37,7 +37,7 @@ from dastlib.workflow import (
     result_identity as result_identity_mod,
     store as workflow_store_mod,
 )
-from dastlib.workflow.agent_input_models import ReportContext, VerifyContext
+from dastlib.workflow.agent_input_models import VerifyContext
 from dastlib.workflow.agent_result_models import (
     AgentResultInvalid,
     AgentResultRejected,
@@ -87,7 +87,8 @@ def _refuse_address_outside_production_validation(job, results):
             raise AgentResultInvalid("prodval verdict does not name the exact item it was assigned")
 
 
-def validate_check_payload(runs_dir, run_id, job, results):
+def validate_check_payload(runs_dir, run_id, job, results, *, graded):
+    """Refuse an answer that is not the assigned work's; `graded` are the statuses whose verdicts its author grades."""
     expected_ids = workflow_store_mod.expected_result_check_ids(runs_dir, run_id, job)
     actual_ids = [entry.verdict.check_id for entry in results]
     identities = [(entry.verdict.target, entry.verdict.check_id) for entry in results]
@@ -109,38 +110,77 @@ def validate_check_payload(runs_dir, run_id, job, results):
                 f"verdict {verdict.check_id!r} is '{verdict.status}', so its `evidence_seqs` must cite the "
                 f"activity sequences that back it, and it {fault}"
             )
-        _refuse_inadequate_decision_trace(verdict, entry.decision)
+        _refuse_unfinished_verdict(verdict, entry.decision, graded=graded)
         _refuse_safe_from_an_unusable_channel(runs_dir, run_id, job, verdict)
 
 
-def _refuse_inadequate_decision_trace(verdict, decision):
-    """Refuse a `vuln` whose trace the audit would reject, while its author can still correct it."""
-    if verdict.status == VerdictStatus.VULN:
-        _require_decision_trace(verdict, decision)
+def _refuse_unfinished_verdict(verdict, decision, *, graded):
+    """Refuse a verdict that lacks what its status needs, naming everything at once: its author gets one correction."""
+    inconclusive, vulnerable = (verdict.status == status for status in (VerdictStatus.INCONCLUSIVE, VerdictStatus.VULN))
+    faults = _trace_faults(decision) if vulnerable else []
+    stated = any(line.strip() for line in verdict.blocking_precondition)
+    if stated and not inconclusive:
+        faults.append("with a `blocking_precondition`, which only an `inconclusive` verdict states")
+    if inconclusive and not stated:
+        faults.append("without a `blocking_precondition` naming what was missing to settle it")
+    if verdict.status in graded and not verdict.grade:
+        faults.append(f"without a `severity.label` from {list(finding_models_mod.GRADES)}")
+    if vulnerable and verdict.status in graded:
+        faults += _vector_faults(verdict)
+    _refuse_faults(verdict, faults)
 
 
-def _require_decision_trace(verdict, decision):
+def refuse_incomplete_regrade(verdict):
+    """Refuse a production grade without its vector: the report would publish it in place of a complete one."""
+    if verdict.status == VerdictStatus.VULN and verdict.grade:
+        _refuse_faults(verdict, _vector_faults(verdict))
+
+
+def _vector_faults(verdict):
+    if verdict.severity and verdict.severity.cvss_vector.strip():
+        return []
+    return ["without the CVSS 3.1 vector in `severity.cvss_vector`"]
+
+
+def _trace_faults(decision):
+    """What the audit would reject about a settled verdict's decision trace."""
     if decision is None:
-        raise AgentResultInvalid(
-            f"check {verdict.check_id} settles `{verdict.status}` with no decision trace, and this answer carries one"
-        )
+        return ["with no decision trace, and this answer carries one"]
     unmet = decision.inadequacy_reasons()
-    if unmet:
-        raise AgentResultInvalid(
-            f"check {verdict.check_id} settles `{verdict.status}` with a decision trace the audit rejects: "
-            + "; ".join(unmet)
-        )
+    return ["with a decision trace the audit rejects: " + "; ".join(unmet)] if unmet else []
+
+
+def _refuse_faults(verdict, faults):
+    if faults:
+        raise AgentResultInvalid(f"check {verdict.check_id} settles `{verdict.status}` " + "; and ".join(faults))
 
 
 def refuse_unproven_retest(verdict, decision):
-    """Refuse a "fixed" nothing demonstrates, and a partial fix stated on a verdict that leaves nothing open."""
+    """Refuse a "fixed" nothing demonstrates, an answer its own addresses contradict, and a partial fix stated on a
+    verdict that leaves nothing open."""
+    _refuse_contradicted_retest(verdict)
     if verdict.status == VerdictStatus.SAFE:
-        _require_decision_trace(verdict, decision)
+        _refuse_faults(verdict, _trace_faults(decision))
     if verdict.fixed_part.strip() and verdict.status != VerdictStatus.VULN:
         raise AgentResultInvalid(
             f"check {verdict.check_id} states `fixed_part` on a `{verdict.status}` verdict; a partial fix leaves the "
             "defect `vuln`, and a complete one is `safe` with `fixed_part` blank"
         )
+
+
+def _refuse_contradicted_retest(verdict):
+    checked = [row.address.strip() for row in verdict.retested_addresses]
+    if not all(checked) or len(set(checked)) != len(checked):
+        raise AgentResultInvalid(f"check {verdict.check_id} must name each address in `retested_addresses`, each once")
+    together = check_result_models.RetestedAddress.together(verdict.retested_addresses)
+    if together is None and verdict.status != VerdictStatus.INCONCLUSIVE:
+        raise AgentResultInvalid(
+            f"check {verdict.check_id} settles `{verdict.status}` and names no address it checked in "
+            "`retested_addresses`")
+    if together is not None and together != verdict.status:
+        raise AgentResultInvalid(
+            f"check {verdict.check_id} settles `{verdict.status}` while its `retested_addresses` say `{together}`: "
+            "the finding is `vuln` while one address has it, and `safe` only when every one is")
 
 
 def _refuse_safe_from_an_unusable_channel(runs_dir, run_id, job, verdict):
@@ -293,9 +333,13 @@ def prepare_verification(runs_dir, run_id, job, payload, redactor, prepared_inpu
         raise AgentResultRejected("verify source identity changed after the assignment")
     expected_revision = assigned.result_revision
     ruling = agent_execution_models.VerifyRuling(payload.ruling)
-    updated = source.model_copy(update={"status": ruling.verdict_status})
+    updated = source.model_copy(update={
+        "status": ruling.verdict_status, "blocking_precondition": payload.blocking_precondition,
+        "severity": payload.severity if ruling.verdict_status != VerdictStatus.SAFE else None,
+    })
     # The trace replaces the verdict's own, so it is held to the bar the audit holds a vuln to.
-    _refuse_inadequate_decision_trace(updated, payload.decision)
+    _refuse_unfinished_verdict(
+        updated, payload.decision, graded=(VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE))
     check_publication_mod.validate_check(runs_dir, run_id, updated, redactor=redactor)
     return PreparedVerification(
         artifact_path=run_folder.verification_file(runs_dir, run_id, job.job_id),
@@ -355,8 +399,9 @@ def apply_report(layout, run_id, job, payload, redactor):
     from the payload: a field the engine settles — the production verdict, the triage key — would otherwise
     be announced and filed with the author's value while the sidecar and the export carry the engine's.
     """
-    # The contract withholds `prod_status`: the run answers it, so a session's own claim is not a stated one.
-    finding = payload.finding.model_copy(update={"source_verdict_id": job.source_verdict_id, "prod_status": ""})
+    # The run and the source verdict answer these; the contract withholds them from the session.
+    settled = {"source_verdict_id": job.source_verdict_id, "prod_status": ""}
+    finding = payload.finding.model_copy(update=settled)
     if finding.source_item != job.queue_item:
         raise AgentResultInvalid("report finding does not name the exact source item")
     if payload.tracker_record is not None:
@@ -367,33 +412,10 @@ def apply_report(layout, run_id, job, payload, redactor):
     published = artifact_store_mod.store_finding(
         finding, run_id=run_id, redactor=redactor, **_finding_publication(layout)
     )
-    finding = published.finding
-    if payload.decision is not None:
-        check_publication_mod.store_decision_trace(
-            layout.runs_dir,
-            run_id,
-            target=finding.target,
-            item=finding.source_item,
-            key=job.source_verdict_id,
-            trace=payload.decision,
-            redactor=redactor,
-        )
     return published
 
 
-def validate_report(layout, run_id, job, payload, redactor, prepared_input):
-    try:
-        packet = agent_execution_models.AgentExecutionInput.model_validate_json(
-            prepared_input,
-            extra="forbid",
-        )
-        expected_kind = ReportContext.handed(packet, "report_kind")
-    except Exception as error:
-        raise AgentResultInvalid(f"prepared report input is unavailable: {error}") from error
-    if expected_kind not in set(finding_models_mod.ReportKind):
-        raise AgentResultInvalid("prepared report input has no valid report_kind")
-    if payload.kind != expected_kind:
-        raise AgentResultInvalid(f"report kind {payload.kind!r} does not match prepared source kind {expected_kind!r}")
+def validate_report(job, payload, redactor):
     finding = payload.finding
     if finding.source_item != job.queue_item:
         raise AgentResultInvalid("report finding does not name the exact source item")
@@ -404,11 +426,6 @@ def validate_report(layout, run_id, job, payload, redactor, prepared_input):
         type(finding).model_validate(redactor.payload(finding.model_dump(by_alias=True, exclude_unset=True))))
     if errors:
         raise AgentResultInvalid("invalid report finding: " + "; ".join(errors))
-    if payload.decision is not None:
-        # A supplied trace replaces the verdict's own, so it meets the same bar the check's had to.
-        source = _source_verdict(layout.runs_dir, run_id, job)
-        if source is not None:
-            _refuse_inadequate_decision_trace(source, payload.decision)
 
 
 def validate_research_evidence(runs_dir, run_id, payload):

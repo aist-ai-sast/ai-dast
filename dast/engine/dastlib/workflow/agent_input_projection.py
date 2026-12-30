@@ -77,6 +77,7 @@ from dastlib.workflow.agent_input_models import (
     EnvironmentContext,
     PacketVerdict,
     PreparedResources,
+    ProductionContext,
     ProdvalContext,
     ProjectionData,
     QueueReviewContext,
@@ -98,7 +99,7 @@ from dastlib.workflow.agent_input_models import (
     VerdictEvidence,
     VerifyContext,
 )
-from dastlib.workflow.retested_finding import RetestedFindings, recorded_verdict
+from dastlib.workflow.retested_finding import RetestedFindings
 
 
 def project_recon(p, job):
@@ -309,18 +310,34 @@ def project_check(p, job):
 def project_retest(p, job):
     [row] = select_plan_rows(p.json(run_folder.check_plan_file(p.runs_dir, p.run_id), required=True), job)
     retested = RetestedFindings(p.runs_dir, p.run_id).of(row.id)
-    verdict = recorded_verdict(p.runs_dir, row)
+    if retested is None:
+        raise AgentInputBuildError(f"plan row {row.id!r} re-tests no finding this run was asked about")
+    verdict = retested.verdict(p.runs_dir)
+    report = retested.report(p.runs_dir, p.reports_dir)
     return ProjectionData(
         RetestContext(
             source_checkouts=_readable_source_checkouts(p, job_id=job.job_id),
             prepared_resources=_prepared_for_checks(_runbook(p)),
-            finding=dict(retested.subject.finding) or {"title": row.item},
-            address=row.target,
+            finding=report or {"title": row.item},
+            addresses=tuple(retested.subject.addresses),
+            production=_production_context(p),
             note=retested.subject.note,
             callback=p.callback,
             original=_original_evidence(p.of_run(row.source_run), verdict) if verdict else None,
         )
     )
+
+
+def _production_context(p):
+    """Production's own addresses and accounts, from their one owner."""
+    tier = targets_mod.production_environment(p.target_spec)[0]
+    if tier in ("", facts_mod.job_target(p.runs_dir, p.run_id).tier):
+        return None
+    production = targets_mod.production_target_for_run(p.runs_dir, p.run_id)
+    return ProductionContext(
+        addresses=dict(production.addresses),
+        auth_methods=tuple(method.model_dump(mode="json") for method in production.auth_methods),
+        account_refs=tuple(production.account_refs))
 
 
 def _original_evidence(earlier, verdict):
@@ -472,6 +489,11 @@ def project_report(p, job):
         raise AgentInputBuildError(f"report source verdict has unsupported status: {status!r}")
     results = _recorded_results(p)
     in_their_stead = {row.identity for row in results.written_up_in(candidate.verdict)}
+    production = _production_surface(p)
+    try:
+        severity = check_result_models.reported_severity(results, candidate.verdict, production)
+    except ValueError as ungraded:
+        raise AgentInputBuildError(str(ungraded)) from ungraded
     return ProjectionData(
         ReportContext(
             report_kind=report_kind,
@@ -481,7 +503,8 @@ def project_report(p, job):
             cited_evidence=candidate.evidence,
             production=_production(p, candidate.verdict),
             published_production=check_result_models.reported_production_answer(
-                results, candidate.verdict, _production_surface(p)).status,
+                results, candidate.verdict, production).status,
+            severity=severity,
             tracker=_tracker_projection(
                 p.json(run_folder.known_issues_file(p.runs_dir, p.run_id)),
                 terms=(job.queue_item, *job.scope),

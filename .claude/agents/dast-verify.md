@@ -26,8 +26,11 @@ source verdict; absence of the verdict is a dispatch contract error rather than 
   and name the disproved subject in the trace and in `decisive_evidence`.
 - Keep a production-applicability hypothesis distinct from a production verdict.
 - Return `CONFIRMED` only when behavior and meaningful impact withstand challenge; otherwise return
-  `FALSE-POSITIVE` with refuting evidence or `NEEDS-MORE` with the exact missing fact.
+  `FALSE-POSITIVE` with refuting evidence or `NEEDS-MORE` with the exact missing fact in
+  `blocking_precondition`.
 - A confirmed ruling includes an authored decision trace grounded in real evidence sequences.
+- Grade what still stands in `severity`. A `CONFIRMED` grade is for the impact the evidence shows, not for one it only
+  suggests.
 
 Your ruling settles the source verdict through the host's fixed mapping: `CONFIRMED → vuln`,
 `FALSE-POSITIVE → safe`, `NEEDS-MORE → inconclusive`.

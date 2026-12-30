@@ -12,11 +12,13 @@ from __future__ import annotations
 from dastlib import kernel as kernel_mod
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import field_constraint
+from dastlib.domain.queue_card_fields import card_fields
 from dastlib.domain.queue_control_models import (
-    DISPOSITION_ACTIONS,
     QueueAction,
+    QueueHold,
     QueueMutation,
     QueueQuery,
+    QueueRow,
     QueueRowKind,
     QueueRowStatus,
     SubjectRole,
@@ -38,7 +40,7 @@ from dastlib.domain.queue_descriptor_models import (
 )
 from dastlib.domain.queue_edit_fields import COMMENT, REASON, EditField, editable_fields
 from dastlib.domain.queue_review_models import QuestionGrounds, ReviewOutcome
-from dastlib.domain.run_phases import PHASE_NAMES, SHOWN_PHASES, RunPhase
+from dastlib.domain.run_phases import SHOWN_PHASES, RunPhase
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
     NON_INVESTIGATING_CONTRACTS,
@@ -46,6 +48,8 @@ from dastlib.domain.workflow_models import (
     AgentContractName,
     AttemptOutcome,
     JobStatus,
+    RejectedProposal,
+    WorkflowJob,
 )
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
@@ -167,8 +171,9 @@ GROUNDS_LABEL = {
 
 _WAIT = {
     WaitReason.OPERATOR_HOLD: VocabularyEntry(
-        label="Paused by an operator", icon="pause", severity=ATTENTION,
-        help="A pause stands on the whole queue; releasing it resumes issuance.",
+        label="Paused", icon="pause", severity=ATTENTION,
+        help="A pause stands on the whole queue, placed by an operator or because the target stopped "
+             "answering; releasing it resumes issuance.",
     ),
     WaitReason.OPERATION_WAIT: VocabularyEntry(
         label="Supervised experiment running", icon="hourglass",
@@ -201,6 +206,10 @@ _WAIT = {
     WaitReason.CONCURRENCY_KEY: VocabularyEntry(
         label="Waiting for a resource another job holds", icon="hourglass",
         help="Another job holds the resource this work names, and the two may not overlap.",
+    ),
+    WaitReason.SOURCE_RERUN: VocabularyEntry(
+        label="Waiting for a check to run again", icon="hourglass",
+        help="An operator is having the check this work rests on answered again.",
     ),
 }
 
@@ -320,6 +329,21 @@ _VERDICT_STATUS = {
     ),
 }
 
+#: The headings of a row's card, in no order: `queue_card` lays them out.
+CARD_MISSING = VocabularyEntry(
+    id="missing", label="Missing for full verification", icon="exclamation", severity=ATTENTION,
+    help="What the check needed and did not have. Supply it and the check can be answered.",
+)
+CARD_CONCLUSION = VocabularyEntry(
+    id="conclusion", label="Full conclusion", icon="note", help="The recorder's own summary of the decision.",
+)
+CARD_ATTEMPTS = VocabularyEntry(
+    id="attempts", label="Attempts", icon="play", help="Each time this work was handed out, and what it spent.",
+)
+CARD_ASSIGNMENT = VocabularyEntry(
+    id="assignment", label="Objective, inputs and dependencies", icon="list", help="What this work was asked to do.",
+)
+
 #: What each kind of agent work is, so a row's `agent_contract` renders as a name rather than as a
 #: key. The set is the engine's own, and a contract added without an entry raises here. A row that
 #: is not agent work — a mechanical job, a pause, a retained lead — carries a blank one, which is
@@ -413,34 +437,34 @@ _ATTEMPT_OUTCOME = {
     ),
 }
 
-#: What a reader sees of each shown phase; its name is `run_phases.PHASE_NAMES`.
+#: What a reader sees of each shown phase; its name is the phase's own `traits.label`.
 _PHASE = {
     RunPhase.PRECONDITIONS: VocabularyEntry(
-        label=PHASE_NAMES[RunPhase.PRECONDITIONS], icon="server",
+        label=RunPhase.PRECONDITIONS.traits.label, icon="server",
         help="Gets the code, the test accounts and the services ready, and makes sure DAST itself works.",
     ),
     RunPhase.PLAN: VocabularyEntry(
-        label=PHASE_NAMES[RunPhase.PLAN], icon="list",
+        label=RunPhase.PLAN.traits.label, icon="list",
         help="Decides what this run checks.",
     ),
     RunPhase.DEPTH: VocabularyEntry(
-        label=PHASE_NAMES[RunPhase.DEPTH], icon="search",
+        label=RunPhase.DEPTH.traits.label, icon="search",
         help="Carries out the checks.",
     ),
     RunPhase.VERIFY: VocabularyEntry(
-        label=PHASE_NAMES[RunPhase.VERIFY], icon="shield",
+        label=RunPhase.VERIFY.traits.label, icon="shield",
         help="A second, independent look at each vulnerability found.",
     ),
     RunPhase.PROD_VALIDATION: VocabularyEntry(
-        label=PHASE_NAMES[RunPhase.PROD_VALIDATION], icon="globe",
+        label=RunPhase.PROD_VALIDATION.traits.label, icon="globe",
         help="Checks whether a vulnerability found on a test environment is on production too.",
     ),
     RunPhase.AUDIT: VocabularyEntry(
-        label=PHASE_NAMES[RunPhase.AUDIT], icon="note",
+        label=RunPhase.AUDIT.traits.label, icon="note",
         help="Writes the findings up and stores the results.",
     ),
     RunPhase.TEARDOWN: VocabularyEntry(
-        label=PHASE_NAMES[RunPhase.TEARDOWN], icon="broom",
+        label=RunPhase.TEARDOWN.traits.label, icon="broom",
         help="Removes what the run created.",
     ),
 }
@@ -458,6 +482,13 @@ _CATALOG = {
         effect=(
             "`delay` offers the work to the next run of the same target instead. The check is marked "
             "`operator-delayed` — never done — and this run counts it as not covered."
+        ),
+    ),
+    QueueAction.RERUN: ActionCatalogEntry(
+        title="Run again", verb="Run this check again", short_verb="Run again…", icon="refresh", in_list=False,
+        effect=(
+            "The check starts over in a new session, and its new verdict replaces this one. A report already "
+            "written from this verdict is then written again. If the check cannot be answered, this verdict stands."
         ),
     ),
     QueueAction.EDIT: ActionCatalogEntry(
@@ -544,7 +575,8 @@ def vocabulary() -> QueueVocabulary:
     """Every closed vocabulary a queue row shows a value from, generated from the engine's enums."""
     return QueueVocabulary(
         status=[*_entries(JobStatus, _JOB_STATUS, _owed), *_entries(QueueRowStatus, _ROW_STATUS)],
-        wait=[*_entries(WaitReason, _WAIT), *_entries(DISPOSITION_ACTIONS, _WAIT_DISPOSITION)],
+        wait=[*_entries(WaitReason, _WAIT),
+              *_entries([row for row in QueueAction if row.traits.leaves_uncovered], _WAIT_DISPOSITION)],
         kind=_entries(QueueRowKind, _KIND),
         phase=_entries(SHOWN_PHASES, _PHASE),
         run_state=_entries(DastRunState, _RUN_STATE, _settled),
@@ -607,6 +639,7 @@ def job_affordances(run_id, job, allowed_actions) -> list[Affordance]:
     fields = {
         QueueAction.CANCEL: [_field(REASON)],
         QueueAction.DELAY: [_field(REASON)],
+        QueueAction.RERUN: [_field(REASON)],
         QueueAction.EDIT: _edit_fields(job),
     }
     return [
@@ -697,6 +730,7 @@ def build(*, run_id, run_state, capabilities, session_capacity, poll_interval_se
         enums={name: enum_options(values) for name, values in sorted(enum_values.items())},
         run_actions=run_affordances(run_id, frozen=mutations_frozen(run_state)),
         action_catalog={str(name): _CATALOG[name] for name in ACTION_NAMES},
+        card_fields=card_fields(WorkflowJob, RejectedProposal, QueueHold, QueueRow),
     )
     return descriptor.model_copy(update={"descriptor_digest": digest_of(descriptor)})
 

@@ -1426,8 +1426,6 @@ def _offered(store, run_id, lifecycle):
 
 def _send(store, run_id, item_id, name, attempt):
     """Send one advertised affordance as the command the wire carries for it."""
-    from dastlib.domain.queue_control_models import ITEM_ACTIONS
-
     action = _wire_action(name)
     extra = {}
     if action is QueueAction.EDIT:
@@ -1435,7 +1433,7 @@ def _send(store, run_id, item_id, name, attempt):
     if action is QueueAction.ANNOTATE:
         extra["comment"] = "A note for whoever reads this run next"
     store.control_queue(run_id, command(
-        store, run_id, action, item_id=item_id if action in ITEM_ACTIONS else "",
+        store, run_id, action, item_id=item_id if action.traits.names_item else "",
         request_id=f"{name}-{item_id}-{attempt}", **extra,
     ), actor="operator")
 

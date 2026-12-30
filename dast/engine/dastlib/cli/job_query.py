@@ -123,7 +123,7 @@ def _print_value(what, layout, run_id, job, target):
             auth_methods=skill_arguments_mod.resolved_auth_methods(resolved),
             accounts=skill_arguments_mod.resolved_accounts(resolved),
             boundary=facts_mod.engagement_boundary(
-                layout.runs_dir, run_id, validation_asset=job.validation_asset),
+                layout.runs_dir, run_id, job=job),
             scope=job.scope,
             resources=prepared_runbook.held_for(layout.runs_dir, run_id, job.validation_asset),
             sqlmap_allowed=facts_mod.sqlmap_allowed(layout.runs_dir, run_id),

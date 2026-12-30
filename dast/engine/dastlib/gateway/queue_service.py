@@ -26,6 +26,7 @@ _ACTION_CAPABILITY = {
     str(QueueAction.DELAY): "queue:control",
     str(QueueAction.EDIT): "queue:control",
     str(QueueAction.PAUSE): "queue:control",
+    str(QueueAction.RERUN): "queue:control",
     str(QueueAction.RESUME): "queue:control",
 }
 

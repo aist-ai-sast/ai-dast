@@ -11,9 +11,12 @@ import boundary_guard
 import pytest
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import host_scope
-from dastlib.run import hook_activity
+from dastlib.domain.retest_models import RetestSubject
+from dastlib.run import hook_activity, retest_planning
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import relation_admission
+
+from tests.conftest import write_check_plan
 
 EXCLUDE = ["*.example.com", "help.example.org", "10.0.0.0/8", "2001:db8::/32"]
 SPEC = {
@@ -180,19 +183,44 @@ def test_a_production_counterpart_under_an_excluded_zone_is_reachable_from_a_sta
     assert _decision(capsys)["permissionDecision"] == "deny"
 
 
-def test_only_the_job_validating_on_production_has_the_production_address_in_scope(guarded_run):
+@pytest.mark.parametrize(("asked", "recorded"), [
+    (["https://billing.example.com"], "https://admin.stage.example.net"),
+    ([], "https://billing.example.com"),
+])
+def test_an_address_the_run_re_tests_a_finding_at_is_reachable_under_an_excluded_zone(
+    guarded_run, capsys, asked, recorded
+):
+    _staged(guarded_run)
+    subject = RetestSubject(finding_id="f-1", addresses=asked)
+    kernel_mod.jdump(run_folder.workflow_launch_file(guarded_run.runs_dir, guarded_run.run_id), {
+        "engagement_assets": ["https://admin.stage.example.net"], "invocation": {"retest": [subject.model_dump()]}})
+    write_check_plan(guarded_run.run_dir, retest=[{"id": retest_planning.row_id(subject), "target": recorded}])
+
+    guarded_run(_bash("curl -s https://billing.example.com/"))
+    assert _decision(capsys) is None
+    guarded_run(_bash("curl -s https://go.example.com/"))
+    assert _decision(capsys)["permissionDecision"] == "deny"
+
+
+def test_only_a_job_that_re_tests_on_production_has_the_production_address_in_scope(guarded_run):
     """Every other job of a stage run leaves production alone: the address is a production counterpart, never
-    excluded, but in scope only for the prodval job that re-tests a finding there."""
+    excluded, but in scope only for the jobs that re-test a finding there."""
+    from dastlib.domain.workflow_models import WorkflowJob
     from dastlib.workflow import facts
 
+    def of(contract, **fields):
+        job = WorkflowJob(job_id=contract, purpose=contract, agent_contract=contract, phase="6",
+                          scope=["https://admin.stage.example.net"], **fields)
+        return facts.engagement_boundary(guarded_run.runs_dir, guarded_run.run_id, job=job)
+
     _staged(guarded_run)
-    checking = facts.engagement_boundary(guarded_run.runs_dir, guarded_run.run_id)
-    validating = facts.engagement_boundary(
-        guarded_run.runs_dir, guarded_run.run_id, validation_asset="https://admin.example.com")
+    checking = of("check")
+    validating = of("prodval", validation_asset="https://admin.example.com")
 
     assert checking.in_scope == ["https://admin.stage.example.net"]
     assert checking.production == ["https://admin.example.com"]
-    assert validating.in_scope == ["https://admin.stage.example.net", "https://admin.example.com"]
+    for boundary in (validating, of("retest", plan_rows=["RETEST-1"])):
+        assert boundary.in_scope == ["https://admin.stage.example.net", "https://admin.example.com"]
     assert checking.exclusion_of("https://admin.example.com") == ""
 
 

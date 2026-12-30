@@ -39,10 +39,10 @@ Pass every additional research goal as its own `--objective` and every explicit 
 `--validation-requirement`; Python gives them stable ids and mandatory work. Never splice either into phase logic.
 
 The second form launches a re-test and takes no objective, validation requirement or depth.
-`<file>` is a JSON list with one object per finding: `finding_id`, the id it was exported under, and when needed
-`source_run`, `address`, `note` and the exported `finding` itself. A finding whose address
-belongs to a tier other than the target's default, such as production, is refused until the launch names it;
-pass `--tier` only when the operator named it.
+`<file>` is a JSON list with one object per finding: `finding_id`, the id it was exported under, and when the operator
+gave them, `addresses`, a list of where to check it, and `note`, what is known about the fix. An id this host never
+exported is refused. Production is re-tested as well where the target allows it; when the operator wants it left out,
+say so in `note`. Pass `--tier` only when the operator named it.
 
 - `WAIT_GATE` for `stand-selection`: show the complete `preparation.stand_options` table — stand, deployed
   service version and deploy/push date — and mark only its `suggested: true` row as the freshest suggestion.
@@ -106,7 +106,9 @@ it is still ahead of you. Act only on what the driver returns:
 - Reach for an interactive command only where you are recording something outside the driver loop
   rather than answering a handed-out job — `dast set-finding` and `dast set-inconclusive-finding` for a
   finding authored outside any job, `dast set-decision` for that finding's decision trace, which the
-  audit requires of every confirmed vuln, and `dast retract-finding` to withdraw a settled one. A production
+  audit requires of every confirmed vuln, and `dast retract-finding` to withdraw a settled one. The finding is
+  published with its verdict's grade, so record that verdict with `dast check --severity '{"label": "High",
+  "score": 7.5, "cvss_vector": "CVSS:3.1/…"}'`; a report on a verdict without a grade is refused. A production
   re-test made by hand is `dast check --check-id PRODVAL-<check-id> --target <production address> --item <the
   finding's item> --status vuln|safe|inconclusive|not-tested --reasoning <what was seen>
   --evidence-seqs <the activity numbers that show it>`, or `--evidence-files <captured responses, run-relative>`
@@ -128,8 +130,9 @@ it is still ahead of you. Act only on what the driver returns:
   `dast gate-degraded <run_id> --gate <gate> --detail <what is lost>`. Silence is not consent. Attach the
   driver again only after the operator has answered.
 - `WAIT_WORK`: operator authority is required, and which command supplies it depends on the reason:
-  - `wait_reason` is `operator-hold` → an operator paused this run's queue and only an operator releases
-    it. Present the hold and, after explicit approval, run
+  - `wait_reason` is `operator-hold` → the queue is paused, by an operator or because the target stopped answering;
+    `reasons` says which. Only an operator releases it. While the target is still silent the pause comes back, so
+    first bring it back or cancel the work on that address. Present the hold and, after explicit approval, run
     `dast queue resume <run_id> --hold-id <hold_id> --request-id <fresh id> --expected-revision <revision>
     --reason <text>`. `dast queue list <run_id> --status active` supplies both the `hold_id` and the `revision`; the
     unfiltered listing pages at 100 rows and a busy run pushes its holds past the first page.

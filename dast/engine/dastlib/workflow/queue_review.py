@@ -25,8 +25,7 @@ def advance(store, run_id, phase):
     it failed, questions are admitted by `RejectedProposal.admission_order`: new ones in the order they arrived,
     and one carried from an earlier run by that run's review and the runs that left it.
     """
-    phases = run_phases.PHASES
-    if not phases.index(run_phases.RunPhase.DEPTH) <= phases.index(phase) < len(phases) - 1:
+    if not run_phases.admits_research(phase):
         return False
     if run_folder.stop_requested(store.runs_dir, run_id):
         return False

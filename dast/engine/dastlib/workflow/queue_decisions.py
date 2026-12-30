@@ -8,7 +8,13 @@ out without knowing what a review is.
 from __future__ import annotations
 
 from dastlib.domain.queue_control_models import SubjectRole
-from dastlib.domain.queue_presentation_models import CardEntry, CardFact, CardGroup, CardLink, CardSection
+from dastlib.domain.queue_presentation_models import (
+    CardEntry,
+    CardFact,
+    CardGroup,
+    CardLink,
+    CardSection,
+)
 from dastlib.domain.queue_review_models import QuestionDecision, ReviewOutcome
 from dastlib.domain.workflow_models import AgentContractName, JobStatus
 from dastlib.workflow import queue_descriptor
@@ -61,7 +67,7 @@ class ReviewDecisions:
               if subject.related_by == job.job_id),
         ]
         groups = [
-            CardGroup(heading=heading, total=len(entries), entries=entries)
+            CardGroup(heading=heading, total=len(entries), entries=entries, display=outcome.traits)
             for outcome, heading in queue_descriptor.review_outcomes().items()
             if (entries := [entry for decision, entry in decided if decision == outcome])
         ]

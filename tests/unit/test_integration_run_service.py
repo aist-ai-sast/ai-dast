@@ -553,10 +553,17 @@ def test_selected_stand_is_persisted_before_exactly_one_process_start(isolated_d
     assert published["target"] == "acme-backend"
 
 
-def _retest_command(spec, **fields):
-    return dataclasses.replace(_command(spec), retest=DastRetestRequest.from_wire({
-        "findings": [{"finding_id": "f-1", "address": "https://qa.acme.example.test", "note": "fixed in 2.1",
-                      "finding": {"title": "Order read across tenants"}}], **fields}))
+def _recorded_finding(isolated_dast, address):
+    """The id of a finding an earlier run of the target recorded at `address`."""
+    run = isolated_dast.history_dir / "runs" / "2026-08-01_found"
+    (run / "snapshot").mkdir(parents=True)
+    (run / "snapshot" / "baseline.json").write_text(json.dumps(
+        {"run_id": run.name, "target": "acme-backend", "run_type": "deep", "run_date": "2026-08-01"}), encoding="utf-8")
+    (run / "check_results.json").write_text(json.dumps([{
+        "check_id": "AUTH", "item": "Order read across tenants", "target": address, "status": "vuln",
+        "finding_key": "dast-finding-1"}]), encoding="utf-8")
+    isolated_dast.run("reindex")
+    return "dast-finding-1"
 
 
 def test_a_re_test_reaches_the_runner_with_the_findings_it_was_asked_about(isolated_dast, monkeypatch):
@@ -568,7 +575,8 @@ def test_a_re_test_reaches_the_runner_with_the_findings_it_was_asked_about(isola
     monkeypatch.setattr(source_mirrors, "history_for_spec", lambda *args: _ExactHistory())
     monkeypatch.setattr(admission, "_start_background", lambda target, args: target(*args))
 
-    command = _retest_command(spec)
+    command = dataclasses.replace(_command(spec), retest=DastRetestRequest.from_wire({"findings": [{
+        "finding_id": _recorded_finding(isolated_dast, "https://qa.acme.example.test"), "note": "fixed in 2.1"}]}))
     run_id = admission.admit_run(_runtime(runtime), integrator=integrator, command=command).accepted.run_id
 
     context = isolated_dast.read_json(run_folder.integration_context_file(runtime.layout.runs_dir, run_id))
@@ -590,19 +598,16 @@ def _production_retest(isolated_dast, monkeypatch, **fields):
     integrator, _secret = _integrator(runtime)
     monkeypatch.setattr(admission, "_start_background", lambda target, args: target(*args))
     command = dataclasses.replace(_command(spec), retest=DastRetestRequest.from_wire({
-        "findings": [{"finding_id": "f-1", "address": "https://shop.acme.example.com",
-                      "finding": {"title": "Order read"}}], **fields}))
+        "findings": [{"finding_id": _recorded_finding(isolated_dast, "https://shop.acme.example.com")}], **fields}))
     return runtime, integrator, command
 
 
-def test_a_re_test_on_production_waits_for_the_requester_to_name_it(isolated_dast, monkeypatch):
-    runtime, integrator, command = _production_retest(isolated_dast, monkeypatch)
+def test_the_preview_names_where_the_finding_is_and_where_else_it_could_be_checked(isolated_dast, monkeypatch):
+    runtime, _integrator_, command = _production_retest(isolated_dast, monkeypatch)
 
-    with pytest.raises(DastContractError, match="name `tier` 'prod'"):
-        admission.admit_run(_runtime(runtime), integrator=integrator, command=command)
     preview = admission.preview_retest(_runtime(runtime), target_id="acme-backend", request=command.retest)
 
-    assert (preview["tier"], "name `tier` 'prod'" in preview["refusal"]) == ("prod", True)
+    assert (preview["tier"], preview["refusal"]) == ("prod", "")
     assert {place["address"] for place in preview["findings"][0]["places"]} == {
         "https://qa.acme.example.test", "https://shop.acme.example.com"}
     assert {(row["label"], row["tier"], row["stand"], row["production"]) for row in preview["environments"]} == {

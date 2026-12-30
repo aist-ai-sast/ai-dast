@@ -18,7 +18,9 @@ from dastlib.domain.analysis_models import (
     DecisionTrace,
     ProdStatus,
 )
-from dastlib.domain.domain_base import ArtifactModel, Rows, Text, comma_values
+from dastlib.domain.authorship import AgentContractName, stated_by
+from dastlib.domain.domain_base import ArtifactModel, Bullets, Rows, Text, comma_values
+from dastlib.domain.finding_models import GRADES, FindingSeverity
 
 
 class VerdictStatus(StrEnum):
@@ -111,14 +113,34 @@ class ProductionAnswer:
 _REPORTED_PRODUCTION_ORDER = (PROD_VULNERABLE, "", PROD_NOT_VALIDATED, PROD_SAFE)
 
 
+def _reported_together(results, verdict) -> tuple:
+    """The verdicts one report on `verdict` states: its own, and each confirmed one written up in its stead."""
+    return (verdict, *(source for source in results.written_up_in(verdict) if source.is_confirmed_finding))
+
+
+def reported_severity(results, verdict, production) -> FindingSeverity:
+    """The severity the report on `verdict` is published with: the worst among the findings it states.
+
+    A production re-test that shows a finding there and grades it speaks for that finding.
+    """
+    severities = []
+    for row in _reported_together(results, verdict):
+        answer = production_answer(results.rows, row, production)
+        re_tested = answer.validations if answer.status == PROD_VULNERABLE else ()
+        graded = next((source.severity for source in (*re_tested, row) if source.grade), None)
+        if graded is None:
+            raise ValueError(f"verdict {row.check_id} on {row.target} is reported and carries no severity")
+        severities.append(graded)
+    return min(severities, key=lambda severity: GRADES.index(severity.label))
+
+
 def reported_production_answer(results, verdict, production) -> ProductionAnswer:
     """The production answer the report on `verdict` is published with.
 
     Each confirmed finding is re-tested at its own place, so a report that states another verdict's finding in that
     verdict's stead speaks for that place too: affected where any is, and safe only where every one is.
     """
-    covered = [verdict, *(source for source in results.written_up_in(verdict) if source.is_confirmed_finding)]
-    answers = [production_answer(results.rows, row, production) for row in covered]
+    answers = [production_answer(results.rows, row, production) for row in _reported_together(results, verdict)]
     return min(answers, key=lambda answer: _REPORTED_PRODUCTION_ORDER.index(answer.status))
 
 
@@ -243,15 +265,35 @@ class CededSubject(ArtifactModel):
         "recorded it — read it from the overlap this run supplied.",
     )
     #: The queue review's statement, never the check's: the owner's evidence shows this subject to be wrong.
-    refuted: bool = Field(
+    refuted: stated_by(bool) = Field(
         default=False, description="True when that verdict's evidence shows this subject to be no defect; the "
         "verdict ceding it is then challenged independently, and that ruling settles it.",
     )
-    shown_by: Text = Field(
+    shown_by: stated_by(Text) = Field(
         default="", description="What shows it: the shared cause and place, or the evidence against the subject.",
     )
     #: The queue review job that stated the relation; blank on one the check stated itself.
-    related_by: Text = Field(default="", description="The review that stated this relation.")
+    related_by: stated_by(Text) = Field(default="", description="The review that stated this relation.")
+
+
+class RetestedAddress(ArtifactModel):
+    """What a re-test saw at one address of the finding."""
+
+    address: Text = Field(
+        default="", description="Scheme, host and port, without a route, as in `https://shop.example`; each once.")
+    #: Members rather than the enum, so the result schema states the values inline.
+    status: Literal[*VERDICT_STATUSES] = Field(
+        description="`safe` when no route there has the defect any more, `vuln` when at least one does, "
+        "`inconclusive` when that could not be told.",
+    )
+
+    @staticmethod
+    def together(rows) -> VerdictStatus | None:
+        """What the addresses say about the finding as a whole, or None when none was checked: it is open while one
+        has it, and gone only when every one was seen without it."""
+        seen = {row.status for row in rows}
+        return next((status for status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE, VerdictStatus.SAFE)
+                     if status in seen), None)
 
 
 class RecordedCheckResult(ArtifactModel):
@@ -289,16 +331,41 @@ class RecordedCheckResult(ArtifactModel):
         "decided by the subjects it does own, and its report leaves these to their owner.",
     )
     #: The queue review's statement, never the check's: a check settles its status by what it does own.
-    left_to_report: str | None = Field(
+    left_to_report: stated_by(str | None) = Field(
         default=None, description="The defects and leads this verdict still has to report beside its `ceded` "
         "subjects, in words; empty when those are everything it found. Absent until a review stated it.",
     )
 
     #: Stated by a re-test alone, whose verdict is then still `vuln`.
-    fixed_part: Text = Field(
+    fixed_part: stated_by(Text, AgentContractName.RETEST) = Field(
         default="", description="What of the reported defect no longer works, when part of it still does. Blank when "
         "the fix closed nothing, and on any verdict but `vuln`.",
     )
+    retested_addresses: stated_by(Rows[RetestedAddress], AgentContractName.RETEST) = Field(
+        default=[], description="The addresses the defect was tried at, each with what was seen there.",
+    )
+
+    #: What a queue row and the finding's report both show; written once, by whoever settled the verdict.
+    blocking_precondition: Bullets = Field(
+        default=[], description="What was missing to settle an `inconclusive` verdict: one short sentence per missing "
+        "thing, naming it first and then what showed it was missing, as in \"VPN access from the scan host: the site "
+        "answers 403 on every page.\" Empty on any other verdict.",
+    )
+
+    #: Whoever settles the verdict grades it; the report takes the grade from here (`reported_severity`).
+    severity: stated_by(
+        FindingSeverity | None, AgentContractName.CHECK, AgentContractName.PRODVAL, AgentContractName.RETEST,
+    ) = Field(
+        default=None, description="How bad the finding is where it was tested. An `inconclusive` verdict states "
+        "`label` alone, as the realistic estimate should the defect be real. A production re-test states it only "
+        "when the defect works there with another impact than the source verdict's, and then replaces that verdict's "
+        "in the report. Absent on a `safe` verdict.",
+    )
+
+    @property
+    def grade(self) -> str:
+        """The severity label this verdict states, blank when it states none."""
+        return self.severity.label if self.severity is not None else ""
 
     def matches_record_identity(self, other: RecordedCheckResult) -> bool:
         return bool(self.check_id) and self.target == other.target and self.check_id == other.check_id

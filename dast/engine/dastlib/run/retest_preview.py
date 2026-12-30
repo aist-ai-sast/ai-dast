@@ -38,6 +38,7 @@ class RetestEnvironmentChoice:
 class PreviewedFinding:
     finding_id: str
     title: str
+    #: Where it was found.
     address: str
     #: Why this finding cannot be re-tested as asked; blank when it can.
     refusal: str
@@ -71,8 +72,7 @@ class RetestPreview:
             environment = admission.environment(subjects, tier=tier, stand=stand)
         except RetestRefused as refused:
             return cls(findings, environments, refusal=str(refused))
-        return cls(findings, environments, environment.tier, environment.stand, environment.env_rules,
-                   refusal=admission.unnamed_tier(environment, tier=tier))
+        return cls(findings, environments, environment.tier, environment.stand, environment.env_rules)
 
     @staticmethod
     def _places(spec, row):

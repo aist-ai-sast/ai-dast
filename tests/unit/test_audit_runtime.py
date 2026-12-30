@@ -1255,53 +1255,6 @@ def test_decision_gate_accepts_authored_and_ignores_bookkeeping(isolated_dast):
     assert _gate_missing(isolated_dast, run_id) == []
 
 
-def test_backfill_derives_authored_trace_from_curated_report(isolated_dast):
-    isolated_dast.run("init")
-    run_id = "report-run"
-    _write_run_fixture(
-        isolated_dast, run_id, check_results=[_vuln_check("SSRF via image proxy")], activity_rows=[]
-    )
-    family_dir = isolated_dast.reports_dir / "misc"
-    family_dir.mkdir(parents=True, exist_ok=True)
-    (family_dir / f"{run_id}_ssrf.json").write_text(
-        json.dumps(
-            {
-                "target": "twostand",
-                "title": "SSRF via image proxy",
-                "source_item": "SSRF via image proxy",
-                "severity": {"label": "Medium", "score": 6.5, "cvss_vector": ""},
-                "summary": "The image-proxy endpoint fetches attacker URLs with no egress filter.",
-                "impact": ["**Credential theft.** An attacker reaches `169.254.169.254` and steals IAM creds."],
-                "steps": [
-                    {
-                        "action": "**Send** `POST /proxy/**/a` with url=http://169.254.169.254/latest/meta-data/",
-                        "from_seqs": [7],
-                        "expect": "200 with IAM role JSON",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    isolated_dast.run("reindex")
-    runtime = isolated_dast.load_runtime()
-    decision_backfill_mod.backfill_decisions(
-        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir,
-        history_db=runtime.history_db())
-
-    traces = analysis_models_mod.DecisionTraceSet.from_dict(
-        isolated_dast.read_json(isolated_dast.history_dir / "runs" / run_id / "decisions.json")
-    )
-    trace = traces.get(_result_identity("SSRF via image proxy"))
-    assert trace is not None
-    assert trace.origin == "authored"
-    assert trace.flow[0].seq == 7
-    assert trace.flow[0].observed == "200 with IAM role JSON"
-    assert trace.flow[0].why == "Send POST /proxy/**/a with url=http://169.254.169.254/latest/meta-data/"
-    assert trace.conclusion == "Medium — Credential theft. An attacker reaches 169.254.169.254 and steals IAM creds."
-    assert trace.is_adequate_for_finding()
-
-
 def test_backfill_anchors_a_loop_recorded_verdict_on_the_probe_that_named_its_asset(isolated_dast):
     """A verdict the log never spells out gets a seq-anchored trace, from the probe that visited its asset.
 
@@ -1356,7 +1309,7 @@ def test_backfill_anchors_a_loop_recorded_verdict_on_the_probe_that_named_its_as
     runtime = isolated_dast.load_runtime()
 
     decision_backfill_mod.backfill_decisions(
-        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir,
+        run_id, runs_dir=runtime.layout.runs_dir,
         history_db=runtime.history_db(), from_reasoning=True,
         target_spec=runtime.load_spec("estate"), workspace_dir=runtime.layout.operator_workspace_dir)
 
@@ -1370,52 +1323,11 @@ def test_backfill_anchors_a_loop_recorded_verdict_on_the_probe_that_named_its_as
     assert [step.seq for step in trace.flow] == [4]
 
 
-def test_backfill_labels_a_trace_written_before_the_origin_field_existed(isolated_dast):
-    """A run history holding a pre-`origin` trace still audits, and the trace gains its provenance.
-
-    The whole audit passes through this loop, so a trace it cannot label is not a missing chip — it is
-    `dast audit` dying at Phase 8 with every check already run. And the label is what the report and triage
-    board read to say a verdict was reasoned by an agent rather than synthesized from a command name, which is
-    the distinction the confirmed-vuln gate turns on.
-    """
-    isolated_dast.run("init")
-    run_id = "legacy-trace-run"
-    _write_run_fixture(
-        isolated_dast, run_id, check_results=[_vuln_check("SSRF via image proxy")], activity_rows=[]
-    )
-    key = "twostand|SSRF via image proxy"  # the label a run recorded before identities were assigned
-    (isolated_dast.history_dir / "runs" / run_id / "decisions.json").write_text(
-        json.dumps(
-            {
-                key: {
-                    "verdict": "vuln",
-                    "summary": "The image proxy fetches attacker URLs.",
-                    "flow": [{"seq": 7, "why": "reached 169.254.169.254 and read the IAM role"}],
-                    "conclusion": "Medium — SSRF reaching cloud metadata.",
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    runtime = isolated_dast.load_runtime()
-
-    decision_backfill_mod.backfill_decisions(
-        run_id, runs_dir=runtime.layout.runs_dir, reports_dir=runtime.layout.reports_dir,
-        history_db=runtime.history_db())
-
-    written = isolated_dast.read_json(isolated_dast.history_dir / "runs" / run_id / "decisions.json")
-    stored = _result_identity("SSRF via image proxy")
-    assert written[stored]["origin"] == "authored"
-    assert written[stored]["conclusion"] == "Medium — SSRF reaching cloud metadata."
-    trace = analysis_models_mod.DecisionTraceSet.from_dict(written).get(stored)
-    assert trace.is_adequate_for_finding()
-
-
 def test_report_says_so_when_the_decision_trace_backfill_fails(isolated_dast, monkeypatch, capsys):
     """A run publishes without its backfill, and never without saying so.
 
     The traces are what the confirmed-vuln gate reads and what the report's white-box tab shows. A failure there
-    costs every report-derived and synthesized trace of the run at once, and the published report merely looks
+    costs every synthesized trace of the run at once, and the published report merely looks
     thin — which is how a broken call inside that function survived unnoticed through a green suite.
     """
     isolated_dast.run("init")

@@ -1,4 +1,4 @@
-"""The one record of what a run prepared: its rows, how two jobs' records merge, and older runs' shapes."""
+"""The one record of what a run prepared: its rows, and how two jobs' records merge."""
 
 import json
 from dataclasses import astuple
@@ -24,71 +24,10 @@ def _written(artifact):
     return artifact.model_dump(mode="json")
 
 
-#: Every table earlier engines wrote, in each spelling stored runs hold.
-EARLIER = {
-    "sampleCollectionId": "collection-blue",
-    "accounts_created": [{"ref": "primary-admin", "username": "alice"}, {"username": "bob"}],
-    "fixture_ids": {
-        "bookmark": "bookmark-red",
-        "palette": {"id": "palette-2"},
-        "package_path": {"path": "/work/app.pkg", "version": "1.2"},
-    },
-    "dependency_ids": {
-        "catalog-api": {"host": "127.0.0.1:8123", "status": "ready"},
-        "label_store": "created with empty sample tables",
-    },
-    "created_resources": [
-        {"resource": "fixture:bookmark", "resource_id": "bookmark-red", "kind": "fixture", "created_this_run": True,
-         "ownership_marker": "sample-operator/run-1", "cleanup_runbook": "dast/targets/toy-catalog/fixtures.md"},
-        {"resource": "order of client-a: none exists", "created_this_run": False},
-    ],
-    "spec_edits": [{"target": "toy-catalog", "field": "depends_on"}],
-    "notes": ["started catalog-api", {"preview_worker": "online"}],
-}
+def test_a_written_record_reads_back_unchanged():
+    read = RunbookArtifact.model_validate(_written(_artifact(_row("bookmark"), values={"a": "b"}, notes=["n"])))
 
-
-def test_a_record_an_earlier_engine_wrote_reads_as_the_current_one():
-    artifact = RunbookArtifact.model_validate(EARLIER)
-    rows = {row.resource: row for row in artifact.resources}
-
-    # Only the table that ever granted ownership grants it: anything more would let a closer delete it.
-    assert [row.resource for row in artifact.created()] == ["fixture:bookmark"]
-    owned = rows["fixture:bookmark"]
-    assert (owned.resource_id, owned.ownership_marker, owned.cleanup_runbook) == (
-        "bookmark-red", "sample-operator/run-1", "dast/targets/toy-catalog/fixtures.md")
-    assert rows["order of client-a: none exists"].status == "unavailable"
-    assert (rows["primary-admin"].kind, rows["primary-admin"].details["username"]) == ("account", "alice")
-    assert rows["item-02"].details["username"] == "bob"
-    assert (rows["catalog-api"].kind, rows["catalog-api"].details["host"]) == ("dependency", "127.0.0.1:8123")
-    assert rows["label_store"].details == {"note": "created with empty sample tables"}
-    assert (rows["palette"].kind, rows["palette"].resource_id) == ("object", "palette-2")
-    # What an argument was bound from keeps binding it, a plain value and a built file's path alike.
-    assert artifact.values == {"bookmark": "bookmark-red", "package_path": "/work/app.pkg"}
-    assert artifact.notes == ["started catalog-api", '{"preview_worker": "online"}']
-
-
-def test_the_shape_an_earlier_engine_normalized_reads_as_the_one_it_was_given():
-    """A stored record had passed through that engine's own model, which wrapped each row's facts."""
-    artifact = RunbookArtifact.model_validate({
-        "accounts_created": [{"record_key": "viewer", "payload": {"ref": "viewer", "role": "viewer"}}],
-        "fixture_ids": [{"record_key": "bookmark", "payload": "bookmark-red"}],
-        "dependency_ids": [{"record_key": "database", "payload": None, "host": "db.example", "status": "ready",
-                            "extra": {"engine": "postgres"}}],
-        "note_records": [{"record_key": "item-01", "payload": "observed"}],
-        "summary_note": "prepared",
-    })
-    rows = {row.resource: row for row in artifact.resources}
-
-    assert rows["viewer"].details["role"] == "viewer"
-    assert rows["database"].details == {"host": "db.example", "engine": "postgres"}
-    assert (artifact.values, artifact.notes) == ({"bookmark": "bookmark-red"}, ["prepared", "observed"])
-
-
-@pytest.mark.parametrize("payload", [EARLIER, {"resources": [_row("bookmark")], "values": {"a": "b"}, "notes": ["n"]}])
-def test_a_written_record_reads_back_unchanged(payload):
-    artifact = RunbookArtifact.model_validate(payload)
-
-    assert _written(RunbookArtifact.model_validate(_written(artifact))) == _written(artifact)
+    assert ([row.resource for row in read.resources], read.values, read.notes) == (["bookmark"], {"a": "b"}, ["n"])
 
 
 def test_a_later_job_updates_a_resource_without_changing_who_created_it():
@@ -188,20 +127,6 @@ def test_the_host_alone_says_what_was_replaced():
     assert "replaced_by" not in json.dumps(RunbookArtifact.model_json_schema())
 
 
-@pytest.mark.parametrize(("stated", "status", "detail"), [
-    ("ready", "ready", ""), ("available", "ready", ""), ("failed", "unavailable", "recorded as 'failed'"),
-    ("half-seeded", "degraded", "recorded as 'half-seeded'"),
-])
-def test_the_status_an_earlier_agent_wrote_outranks_what_a_lost_id_implies(stated, status, detail):
-    artifact = RunbookArtifact.model_validate({
-        "created_resources": [{"resource": "catalog", "kind": "dependency", "created_this_run": False}],
-        "dependency_ids": {"catalog": {"id": 7, "status": stated}},
-    })
-    (row,) = artifact.resources
-
-    assert (row.status, row.detail, row.resource_id) == (status, detail, "7")
-
-
 def test_a_structured_note_does_not_hide_a_repeated_resource():
     artifact = _artifact(_row("site", resource_id="1"), _row("site", resource_id="2"), notes=[{"seen": "twice"}])
 
@@ -237,28 +162,10 @@ def test_the_index_lists_every_prepared_resource_value_and_note(isolated_dast):
     } <= rows
 
 
-def test_an_earlier_record_leaves_each_fact_in_one_place():
-    """Two tables stated the same status and id; a copy left in `details` would answer for the row's own."""
-    artifact = RunbookArtifact.model_validate({
-        "created_resources": [{"resource": "catalog", "resource_id": "c-1", "created_this_run": True}],
-        "dependency_ids": {"catalog": {"id": "c-1", "status": "ready", "host": "127.0.0.1:8123"},
-                           "labels": {"id": "l-1", "status": "failed"}},
-        "fixture_ids": {"catalog": {"id": "c-2"}},
-    })
-    rows = {row.resource: row for row in artifact.resources}
-
-    assert (rows["catalog"].resource_id, rows["catalog"].details) == (
-        "c-1", {"host": "127.0.0.1:8123", "also_recorded_as": "c-2"})
-    assert (rows["labels"].resource_id, rows["labels"].status, rows["labels"].details) == ("l-1", "unavailable", {})
-
-
 def test_a_row_whose_name_is_not_text_is_refused_as_an_invalid_record():
-    """Callers handle a ValidationError, also when a table of the earlier shape stands beside the row."""
+    """Callers handle a ValidationError."""
     with pytest.raises(ValidationError, match="resources.0.resource"):
-        RunbookArtifact.model_validate({
-            "resources": [{**_row("site"), "resource": ["site"]}],
-            "created_resources": [{"resource": "catalog", "resource_id": "c-1", "created_this_run": True}],
-        })
+        _artifact({**_row("site"), "resource": ["site"]})
 
 
 @pytest.mark.parametrize(("status", "detail", "accepted"), [

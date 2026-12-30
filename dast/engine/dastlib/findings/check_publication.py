@@ -233,7 +233,7 @@ def record_checks(
             trace = traces.get(previous.identity) if previous is not None else None
             previous_decision = trace
             if decisions is not None:
-                trace = _redacted_trace(
+                trace = _stored_trace(
                     decisions[(check_record.check_id, check_record.target)], redactor,
                 )
             published = _revision(
@@ -271,10 +271,13 @@ def _require_result_array(payload):
         raise lifecycle_mod.LifecycleArtifactInvalid("check_results.json must be a complete array of verdict objects")
 
 
-def _redacted_trace(trace, redactor):
+def _stored_trace(trace, redactor):
+    """`trace` as it is recorded: redacted, and authored unless it says it was derived."""
     if trace is None:
         return None
     parsed = analysis_models_mod.DecisionTrace.model_validate(trace)
+    if not parsed.origin:
+        parsed = parsed.model_copy(update={"origin": analysis_models_mod.ORIGIN_AUTHORED})
     return analysis_models_mod.DecisionTrace.model_validate(
         redactor.payload(parsed.model_dump(mode="json", by_alias=True, exclude_unset=True))
     )
@@ -424,7 +427,7 @@ def store_decision_trace(runs_dir, run_id, *, target, item, trace, redactor, key
     decisions_path = run_folder.decisions_file(runs_dir, run_id)
     legacy_key = decision_trace_key(target, item)
     decision_key = key or legacy_key
-    validated = _redacted_trace(trace, redactor)
+    validated = _stored_trace(trace, redactor)
     with lifecycle_mod.transaction(runs_dir, run_id):
         results_path = run_folder.check_results_file(runs_dir, run_id)
         current = lifecycle_mod.load_json(results_path, [])

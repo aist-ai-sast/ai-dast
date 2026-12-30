@@ -79,6 +79,7 @@ def _settle(isolated_dast, run_id, check_id, status="safe", item=None):
     isolated_dast.run(
         "check", "--run-id", run_id, "--target", HOST, "--item", item or check_id, "--check-id", check_id,
         "--status", status, "--reasoning", f"{check_id} exercised",
+        *(("--severity", '{"label": "High"}') if status != "safe" else ()),
     )
 
 
@@ -194,7 +195,7 @@ def _curated_finding(item):
         "summary": "The pre-login session id survives authentication.",
         "impact": ["An attacker who plants a session id rides the victim's login."],
         "steps": [
-            {"action": "Log in with a planted id", "request": "POST /login", "expect": "same id", "from_seqs": [1]},
+            {"action": "Log in with a planted id", "request": "POST /login", "meaning": "same id", "from_seqs": [1]},
         ],
         "evidence": [{"label": "Response", "snippet": "Set-Cookie unchanged across login"}],
         "prod_status": "prod-not-validated",
@@ -215,7 +216,6 @@ def _inconclusive_finding(item):
         "severity_estimate": "Medium",
         "summary": "The search term is reflected unescaped; execution was not observed.",
         "business_impact": ["Script in a victim's session if it executes."],
-        "why_not_confirmed": "No browser was available to observe execution.",
         "blocking_precondition": ["A headless browser on the run host"],
         "cwe": 79,
         "endpoints": [{"protocol": "https", "host": "qa.example.test", "path": "search"}],
@@ -231,11 +231,13 @@ def test_workflow_status_cli_reloads_the_same_machine_status_after_a_crash(isola
     seq = str(_logged(isolated_dast, RUN, "curl -i https://qa.example.test/login", "HTTP 302"))
     isolated_dast.run(
         "check", "--run-id", RUN, "--target", HOST, "--item", "AUTHN: session fixation", "--check-id", "AUTHN",
-        "--status", "vuln", "--evidence-seqs", seq, "--reasoning", "the id survives login",
+        "--status", "vuln", "--severity", '{"label": "High"}', "--evidence-seqs", seq,
+        "--reasoning", "the id survives login",
     )
     isolated_dast.run(
         "check", "--run-id", RUN, "--target", HOST, "--item", "XPL-xss: search reflection", "--check-id",
-        "XPL-xss", "--status", "inconclusive", "--evidence-seqs", seq, "--reasoning", "execution not observed",
+        "XPL-xss", "--status", "inconclusive", "--severity", '{"label": "Low"}', "--evidence-seqs", seq,
+        "--reasoning", "execution not observed",
     )
     confirmed = isolated_dast.root / "confirmed.json"
     confirmed.write_text(json.dumps(_curated_finding("AUTHN: session fixation")), encoding="utf-8")

@@ -11,6 +11,7 @@ from pydantic import AfterValidator, BeforeValidator, Field, GetPydanticSchema, 
 from dastlib.domain import aist_envelope as aist_envelope_mod
 from dastlib.domain.aist_envelope import ExclusionCode, Refusal, published
 from dastlib.domain.analysis_models import ProdStatus
+from dastlib.domain.authorship import stated_by
 from dastlib.domain.domain_base import (
     ArtifactModel,
     Bullets,
@@ -71,10 +72,29 @@ class FindingSeverity(ArtifactModel):
     ) = ""
 
 
-class FindingStep(ArtifactModel):
-    action: Text = ""
-    request: Text = ""
-    expect: Text = ""
+class ReproductionStep(ArtifactModel):
+    """One reproduction step as its reader gets it."""
+
+    action: Text = Field(default="", description="What this step does, in one short line.")
+    request: Text = Field(
+        default="", description="The command that performs the step, ready to paste into a shell and run: for an HTTP "
+        "request a `curl` with the full URL, method, headers and body. Secrets are placeholders. Blank only where the "
+        "step sends nothing.",
+    )
+    response: Text = Field(
+        default="",
+        description="What the target answered, as this command prints it: the decisive lines, ten at most, "
+        "with secrets replaced by placeholders that say what they are. Blank where the evidence holds no answer to it.",
+    )
+    meaning: Text = Field(
+        default="", description="What that answer means for the defect, in one short sentence. Blank when the answer "
+        "is plain by itself.",
+    )
+
+
+class FindingStep(ReproductionStep):
+    """A step with the logged commands that show it."""
+
     #: Activity sequence references tolerate scalar and list-shaped authored input.
     from_seqs: Loose = []
 
@@ -199,11 +219,23 @@ class BaseFinding(ArtifactModel):
         """
         return ""
 
+    @staticmethod
+    def graded(severity: FindingSeverity) -> dict[str, Any]:
+        """The fields in which this shape states `severity`."""
+        raise NotImplementedError
+
+    @staticmethod
+    def taken_from(verdict) -> dict[str, Any]:
+        """The fields this shape takes from its source verdict as they stand there."""
+        del verdict
+        return {}
+
 
 class ReportKind(StrEnum):
     """Which of the two reports a finding is written up as.
 
-    Declared beside the two models it chooses between, so the agent result's discriminator, the export's
+    The source verdict's status decides it, never the report's writer. Declared beside the two models it
+    chooses between, so the agent result's discriminator, the export's
     model table and the projections that branch on it name one vocabulary instead of four spellings.
     """
 
@@ -219,7 +251,7 @@ class CuratedFinding(BaseFinding):
     ) = []
     steps: published(Rows[FindingStep], name="steps_to_reproduce") = []
     evidence: Rows[FindingEvidence] = []
-    prod_status: ProdStatus = ""
+    prod_status: stated_by(ProdStatus) = ""
     remediation: published(
         Text,
         name="mitigation",
@@ -232,11 +264,15 @@ class CuratedFinding(BaseFinding):
     def authored_grade(self):
         return self.severity.label
 
+    @staticmethod
+    def graded(severity):
+        return {"severity": severity}
+
 
 class InconclusiveFinding(BaseFinding):
     """A source-confirmed-but-not-live-verified finding, curated for a standalone report.
 
-    Distinct from CuratedFinding (status=vuln): carries confidence/why-not-confirmed/blocking
+    Distinct from CuratedFinding (status=vuln): carries confidence and the blocking
     precondition instead of a settled severity+remediation, and splits reproduction into an
     environment-setup tier (Part A) and a vulnerability-repro tier (Part B) so what's genuinely
     concrete (from this run's evidence) is never blurred with what still needs discovering.
@@ -253,19 +289,20 @@ class InconclusiveFinding(BaseFinding):
     #: Named for the fact it holds rather than for prose about it. A field called `note` invites a
     #: sentence, and a sentence here says nothing about production at all, because only this
     #: vocabulary's three values reach the envelope.
-    prod_status: ProdStatus = ""
+    prod_status: stated_by(ProdStatus) = ""
     business_impact: published(
         Bullets,
         name="impact",
         guidance="One consequence per bullet, opening with a short bold label, and only consequences the reasoning "
         "states.",
     ) = []
-    why_not_confirmed: Text = ""
-    blocking_precondition: Bullets = []
+    #: The source verdict's own field; see `taken_from`.
+    blocking_precondition: published(stated_by(Bullets), name="blocking_precondition") = []
     setup_steps: published(Rows[FindingStep], name="steps_to_reproduce") = []
     repro_steps: published(Rows[FindingStep], name="steps_to_reproduce") = []
     citations: Rows[FindingCitation] = []
-    evidence_trail: Rows[FindingSeqNote] = []
+    #: The steps of the source verdict's decision trace; see `taken_from`.
+    evidence_trail: stated_by(Rows[FindingSeqNote]) = []
     #: The engine's own ids, for overlap between reports. Not published: they name nothing a client can open.
     related_finding_ids: Bullets = []
     related_note: Text = ""
@@ -275,6 +312,22 @@ class InconclusiveFinding(BaseFinding):
     @property
     def authored_grade(self):
         return self.severity_estimate
+
+    @staticmethod
+    def graded(severity):
+        return {"severity_estimate": severity.label}
+
+    @staticmethod
+    def taken_from(verdict):
+        steps = verdict.decision.flow if verdict.decision else ()
+        return {
+            "blocking_precondition": verdict.blocking_precondition,
+            "evidence_trail": [FindingSeqNote(seq=step.seq, note=step.why) for step in steps],
+        }
+
+
+#: The model each kind of report is written as.
+FINDING_BY_KIND = {ReportKind.CURATED: CuratedFinding, ReportKind.INCONCLUSIVE: InconclusiveFinding}
 
 
 def authored_vocabulary_errors(finding: BaseFinding) -> tuple[str, ...]:

@@ -130,10 +130,9 @@ def _endpoint_and_impact_errors(finding):
             ))
     if finding.get("steps_to_reproduce") is not None:
         steps = finding["steps_to_reproduce"]
-        if not isinstance(steps, list) or not all(isinstance(step, (str, dict)) for step in steps):
+        if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
             errors.append(Refusal(
-                "steps_to_reproduce must be a list of steps (strings or {action, request, expect} mappings), "
-                "not a single string",
+                "steps_to_reproduce must be a list of steps, each a mapping of its parts",
                 ExclusionCode.INVALID_FIELD_VALUE,
             ))
     return errors

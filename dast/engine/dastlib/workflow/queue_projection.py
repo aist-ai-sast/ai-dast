@@ -28,7 +28,7 @@ from dastlib.domain.queue_control_models import (
     mutations_frozen,
 )
 from dastlib.domain.queue_edit_fields import editable_fields
-from dastlib.domain.queue_presentation_models import QueueTokenSplit
+from dastlib.domain.queue_presentation_models import QueueRowPresentation, QueueTokenSplit
 from dastlib.domain.run_phases import shown_phase
 from dastlib.domain.workflow_models import (
     HELD_JOB_STATUSES,
@@ -43,6 +43,7 @@ from dastlib.run import session_registry
 from dastlib.workflow import (
     check_namespace,
     facts,
+    queue_card,
     queue_decisions,
     queue_descriptor,
     queue_presentation,
@@ -143,15 +144,15 @@ def _counts(rows) -> QueueCounts:
 def queue_state(ledger) -> QueueState:
     """`active` while work is issued, `pausing` while a pause waits for held work, else `paused`.
 
-    Only an operator pause stops issuance, so only an operator pause may be reported as stopped: a run
+    Only a standing pause stops issuance, so only a standing pause may be reported as stopped: a run
     told `paused` while it is still claiming and running work is the one lie this answer exists to
-    prevent. The engine's own holds belong to the job they name and appear as that row's reason.
+    prevent.
 
     Held work is every status that still occupies the run — a session, a supervised experiment, an
     accepted answer being written down — because `paused` while any of them is open says the run is
     quiescent when it is not.
     """
-    if not ledger.standing_operator_pauses:
+    if not ledger.standing_pauses:
         return QueueState.ACTIVE
     if any(row.status in HELD_JOB_STATUSES for row in ledger.jobs):
         return QueueState.PAUSING
@@ -216,8 +217,8 @@ class WorkflowQueueProjectionMixin:
             **{job.job_id: job.objective for job in (*ledger.jobs, *planned)},
         }, work_subjects)
         entries = [
-            *self._job_rows(run_id, ledger, planned, work_subjects=work_subjects, decisions=decisions,
-                            terminal=frozen, report=report),
+            *self._job_rows(run_id, ledger, planned, phase=state.phase, work_subjects=work_subjects,
+                            decisions=decisions, terminal=frozen, report=report),
             *self._hold_rows(run_id, ledger),
             *self._proposal_rows(run_id, ledger, item_id, decisions),
         ]
@@ -263,7 +264,7 @@ class WorkflowQueueProjectionMixin:
         )
 
 
-    def _job_rows(self, run_id, ledger, planned, *, work_subjects, decisions, terminal, report):
+    def _job_rows(self, run_id, ledger, planned, *, phase, work_subjects, decisions, terminal, report):
         execution = session_registry.execution_by_job(self.runs_dir, run_id)
         measured = report.session_usage()
         jobs_by_id = {job.job_id: job for job in (*ledger.jobs, *planned)}
@@ -273,9 +274,10 @@ class WorkflowQueueProjectionMixin:
         now = self.now()
         rows = []
         vocabulary = queue_descriptor.vocabulary()
+        reruns = not self.reruns_refused(run_id, ledger, phase)
         for job in (*ledger.jobs, *planned):
             row = job.model_dump(mode="json", include=set(self._PUBLIC_JOB_FIELDS))
-            allowed = self._allowed_actions(job)
+            allowed = self._allowed_actions(job, ledger, work_subjects[job.job_id], reruns=reruns)
             row.update(
                 item_id=job.job_id,
                 type=QueueRowKind.PLANNED if job in planned else QueueRowKind.JOB,
@@ -291,7 +293,8 @@ class WorkflowQueueProjectionMixin:
                 presentation=queue_presentation.job_presentation(
                     job, work_subjects[job.job_id], vocabulary, terminal=terminal,
                     spend=report.by_job.get(job.job_id),
-                    sections=decisions.for_job(job),
+                    sections=queue_card.job_sections(
+                        job, work_subjects[job.job_id], vocabulary, decisions=decisions.for_job(job)),
                 ),
                 **_spend(job, execution.get(job.job_id, []), run_over=terminal, report=report,
                          measured=measured).fields(),
@@ -325,7 +328,7 @@ class WorkflowQueueProjectionMixin:
             return []
         return list(spec.source_repository_names())
 
-    def _allowed_actions(self, job):
+    def _allowed_actions(self, job, ledger, subjects, *, reruns):
         """What the state of this job permits, named by the same rules the command path applies.
 
         An edit is offered whenever the command path would accept one, which `editable_fields`
@@ -339,7 +342,7 @@ class WorkflowQueueProjectionMixin:
             return [*self._disposition_actions(job), *([QueueAction.EDIT] if editable else [])]
         if job.status in (JobStatus.RUNNING, JobStatus.WAITING, JobStatus.FAILED) and not job.restart_blocked:
             return self._disposition_actions(job)
-        return []
+        return [QueueAction.RERUN] if reruns and not self.rerun_refused(ledger, job, subjects) else []
 
     @staticmethod
     def _hold_rows(run_id, ledger):
@@ -355,6 +358,7 @@ class WorkflowQueueProjectionMixin:
                     QueueRowStatus.HOLD_RELEASED if released else QueueRowStatus.HOLD_ACTIVE
                 ),
                 "revision": ledger.revision,
+                "presentation": QueueRowPresentation(sections=queue_card.pause_sections()),
                 "allowed_actions": [] if released else [QueueAction.RESUME],
                 "actions": queue_descriptor.hold_affordances(run_id, row.hold_id, released=released),
             }))
@@ -370,7 +374,8 @@ class WorkflowQueueProjectionMixin:
                            else QueueRowStatus.PROPOSAL_RETAINED),
                 "phase": row.proposal.phase,
                 "parent_job_id": row.proposal.parent_job_id,
-                "presentation": queue_presentation.proposal_presentation(status, decisions.for_question(row)),
+                "presentation": queue_presentation.proposal_presentation(
+                    status, queue_card.proposal_sections(decisions.for_question(row))),
                 "reason": row.reason,
                 "objective": row.proposal.objective,
                 "skill": row.proposal.skill,

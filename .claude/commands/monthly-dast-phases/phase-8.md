@@ -1,6 +1,6 @@
 ---
 name: monthly-dast-phase-8
-description: "What a DAST run owes at its close — the audit's gates, what a finding report and a decision trace must carry, and the durability gate. Read by whoever authors a report or closes a run; not invocable on its own."
+description: "What a DAST run owes at its close — the audit's gates, what a finding report must carry, and the durability gate. Read by whoever authors a report or closes a run; not invocable on its own."
 ---
 
 Shared authority is in `CLAUDE.md`; named report jobs receive bounded verdict and evidence inputs directly.
@@ -46,10 +46,9 @@ report owes.
 - **One finding is one report job.** A writer turns one settled row into prose and independently proves its
   required output. It never takes another queue item merely because both are formatting work; otherwise one
   partial session can make several findings appear settled together.
-- **For every confirmed `vuln`, return a white-box decision trace** with the exact item/asset, summary,
-  conclusion and ordered real activity `{seq, why}` entries. The host stores it atomically with the finding;
-  the writer never calls `set-decision` or `set-finding`. `dast audit` still fails with
-  `DECISION-TRACE FAIL` when a confirmed finding has no trace.
+- **The decision trace belongs to the verdict.** The check or the verification that settled a verdict recorded how it
+  did so. The writer reads that trace, returns none, and never calls `set-decision` or `set-finding`. `dast audit`
+  still fails with `DECISION-TRACE FAIL` when a confirmed finding has no trace.
 - **Inconclusive Finding Reports:** `inconclusive` means an agent reached a worked-out hypothesis but could not
   settle it to `vuln`/`safe` live, including a lead blocked by a named account, session, callback, inbox or
   account type. That artifact is the manual follow-up. `not-tested` is only a row with no worked hypothesis and

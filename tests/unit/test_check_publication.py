@@ -40,6 +40,8 @@ def _verdict(**overrides):
         "reasoning": "Ten failed attempts were throttled at the fourth",
         "evidence_seqs": [1],
     }
+    if overrides.get("status") in ("vuln", "inconclusive"):
+        row["severity"] = {"label": "High"}
     row.update(overrides)
     return row
 
@@ -54,6 +56,20 @@ def _publish(runs_dir, run_id, row, *, expected_revision):
         attempt=1,
         expected_revisions={(row["check_id"], row["target"]): expected_revision},
     )
+
+
+def test_a_verdict_s_own_trace_is_recorded_as_authored(tmp_path):
+    """A session does not say who wrote its trace; unlabelled, the report shows a reader no source for it."""
+    runs_dir, run_id = _run(tmp_path)
+    trace = {"verdict": "safe", "conclusion": "The fourth attempt was refused.", "flow": [{"seq": 1, "why": "Refused"}]}
+
+    check_publication.record_checks(
+        runs_dir, run_id, [_verdict()], redactor=ProjectRedactor((), ()), author="check", attempt=1,
+        decisions={("AUTH-7", "qa.example"): trace},
+    )
+
+    (stored,) = check_publication.load_decisions(runs_dir, run_id).values()
+    assert stored["origin"] == "authored"
 
 
 def test_a_second_session_cannot_publish_over_the_slot_it_was_not_holding(tmp_path):

@@ -155,12 +155,19 @@ def _addressed(results, finding):
 
 
 def bind_finding_identity(runs_dir, run_id, finding):
-    """The report's address and the production status it is published with."""
+    """The report's address, and everything else its source verdict settles about it."""
     results = check_publication_mod.recorded_results(runs_dir, run_id)
     addressed = _addressed(results, finding)
     source = _source_verdict(results, addressed)
     answered = _published_prod_status(runs_dir, run_id, results, source, addressed.prod_status)
-    return addressed if answered == addressed.prod_status else addressed.model_copy(update={"prod_status": answered})
+    settled = {"prod_status": answered}
+    if source is not None:
+        settled.update(addressed.graded(check_result_models_mod.reported_severity(
+            results, source, targets_mod.production_surface_for_run(runs_dir, run_id))))
+        settled.update(addressed.taken_from(source))
+    # A field the report leaves out stays out unless the run says something else about it.
+    return addressed.model_copy(update={
+        name: value for name, value in settled.items() if value != getattr(addressed, name)})
 
 
 def staged_findings(runs_dir, run_id):
@@ -431,7 +438,7 @@ def store_finding(finding, *, render_finding, render_inconclusive_finding, board
 
 
 def republish_production_status(run_id, check_record, *, layout, **publication):
-    """Publish again each report whose production status the re-test `check_record` changed.
+    """Publish again each report whose production status or severity the re-test `check_record` changed.
 
     The published finding is what the board and the export read, so a re-test recorded after the report reaches
     them only through its publication. Returns what was published.
@@ -447,9 +454,11 @@ def republish_production_status(run_id, check_record, *, layout, **publication):
         ):
             if report.inconclusive != (source.status == VerdictStatus.INCONCLUSIVE):
                 continue  # written before a ruling changed the verdict; its next report replaces it
-            shape = finding_models_mod.InconclusiveFinding if report.inconclusive else finding_models_mod.CuratedFinding
+            shape = finding_models_mod.FINDING_BY_KIND[
+                finding_models_mod.ReportKind.INCONCLUSIVE if report.inconclusive
+                else finding_models_mod.ReportKind.CURATED]
             finding = shape.model_validate(kernel_mod.json_file_or_default(report.path, None))
-            if bind_finding_identity(layout.runs_dir, run_id, finding).prod_status != finding.prod_status:
+            if bind_finding_identity(layout.runs_dir, run_id, finding) != finding:
                 republished.append(
                     store_finding(finding, run_id=run_id, layout=layout, expected_path=report.path, **publication)
                 )

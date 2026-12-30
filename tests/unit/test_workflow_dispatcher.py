@@ -5667,7 +5667,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
         json.dumps(
             {
                 "target": "qa-target",
-                "invocation": {"retest": [{"finding_id": "finding-1", "finding": {"title": "Login bypass"}}]},
+                "invocation": {"retest": [{"finding_id": "finding-1"}]},
                 "prepared": {
                     "tier": "test",
                     "stand": "qa",
@@ -5702,7 +5702,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
     (run_dir / "artifacts" / "change-intelligence.json").write_text(
         json.dumps({"source_pin": {"commit": "abc"}, "changes": ["auth"]}), encoding="utf-8"
     )
-    retested = retest_planning_mod.row_id(RetestSubject(finding_id="finding-1"), "qa.example.test")
+    retested = retest_planning_mod.row_id(RetestSubject(finding_id="finding-1"))
     (run_dir / "plan" / "check-plan.json").write_text(
         json.dumps(
             {
@@ -5726,6 +5726,7 @@ def test_every_contract_registry_projector_builds_its_typed_job_relative_context
         "status": "inconclusive",
         "hypothesis": "a stale token may survive logout",
         "reasoning": "the first probe needs an independent challenge",
+        "severity": {"label": "High"},
         "evidence_seqs": "1",
         "evidence_files": "evidence/auto/0001.txt",
         "check_id": "AUTH-1",
@@ -6497,7 +6498,7 @@ def test_report_strategy_redacts_model_text_before_json_and_html_publication(tmp
         tmp_path,
         "report",
         job_fields={"queue_item": source_item, "inputs": [source_item]},
-        prepared_context={"report_kind": "curated"},
+        prepared_context={"report_kind": "curated", "severity": {"label": "High"}},
     )
     monkeypatch.setattr(
         agent_result_mod.secret_scrub_mod,
@@ -6520,7 +6521,6 @@ def test_report_strategy_redacts_model_text_before_json_and_html_publication(tmp
         "attempt": claim.attempt,
         "outcome": "completed",
         "payload": {
-            "kind": "curated",
             "finding": {
                 "target": "qa-target",
                 "title": source_item,
@@ -6581,7 +6581,7 @@ def _curated_report_result(decision, claim, source_item, *, endpoint=None, extra
         "job_id": claim.job_id,
         "attempt": claim.attempt,
         "outcome": "completed",
-        "payload": {"kind": "curated", "finding": finding},
+        "payload": {"finding": finding},
         **(extra or {}),
     }
 
@@ -6597,6 +6597,12 @@ def _published_finding(layout):
     return json.loads(sidecars[0].read_text(encoding="utf-8"))
 
 
+def _packet_of(decision):
+    from dastlib.domain import agent_execution_models as execution_models
+
+    return execution_models.AgentExecutionInput.model_validate_json(decision.agent_input)
+
+
 def _report_strategy_fixture(tmp_path, monkeypatch, source_item, kind="curated"):
     from types import SimpleNamespace
 
@@ -6604,7 +6610,7 @@ def _report_strategy_fixture(tmp_path, monkeypatch, source_item, kind="curated")
 
     agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
         tmp_path, "report", job_fields={"queue_item": source_item, "inputs": [source_item]},
-        prepared_context={"report_kind": kind},
+        prepared_context={"report_kind": kind, "severity": {"label": "High"}},
     )
     monkeypatch.setattr(
         result_evidence_mod.targets_mod,
@@ -6649,7 +6655,6 @@ def _inconclusive_report_result(decision, claim, source_item):
         "attempt": claim.attempt,
         "outcome": "completed",
         "payload": {
-            "kind": "inconclusive",
             "finding": {
                 "target": "qa-target",
                 "title": source_item,
@@ -6659,7 +6664,6 @@ def _inconclusive_report_result(decision, claim, source_item):
                 "confidence": "medium",
                 "severity_estimate": "High",
                 "business_impact": ["Cross-tenant exposure if reachable."],
-                "why_not_confirmed": "No second tenant was provisioned on this stand.",
                 "citations": [{"file": "objects.py", "line": "42", "snippet": "get(id)", "why": "the lookup"}],
                 "cwe": 639,
                 "endpoints": [{"protocol": "https", "host": "qa.example.test", "path": "objects/{id}"}],
@@ -6740,10 +6744,14 @@ def test_every_contracts_agent_schema_omits_exactly_what_that_contract_refuses()
     }, "every contract is judged under every launch mode, so a mode cannot go unchecked"
 
 
-def _assignment(**fields):
+def _packet_assigning(**fields):
+    from types import SimpleNamespace
+
     from dastlib.domain import agent_execution_models as execution_models
 
-    return execution_models.AgentAssignment(purpose="purpose", objective="objective", **fields)
+    return SimpleNamespace(
+        assignment=execution_models.AgentAssignment(purpose="purpose", objective="objective", **fields),
+        prepared_context={})
 
 
 def test_the_result_schema_demands_exactly_the_requirements_the_job_was_assigned():
@@ -6751,7 +6759,7 @@ def test_the_result_schema_demands_exactly_the_requirements_the_job_was_assigned
     from dastlib.workflow.agent_contracts import contract_for
 
     contract = contract_for("environment-preparation")
-    schema = contract.result_schema(assignment=_assignment(
+    schema = contract.result_schema(packet=_packet_assigning(
         validation_requirements=[{"id": "preparation-postconditions", "objective": "verify"}]))
     rows = schema["properties"]["validation_requirements"]
 
@@ -6759,7 +6767,7 @@ def test_the_result_schema_demands_exactly_the_requirements_the_job_was_assigned
     assert (rows["minItems"], rows["maxItems"]) == (1, 1)
     assert rows["items"]["properties"]["id"]["enum"] == ["preparation-postconditions"]
     assert rows["items"]["additionalProperties"] is False
-    unassigned = contract.result_schema(assignment=_assignment())
+    unassigned = contract.result_schema(packet=_packet_assigning())
     assert "validation_requirements" not in unassigned["required"]
     assert unassigned["properties"]["validation_requirements"]["maxItems"] == 0
 
@@ -6769,7 +6777,7 @@ def test_the_result_schema_demands_the_verdicts_the_job_was_assigned(contract):
     """The host refuses a verdict without these fields, so the schema must not offer them as optional."""
     from dastlib.workflow.agent_contracts import contract_for
 
-    schema = contract_for(contract).result_schema(assignment=_assignment(result_slots=[
+    schema = contract_for(contract).result_schema(packet=_packet_assigning(result_slots=[
         {"check_id": name, "target": "https://qa.example.test", "expected_revision": 0} for name in ("AUTHZ", "CSRF")
     ]))
     verdict = schema["$defs"]["AuthoredCheckResult"]
@@ -6895,6 +6903,7 @@ def test_the_operator_line_names_the_production_verdict_the_run_measured(tmp_pat
     (runs_dir / decision.run_id / "check_results.json").write_text(
         json.dumps([{
             "target": "https://qa.example.test", "item": source_item, "status": "vuln", "check_id": "BOLA",
+            "severity": {"label": "High"},
         }]),
         encoding="utf-8",
     )
@@ -6937,6 +6946,18 @@ def test_an_inconclusive_report_job_publishes_its_lead_and_announces_it(tmp_path
     source_item = "Possible cross-tenant object read"
     agent_result_mod, layout, store, claim, decision = _report_strategy_fixture(
         tmp_path, monkeypatch, source_item, kind="inconclusive")
+    source = {"target": "https://qa.example.test", "item": source_item, "check_id": "LEAD", "status": "inconclusive",
+              "severity": {"label": "High"},
+              "reasoning": "the lookup precedes the tenant check",
+              "blocking_precondition": ["A second tenant on this stand."],
+              "publication": {"revision": 1, "decision": {
+                  "verdict": "inconclusive", "conclusion": "One tenant cannot show the crossing.",
+                  "flow": [{"seq": 7, "why": "Reads the object as its owner."}]}}}
+    pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).write_text(json.dumps([source]))
+    with store._ledger_lock(decision.run_id):
+        ledger = store._load_ledger(decision.run_id)
+        store._job(ledger, claim.job_id).source_verdict_id = result_identity(source)
+        store._write_ledger(decision.run_id, ledger)
 
     assert agent_result_mod.apply_agent_result(
         layout=layout, decision=decision,
@@ -6944,8 +6965,10 @@ def test_an_inconclusive_report_job_publishes_its_lead_and_announces_it(tmp_path
     ) == "completed"
 
     published = _published_finding(layout)
-    assert published["why_not_confirmed"] == "No second tenant was provisioned on this stand.", \
+    assert published["blocking_precondition"] == ["A second tenant on this stand."], \
         "the published lead lost the gating artifact a human needs to settle it"
+    assert published["evidence_trail"] == [{"seq": 7, "note": "Reads the object as its owner."}], \
+        "the lead does not carry the steps its verdict was reached by"
     lines = [event.message for event in store.ledger(decision.run_id).events
              if event.operation == "finding-stored"]
     assert lines and "inconclusive finding stored" in lines[-1], \
@@ -6963,6 +6986,7 @@ def test_a_written_report_replaces_the_ones_the_run_no_longer_stands_behind(tmp_
     agent_result_mod, layout, store, claim, decision = _report_strategy_fixture(
         tmp_path, monkeypatch, item, kind="inconclusive")
     keeper = {"target": "https://qa.example.test", "item": item, "check_id": "KEEP", "status": "inconclusive",
+              "severity": {"label": "High"},
               "reasoning": "the lookup precedes the tenant check"}
     left = {**keeper, "item": left_item, "check_id": "LEFT", "left_to_report": "",
             "ceded": [{"subject": "the lookup", "owner_verdict_id": result_identity(keeper)}]}
@@ -6998,34 +7022,50 @@ def test_a_written_report_replaces_the_ones_the_run_no_longer_stands_behind(tmp_
     assert finding_sidecar.for_run(layout.reports_dir, decision.run_id) == [], "a cleared finding is still shown"
 
 
-def test_report_strategy_refuses_a_schema_valid_kind_for_the_wrong_source_status(tmp_path):
-    from dastlib.workflow import agent_result as agent_result_mod
+def test_a_report_is_the_kind_its_verdict_makes_it_whatever_the_writer_returns(tmp_path, monkeypatch):
+    """The kind and the trail are the host's: the form offers neither, and a stated kind is not taken."""
+    from dastlib.workflow.agent_contracts import contract_for
 
     source_item = "Unconfirmed cross-tenant object read"
-    _, layout, store, claim, decision = _claimed_contract_result_job(
-        tmp_path,
-        "report",
-        job_fields={"queue_item": source_item, "inputs": [source_item]},
-        prepared_context={"report_kind": "inconclusive"},
-    )
-    result = {
-        "run_id": decision.run_id,
-        "job_id": claim.job_id,
-        "attempt": claim.attempt,
-        "outcome": "completed",
-        "payload": {
-            "kind": "curated",
-            "finding": {"source_item": source_item},
-        },
-    }
+    agent_result_mod, layout, _store_, claim, decision = _report_strategy_fixture(
+        tmp_path, monkeypatch, source_item, kind="inconclusive")
+    schema = contract_for("report").result_schema(packet=_packet_of(decision))
+    result = _inconclusive_report_result(decision, claim, source_item)
+    stated = {**result, "payload": {**result["payload"], "kind": "curated"}}
 
-    with pytest.raises(agent_result_mod.AgentResultInvalid, match="does not match prepared source kind"):
-        agent_result_mod.apply_agent_result(
-            layout=layout,
-            decision=decision,
-            raw_result=result,
-        )
-    assert not pathlib.Path(layout.reports_dir).exists()
+    assert "InconclusiveReportPayload" in schema["$defs"] and "CuratedReportPayload" not in schema["$defs"]
+    assert set(schema["$defs"]["InconclusiveReportPayload"]["properties"]) == {"finding"}
+    assert "evidence_trail" not in schema["$defs"]["InconclusiveFinding"]["properties"]
+    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=stated) == "completed"
+    assert "severity_estimate" in _published_finding(layout)
+
+
+@pytest.mark.parametrize(("kind", "field", "published"), (
+    ("curated", "severity", {"label": "Low", "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N"}),
+    ("inconclusive", "severity_estimate", "Low"),
+))
+def test_a_report_takes_its_grade_from_the_verdict_and_not_from_its_writer(
+    tmp_path, monkeypatch, kind, field, published
+):
+    """The writer is not offered the grade, and one it states anyway does not replace the verdict's."""
+    from dastlib.workflow.agent_contracts import contract_for
+
+    source_item = "Cross-tenant object read"
+    agent_result_mod, layout, _store_, claim, decision = _report_strategy_fixture(
+        tmp_path, monkeypatch, source_item, kind=kind)
+    packet = json.loads(decision.agent_input)
+    packet["prepared_context"]["severity"] = {
+        "label": "Low", "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N"}
+    decision = decision.model_copy(update={"agent_input": json.dumps(packet)})
+    make = _curated_report_result if kind == "curated" else _inconclusive_report_result
+    result = make(decision, claim, source_item)
+    result["payload"]["finding"][field] = {"label": "Critical"} if kind == "curated" else "Critical"
+
+    offered = contract_for("report").result_schema(packet=_packet_of(decision))["$defs"]
+    shape = "CuratedFinding" if kind == "curated" else "InconclusiveFinding"
+    assert field not in offered[shape]["properties"]
+    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
+    assert _published_finding(layout)[field] == published
 
 
 def _one_recorded_source_verdict(layout, run_id):
@@ -7094,8 +7134,11 @@ def test_a_confirmed_ruling_with_a_trace_the_audit_rejects_is_refused_for_correc
         },
     }
 
-    with pytest.raises(agent_result_mod.AgentResultInvalid, match="decision trace the audit rejects"):
+    with pytest.raises(agent_result_mod.AgentResultInvalid) as refused:
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+    # One correction turn follows, so everything the ruling lacks is named at once.
+    for lacking in ("decision trace the audit rejects", "severity.label", "severity.cvss_vector"):
+        assert lacking in str(refused.value)
     held = next(row for row in store.ledger(decision.run_id).jobs if row.job_id == claim.job_id)
     assert held.status == "running"
 
@@ -7280,6 +7323,31 @@ def test_an_attended_answer_naming_an_unrecorded_owner_goes_back_to_its_session(
     assert status and held.status == "running"
 
 
+def test_a_production_grade_without_its_vector_goes_back_to_its_session(tmp_path):
+    """The report publishes a production grade in place of the verified one, whose vector would be lost."""
+    agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
+        tmp_path, "prodval", job_fields={
+            "queue_name": "prodval", "queue_item": "delegated object", "inputs": ["delegated object"],
+            "scope": ["qa-source"], "validation_asset": "https://prod.example.test",
+        },
+    )
+    _one_recorded_source_verdict(layout, decision.run_id)
+    result = {
+        "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+        "payload": {"results": [{"verdict": {
+            "target": "https://prod.example.test", "item": "delegated object", "status": "vuln",
+            "hypothesis": "the issue may reproduce in production", "reasoning": "it did", "evidence_seqs": "1",
+            "evidence_files": "evidence/auto/0001.txt", "check_id": "PRODVAL-DISC-1",
+            "severity": {"label": "Critical"},
+        }}]},
+    }
+
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="severity.cvss_vector"):
+        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+    [held] = [job for job in store.ledger(decision.run_id).jobs if job.job_id == claim.job_id]
+    assert held.status == "running"
+
+
 @pytest.mark.parametrize("reported_by", ["its own report", "the report it was left to"])
 def test_a_re_test_job_that_settles_after_the_report_updates_the_published_finding(tmp_path, monkeypatch, reported_by):
     """A re-test that spent its attempts releases the report, and a person may hand it out again afterwards.
@@ -7307,10 +7375,11 @@ def test_a_re_test_job_that_settles_after_the_report_updates_the_published_findi
     reported = "delegated object"
     path = pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id))
     (source,) = json.loads(path.read_text(encoding="utf-8"))
-    rows = [{**source, "status": "vuln"}]
+    rows = [{**source, "status": "vuln", "severity": {"label": "High"}}]
     if reported_by != "its own report":
         reported = "the same object elsewhere"
-        keeper = {"target": "qa-source", "item": reported, "check_id": "KEEP", "status": "vuln", "reasoning": "seen"}
+        keeper = {"target": "qa-source", "item": reported, "check_id": "KEEP", "status": "vuln", "reasoning": "seen",
+                  "severity": {"label": "High"}}
         rows = [{**rows[0], "left_to_report": "", "ceded": [
             {"subject": "the lookup", "owner_verdict_id": result_identity(keeper)}]}, keeper]
     path.write_text(json.dumps(rows), encoding="utf-8")
@@ -7781,7 +7850,9 @@ def test_the_verdict_the_rule_steers_a_blind_check_toward_is_the_one_it_accepts(
     result = _grouped_result(claim)
     result["run_id"] = decision.run_id
     for entry in result["payload"]["results"]:
-        entry["verdict"]["status"] = "inconclusive"
+        entry["verdict"].update(
+            status="inconclusive", blocking_precondition=["A callback host the target reaches."],
+            severity={"label": "Medium"})
 
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
 
@@ -7969,11 +8040,12 @@ def test_account_result_publishes_the_merged_runbook_for_downstream_cleanup(tmp_
         json.dumps(
             {
                 "cloudSystemId": "old-target-specific-top-level-value",
-                "created_resources": [
+                "resources": [
                     {
                         "resource": "fixture:existing",
                         "resource_id": "fixture-7",
-                        "kind": "fixture",
+                        "kind": "object",
+                        "status": "ready",
                         "created_this_run": True,
                         "ownership_marker": run_id,
                         "cleanup_runbook": "dast/targets/qa-target/cleanup.md",
@@ -7986,7 +8058,7 @@ def test_account_result_publishes_the_merged_runbook_for_downstream_cleanup(tmp_
 
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
     stored = json.loads(pathlib.Path(run_folder.runbook_file(str(runs_dir), run_id)).read_text(encoding="utf-8"))
-    # The earlier engine's row and this job's are one list, both still owned by the run.
+    # The recorded row and this job's are one list, both still owned by the run.
     assert {row["resource"]: (row["resource_id"], row["created_this_run"]) for row in stored["resources"]} == {
         "fixture:existing": ("fixture-7", True),
         "qa-secondary": ("account-42", True),
@@ -8057,7 +8129,7 @@ def test_environment_result_preserves_partial_or_reused_ownership_runbook(tmp_pa
     layout = instance_layout(tmp_path, runs_dir=runs_dir, target_specs_dir=tmp_path / "dast" / "targets")
     canonical_runbook = pathlib.Path(run_folder.runbook_file(str(runs_dir), run_id))
     canonical_runbook.parent.mkdir(parents=True)
-    canonical_runbook.write_text(json.dumps({"fixture_ids": {"existing": "fixture-1"}}), encoding="utf-8")
+    canonical_runbook.write_text(json.dumps({"values": {"existing": "fixture-1"}}), encoding="utf-8")
 
     if outcome == "completed":
         resource = result["payload"]["runbook"]["resources"][0]
@@ -8066,7 +8138,7 @@ def test_environment_result_preserves_partial_or_reused_ownership_runbook(tmp_pa
                         cleanup_runbook="cleanup.md: delete the resource")
         with pytest.raises(agent_result_mod.AgentResultInvalid, match="'database': cleanup_runbook"):
             agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
-        assert json.loads(canonical_runbook.read_text())["fixture_ids"] == {"existing": "fixture-1"}
+        assert json.loads(canonical_runbook.read_text())["values"] == {"existing": "fixture-1"}
         resource.update(original)
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == outcome
     stored = json.loads(pathlib.Path(run_folder.runbook_file(str(runs_dir), run_id)).read_text(encoding="utf-8"))
@@ -8435,6 +8507,10 @@ _FIX_SHOWN = {
 }
 
 
+def _seen(**statuses):
+    return [{"address": f"https://{name}.example", "status": status} for name, status in statuses.items()]
+
+
 def _retest_answer(tmp_path, *, decision=None, **verdict):
     """A re-test session's answer to its one finding, ready to be applied."""
     row = "RETEST-1"
@@ -8465,9 +8541,23 @@ def _retest_answer(tmp_path, *, decision=None, **verdict):
 
 
 @pytest.mark.parametrize(("answer", "problem"), [
-    ({"status": "safe"}, "no decision trace"),
-    ({"status": "safe", "fixed_part": "The list route.", "decision": _FIX_SHOWN}, "states `fixed_part`"),
-    ({"status": "inconclusive", "fixed_part": "The list route."}, "states `fixed_part`"),
+    ({"status": "safe", "retested_addresses": _seen(qa="safe")}, "no decision trace"),
+    ({"status": "safe", "retested_addresses": _seen(qa="safe"), "fixed_part": "The list route.",
+      "decision": _FIX_SHOWN}, "states `fixed_part`"),
+    ({"status": "inconclusive", "fixed_part": "The list route.", "blocking_precondition": ["VPN access."]},
+     "states `fixed_part`"),
+    ({"status": "inconclusive"}, "without a `blocking_precondition`"),
+    ({"status": "inconclusive", "blocking_precondition": [" "]}, "without a `blocking_precondition`"),
+    ({"status": "safe", "retested_addresses": _seen(qa="safe"), "blocking_precondition": ["VPN access."],
+      "decision": _FIX_SHOWN}, "which only an `inconclusive` verdict states"),
+    ({"status": "safe", "decision": _FIX_SHOWN}, "names no address it checked"),
+    ({"status": "safe", "retested_addresses": _seen(qa="safe", prod="vuln"), "decision": _FIX_SHOWN}, "say `vuln`"),
+    ({"status": "safe", "retested_addresses": _seen(qa="safe", prod="inconclusive"), "decision": _FIX_SHOWN},
+     "say `inconclusive`"),
+    ({"status": "vuln", "retested_addresses": _seen(qa="safe"), "severity": {"label": "High"},
+      "decision": _FIX_SHOWN}, "say `safe`"),
+    ({"status": "safe", "retested_addresses": [*_seen(qa="safe"), *_seen(qa="safe")], "decision": _FIX_SHOWN},
+     "each once"),
 ])
 def test_a_re_test_answer_that_proves_less_than_it_states_goes_back_to_its_session(tmp_path, answer, problem):
     from dastlib.workflow.agent_result_models import AgentResultInvalid
@@ -8480,9 +8570,11 @@ def test_a_re_test_answer_that_proves_less_than_it_states_goes_back_to_its_sessi
 
 
 @pytest.mark.parametrize("answer", [
-    {"status": "safe", "decision": _FIX_SHOWN},
-    {"status": "vuln", "fixed_part": "The list route.", "decision": _FIX_SHOWN},
-    {"status": "inconclusive"},
+    {"status": "safe", "retested_addresses": _seen(qa="safe", prod="safe"), "decision": _FIX_SHOWN},
+    {"status": "vuln", "retested_addresses": _seen(qa="safe", prod="vuln"), "fixed_part": "The list route.",
+     "severity": {"label": "High", "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"},
+     "decision": _FIX_SHOWN},
+    {"status": "inconclusive", "blocking_precondition": ["VPN access."], "severity": {"label": "High"}},
 ])
 def test_a_re_test_answer_that_shows_its_proof_is_recorded(tmp_path, answer):
     apply, stored = _retest_answer(tmp_path, **answer)

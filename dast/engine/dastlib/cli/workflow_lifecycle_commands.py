@@ -126,8 +126,9 @@ def configure_workflow_bootstrap(parser):
         type=_retest_subjects,
         default=(),
         metavar="FILE",
-        help="re-test findings instead of looking for new ones: a JSON list of objects naming `finding_id` and, "
-        "when needed, `source_run`, `address`, `note` and the exported `finding` itself",
+        help="re-test findings instead of looking for new ones: a JSON list of objects with "
+        + "; ".join(f"`{name}`, {field.description}" for name, field in RetestSubject.model_fields.items())
+        + ". Only the first is required",
     )
     parser.add_argument(
         "--scenario-input",

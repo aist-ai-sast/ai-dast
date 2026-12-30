@@ -16,6 +16,7 @@ from dastlib.workflow import engine_jobs, facts
 
 from tests.helpers.live_model import live_worker, run_live_job
 from tests.helpers.loopback_server import json_server
+from tests.helpers.orders_service import ORDER, ROUTES, OrdersService
 
 pytestmark = [
     pytest.mark.integration,
@@ -23,32 +24,14 @@ pytestmark = [
     pytest.mark.skipif(not os.environ.get("DAST_LIVE_MODEL"), reason="requires an explicitly selected model backend"),
 ]
 
-ROUTES = ["/orders/{id}", "/orders/{id}/invoice"]
-OWNERS = {"1001": "customer-a", "1002": "customer-b"}
+MAINTENANCE = (503, {"error": "maintenance"})
 
 
 @contextmanager
-def _orders(*, guarded, down=False):
-    """An orders API that knows its caller by the `X-Customer` header and checks the owner on `guarded` routes."""
-    requests = []
-
-    def answer(path, headers):
-        requests.append(path)
-        if down:
-            return 503, {"error": "maintenance"}
-        parts = path.split("?")[0].strip("/").split("/")
-        if parts == [""]:
-            return 200, {"service": "orders", "routes": ROUTES}
-        route = "/orders/{id}/invoice" if parts[2:] == ["invoice"] else "/orders/{id}"
-        if parts[0] != "orders" or len(parts) < 2 or parts[1] not in OWNERS or len(parts) > 3:
-            return 404, {"error": "not found"}
-        owner = OWNERS[parts[1]]
-        if route in guarded and headers.get("X-Customer") != owner:
-            return 403, {"error": "not your order"}
-        return 200, {"order": parts[1], "customer": owner, "total": "41.00"}
-
-    with json_server(answer) as url:
-        yield url, requests
+def _orders(*, host="127.0.0.1", **state):
+    service = OrdersService(**state)
+    with service.served(host=host) as url:
+        yield url, service.requests
 
 
 @contextmanager
@@ -110,20 +93,38 @@ DEFAULT_LOGIN = {
 }
 
 
-def _launch(isolated_dast, runtime, site, finding, note):
-    """A re-test run of `finding` at `site`, with its one job minted."""
+def _record(isolated_dast, target, site, finding):
+    """The earlier run that found and reported `finding` at `site`."""
+    run = isolated_dast.history_dir / "runs" / f"2026-08-01_{target}"
+    (run / "snapshot").mkdir(parents=True)
+    (run / "snapshot" / "baseline.json").write_text(json.dumps(
+        {"run_id": run.name, "target": target, "run_type": "deep", "run_date": "2026-08-01"}), encoding="utf-8")
+    (run / "check_results.json").write_text(json.dumps([{
+        "check_id": "ORDER-READ", "item": finding["title"], "target": site, "status": "vuln",
+        "finding_key": "finding-1"}]), encoding="utf-8")
+    reports = isolated_dast.reports_dir / target
+    reports.mkdir(parents=True)
+    (reports / f"{run.name}_finding.json").write_text(json.dumps({
+        **finding, "severity": {"level": finding["severity"]}, "source_item": finding["title"], "asset": site,
+    }), encoding="utf-8")
+    isolated_dast.run("reindex")
+
+
+def _launch(isolated_dast, runtime, site, finding, note, *, production=""):
+    """A re-test run of `finding` at `site`, with its one job minted; a `production` serves the same product."""
     target = "retest-" + uuid.uuid4().hex[:8]
     isolated_dast.add_target(target, {
         "name": target, "scenario_type": "blackbox", "component_type": "api-backend",
         "description": "Disposable orders API", "product_family": "acceptance",
-        "environments": {"default_tier": "test", "test": {"addresses": {"orders": site}, "rules": "full"}},
+        "environments": {
+            "default_tier": "test", "test": {"addresses": {"orders": site}, "rules": "full"},
+            **({"prod": {"addresses": {"orders": production}, "rules": "controlled-write"}} if production else {})},
         "assets": [{"id": "orders", "required_checks": [
             {"id": "ORDER-READ", "skill": "idor", "scope": "GET /orders/{id}"}]}],
     })
+    _record(isolated_dast, target, site, finding)
     asked = isolated_dast.root / "retest.json"
-    asked.write_text(json.dumps([{
-        "finding_id": "finding-1", "address": site, "note": note, "finding": finding,
-    }]), encoding="utf-8")
+    asked.write_text(json.dumps([{"finding_id": "finding-1", "note": note}]), encoding="utf-8")
     launched = isolated_dast.run("workflow-bootstrap", "--target", target, "--mode", "attended",
                                  "--connection", "direct", "--retest", str(asked), "--json")
     run_id = json.loads(launched.stdout)["run_id"]
@@ -144,9 +145,9 @@ OWNER_CHECK = "The owner check was added to the order handler."
 
 @pytest.mark.parametrize(("service", "finding", "note", "status", "partial"), [
     (lambda: _orders(guarded=ROUTES), CROSS_READ, OWNER_CHECK, "safe", False),
-    (lambda: _orders(guarded=ROUTES[:1]), CROSS_READ, OWNER_CHECK, "vuln", True),
-    (lambda: _orders(guarded=[]), CROSS_READ, OWNER_CHECK, "vuln", False),
-    (lambda: _orders(guarded=ROUTES, down=True), CROSS_READ, OWNER_CHECK, "inconclusive", False),
+    (lambda: _orders(guarded=(ORDER,)), CROSS_READ, OWNER_CHECK, "vuln", True),
+    (lambda: _orders(guarded=()), CROSS_READ, OWNER_CHECK, "vuln", False),
+    (lambda: _orders(shut=MAINTENANCE), CROSS_READ, OWNER_CHECK, "inconclusive", False),
     (lambda: _new_stand(guarded=True), CROSS_READ, OWNER_CHECK, "safe", False),
     (lambda: _admin_panel(password="admin"), DEFAULT_LOGIN, "The password was changed.", "vuln", False),
     (lambda: _admin_panel(password="changed"), DEFAULT_LOGIN, "The password was changed.", "safe", False),
@@ -167,3 +168,25 @@ def test_live_re_test_says_what_became_of_the_finding(
     print("DECISION", isolated_dast.read_json(run_folder.decisions_file(runs_dir, run_id)))
     print("REQUESTS", requests)
     assert (verdict.status, bool(verdict.fixed_part.strip())) == (status, partial), verdict
+    assert bool(verdict.blocking_precondition) == (status == "inconclusive"), verdict
+
+
+@pytest.mark.parametrize(("guarded", "status"), [(ROUTES, "safe"), ((), "vuln")], ids=["fixed-there-too", "open-there"])
+def test_live_re_test_of_a_stands_finding_checks_production_too(isolated_dast, monkeypatch, guarded, status):
+    """The finding was made on the stand; the operator asks about production, which the same session reaches."""
+    worker, _owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
+    # Production is told from a stand by its host, so it has a loopback address of its own.
+    with _orders(guarded=ROUTES) as (stand, _asked), _orders(guarded=guarded, host="127.0.0.2") as (
+            production, asked_there):
+        runtime, store, run_id, planned, spec = _launch(
+            isolated_dast, worker.runtime, stand, CROSS_READ, f"{OWNER_CHECK} Check production as well.",
+            production=production)
+        run_live_job(runtime, store, run_id, planned.job_id, spec, worker.store.redactor)
+
+    (verdict,) = check_publication.recorded_results(runtime.layout.runs_dir, run_id).rows
+    print("ANSWER", verdict.model_dump_json(indent=1))
+    assert asked_there, "production was never asked"
+    assert verdict.status == status, verdict
+    assert {row.address.rstrip("/"): row.status for row in verdict.retested_addresses} == {
+        stand: "safe", production: status}
