@@ -148,12 +148,11 @@ class RequiredOutputVerifier:
             )
         return any(str(row.check_id or "").startswith(selector) for row in results.rows)
 
-    def _verification_holds(self, run_id, job, results):
-        artifacts = self._verification_artifacts(run_id)
-        return bool(job.inputs) and all(
-            any(self._verification_matches(item, artifact, job, results) for artifact in artifacts)
-            for item in job.inputs
-        )
+    def _verification_holds(self, run_id, job, _results):
+        from dastlib.domain.verify_artifact_models import VerificationArtifact
+
+        return any(VerificationArtifact.model_validate(artifact).rules_on(job.source_verdict_id)
+                   for artifact in self._verification_artifacts(run_id))
 
     def _verification_artifacts(self, run_id):
         directory = run_folder.verify_dir(self.runs_dir, run_id)
@@ -166,15 +165,6 @@ class RequiredOutputVerifier:
                 if isinstance(payload, dict):
                     artifacts.append(payload)
         return artifacts
-
-    @staticmethod
-    def _verification_matches(item, artifact, job, results):
-        from dastlib.domain.verify_artifact_models import VerificationArtifact
-
-        return VerificationArtifact.model_validate(artifact).matches(
-            item=item, target=job.scope[0] if job.scope else "", source_verdict_id=job.source_verdict_id,
-            results=results,
-        )
 
     def _production_validation_holds(self, run_id, job, results):
         del run_id

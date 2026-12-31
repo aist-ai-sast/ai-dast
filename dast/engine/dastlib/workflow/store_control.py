@@ -180,17 +180,17 @@ class WorkflowControlMixin:
             event_id=uuid.uuid4().hex, timestamp=self.now(), level=level,
             operation=WorkflowOperation.QUEUE_CONTROL, job_id=item_id, message=message))
 
-    def hold_for_unavailable_target(self, run_id, reason):
+    def hold_for_condition(self, run_id, kind: HoldKind, reason):
         """Pause the queue on the engine's own finding; a pause that already stands is returned as it is."""
         with self._ledger_lock(run_id):
             ledger = self._load_ledger(run_id)
             if ledger.standing_pauses:
                 return ledger.standing_pauses[0]
             hold = self._hold_queue(
-                ledger, actor=JobExecutor.ENGINE, reason=reason, kind=HoldKind.TARGET_UNAVAILABLE)
+                ledger, actor=JobExecutor.ENGINE, reason=reason, kind=kind)
             self._record_control(
                 ledger, hold.hold_id,
-                f"{hold.actor}: {QueueAction.PAUSE} {hold.hold_id}; {reason}; resume the queue once the target answers",
+                f"{hold.actor}: {QueueAction.PAUSE} {hold.hold_id}; {reason}; resume the queue once it answers",
                 level=EventLevel.ERROR)
             self._write_ledger(run_id, ledger)
             return hold

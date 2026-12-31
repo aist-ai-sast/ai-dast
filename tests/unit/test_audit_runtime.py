@@ -2,11 +2,13 @@ import contextlib
 import datetime
 import io
 import json
+import os
 from argparse import Namespace
-from pathlib import Path
 
 import pytest
 from dastlib.domain import analysis_models as analysis_models_mod
+from dastlib.domain.check_result_models import AUDITED_STATUS_SQL
+from dastlib.domain.retest_models import RetestSubject
 from dastlib.findings import (
     agent_ingest as agent_ingest_mod,
     audit_runtime as audit_runtime_mod,
@@ -18,12 +20,13 @@ from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     activity_writer as activity_writer_mod,
-    command_assets as command_assets_mod,
+    runner_host,
     session_registry as session_registry_mod,
 )
+from dastlib.run.retest_planning import RecordedFindings
 from dastlib.scenarios import registry as scenarios_registry
 from dastlib.scenarios.network import assets as assets_mod
-from dastlib.workflow import launch_authority as launch_authority_mod
+from dastlib.workflow import facts as facts_mod, launch_authority as launch_authority_mod
 
 from tests.conftest import result_identity, write_check_plan, write_sealed_launch
 
@@ -105,19 +108,9 @@ def _write_run_fixture(
     activity_rows=None,
     transcript_rows=None,
     cve_sweep_evidenced=False,
-    network_assets=None,
-    annotate=True,
     plan_floor=(),
 ):
     registered_target(isolated_dast, target_name)
-    if network_assets is not None:
-        # The discovered asset pool. Only a scenario that places assets makes the audit's asset-backed
-        # evidence path fire, so a test of that path needs `target_name` to be a network-scenario target and
-        # this pool to hold the assets its verdicts name. The specs come from the real tree — the workspace
-        # pins `DAST_PROJ` to the repository — so the pool is the part a test writes.
-        pool_path = Path(assets_mod.pool_file(str(isolated_dast.root / "dast" / "operator-workspace")))
-        pool_path.parent.mkdir(parents=True, exist_ok=True)
-        pool_path.write_text(json.dumps({"all": list(network_assets)}), encoding="utf-8")
     run_dir = isolated_dast.history_dir / "runs" / run_id
     snapshot_dir = run_dir / "snapshot"
     snapshot_dir.mkdir(parents=True, exist_ok=True)
@@ -151,14 +144,6 @@ def _write_run_fixture(
             "".join(json.dumps(row) + "\n" for row in activity_rows),
             encoding="utf-8",
         )
-    if network_assets is not None and activity_rows is not None and annotate:
-        # The asset annotation, produced by the same call the audit makes. Written here rather than
-        # hand-assembled so a test cannot assert against an annotation the engine would not have written.
-        # `annotate=False` is for a test of the audit itself, which has to derive this on its own.
-        runtime = isolated_dast.load_runtime()
-        command_assets_mod.annotate_run(
-            run_id, runs_dir=runtime.layout.runs_dir, load_spec=runtime.load_spec,
-            workspace_dir=runtime.layout.operator_workspace_dir)
     if cve_sweep_evidenced:
         # The audit holds a run WITH a target to an evidenced CVE sweep. A fixture that asserts a
         # PASS has to satisfy that gate for the same reason a real run does; the shape is the
@@ -280,7 +265,7 @@ def test_audit_downgrades_unbacked_verdicts_and_fails(isolated_dast):
     # held by nothing.
     assert "(was 'safe', no logged action/response)" in result.stdout
     assert isolated_dast.db_rows(
-        "SELECT status,audited,evidence_seqs FROM check_results WHERE run_id=?",
+        f"SELECT {AUDITED_STATUS_SQL},audited,evidence_seqs FROM check_results WHERE run_id=?",
         (run_id,),
     ) == [("UNVERIFIED", 1, "")]
 
@@ -340,7 +325,7 @@ def test_audit_backfills_agent_attributed_evidence_and_passes(isolated_dast):
         str(isolated_dast.history_dir / "runs"), run_id
     ).get("total") is not None
     assert isolated_dast.db_rows(
-        "SELECT status,audited,evidence_seqs FROM check_results WHERE run_id=?",
+        f"SELECT {AUDITED_STATUS_SQL},audited,evidence_seqs FROM check_results WHERE run_id=?",
         (run_id,),
     ) == [("safe", 1, "1")]
 
@@ -403,7 +388,7 @@ def test_audit_attributes_every_verdict_in_one_wrapped_multi_check_call(isolated
     assert "RESULT: PASS" in result.stdout
     assert sorted(
         isolated_dast.db_rows(
-            "SELECT item,status,evidence_seqs FROM check_results WHERE run_id=?",
+            f"SELECT item,{AUDITED_STATUS_SQL},evidence_seqs FROM check_results WHERE run_id=?",
             (run_id,),
         )
     ) == [
@@ -412,22 +397,11 @@ def test_audit_attributes_every_verdict_in_one_wrapped_multi_check_call(isolated
     ]
 
 
-def test_audit_backs_a_verdict_by_a_probe_naming_its_asset(isolated_dast):
-    """A verdict recorded by a shell loop, whose `--item` the log therefore never spells out, is still
-    backed by the probe that visited its asset.
+def test_the_audit_backs_a_verdict_by_the_commands_of_the_job_that_recorded_it(isolated_dast):
+    """The job is a recorded fact on both sides, so neither the command's wording nor its host decides.
 
-    This is the path that does not read the recording command at all: `target` is a recorded field, so no
-    way of writing `dast check` can hide the verdict from the evidence gate. The loop is how agents record
-    a fleet sweep, and there is no text left in the log to match — `--item "NET-${slug}-..."` reaches
-    `activity.jsonl` unexpanded, and such a row may pass `--evidence-seqs ""` besides.
-
-    Three rows guard the asset test against crediting the wrong subject, one per way of getting it wrong.
-    `probe-target` is the program, not an asset, so a probe that merely says the word must not back it —
-    otherwise a verdict recording the program name in `target` (anomalies.md A163) is credited by any command
-    mentioning it. `example.invalid` is an apex whose only probe names `alias.example.invalid`, which contains
-    it, so a match unanchored on the LEFT would let a subdomain's probe stand in for the apex's own. `10.0.0.1`
-    is swept only at `10.0.0.15`, so a match unanchored on the RIGHT would let a neighbouring address back it —
-    and adjacent-address sweeps are ordinary on an estate run, which makes that the reachable direction.
+    The first job reached the host through a variable. The second verdict is on the same host, and its own job
+    ran nothing: another job's traffic to that host is not evidence for it.
     """
     isolated_dast.run("init")
     run_id = "fixture-run"
@@ -436,58 +410,13 @@ def test_audit_backs_a_verdict_by_a_probe_naming_its_asset(isolated_dast):
         run_id,
         target_name="estate",
         cve_sweep_evidenced=True,
-        network_assets=["alias.example.invalid", "example.invalid", "10.0.0.1"],
-        # The audit derives the annotation itself; pre-writing it here would leave that call unpinned.
-        annotate=False,
         check_results=[
-            _check_row(
-                "NET-alias-example-invalid-network-services: alias service inventory",
-                status="safe", target="alias.example.invalid",
-            ),
-            _check_row("Verdict naming the program instead of an asset", status="safe", target="probe-target"),
-            _check_row("Verdict on the apex, probed only through a subdomain", status="safe", target="example.invalid"),
-            _check_row("Verdict on the address whose neighbour was swept", status="safe", target="10.0.0.1"),
+            _recorded_by("job-probed", _check_row("Probed by its job", status="safe", target="alias.example.invalid")),
+            _recorded_by("job-idle", _check_row("Its job ran nothing", status="safe", target="alias.example.invalid")),
         ],
         activity_rows=[
-            {
-                "seq": 1,
-                "ts": "2026-06-30T12:00:10",
-                "tool": "Bash",
-                "agent": "agent-1",
-                "command": "curl -ks https://alias.example.invalid/ -o /dev/null -w '%{http_code}'",
-                "exit_code": 0,
-                "out_bytes": 10,
-                "out_sha1": "123456789abc",
-                "evidence_file": "evidence/auto/0001.txt",
-            },
-            {
-                "seq": 2,
-                "ts": "2026-06-30T12:00:20",
-                "tool": "Bash",
-                "agent": "agent-1",
-                "command": "echo sweeping probe-target && nmap -Pn 10.0.0.15",
-                "exit_code": 0,
-                "out_bytes": 10,
-                "out_sha1": "beef12345678",
-                "evidence_file": "evidence/auto/0002.txt",
-            },
-            {
-                "seq": 3,
-                "ts": "2026-06-30T12:00:30",
-                "tool": "Bash",
-                "agent": "recorder-with-no-probes",
-                "command": (
-                    'for h in alias.example.invalid; do\n'
-                    '  slug=$(echo "$h" | tr \'.\' \'-\')\n'
-                    '  dast check --target "$h" \\\n'
-                    '    --item "NET-${slug}-network-services: alias service inventory" --status safe\n'
-                    'done'
-                ),
-                "exit_code": 0,
-                "out_bytes": 10,
-                "out_sha1": "abcdef123456",
-                "evidence_file": "evidence/auto/0003.txt",
-            },
+            _probe(1, 'curl -ks "https://$h/"', job_id="job-probed"),
+            _probe(2, "curl -ks https://alias.example.invalid/", job_id="job-other"),
         ],
     )
     isolated_dast.run("reindex")
@@ -495,27 +424,13 @@ def test_audit_backs_a_verdict_by_a_probe_naming_its_asset(isolated_dast):
     result = isolated_dast.run("audit", run_id, check=False)
 
     assert result.returncode == 1
-    assert sorted(
-        isolated_dast.db_rows(
-            "SELECT item,status,evidence_seqs FROM check_results WHERE run_id=?",
-            (run_id,),
-        )
-    ) == [
-        ("NET-alias-example-invalid-network-services: alias service inventory", "safe", "1"),
-        ("Verdict naming the program instead of an asset", "UNVERIFIED", ""),
-        ("Verdict on the address whose neighbour was swept", "UNVERIFIED", ""),
-        ("Verdict on the apex, probed only through a subdomain", "UNVERIFIED", ""),
-    ]
+    assert sorted(isolated_dast.db_rows(
+        f"SELECT item,{AUDITED_STATUS_SQL},evidence_seqs FROM check_results WHERE run_id=?", (run_id,)
+    )) == [("Its job ran nothing", "UNVERIFIED", ""), ("Probed by its job", "safe", "1")]
 
 
-def test_the_asset_probe_wins_over_the_recording_agents_probes(isolated_dast):
-    """When both paths resolve, the asset-naming probe is the evidence recorded — not the recording agent's.
-
-    This is the resolver's central decision and nothing else pins it: every other fixture resolves through
-    exactly one branch, so swapping the two operands would pass. What the order picks is the seq list written
-    to `evidence_seqs`, which is what the run report shows as the verdict's steps and what the decision trace
-    cites, so the two branches are not interchangeable even when both are non-empty.
-    """
+def test_the_jobs_commands_win_over_the_recording_agents(isolated_dast):
+    """What is chosen is written to `evidence_seqs`, which the report shows as the verdict's steps."""
     isolated_dast.run("init")
     run_id = "fixture-run"
     _write_run_fixture(
@@ -523,45 +438,13 @@ def test_the_asset_probe_wins_over_the_recording_agents_probes(isolated_dast):
         run_id,
         target_name="estate",
         cve_sweep_evidenced=True,
-        network_assets=["alias.example.invalid", "unrelated.example.invalid"],
-        annotate=False,
         check_results=[
-            _check_row("Reachable both ways", status="safe", target="alias.example.invalid")
+            _recorded_by("job-a", _check_row("Reachable both ways", status="safe", target="alias.example.invalid"))
         ],
         activity_rows=[
-            {
-                "seq": 1,
-                "ts": "2026-06-30T12:00:10",
-                "tool": "Bash",
-                "agent": "asset-prober",
-                "command": "curl -ks https://alias.example.invalid/ -o /dev/null",
-                "exit_code": 0,
-                "out_bytes": 3,
-                "out_sha1": "aaaabbbbcccc",
-                "evidence_file": "evidence/auto/0001.txt",
-            },
-            {
-                "seq": 2,
-                "ts": "2026-06-30T12:00:20",
-                "tool": "Bash",
-                "agent": "recorder",
-                "command": "curl -ks https://unrelated.example.invalid/ -o /dev/null",
-                "exit_code": 0,
-                "out_bytes": 3,
-                "out_sha1": "ddddeeeeffff",
-                "evidence_file": "evidence/auto/0002.txt",
-            },
-            {
-                "seq": 3,
-                "ts": "2026-06-30T12:00:30",
-                "tool": "Bash",
-                "agent": "recorder",
-                "command": 'dast check --target alias.example.invalid --item "Reachable both ways" --status safe',
-                "exit_code": 0,
-                "out_bytes": 1,
-                "out_sha1": "111122223333",
-                "evidence_file": "evidence/auto/0003.txt",
-            },
+            _probe(1, "curl -ks https://alias.example.invalid/", job_id="job-a", agent="worker"),
+            _probe(2, "curl -ks https://unrelated.example.invalid/", agent="recorder"),
+            _probe(3, 'dast check --item "Reachable both ways" --status safe', agent="recorder"),
         ],
     )
     isolated_dast.run("reindex")
@@ -569,106 +452,7 @@ def test_the_asset_probe_wins_over_the_recording_agents_probes(isolated_dast):
     result = isolated_dast.run("audit", run_id, check=False)
 
     assert result.returncode == 0
-    # seq 1 is the probe that named the asset; seq 2 is the recording agent's own probe of another host.
-    assert isolated_dast.db_rows(
-        "SELECT evidence_seqs FROM check_results WHERE run_id=?", (run_id,)
-    ) == [("1",)]
-
-
-def test_the_audit_says_when_no_command_named_an_asset(isolated_dast):
-    """A run whose commands named none of its assets is told apart from a run whose checks went unprobed.
-
-    The two look identical downstream — every asset-scoped verdict falls back to its recorder's own probes and
-    downgrades — but the remedies are opposite: an unpopulated discovery pool is fixed by re-running discovery,
-    and unprobed checks by re-testing them. Without this line an operator reads `no logged action/response` and
-    re-tests checks that were fine.
-    """
-    isolated_dast.run("init")
-    run_id = "empty-pool-run"
-    _write_run_fixture(
-        isolated_dast,
-        run_id,
-        target_name="estate",
-        cve_sweep_evidenced=True,
-        # A pool holding an asset this run never touched: the derivation runs and names nothing.
-        network_assets=["never-touched.example.invalid"],
-        annotate=False,
-        check_results=[
-            _check_row(
-                "NET-alias-example-invalid-network-services: alias service inventory",
-                status="safe", target="alias.example.invalid",
-            )
-        ],
-        activity_rows=[
-            {
-                "seq": 1, "ts": "2026-06-30T12:00:10", "tool": "Bash", "agent": "agent-1",
-                "command": "curl -ks https://alias.example.invalid/ -o /dev/null",
-                "exit_code": 0, "out_bytes": 3, "out_sha1": "aaaabbbbcccc",
-                "evidence_file": "evidence/auto/0001.txt",
-            },
-        ],
-    )
-    isolated_dast.run("reindex")
-
-    result = isolated_dast.run("audit", run_id, check=False)
-
-    assert "ASSET-ANNOTATION EMPTY" in result.stdout
-    assert "1 logged command(s)" in result.stdout
-
-
-def test_the_audit_derives_the_annotation_against_the_target_it_was_given(isolated_dast):
-    """`--target` reaches the derivation, not only the gates.
-
-    The flag exists for a run whose baseline names the wrong target or none. If the derivation resolved the
-    target for itself instead, it would answer for the baseline's scenario — which places no assets — while the
-    gates ran against the overridden one, so a fully evidenced verdict would downgrade as unbacked. That reads
-    as an unprobed check, which is the misdiagnosis this whole mechanism exists to remove.
-    """
-    isolated_dast.run("init")
-    run_id = "overridden-target-run"
-    registered_target(isolated_dast, "estate")
-    _write_run_fixture(
-        isolated_dast,
-        run_id,
-        # The baseline names a component target; the audit is told the network one.
-        target_name="twostand",
-        cve_sweep_evidenced=True,
-        network_assets=["alias.example.invalid"],
-        annotate=False,
-        check_results=[
-            _check_row(
-                "NET-alias-example-invalid-network-services: alias service inventory",
-                status="safe", target="alias.example.invalid",
-            )
-        ],
-        activity_rows=[
-            {
-                "seq": 1, "ts": "2026-06-30T12:00:10", "tool": "Bash", "agent": "asset-prober",
-                "command": "curl -ks https://alias.example.invalid/ -o /dev/null",
-                "exit_code": 0, "out_bytes": 3, "out_sha1": "aaaabbbbcccc",
-                "evidence_file": "evidence/auto/0001.txt",
-            },
-            {
-                "seq": 2, "ts": "2026-06-30T12:00:20", "tool": "Bash", "agent": "recorder-with-no-probes",
-                "command": (
-                    'for h in alias.example.invalid; do\n'
-                    '  dast check --target "$h" --item "NET-${h%%.*}-x: alias" --status safe\n'
-                    'done'
-                ),
-                "exit_code": 0, "out_bytes": 1, "out_sha1": "ddddeeeeffff",
-                "evidence_file": "evidence/auto/0002.txt",
-            },
-        ],
-    )
-    isolated_dast.run("reindex")
-
-    isolated_dast.run("audit", run_id, "--target", "estate", check=False)
-
-    # seq 1 is the asset's probe, reachable only if the derivation used the target the flag named: the recorder
-    # logged no probe and its `--item` is a shell variable, so the agent path resolves nothing.
-    assert isolated_dast.db_rows(
-        "SELECT evidence_seqs FROM check_results WHERE run_id=?", (run_id,)
-    ) == [("1",)]
+    assert isolated_dast.db_rows("SELECT evidence_seqs FROM check_results WHERE run_id=?", (run_id,)) == [("1",)]
 
 
 def test_the_audit_keeps_an_agents_own_evidence_citation(isolated_dast):
@@ -714,13 +498,10 @@ def test_the_audit_keeps_an_agents_own_evidence_citation(isolated_dast):
     assert "no logged action/response" not in result.stdout
 
 
-def test_a_second_audit_reads_its_own_downgrade_as_still_unverified(isolated_dast):
-    """The audit-fix loop re-runs `audit` on the same run by design, and the first run overwrote the
-    downgraded row's status with `UNVERIFIED`.
+def test_a_ruling_survives_a_reindex_and_a_second_audit_names_the_same_reason(isolated_dast):
+    """The audit-fix loop re-runs `audit` on the same run, and every rebuild of the index starts from the run's files.
 
-    So the second run reads a value it wrote itself. It has to name that for what it is and keep failing:
-    reporting it as a status outside the vocabulary sends the reader hunting a recording bug that is not
-    there, and accepting it as readable would let a re-run clear the failure the first run raised.
+    The recorded status stays what the check recorded: a re-test finds a finding by it.
     """
     isolated_dast.run("init")
     run_id = "fixture-run"
@@ -735,16 +516,33 @@ def test_a_second_audit_reads_its_own_downgrade_as_still_unverified(isolated_das
     isolated_dast.run("reindex")
     first = isolated_dast.run("audit", run_id, check=False)
 
+    isolated_dast.run("reindex")
+    ruled = isolated_dast.db_rows("SELECT status,audit_status FROM check_results WHERE run_id=?", (run_id,))
     second = isolated_dast.run("audit", run_id, check=False)
 
+    assert ruled == [("safe", "UNVERIFIED")]
     assert first.returncode == 1
     assert second.returncode == 1
-    assert "(was 'UNVERIFIED', downgraded by an earlier audit of this run)" in second.stdout
-    assert "status outside the verdict vocabulary" not in second.stdout
-    assert isolated_dast.db_rows(
-        "SELECT status,audited FROM check_results WHERE run_id=?",
-        (run_id,),
-    ) == [("UNVERIFIED", 1)]
+    assert "(was 'safe', no logged action/response)" in second.stdout
+
+
+def test_a_finding_the_audit_downgraded_can_still_be_re_tested(isolated_dast):
+    """The audit's mark says the evidence was not logged, not that the finding is gone: a re-test settles that."""
+    isolated_dast.run("init")
+    run_id = "fixture-run"
+    _write_run_fixture(
+        isolated_dast, run_id, activity_rows=[],
+        check_results=[_check_row("Order read", status="vuln") | {"finding_key": "finding-1"}])
+    isolated_dast.run("reindex")
+    isolated_dast.run("audit", run_id, check=False)
+    isolated_dast.run("reindex")
+    ((status, audited, target),) = isolated_dast.db_rows(
+        "SELECT c.status, c.audit_status, r.target FROM check_results c JOIN runs r ON c.run_id=r.run_id")
+
+    recorded = RecordedFindings(isolated_dast.load_runtime().history_db(), target, "asking", lambda *_row: "")
+
+    assert (status, audited) == ("vuln", "UNVERIFIED")
+    assert recorded.find(RetestSubject(finding_id="finding-1")).source_run == run_id
 
 
 def test_audit_downgrades_a_row_that_carries_no_status_and_still_counts_the_backed_one(isolated_dast):
@@ -776,7 +574,7 @@ def test_audit_downgrades_a_row_that_carries_no_status_and_still_counts_the_back
     assert "backed-by-evidence: 1" in result.stdout
     assert sorted(
         isolated_dast.db_rows(
-            "SELECT item,status,audited FROM check_results WHERE run_id=?",
+            f"SELECT item,{AUDITED_STATUS_SQL},audited FROM check_results WHERE run_id=?",
             (run_id,),
         )
     ) == [
@@ -797,6 +595,20 @@ def _check_row(item, *, status, target="twostand", reasoning="", check_id="", ev
         "evidence_seqs": evidence_seqs,
         "evidence_files": evidence_files,
         "check_id": check_id,
+    }
+
+
+def _recorded_by(job_id, row):
+    """The verdict as the host stores it when this job settled it."""
+    return {**row, "publication": {"revision": 1, "author": job_id}}
+
+
+def _probe(seq, command, *, job_id="", agent="agent-1"):
+    """One logged command, with the job the runner ran it for."""
+    return {
+        "seq": seq, "ts": f"2026-06-30T12:00:{seq:02d}", "tool": "Bash", "agent": agent, "job_id": job_id,
+        "command": command, "exit_code": 0, "out_bytes": 3, "out_sha1": "aaaabbbbcccc",
+        "evidence_file": f"evidence/auto/{seq:04d}.txt",
     }
 
 
@@ -1255,70 +1067,31 @@ def test_decision_gate_accepts_authored_and_ignores_bookkeeping(isolated_dast):
     assert _gate_missing(isolated_dast, run_id) == []
 
 
-def test_backfill_anchors_a_loop_recorded_verdict_on_the_probe_that_named_its_asset(isolated_dast):
-    """A verdict the log never spells out gets a seq-anchored trace, from the probe that visited its asset.
-
-    The trace and the audit have to agree about which probes back a verdict — they read the same rule — or a
-    finding the audit passed as evidence-backed publishes with a trace that cites nothing and falls back to
-    prose. `from_reasoning=True` is the path that turns recorded reasoning into an authored trace, and it is
-    where a verdict with no resolvable seqs shows up as a flow of one prose step.
-    """
+def test_backfill_anchors_a_verdict_on_the_commands_of_its_job(isolated_dast):
+    """The trace cites the commands the audit credits: both ask one owner which commands back a verdict."""
     isolated_dast.run("init")
-    run_id = "loop-recorded-run"
+    run_id = "job-recorded-run"
+    item = "NET-alias-example-invalid: alias exposure"
     _write_run_fixture(
         isolated_dast,
         run_id,
         target_name="estate",
-        network_assets=["alias.example.invalid"],
-        check_results=[
-            dict(
-                _vuln_check("NET-alias-example-invalid: alias exposure", target="alias.example.invalid"),
-                reasoning="The alias answers on 443 with the shared listener's response.",
-            )
-        ],
-        activity_rows=[
-            {
-                "seq": 4,
-                "ts": "2026-06-30T12:00:40",
-                "tool": "Bash",
-                "agent": "agent-1",
-                "command": "curl -ks https://alias.example.invalid/ -o /dev/null -w '%{http_code}'",
-                "exit_code": 0,
-                "out_bytes": 3,
-                "out_sha1": "aaaabbbbcccc",
-                "evidence_file": "evidence/auto/0004.txt",
-            },
-            {
-                "seq": 5,
-                "ts": "2026-06-30T12:00:50",
-                "tool": "Bash",
-                "agent": "recorder-with-no-probes",
-                "command": (
-                    'for h in alias.example.invalid; do\n'
-                    '  dast check --target "$h" --item "NET-${h%%.*}-alias: alias exposure" --status vuln\n'
-                    'done'
-                ),
-                "exit_code": 0,
-                "out_bytes": 1,
-                "out_sha1": "ddddeeeeffff",
-                "evidence_file": "evidence/auto/0005.txt",
-            },
-        ],
+        check_results=[_recorded_by("job-a", dict(
+            _vuln_check(item, target="alias.example.invalid"),
+            reasoning="The alias answers on 443 with the shared listener's response.",
+        ))],
+        activity_rows=[_probe(4, 'curl -ks "https://$h/"', job_id="job-a"), _probe(5, "id", job_id="job-b")],
     )
     isolated_dast.run("reindex")
     runtime = isolated_dast.load_runtime()
 
     decision_backfill_mod.backfill_decisions(
-        run_id, runs_dir=runtime.layout.runs_dir,
-        history_db=runtime.history_db(), from_reasoning=True,
-        target_spec=runtime.load_spec("estate"), workspace_dir=runtime.layout.operator_workspace_dir)
+        run_id, runs_dir=runtime.layout.runs_dir, history_db=runtime.history_db(), from_reasoning=True)
 
     traces = analysis_models_mod.DecisionTraceSet.from_dict(
         isolated_dast.read_json(isolated_dast.history_dir / "runs" / run_id / "decisions.json")
     )
-    trace = traces.get(_result_identity(
-        "NET-alias-example-invalid: alias exposure", target="alias.example.invalid",
-    ))
+    trace = traces.get(_result_identity(item, target="alias.example.invalid"))
     assert trace is not None
     assert [step.seq for step in trace.flow] == [4]
 
@@ -1961,7 +1734,7 @@ def test_aist_report_gate_accepts_clean_scan_with_source_audit_metadata(isolated
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as handle:
-        handle.write("{}")
+        handle.write('{"contract_version": "2"}')
     envelope = _valid_aist_envelope()
     envelope["findings"] = []
     with open(os.path.join(run_dir, "generic-aist-report.json"), "w", encoding="utf-8") as handle:
@@ -2004,7 +1777,7 @@ def test_the_audit_an_operator_reads_says_the_envelope_is_short(isolated_dast):
         ],
     )
     run_dir = isolated_dast.history_dir / "runs" / run_id
-    (run_dir / "integration-context.json").write_text("{}", encoding="utf-8")
+    (run_dir / "integration-context.json").write_text('{"contract_version": "2"}', encoding="utf-8")
     envelope = _valid_aist_envelope()
     envelope["dast_run_metadata"].update({
         "excluded_findings": [{"finding_ref": "agent-1", "validation_codes": ["MISSING_REQUIRED_FIELD"]}],
@@ -2033,7 +1806,7 @@ def test_aist_report_gate_calls_a_short_envelope_partial_rather_than_complete(is
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as handle:
-        handle.write("{}")
+        handle.write('{"contract_version": "2"}')
     envelope = _valid_aist_envelope()
     envelope["dast_run_metadata"].update({
         "excluded_findings": [{"finding_ref": "agent-1", "validation_codes": ["MISSING_REQUIRED_FIELD"]}],
@@ -2047,6 +1820,17 @@ def test_aist_report_gate_calls_a_short_envelope_partial_rather_than_complete(is
 
     assert applies is True and ok is True
     assert "1 finding(s)" in reason and "absent from the envelope" in reason
+
+
+def test_the_policy_a_host_records_for_its_own_run_awaits_no_report(isolated_dast):
+    """The runner writes the same file for a run nobody requested, and that run owes no envelope."""
+    runtime = isolated_dast.load_runtime()
+    run_id = "2026-08-20_prod_deep_console"
+    runner_host.record_execution_policy(
+        os.path.join(runtime.layout.runs_dir, run_id), 3, context_filename="integration-context.json")
+
+    assert audit_runtime_mod._aist_report_gate(runtime.layout.runs_dir, run_id) == (False, True, "")
+    assert facts_mod.needs_envelope(runtime.layout.runs_dir, run_id) is False
 
 
 def test_aist_report_gate_skips_non_gateway_runs(isolated_dast):
@@ -2069,7 +1853,7 @@ def test_aist_report_gate_fails_when_report_missing(isolated_dast):
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as fh:
-        fh.write("{}")
+        fh.write('{"contract_version": "2"}')
 
     applies, ok, reason = audit_runtime_mod._aist_report_gate(runtime.layout.runs_dir, run_id)
     assert applies is True
@@ -2085,7 +1869,7 @@ def test_aist_report_gate_fails_on_malformed_json(isolated_dast):
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as fh:
-        fh.write("{}")
+        fh.write('{"contract_version": "2"}')
     with open(os.path.join(run_dir, "generic-aist-report.json"), "w", encoding="utf-8") as fh:
         fh.write("{not json")
 
@@ -2103,7 +1887,7 @@ def test_aist_report_gate_fails_on_missing_required_field(isolated_dast):
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as fh:
-        fh.write("{}")
+        fh.write('{"contract_version": "2"}')
     envelope = _valid_aist_envelope()
     del envelope["findings"][0]["unique_id_from_tool"]
     with open(os.path.join(run_dir, "generic-aist-report.json"), "w", encoding="utf-8") as fh:
@@ -2123,7 +1907,7 @@ def test_aist_report_gate_passes_with_valid_envelope(isolated_dast):
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as fh:
-        fh.write("{}")
+        fh.write('{"contract_version": "2"}')
     with open(os.path.join(run_dir, "generic-aist-report.json"), "w", encoding="utf-8") as fh:
         json.dump(_valid_aist_envelope(), fh)
 
@@ -2144,7 +1928,7 @@ def test_aist_report_gate_accepts_any_non_empty_type_string(isolated_dast):
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as fh:
-        fh.write("{}")
+        fh.write('{"contract_version": "2"}')
     envelope = _valid_aist_envelope()
     envelope["type"] = "Some Future Scan Type Name"
     with open(os.path.join(run_dir, "generic-aist-report.json"), "w", encoding="utf-8") as fh:
@@ -2162,7 +1946,7 @@ def test_aist_report_gate_fails_on_empty_type_string(isolated_dast):
     run_dir = os.path.join(runtime.layout.runs_dir, run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "integration-context.json"), "w", encoding="utf-8") as fh:
-        fh.write("{}")
+        fh.write('{"contract_version": "2"}')
     envelope = _valid_aist_envelope()
     envelope["type"] = ""
     with open(os.path.join(run_dir, "generic-aist-report.json"), "w", encoding="utf-8") as fh:
@@ -2189,7 +1973,7 @@ def test_cmd_audit_fails_and_reports_missing_aist_report(isolated_dast):
         }),
         encoding="utf-8",
     )
-    (run_dir / "integration-context.json").write_text("{}", encoding="utf-8")
+    (run_dir / "integration-context.json").write_text('{"contract_version": "2"}', encoding="utf-8")
     isolated_dast.run("reindex")
 
     result = isolated_dast.run("audit", run_id, check=False)
@@ -2226,7 +2010,7 @@ def test_cmd_audit_passes_with_valid_aist_report(isolated_dast):
         }),
         encoding="utf-8",
     )
-    (run_dir / "integration-context.json").write_text("{}", encoding="utf-8")
+    (run_dir / "integration-context.json").write_text('{"contract_version": "2"}', encoding="utf-8")
     (run_dir / "generic-aist-report.json").write_text(json.dumps(_valid_aist_envelope()), encoding="utf-8")
     isolated_dast.run("reindex")
 
@@ -2272,7 +2056,7 @@ def test_a_status_outside_the_verdict_vocabulary_is_downgraded_rather_than_audit
     # account for a row the audit passed.
     assert "backed-by-evidence: 1" in result.stdout, result.stdout
     assert dict(
-        isolated_dast.db_rows("SELECT item,status FROM check_results WHERE run_id=?", (run_id,))
+        isolated_dast.db_rows(f"SELECT item,{AUDITED_STATUS_SQL} FROM check_results WHERE run_id=?", (run_id,))
     ) == {"Unreadable status": "UNVERIFIED", "Near-miss spelling": "safe"}
 
 

@@ -63,37 +63,40 @@ class CheckPublication:
     finding_key: str
 
 
-def refuse_unusable_cedes(check_record, recorded_results):
-    """Every subject is ceded to another verdict this run recorded, and a wholly ceded one never leads back here.
-
-    A `not-tested` owner claims nothing, so its subject would be left to no one. Two verdicts wholly ceded to
-    each other would leave their finding with no report.
-    """
-    statuses = check_result_models_mod.VERDICT_STATUSES
-    refused = []
-    for verdict_id in (row.owner_verdict_id for row in check_record.ceded):
-        other = recorded_results.select(verdict_id=verdict_id) if verdict_id else None
-        if other is None or verdict_id == check_record.identity or other.status not in statuses:
-            refused.append(verdict_id)
-    if refused:
+def _re_tested_production_assets(runs_dir, run_id, check_record, recorded_results):
+    """The production assets a PRODVAL verdict may name; ValueError when it answers for no recorded verdict."""
+    production = targets_mod.production_surface_for_run(runs_dir, run_id)
+    if not production:
+        raise ValueError("PRODVAL requires a controlled-write production asset")
+    # Judged by the verdicts it re-tests, because every reader finds a re-test from one of them.
+    re_tested = recorded_results.re_tested_by(check_record.check_id, check_record.item)
+    if not re_tested:
+        recorded = ", ".join(repr(row.item) for row in recorded_results.re_tested_by(check_record.check_id)) or "none"
         raise ValueError(
-            "`ceded` names an owner this run has not recorded as another verdict with status "
-            + ", ".join(statuses) + ": " + ", ".join(refused)
+            f"PRODVAL names no recorded verdict: its item must be the verdict's own; recorded for it: {recorded}"
         )
-    pending = [row.owner_verdict_id for row in check_record.ceded] if check_record.wholly_ceded else []
-    reached = set()
-    while pending:
-        verdict_id = pending.pop()
-        if verdict_id == check_record.identity:
-            raise ValueError(
-                f"nothing would be left to report on verdict {check_record.identity}: every subject of it goes to "
-                f"{', '.join(dict.fromkeys(row.owner_verdict_id for row in check_record.ceded))}, which in turn "
-                "leaves everything to it. State what remains of one of them, or name the relation in one direction"
-            )
-        other = recorded_results.select(verdict_id=verdict_id) if verdict_id not in reached else None
-        reached.add(verdict_id)
-        if other is not None and other.wholly_ceded:
-            pending.extend(row.owner_verdict_id for row in other.ceded)
+    elsewhere = tuple(row.target for row in re_tested if not production.holds(row.target))
+    if not elsewhere:
+        raise ValueError("PRODVAL source verdict is already on the production asset")
+    counterparts = tuple(filter(None, map(production.counterpart, elsewhere)))
+    if not counterparts:
+        raise ValueError(
+            "PRODVAL source asset has no address on the controlled-write tier, so no finding would read this "
+            "verdict: " + "; ".join(kernel_mod.dedup_keep_order(map(production.unvalidated_reason, elsewhere)))
+            + ". Where production does run it, declare its address in the target spec and test it in a new run"
+        )
+    # The status a client reads comes from this verdict at once, before any audit could take it back.
+    fault = activity_evidence_mod.fault(
+        check_result_models_mod.cited_evidence_seqs(check_record.evidence_seqs),
+        activity_evidence_mod.citable(runs_dir, run_id),
+    )
+    if (fault and check_record.status in check_result_models_mod.VERDICT_STATUSES
+            and not check_record.evidence_files.strip()):
+        raise ValueError(
+            f"PRODVAL '{check_record.status}' {fault} and names no evidence file; "
+            "without either only `not-tested` can be recorded"
+        )
+    return counterparts
 
 
 def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, load_json):
@@ -101,7 +104,8 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
     check_record = check_result_models_mod.RecordedCheckResult.model_validate(
         redactor.payload(
             check_record.model_dump(
-                mode="json", by_alias=True, exclude_unset=True, exclude={"publication", "verdict_id", "finding_key"}
+                mode="json", by_alias=True, exclude_unset=True,
+                exclude=check_result_models_mod.HOST_OWNED_VERDICT_FIELDS
             )
         )
     )
@@ -115,37 +119,7 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
     expected_assets = None
     recorded_results = check_result_models_mod.RecordedCheckResults.from_list(load_json(check_results_path, []))
     if check_result_models_mod.is_production_validation(check_id):
-        production = targets_mod.production_surface_for_run(runs_dir, run_id)
-        if not production:
-            raise ValueError("PRODVAL requires a controlled-write production asset")
-        # Judged by the verdicts it re-tests, because every reader finds a re-test from one of them.
-        re_tested = recorded_results.re_tested_by(check_id, check_record.item)
-        if not re_tested:
-            recorded = ", ".join(repr(row.item) for row in recorded_results.re_tested_by(check_id)) or "none"
-            raise ValueError(
-                f"PRODVAL names no recorded verdict: its item must be the verdict's own; recorded for it: {recorded}"
-            )
-        elsewhere = tuple(row.target for row in re_tested if not production.holds(row.target))
-        if not elsewhere:
-            raise ValueError("PRODVAL source verdict is already on the production asset")
-        expected_assets = tuple(filter(None, map(production.counterpart, elsewhere)))
-        if not expected_assets:
-            raise ValueError(
-                "PRODVAL source asset has no address on the controlled-write tier, so no finding would read this "
-                "verdict: " + "; ".join(kernel_mod.dedup_keep_order(map(production.unvalidated_reason, elsewhere)))
-                + ". Where production does run it, declare its address in the target spec and test it in a new run"
-            )
-        # The status a client reads comes from this verdict at once, before any audit could take it back.
-        fault = activity_evidence_mod.fault(
-            check_result_models_mod.cited_evidence_seqs(check_record.evidence_seqs),
-            activity_evidence_mod.citable(runs_dir, run_id),
-        )
-        if (fault and check_record.status in check_result_models_mod.VERDICT_STATUSES
-                and not check_record.evidence_files.strip()):
-            raise ValueError(
-                f"PRODVAL '{check_record.status}' {fault} and names no evidence file; "
-                "without either only `not-tested` can be recorded"
-            )
+        expected_assets = _re_tested_production_assets(runs_dir, run_id, check_record, recorded_results)
     mismatch = result_identity_mod.registered_check_mismatch(
         source,
         asset=check_record.target,
@@ -155,7 +129,8 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
         raise ValueError(f"check_id {check_id!r} does not name check work")
     if mismatch == result_identity_mod.RegisteredCheckMismatch.TARGET:
         raise ValueError(f"target does not match registered work {check_id!r}")
-    refuse_unusable_cedes(check_record, recorded_results)
+    if faults := recorded_results.cede_faults(check_record):
+        raise ValueError(f"check {check_record.check_id} " + "; ".join(faults))
     same_item_elsewhere = tuple(
         row for row in recorded_results.rows if row.item == check_record.item and row.target != check_record.target
     )
@@ -287,7 +262,7 @@ def _revision(record, previous, decision, *, previous_decision=None, author="", 
     """Build one revision without trusting host-owned metadata in the proposed verdict."""
     models = check_result_models_mod
     verdict = models.RecordedCheckResult.model_validate(
-        record.model_dump(mode="json", exclude_unset=True, exclude={"publication", "verdict_id", "finding_key"})
+        record.model_dump(mode="json", exclude_unset=True, exclude=check_result_models_mod.HOST_OWNED_VERDICT_FIELDS)
     )
     prior = models.PublishedCheckResult.model_validate(previous) if previous is not None else None
     metadata = prior.publication if prior is not None else None

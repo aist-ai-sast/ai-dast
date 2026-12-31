@@ -415,9 +415,14 @@ class TargetSpec:
         """Return a network-scope setting or the caller's default."""
         return self._spec_setting(self.network_scope, key, default)
 
-    def checks_setting(self, key, default):
-        """Return a check-budget setting or the caller's default."""
-        return self._spec_setting(self.checks, key, default)
+    @property
+    def check_settings(self) -> spec_models.Checks:
+        """The target's `checks` block, with the model's own defaults for what it leaves out."""
+        return _declared_block(self.checks or {}, spec_models.Checks, "checks")
+
+    def dependency_rows(self) -> tuple[spec_models.Dependency, ...]:
+        """The target's `depends_on` entries, typed."""
+        return _declared_rows(self.depends_on or [], spec_models.Dependency, "depends_on")
 
     @staticmethod
     def _spec_setting(block, key, default):

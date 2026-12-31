@@ -10,6 +10,7 @@ from dastlib.domain.workflow_models import EventLevel
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.integration_contract import (
     CONTRACT_VERSION,
+    IN_FLIGHT_STATES,
     ContractErrorCode,
     DastContractError,
     DastRunState,
@@ -33,10 +34,14 @@ def record_event(conn, *, run_id, correlation_id, now, level, code, message):
     )
 
 
-def set_state(runtime, run_id, correlation_id, state, *, code, message, **fields):
+def set_state(runtime, run_id, correlation_id, state, *, code, message, **fields) -> bool:
+    """Move the run and announce it. False, and nothing announced, when an ended run would return to flight."""
     conn = runtime.history_db.connect()
     try:
-        history_store_mod.update_integration_run(conn, run_id, status=state.value, now=runtime.now(), **fields)
+        moved = history_store_mod.update_integration_run(
+            conn, run_id, status=state.value, now=runtime.now(), **fields)
+        if not moved and state in IN_FLIGHT_STATES:
+            return False
         record_event(
             conn,
             run_id=run_id,
@@ -55,6 +60,7 @@ def set_state(runtime, run_id, correlation_id, state, *, code, message, **fields
     emit(f"run.{state.value}", code=code, message=message, correlation_id=correlation_id)
     if state.terminal:
         metrics_mod.record_run_outcome(state.value)
+    return True
 
 
 def record_stream_event(runtime, run_id, correlation_id, line, redactor):

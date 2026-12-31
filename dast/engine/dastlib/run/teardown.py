@@ -89,23 +89,40 @@ class ClosingJob:
         )
 
 
-def validate_close_result(context, payload) -> PreparedAgentArtifacts:
-    """One close result's two artifacts, checked against the job that produced them, as they are to be stored.
+@dataclass(frozen=True)
+class JudgedClose:
+    """What holds of a close result, each part judged on its own, and what is wrong with either."""
 
-    Both routes a close result lands by take it: the applicator and the failed-close path. The typed payload
-    becomes JSON here because redaction operates on the mapping and may change what it holds, so the artifacts
-    are validated after it.
+    cleanup: artifact_models_mod.CleanupArtifact | None
+    skill_growth: SkillGrowthArtifact | None
+    faults: tuple[str, ...]
 
-    Each is judged on its own. A cleanup that holds is kept even when the answer goes back over a lesson:
-    what was removed stays removed, and `removed_before` reads it there for whichever attempt comes next.
+
+def judge_close(job: ClosingJob, payload) -> JudgedClose:
+    """A close result's two artifacts as they are to be stored, checked against the job that produced them.
+
+    The typed payload becomes JSON here because redaction operates on the mapping and may change what it holds, so
+    the artifacts are validated after it.
     """
-    job = ClosingJob.held_by(context)
-    cleanup = _validated_cleanup(job, payload)
+    cleanup, unproved = _judged(_validated_cleanup, job, payload)
+    growth, unteachable = _judged(_accepted_growth, job, payload)
+    return JudgedClose(cleanup, growth, tuple(filter(None, (unproved, unteachable))))
+
+
+def validate_close_result(context, payload) -> PreparedAgentArtifacts:
+    """The two artifacts of an answer its own model accepted, for both routes a close result lands by."""
+    judged = judge_close(ClosingJob.held_by(context), payload)
+    if judged.faults:
+        raise ValueError("; ".join(judged.faults))
+    return PreparedAgentArtifacts(judged.cleanup, judged.skill_growth)
+
+
+def _judged(judge, job, payload):
+    """What `judge` makes of its part of the answer, or None with why it is refused."""
     try:
-        return PreparedAgentArtifacts(cleanup, _accepted_growth(job, payload))
-    except ValueError:
-        _store_cleanup(job, cleanup)
-        raise
+        return judge(job, payload), ""
+    except ValueError as error:
+        return None, str(error)
 
 
 def _validated_cleanup(job, payload) -> artifact_models_mod.CleanupArtifact:
@@ -133,7 +150,8 @@ def _accepted_growth(job, payload) -> SkillGrowthArtifact:
 
     if not artifact_facts_mod.run_work(job.runs_dir, job.run_id).skill_growth:
         return SkillGrowthArtifact(run_id=job.run_id)
-    growth = SkillGrowthArtifact.model_validate(job.redactor.payload(payload.skill_growth.model_dump(mode="json")))
+    growth = SkillGrowthArtifact.model_validate(
+        {**job.redactor.payload(payload.skill_growth.model_dump(mode="json")), "run_id": job.run_id})
     check_growth_mod.accepted_lessons(
         growth, runs_dir=job.runs_dir, project_root=job.project_root, run_id=job.run_id)
     return growth
@@ -142,13 +160,13 @@ def _accepted_growth(job, payload) -> SkillGrowthArtifact:
 def store_close_result(context, prepared: PreparedAgentArtifacts) -> artifact_models_mod.CleanupArtifact:
     """Persist the artifacts `validate_close_result` returned for this job, and return the cleanup record."""
     job = ClosingJob.held_by(context)
-    _store_cleanup(job, prepared.cleanup)
+    store_cleanup(job, prepared.cleanup)
     kernel_mod.jdump(
         run_folder.skill_growth_file(job.runs_dir, job.run_id), prepared.skill_growth.model_dump(mode="json"))
     return prepared.cleanup
 
 
-def _store_cleanup(job, cleanup: artifact_models_mod.CleanupArtifact) -> None:
+def store_cleanup(job, cleanup: artifact_models_mod.CleanupArtifact) -> None:
     kernel_mod.jdump(run_folder.cleanup_file(job.runs_dir, job.run_id), cleanup.model_dump(mode="json"))
 
 
@@ -250,7 +268,7 @@ def _created_resource_outcome(resource, row, evidence, *, removable, job_id, att
     if row is None:
         return CleanupOutcome(resource=resource, ok=False, detail="run-created resource has no cleanup outcome")
     cited = {int(seq) for seq in row.evidence_seqs}
-    attempt = min(row.attempt or attempt, attempt)
+    attempt = min(row.attempt, attempt)
     failures = []
     if row.outcome == CleanupDisposition.CLEANED and not row.ownership_verified:
         failures.append("ownership was not re-verified")
@@ -351,7 +369,7 @@ def _proved_removals(runs_dir, run_id, *, job_id) -> dict[str, artifact_models_m
     )
     ids = {row.resource: row.resource_id for row in prepared_runbook.read(runs_dir, run_id).resources}
     return {
-        row.resource: row.model_copy(update={"attempt": row.attempt or artifact.attempt})
+        row.resource: row
         for row in artifact.resources
         if row.resource in verification.removed and row.resource_id == ids[row.resource]
     }

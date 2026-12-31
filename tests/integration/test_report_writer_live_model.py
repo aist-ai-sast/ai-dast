@@ -50,12 +50,14 @@ def test_live_report_writes_for_a_developer_and_leaves_a_ceded_subject_to_its_ow
     host = "http://application.invalid"
     owner = {
         "target": host, "item": "download credential generator", "status": "inconclusive", "check_id": "CRYPTO",
+        "severity": {"label": "High"},
         "hypothesis": "The ?credentials= value gating downloads is predictable.",
         "reasoning": "The generator is a package-level math/rand source seeded from the clock at start-up and "
         "shared by every tenant; live prediction was not attempted.",
     }
     ceding = {
         "target": host, "item": "object identifier randomness", "status": "inconclusive", "check_id": "RANDOM",
+        "severity": {"label": "Medium"},
         "hypothesis": "Object identifiers are time-ordered and enumerable across tenants.",
         # The credential generator is examined here as well — it shares the process-global source — and the
         # reasoning says so in substance; only the `ceded` field says another verdict owns it.

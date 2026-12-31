@@ -21,7 +21,8 @@ from dastlib.domain.file_models import FileName
 from dastlib.domain.git_ref import valid_git_ref
 from dastlib.domain.plan_models import PlanSection
 from dastlib.domain.stand_models import DEFAULT_STAND_PRIORITY
-from dastlib.domain.target_context_models import EnvRules
+from dastlib.domain.target_context_models import EnvRules, UnavailablePolicy
+from dastlib.names import is_plain_name
 from dastlib.source_archives import SourceArchive
 
 
@@ -105,10 +106,7 @@ def check_name(label: str):
 
 
 def _stand_identifier(value: str, *, label: str, max_length: int) -> str:
-    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-    if not value or len(value) > max_length or value[0] not in allowed.replace("._-", ""):
-        raise ValueError(f"{label} is not a valid identifier")
-    if any(character not in allowed for character in value):
+    if not is_plain_name(value, marks="._-", longest=max_length):
         raise ValueError(f"{label} is not a valid identifier")
     return value
 
@@ -570,6 +568,16 @@ class Dependency(OpenSpecModel):
 
     target: Any
     why: Any
+    #: What the run does when this dependency stops answering and its `setup`, where it has one, did not bring it back.
+    on_unavailable: UnavailablePolicy = Field(default=UnavailablePolicy.CONTINUE, strict=False)
+    #: The run starts and goes on without it, so nothing asks whether it still serves.
+    optional: bool = False
+
+    @model_validator(mode="after")
+    def _an_optional_dependency_holds_no_run(self):
+        if self.optional and self.on_unavailable.traits.holds_the_run:
+            raise ValueError("a dependency with `on_unavailable: pause` cannot be `optional`")
+        return self
 
 
 class RequiredCheck(OpenSpecModel):
@@ -631,13 +639,6 @@ class Build(OpenSpecModel):
     )
 
 
-class TargetUnavailablePolicy(StrEnum):
-    """What a run does when an address its remaining work needs stops answering."""
-
-    CONTINUE = "continue"
-    PAUSE = "pause"
-
-
 class Checks(StrictClosedSpecModel):
     """How many checks one run of this target populates, and what it does when the target stops answering.
 
@@ -653,7 +654,7 @@ class Checks(StrictClosedSpecModel):
     max_per_run: int | None = Field(default=None, ge=1)
     #: `pause` holds the whole queue until an operator resumes it. For a target the tests themselves can take
     #: down, or one that a person has to bring back.
-    on_target_unavailable: TargetUnavailablePolicy = TargetUnavailablePolicy.CONTINUE
+    on_target_unavailable: UnavailablePolicy = Field(default=UnavailablePolicy.CONTINUE, strict=False)
 
 
 class TrackerAssets(StrictClosedSpecModel):
@@ -721,7 +722,14 @@ class TrackerQuery(StrictClosedSpecModel):
 
 class TrackerPublication(StrictClosedSpecModel):
     project_key: str = Field(min_length=1)
-    issue_type_id: str = Field(pattern=r"^[0-9]+$")
+    issue_type_id: str
+
+    @field_validator("issue_type_id")
+    @classmethod
+    def _is_the_tracker_s_number(cls, value):
+        if not (value.isascii() and value.isdecimal()):
+            raise ValueError("must be the tracker's own number of the issue type")
+        return value
 
 
 class TargetTracker(StrictClosedSpecModel):

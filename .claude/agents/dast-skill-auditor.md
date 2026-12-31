@@ -62,7 +62,4 @@ Each defect you return is the work list a reviser acts on, so each carries:
 A concern you cannot state a required change for is one you have not finished diagnosing. Where you grade it
 `minor`, say what is unclear in `reason` and leave it out of `defects`. Where you grade it `blocking` or
 `important` — the grades that oblige you to `reject` — the required change is what the body owes to settle
-it: "state where the credential comes from, or drop the step that spends it". A `reject` names what it
-found, and a rejection carrying no defect leaves the author nothing to answer and is refused.
-
-Return `verdict`, `reason` and `defects`.
+it: "state where the credential comes from, or drop the step that spends it".

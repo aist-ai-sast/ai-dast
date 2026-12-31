@@ -9,7 +9,6 @@ from dastlib import kernel as kernel_mod
 from dastlib.domain import host_scope as host_scope_mod, plan_models as plan_models_mod
 from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import WorkflowOperation
-from dastlib.scenarios import base
 from dastlib.scenarios.base import (
     AuditRequirements,
     FloorRow,
@@ -244,10 +243,10 @@ def accepts_related_asset(spec, *, asset, discovered=()):
     """Accept only normalized hosts in this run's full discovered pool."""
     del spec
     names = list(discovered)
-    candidate = base.normalised_host(asset)
+    candidate = host_scope_mod.normalised_host(asset)
     if not candidate:
         return False, "not a host this check can read, so it is not inside any engagement"
-    known = {base.normalised_host(name) for name in names}
+    known = {host_scope_mod.normalised_host(name) for name in names}
     known.discard("")
     if candidate in known:
         return True, "in the pool this organisation's discovery found"
@@ -289,13 +288,6 @@ def finding_assets(spec, *, workspace_dir, findings):
         return next(iter(named)) if len(named) == 1 else ""
 
     return tuple(asset_of(finding) for finding in findings)
-
-
-def command_assets(spec, *, workspace_dir, command_texts):
-    """Match pooled assets in each command using one boundary-aware matcher per batch."""
-    pool = kernel_mod.jload(assets_mod.pool_file(workspace_dir), {}) or {}
-    matcher = host_scope_mod.asset_matcher(pool.get("all") or [])
-    return tuple(tuple(host_scope_mod.matched_assets(text, matcher)) for text in command_texts)
 
 
 def coverage(spec, *, workspace_dir, check_ids=(), plan=None):

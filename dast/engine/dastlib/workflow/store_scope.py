@@ -5,6 +5,7 @@ import json
 import os
 
 from dastlib import run_folder
+from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.runbook_artifact_models import RunbookArtifact
 from dastlib.domain.workflow_models import (
     AgentContractName,
@@ -23,6 +24,7 @@ from dastlib.workflow.errors import (
     JobFieldInvalid,
     JobInvalid as JobInvalid,
     JobNotFound as JobNotFound,
+    JobOutsideEngagement,
     WorkflowRunInvalid as WorkflowRunInvalid,
     WorkflowRunNotFound as WorkflowRunNotFound,
 )
@@ -94,13 +96,18 @@ class WorkflowScopeMixin:
                 f"job {job.job_id!r} cannot be judged against this run's engagement: {unreadable}"
             ) from unreadable
         for asset in job.scope:
-            entry = boundary.exclusion_of(scenarios_base_mod.scope_head(asset))
+            if not host_scope_mod.normalised_host(host_scope_mod.scope_head(asset)):
+                raise JobFieldInvalid(
+                    f"job {job.job_id!r} scopes {asset!r}, which names no host: a check works on one host or URL",
+                    field="scope", allowed=permitted,
+                )
+            entry = boundary.exclusion_of(host_scope_mod.scope_head(asset))
             accepted, because = (
                 (False, f"the target's exclude entry {entry!r} puts it outside this engagement")
                 if entry else scenarios_base_mod.asset_is_within(asset, permitted)
             )
             if not accepted:
-                raise JobFieldInvalid(
+                raise JobOutsideEngagement(
                     f"job {job.job_id!r} scopes {asset!r}, which this run may not reach: {because}. "
                     "An asset an agent proved related is admitted with `workflow-add-scope`.",
                     field="scope",
@@ -192,18 +199,11 @@ class WorkflowScopeMixin:
         return ""
 
     def validate_environment_runbook(self, job, artifact, *, run_id=""):
-        """Validate the Phase-3 owner payload without consulting a persisted copy."""
-        return not self.environment_runbook_problems(job, artifact, run_id=run_id)
-
-    def environment_runbook_problems(self, job, artifact, *, run_id="") -> tuple[str, ...]:
-        """Every unmet postcondition, so the one correction a session is given can answer all of them."""
-        if not isinstance(artifact, RunbookArtifact):
-            artifact = RunbookArtifact.model_validate(artifact)
+        """Whether the run's recorded preparation holds what this job had to leave."""
         prepares = run_id and job.agent_contract == AgentContractName.ENVIRONMENT_PREPARATION
-        return artifact.problems_when_prepared(
+        return not RunbookArtifact.model_validate(artifact).problems_when_prepared(
             env_rules=job.env_rules,
-            dependencies=[row.target for row in facts_mod.declared_dependencies(self.runs_dir, run_id)]
-            if prepares else (),
+            dependencies=facts_mod.declared_dependencies(self.runs_dir, run_id) if prepares else (),
             is_cleanup_document=lambda value: bool(self.cleanup_runbook_reference(value, run_id=run_id)),
         )
 

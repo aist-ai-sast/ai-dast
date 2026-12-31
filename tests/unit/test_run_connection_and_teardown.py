@@ -1,6 +1,7 @@
 """The connection a run is raised under, and the release of what it raised."""
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from dastlib.run import (
     teardown as teardown_mod,
 )
 from dastlib.secret_scrub import ProjectRedactor
+from dastlib.workflow.agent_answer_facts import RunAnswerFacts
 from dastlib.workflow.agent_input_context import _Projection
 from dastlib.workflow.agent_input_projection import project_close
 
@@ -411,7 +413,7 @@ def _closing_context(runs_dir, run_id, env_rules, root, attempt=CLOSER["attempt"
 def _close_payload(run_id, *resources):
     return ClosePayload.model_validate({
         "cleanup": {"resources": list(resources)},
-        "skill_growth": {"version": 2, "run_id": run_id, "lessons": []},
+        "skill_growth": {"lessons": []},
     })
 
 
@@ -470,7 +472,7 @@ def test_an_accepted_close_stores_neither_artifact_with_a_credential_the_closer_
     context.redactor = ProjectRedactor(((configured_secret, "credentials.cleanup"),), ())
     payload = ClosePayload.model_validate({
         "cleanup": {"resources": [{"resource": "server", "outcome": "failed", "detail": configured_secret}]},
-        "skill_growth": {"version": 2, "run_id": run_id, "lessons": [
+        "skill_growth": {"lessons": [
             {"skill": "idor", "check_ids": ["AUTHZ"], "lesson": f"Send {jwt}"}]},
     })
 
@@ -536,12 +538,16 @@ def test_a_cleanup_that_holds_outlives_the_refusal_of_the_lesson_beside_it(tmp_p
     payload = ClosePayload.model_validate({
         "cleanup": {"resources": [
             {"resource": "customer@test", "outcome": "cleaned", "ownership_verified": True, "evidence_seqs": [10]}]},
-        "skill_growth": {"version": 2, "run_id": run_id, "lessons": [
+        "skill_growth": {"lessons": [
             {"skill": skill_named, "check_ids": ["AUTHZ"], "lesson": "Compare three accounts"}]},
     })
 
-    with pytest.raises(ValueError):
-        teardown_mod.validate_close_result(context, payload)
+    facts = RunAnswerFacts(
+        context.layout, SimpleNamespace(run_id=run_id, job_id=context.job_id, attempt=context.job.attempt,
+                                        claim_token="claim", work_order=context.job),
+        store=SimpleNamespace(held_claim=lambda *_args, **_options: nullcontext()), redactor=context.redactor)
+    assert facts.closing_faults(payload)
+    facts.keep_what_was_proved()
 
     assert set(teardown_mod.removed_before(runs_dir, run_id, job_id=CLOSER["job_id"], attempt=2)) == {"customer@test"}
     assert teardown_mod.removed_accounts(runs_dir, run_id, job_id=CLOSER["job_id"]) == ("customer@test",)
@@ -556,7 +562,7 @@ def test_two_lessons_for_one_check_go_back_to_be_combined(tmp_path):
     kernel_mod.jdump(run_folder.check_results_file(str(runs_dir), run_id), [
         {"target": "qa.example.test", "item": "another customer's order", "status": "vuln", "check_id": "AUTHZ"}])
     payload = ClosePayload.model_validate({"cleanup": {"resources": []}, "skill_growth": {
-        "version": 2, "run_id": run_id, "lessons": [
+        "lessons": [
             {"skill": "idor", "check_ids": ["AUTHZ"], "lesson": lesson} for lesson in ("Compare", "Repeat")]}})
 
     with pytest.raises(ValueError, match="idor"):
@@ -569,7 +575,6 @@ def test_a_re_test_closes_without_the_skill_change_its_closer_proposed(tmp_path)
     write_sealed_launch(runs_dir, run_id, prepared={"run_type": "retest"})
     context = _closing_context(runs_dir, run_id, "full", tmp_path)
     payload = ClosePayload.model_validate({"cleanup": {"resources": []}, "skill_growth": {
-        "version": 2, "run_id": run_id,
         "lessons": [{"skill": "no-such-check", "check_ids": ["AUTHZ"], "lesson": "Compare three"}]}})
 
     prepared = teardown_mod.validate_close_result(context, payload)

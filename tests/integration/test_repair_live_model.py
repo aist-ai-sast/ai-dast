@@ -82,6 +82,7 @@ def _left_out_by(spoil, isolated_dast, monkeypatch) -> _LeftOut:
     verdict = {
         "target": HOST, "item": "anonymous broker connection", "status": "vuln", "check_id": "BROKER",
         "hypothesis": "The broker accepts a connection without a login.", "reasoning": "It answered CONNECTED.",
+        "severity": {"label": "Medium", "score": "6.5", "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N"},
     }
     register_plan_rows(run_dir, "BROKER", item=verdict["item"], target=HOST, origin="test-floor")
     (run_dir / "check_results.json").write_text(json.dumps([verdict]), encoding="utf-8")

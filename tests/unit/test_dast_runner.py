@@ -302,6 +302,17 @@ def test_a_claimed_run_is_not_picked_up_twice(spool_root, tmp_path):
     assert runner._pending_run_ids(spool_root) == []
 
 
+def test_an_exit_file_a_power_loss_left_empty_does_not_end_the_run(spool_root):
+    """The gateway reads such a run as live, so the runner has to recover it rather than leave it counted."""
+    runner = _runner()
+    _publish(spool_root)
+    Path(spool.exit_status_path(spool_root, RUN_ID)).write_text("", encoding="utf-8")
+
+    assert runner._pending_run_ids(spool_root) == [RUN_ID]
+    assert runner._claim(spool.run_dir(spool_root, RUN_ID))
+    assert [entry for entry, _directory in runner._claimed_unfinished_runs(spool_root)] == [RUN_ID]
+
+
 def test_a_finished_run_is_never_relaunched(spool_root):
     runner = _runner()
     _publish(spool_root)
@@ -1316,10 +1327,22 @@ def test_a_continued_handout_resumes_the_session_it_names_rather_than_opening_on
     assert fresh[fresh.index("--session-id") + 1] != continued[continued.index("--resume") + 1]
 
     packet = json.dumps({"schema_version": 1, "prepared_context": {"proposed_path": "x.md"}})
-    message = scan_launch.build_continuation_input(packet)
+    message = scan_launch.build_continuation_input(packet, "/run/packet.json")
 
     assert "answer again" in message
     assert packet in message, "a session that is not there to continue gets nothing to work from"
+
+
+@pytest.mark.parametrize("all_new", [True, False])
+def test_a_session_told_everything_new_is_not_sent_the_assignment_it_holds(all_new):
+    asked_again = {"reason": "`backend` stopped serving", "is_all_that_is_new": all_new}
+    packet = json.dumps({"identity": {"attempt": 2}, "assignment": {"objective": "Prepare the stand"},
+                         "prepared_context": {"asked_again": asked_again}})
+
+    message = scan_launch.build_continuation_input(packet, "/run/packet.json")
+
+    assert "`backend` stopped serving" in message
+    assert ("Prepare the stand" not in message and "/run/packet.json" in message) is all_new
 
 
 def test_a_continued_check_is_not_sent_its_skill_invocation_as_text():
@@ -1328,7 +1351,7 @@ def test_a_continued_check_is_not_sent_its_skill_invocation_as_text():
     packet = json.dumps({"schema_version": 1, "methodology_invocation": ["/checks:xss https://qa.example.test"],
                          "prepared_context": {}})
 
-    message = scan_launch.build_continuation_input(packet)
+    message = scan_launch.build_continuation_input(packet, "/run/packet.json")
 
     assert packet in message
     assert not any(line.startswith("/checks:xss") for line in message.splitlines())

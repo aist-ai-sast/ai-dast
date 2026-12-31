@@ -49,10 +49,10 @@ from dastlib.workflow import (
     operations,
     queue_review as queue_review_mod,
     queue_updates as queue_updates_mod,
+    run_conditions,
     scenario_steps as scenario_steps_mod,
     stage_execution as stage_execution_mod,
     store as workflow_store_mod,
-    target_availability,
 )
 from dastlib.workflow.store_core import job_is_due
 from dastlib.workflow.store_transitions import CLAIM_REFUSALS
@@ -62,7 +62,6 @@ ENGINE_CLAIMANT = engine_jobs_mod.ENGINE_CLAIMANT
 OPERATOR_OBJECTIVE_PHASE = engine_jobs_mod.OPERATOR_OBJECTIVE_PHASE
 SKILL_GROWTH_JOB = engine_jobs_mod.SKILL_GROWTH_JOB
 WAVE_BARRIER = engine_jobs_mod.WAVE_BARRIER
-is_wave_barrier_id = engine_jobs_mod.is_wave_barrier_id
 ANNOUNCE_PHASE = engine_jobs_mod.ANNOUNCE_PHASE
 REFRESH_ARTIFACT_FACTS = engine_jobs_mod.REFRESH_ARTIFACT_FACTS
 RECONCILE_BACKLOG = engine_jobs_mod.RECONCILE_BACKLOG
@@ -262,7 +261,7 @@ def _before_agent_handlers(store, run_id, phase, applicable, closing):
         return before_agent
     prior_open = any(
         job.required
-        and job.status in (JobStatus.PENDING, JobStatus.RUNNING)
+        and job.status in workflow_models_mod.OPEN_JOB_STATUSES
         and job.phase in run_phases.PHASES
         and run_phases.PHASES.index(job.phase) < run_phases.PHASES.index(phase)
         for job in store.ledger(run_id).jobs
@@ -459,7 +458,8 @@ def _mint_derived_queue_jobs(store, run_id, phase, facts, *, mode, load_spec, ca
         if queue_name not in owed:
             continue
         for job, related in store.outdated_queue_jobs(run_id, queue_name):
-            store.reopen(run_id, job.job_id, raised_for=related)
+            store.reopen(run_id, job.job_id, raised_for=related, asked_again=workflow_models_mod.AskedAgain(
+                reason="Other verdicts of this run changed what they leave to this job since it last ended."))
         candidates = store.planned_queue_jobs(
             run_id, queue_name, report_tracker_required=facts.report_tracker_required,
         )
@@ -591,9 +591,9 @@ def _wave_repair(store, run_id, wave, missing):
     """Hand out the judgement work that repairs a failed between-wave decision-trace guard."""
     prefix = f"repair-phase-6-wave-{wave}-decisions-"
     repairs = [job for job in store.ledger(run_id).jobs if job.job_id.startswith(prefix)]
-    open_repair = next((job for job in repairs if job.status in (JobStatus.PENDING, JobStatus.RUNNING)), None)
+    open_repair = next((job for job in repairs if job.status in workflow_models_mod.OPEN_JOB_STATUSES), None)
     if open_repair is not None:
-        if open_repair.status == JobStatus.RUNNING:
+        if open_repair.status != JobStatus.PENDING:
             return Decision(
                 kind=DecisionKind.WAIT_WORK,
                 run_id=run_id,
@@ -834,13 +834,18 @@ def _phase_work(
     waiting_for_retry = _apply_retry_policy(store, run_id, handed_back)
     if handed_back:
         jobs = _agent_jobs(store, run_id, phase, closing=closing)
-    if waiting_for_retry and not _any_job_is_open(jobs):
+    # Research needs what the preparation brings up, so it waits for its retry as well.
+    preparing = not closing and any(job.job_id == workflow_models_mod.CoreJob.ENVIRONMENT_PREPARATION
+                                    for job in waiting_for_retry)
+    if waiting_for_retry and (preparing or not _any_job_is_open(jobs)):
         return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=phase, wait_reason=WaitReason.RETRY_BACKOFF,
                         reasons=("retry delayed by the durable retry policy",),
                         job_ids=tuple(job.job_id for job in waiting_for_retry))
-    unavailable = None if closing else target_availability.pause_if_unavailable(store, run_id)
-    if unavailable is not None:
-        return _paused_decision(run_id, phase, (unavailable,))
+    if not closing:
+        hold = run_conditions.settle(store, run_id)
+        if hold is not None:
+            return _paused_decision(run_id, phase, (hold,))
+        jobs = _agent_jobs(store, run_id, phase, closing=closing)
     wave = _wave_work_if_owed(
         store, run_id, phase, jobs, closing=closing, callables=callables, performed=performed
     )
@@ -929,7 +934,7 @@ def _earlier_phase_still_open(jobs):
     wave protocol owns claiming; the generic cap elsewhere remains for every other phase.
     """
     return any(
-        job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.WAITING)
+        job.status in workflow_models_mod.OPEN_JOB_STATUSES
         and run_phases.PHASES.index(job.phase) < run_phases.PHASES.index(RunPhase.DEPTH)
         for job in jobs
     )

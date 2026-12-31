@@ -603,7 +603,8 @@ def test_a_degraded_gate_reaches_the_metrics_from_the_command_that_records_it(tm
     (runs_dir / run_id).mkdir(parents=True)
     _arm_network_gate(runs_dir, run_id, mode="unattended")
     with open(run_folder.integration_context_file(str(runs_dir), run_id), "w", encoding="utf-8") as handle:
-        json.dump({"autonomous_policy": {"aws_asset_source": {"on_unavailable": "skip-source"}}}, handle)
+        json.dump({"contract_version": "2.0",
+                   "autonomous_policy": {"aws_asset_source": {"on_unavailable": "skip-source"}}}, handle)
     _publish_to_spool(runs_dir, run_id)
 
     exit_code = run_state_mutations.cmd_gate_degraded(
@@ -642,7 +643,8 @@ def test_a_gate_whose_policy_forbids_degrading_is_refused(tmp_path):
     (runs_dir / run_id).mkdir(parents=True)
     _arm_network_gate(runs_dir, run_id, mode="unattended")
     with open(run_folder.integration_context_file(str(runs_dir), run_id), "w", encoding="utf-8") as handle:
-        json.dump({"autonomous_policy": {"aws_asset_source": {"on_unavailable": "fail"}}}, handle)
+        json.dump({"contract_version": "2.0",
+                   "autonomous_policy": {"aws_asset_source": {"on_unavailable": "fail"}}}, handle)
 
     exit_code = run_state_mutations.cmd_gate_degraded(
         Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail=""),
@@ -660,7 +662,8 @@ def test_an_absent_answer_does_not_authorise_a_degrade(tmp_path):
     (runs_dir / run_id).mkdir(parents=True)
     _arm_network_gate(runs_dir, run_id, mode="unattended")
     with open(run_folder.integration_context_file(str(runs_dir), run_id), "w", encoding="utf-8") as handle:
-        json.dump({"autonomous_policy": {"aws_session": {"on_unavailable": "fail"}}}, handle)
+        json.dump({"contract_version": "2.0",
+                   "autonomous_policy": {"aws_session": {"on_unavailable": "fail"}}}, handle)
 
     exit_code = run_state_mutations.cmd_gate_degraded(
         Namespace(run_id=run_id, gate="network:route53-asset-source-login", detail=""),

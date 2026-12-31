@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from dastlib import claude_backend, org_config, secret_scrub
+from dastlib import claude_backend, org_config, run_folder, secret_scrub
 from dastlib.domain.workflow_models import OperatorClassification, OperatorImpact
 from dastlib.run import session_registry
 from dastlib.run.result_correction import CorrectionResult
@@ -57,7 +57,7 @@ class JobSessionServices:
     register_session: Callable[..., session_registry.SessionRecord | None]
     build_launch_command: Callable[..., list[str]]
     build_job_input: Callable[[str], str]
-    build_continuation_input: Callable[[str], str]
+    build_continuation_input: Callable[[str, str], str]
     resume_launch_command: Callable[[list[str]], list[str]]
     prepare_repair_sandbox: Callable[..., Any]
     build_session_sandbox: Callable[..., Any]
@@ -72,6 +72,7 @@ class JobSessionServices:
     finalize_settled_repair: Callable[..., None]
     sandbox_errors: tuple[type[BaseException], ...]
     invalid_agent_result: type[BaseException]
+    proposals_returned: type[BaseException]
     result_apply_errors: tuple[type[BaseException], ...]
 
 
@@ -206,7 +207,9 @@ def _prepare_launch(
             command.extend(("--add-dir", directory))
         instruction = services.build_job_input(prepared.agent_input)
         if session_attempt != prepared.attempt:
-            instruction = services.build_continuation_input(prepared.agent_input)
+            instruction = services.build_continuation_input(
+                prepared.agent_input,
+                run_folder.agent_input_file(layout.runs_dir, request.run_id, prepared.job_id, prepared.attempt))
             command = services.resume_launch_command(command)
     except (TypeError, ValueError) as error:
         services.fail_prepared_job(
@@ -348,12 +351,21 @@ def _settle_session_result(
             **({"execution_started": False} if not outcome.process_started else {}),
         )
         return
+    apply = partial(
+        services.apply_agent_result,
+        layout=services.job_layout(request.project_root, request.scan_run_dir),
+        decision=prepared.result_decision(),
+        raw_result=outcome.structured_output,
+    )
     try:
-        services.apply_agent_result(
-            layout=services.job_layout(request.project_root, request.scan_run_dir),
-            decision=prepared.result_decision(),
-            raw_result=outcome.structured_output,
-        )
+        try:
+            apply(returns_proposals=True)
+        except services.proposals_returned as error:
+            corrected = services.correct_in_session(
+                request, prepared, launch, refusal=str(error),
+                compose=partial(build_correction_input, repair=prepared.result_repair))
+            if not corrected.accepted:
+                apply()  # the answer itself was never at fault, so it is settled with those proposals set aside
     except services.invalid_agent_result as error:
         _correct_in_session(request, prepared, launch, str(error), services,
                             compose=partial(build_correction_input, repair=prepared.result_repair), answered=True)

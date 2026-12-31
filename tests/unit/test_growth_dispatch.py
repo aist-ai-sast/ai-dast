@@ -166,7 +166,8 @@ class _GrowingRun:
         return json.loads(invocation.agent_input)["prepared_context"]
 
     def _settle(self, decision, payload):
-        packet = check_handout(self.runs_dir, self.run_id, decision.work_order)
+        packet = check_handout(
+            self.runs_dir, self.run_id, decision.work_order, prepared_context=self.context(decision))
         agent_result_mod.apply_agent_result(
             layout=instance_layout(self.root, runs_dir=self.runs_dir),
             decision={**decision.wire_dump(), "agent_input": packet.model_dump_json()},

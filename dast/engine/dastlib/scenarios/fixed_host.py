@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
-from dastlib import kernel as kernel_mod
 from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.plan_models import SETTLED_PLAN_ROW_STATUSES, CoverageUnit, SurfaceCoverage
 from dastlib.domain.run_phases import RunPhase
@@ -86,9 +83,8 @@ def recon_steps(scenario_type, *, label):
             seed_agent_job=JobPurpose.CUSTOM,
             agent_contract=AgentContractName.RECON,
             concurrency_key="target-recon",
-            inputs=("artifacts/recon-collection.json",),
             objective=f"Judge the {label} passive collection in "
-            "`artifacts/recon-collection.json`, add non-mechanical research and hypotheses, and "
+            "`prepared_context.recon_collection`, add non-mechanical research and hypotheses, and "
             "return the typed recon result for host publication",
             completion=OutputKind.ARTIFACT.of("artifacts/recon.json"),
         ),
@@ -168,35 +164,9 @@ def accepts_related_asset(spec, *, asset, discovered=()):
 
 
 def finding_assets(spec, *, workspace_dir, findings):
-    """Name no asset for any verdict, so each is backed by its own recording agent's probes.
-
-    `agent_attribution.verdict_assets` credits a verdict naming an asset with any probe of that asset, by any
-    agent. A fixed-host run's agents all probe the same few hosts, so that would let one agent's traffic
-    back another's unprobed verdict.
-    """
+    """Name no asset for any verdict: a fixed-host verdict names a component of the few hosts the run tests."""
     del spec, workspace_dir
     return tuple("" for _ in findings)
-
-
-#: A URL in a command: its authority and path, up to where shell syntax resumes.
-_URL_IN_COMMAND = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"`<>|;&()]+")
-
-
-def command_assets(spec, *, workspace_dir, command_texts):
-    """The assets, by id, each command reaches: the owner of every URL and declared host it names, by the
-    one ownership rule (`TargetSpec.asset_of`), so a command lands on the asset its findings would."""
-    del workspace_dir
-    matcher = host_scope_mod.asset_matcher(
-        {host for _asset, address in spec.declared_addresses() if (host := host_scope_mod.normalize_host(address))})
-
-    def named(text):
-        text = str(text or "")
-        return [*_URL_IN_COMMAND.findall(text), *host_scope_mod.matched_assets(_URL_IN_COMMAND.sub(" ", text), matcher)]
-
-    return tuple(
-        tuple(kernel_mod.dedup_keep_order(owner for token in named(text) if (owner := spec.asset_of(token))))
-        for text in command_texts
-    )
 
 
 def coverage(spec, *, workspace_dir, check_ids=(), plan=None):

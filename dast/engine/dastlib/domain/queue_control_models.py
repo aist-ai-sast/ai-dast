@@ -169,6 +169,8 @@ class HoldKind(StrEnum):
     OPERATOR = "operator"
     #: Placed by the engine where the target's `checks.on_target_unavailable` asks for a pause.
     TARGET_UNAVAILABLE = "target-unavailable"
+    #: Placed by the engine where a dependency's `on_unavailable` asks for a pause.
+    DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
 
 
 class QueueHold(ArtifactModel):

@@ -104,7 +104,7 @@ def _run(tmp_path, *, policy=None, run_id="2026-08-20_qa_deep_fourth"):
     (runs_dir / run_id / "plan" / "check-plan.json").write_text(json.dumps({"floor": []}), encoding="utf-8")
     if policy is not None:
         (runs_dir / run_id / "integration-context.json").write_text(
-            json.dumps({"autonomous_policy": policy}), encoding="utf-8"
+            json.dumps({"contract_version": "2.0", "autonomous_policy": policy}), encoding="utf-8"
         )
     return runs_dir, run_id
 

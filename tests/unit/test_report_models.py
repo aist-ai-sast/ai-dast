@@ -1,10 +1,7 @@
 import json
-from pathlib import Path
 
 from dastlib.findings import check_publication
 from dastlib.reporting import run_data as run_data_mod
-from dastlib.run import command_assets as command_assets_mod
-from dastlib.scenarios.network import assets as assets_mod
 from dastlib.secret_scrub import ProjectRedactor
 
 from tests.conftest import EXAMPLE_TARGETS
@@ -94,11 +91,8 @@ def test_reporting_models_preserve_run_and_hub_payload_shapes(isolated_dast):
 
 
 def _write_asset_run(isolated_dast, run_id):
-    """One run whose verdict was recorded by an agent that ran no probe, on an asset another agent visited."""
+    """One run whose verdict was recorded by an agent that ran no probe, in a job whose commands another ran."""
     isolated_dast.add_target("perimeter", (EXAMPLE_TARGETS / "perimeter" / "target.yaml").read_text())
-    pool_path = Path(assets_mod.pool_file(str(isolated_dast.root / "dast" / "operator-workspace")))
-    pool_path.parent.mkdir(parents=True, exist_ok=True)
-    pool_path.write_text(json.dumps({"all": ["alias.example.invalid"]}), encoding="utf-8")
     run_dir = isolated_dast.history_dir / "runs" / run_id
     (run_dir / "snapshot").mkdir(parents=True, exist_ok=True)
     (run_dir / "snapshot" / "baseline.json").write_text(
@@ -130,6 +124,7 @@ def _write_asset_run(isolated_dast, run_id):
                     "evidence_seqs": "",
                     "evidence_files": "",
                     "check_id": "",
+                    "publication": {"revision": 1, "author": "job-a"},
                 }
             ]
         ),
@@ -143,7 +138,8 @@ def _write_asset_run(isolated_dast, run_id):
                     "seq": 1,
                     "ts": "2026-06-30T12:00:10",
                     "tool": "Bash",
-                    "agent": "asset-prober",
+                    "agent": "job-prober",
+                    "job_id": "job-a",
                     "command": "curl -ks https://alias.example.invalid/ -o /dev/null",
                     "exit_code": 0,
                     "out_bytes": 3,
@@ -171,13 +167,10 @@ def _write_asset_run(isolated_dast, run_id):
     )
 
 
-def test_a_verdict_cites_the_asset_probe_and_is_credited_to_its_recorder(isolated_dast):
+def test_a_verdict_cites_its_jobs_commands_and_is_credited_to_its_recorder(isolated_dast):
     """The report resolves a verdict's steps through the audit's own rule, and still names the recorder.
 
-    Two separate claims, because the round-2 fixes pulled them apart. The steps come from whoever probed the
-    asset — that is what stops one `dast report` publishing a decision trace citing a probe beside a verdict
-    whose step list renders empty. The author does not: a verdict is the claim of the agent that recorded it,
-    and labelling it with the prober's name is a misattribution nothing on the page would reveal.
+    The steps are the commands of the verdict's job, whoever ran them; the author is the agent that recorded it.
     """
     run_id = "asset-report-run"
     isolated_dast.run("init")
@@ -185,13 +178,6 @@ def test_a_verdict_cites_the_asset_probe_and_is_credited_to_its_recorder(isolate
     isolated_dast.run("reindex")
 
     runtime = isolated_dast.load_runtime()
-    # The annotation `dast audit` derives, produced here by the same call, because this test runs no audit.
-    command_assets_mod.annotate_run(
-        run_id,
-        runs_dir=runtime.layout.runs_dir,
-        load_spec=runtime.load_spec,
-        workspace_dir=runtime.layout.operator_workspace_dir,
-    )
     connection = runtime.open_connection()
     try:
         run_data = run_data_mod.build_run_data(

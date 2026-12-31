@@ -19,4 +19,3 @@ Execute the repair assignment in `AGENT_INPUT` inside the supplied repair sandbo
 - Return `repair_terminal_issue` when a failure is in a field you may not change, or in engine code or a contract:
   `contract_defect` for such a field and for a contract, `engine_defect` for engine code. `impact` is `findings` for
   a finding report and `audit` for decision traces. Name no candidate then.
-- Return the existing closed repair result or terminal-issue shape inside `payload.repair_result`.

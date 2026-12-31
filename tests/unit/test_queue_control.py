@@ -730,7 +730,7 @@ def _freeze_handoff_authority(
     (folder / "snapshot/resolved-target.json").write_text(json.dumps({
         "target_name": "probe-estate", "stand": "shared", "tier": tier, "env_rules": "read-only",
     }))
-    (folder / "integration-context.json").write_text(json.dumps({"integrator_id": owner}))
+    (folder / "integration-context.json").write_text(json.dumps({"contract_version": "2", "integrator_id": owner}))
     connection = database.connect()
     try:
         insert_integration_run(
@@ -939,7 +939,7 @@ def test_a_question_the_run_had_no_room_for_waits_in_the_next_run_and_rises_with
     assert [row.proposal.job_id for row in runs.waiting("third")] == [carried.proposal.job_id, defect]
 
 
-@pytest.mark.parametrize("receiver", ["stopped before it could test", "cannot reach the asset"])
+@pytest.mark.parametrize("receiver", ["stopped before it could test", "just asked to stop", "cannot reach the asset"])
 def test_a_run_that_cannot_place_a_carried_question_leaves_it_for_the_next(carrying, receiver):
     """Taken by such a run, the question would be withheld from every later one and never asked."""
     runs, run_id = carrying
@@ -947,6 +947,9 @@ def test_a_run_that_cannot_place_a_carried_question_leaves_it_for_the_next(carry
     runs.close(run_id)
     if receiver == "cannot reach the asset":
         runs.begin("unable", assets=("other.example",), started_after=5)
+    elif receiver == "just asked to stop":
+        runs.begin("unable", started_after=5)
+        Path(run_folder.stop_sentinel_file(runs.store.runs_dir, "unable")).write_text("stop", encoding="utf-8")
     else:
         runs.begin("unable", phase="9", started_after=5)
     runs.accept("unable")

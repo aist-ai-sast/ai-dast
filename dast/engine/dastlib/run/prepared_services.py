@@ -124,6 +124,11 @@ def reach(services_dir, run_id, boundary: session_sandbox.SessionBoundary, *, st
     return str(_socket(run_id))
 
 
+def running_socket(services_dir, run_id) -> str:
+    """The socket of this run's server while it runs, else blank."""
+    return str(_socket(run_id)) if state(services_dir, run_id) is ServicesState.RUNNING else ""
+
+
 def _socket_directory(run_id) -> Path | None:
     sockets = layout.services_sockets_dir()
     return Path(sockets, run_id) if sockets else None

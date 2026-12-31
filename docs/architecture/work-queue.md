@@ -275,12 +275,17 @@ requested run stop and its required cleanup still proceed. It does not stop an e
 running: the queue reads pausing while work already handed out finishes, then paused. `cancel` is
 what stops an experiment already running.
 
-The engine places a pause itself in one case: the target declares `checks.on_target_unavailable: pause`,
+The engine places a pause itself in two cases. In the first the target declares `checks.on_target_unavailable: pause`,
 and an address the waiting work needs stops answering HTTP. The addresses are asked before work is
 handed out, several times a few seconds apart. The pause names each address that did not answer, and only an
 operator lifts it. Lifted while the address is still down, it is placed again before the next handout; cancel
 the work on that address to go on without it. Any HTTP response counts as an answer, an error page or a VPN
 notice included, and an address that does not state `http` or `https` is not asked.
+
+In the second a required dependency declares `on_unavailable: pause` and does not serve, by the command its
+preparation recorded. A dependency that has a `setup` and stopped serving after work was handed out first goes
+back to the preparation, in the session that prepared it. The pause is placed when that did not help. Lifted, it
+has the preparation asked once more.
 
 Each pause is released individually, and lifting one does not lift the others. On a terminal run it
 releases the pause without restarting the run or authorising new work.

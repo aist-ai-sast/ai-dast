@@ -101,6 +101,20 @@ class SessionSandbox:
     masked_paths: tuple[str, ...] = ()
 
 
+def boundary_of_run(layout, run_id) -> SessionBoundary:
+    """What this run's scenario hides from a process of its own, resolved from the run's own spec.
+
+    The same owner the session launcher reads, rather than the job's input packet: the packet sits in
+    a tree the session can write, and a boundary a process could widen for itself is not one. A
+    boundary that cannot be resolved raises, so the process does not run wide open.
+    """
+    from dastlib.registry import targets
+    from dastlib.scenarios import registry
+
+    scenario = registry.scenario_for(targets.launch_spec(layout.runs_dir, run_id))
+    return SessionBoundary.of(layout, scenario.read_boundary(layout))
+
+
 def name_argument(session_id: str) -> str:
     """The launcher's own argument naming a session, by which a process found later is proven to be its."""
     return f"--name=dast-{session_id}"

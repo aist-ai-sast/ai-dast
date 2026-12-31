@@ -140,6 +140,13 @@ def _sync(path: Path) -> None:
         os.close(descriptor)
 
 
+def document_path(directory, reference, manifest=None) -> str:
+    """Where a target in `directory` keeps the document it declares as `reference`, as its bundle retained it."""
+    return os.path.realpath(
+        manifest.runbook_path(directory, str(reference)) if manifest is not None
+        else os.path.join(directory, str(reference)))
+
+
 def reviewed_document_roots(bundle, *, project_root, targets_dir) -> tuple[str, str]:
     """Where the target's and the shared procedures of a run live: every document an agent is given comes from
     there, and only one from there is accepted back as a cleanup procedure."""

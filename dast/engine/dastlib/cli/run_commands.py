@@ -120,8 +120,6 @@ def _run_backfill_decisions(args, runtime):
         args,
         runs_dir=runtime.layout.runs_dir,
         history_db=runtime.history_db(),
-        load_spec=runtime.load_spec,
-        workspace_dir=runtime.layout.operator_workspace_dir,
     )
 
 

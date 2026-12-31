@@ -354,7 +354,8 @@ def _run_with_policy(isolated_dast, run_id, policy, assumed=()):
     runs_dir = isolated_dast.history_dir / "runs"
     (runs_dir / run_id).mkdir(parents=True)
     Path(run_folder.integration_context_file(str(runs_dir), run_id)).write_text(
-        json.dumps({"autonomous_policy": policy, "autonomous_policy_assumed": list(assumed)}), encoding="utf-8"
+        json.dumps({"contract_version": "2.0", "autonomous_policy": policy,
+                    "autonomous_policy_assumed": list(assumed)}), encoding="utf-8"
     )
     # A policy is what an ADAPTER registers, and every creation path that registers one writes the
     # launch record naming itself in the same step, so a policy without one addresses no real run.
@@ -649,82 +650,6 @@ def test_the_backfill_decisions_row_writes_into_the_run_the_runtime_names(isolat
     trace = traces.get(verdict.identity)
     assert trace is not None, "the row wrote no trace for the verdict into the run the runtime names"
     assert [step.seq for step in trace.flow] == [seq]
-
-
-def test_the_backfill_decisions_row_resolves_the_spec_a_trace_needs_to_cite_a_probe(isolated_dast, capsys):
-    """The row also supplies the spec and the workspace, and only a network target shows whether it did.
-
-    A trace cites the probes the audit credited, and which probes those are comes from the run's scenario. On a
-    target that places no assets both answers are empty, so a row that stopped passing the spec would look
-    correct there. Here the verdict's own recorder is a shell loop the log never spells out, so the trace has
-    exactly one way to reach a seq — through the resolved spec — and citing nothing is what a silent revert
-    looks like.
-    """
-    from dastlib import run_folder
-    from dastlib.domain import analysis_models as analysis_models_mod
-
-    # The audit fixture and its verdict row, which this case drives through a different entry point.
-    from tests.conftest import result_identity
-    from tests.unit.test_audit_runtime import _vuln_check, _write_run_fixture
-
-    run_id = "spec-wired-run"
-    isolated_dast.run("init")
-    _write_run_fixture(
-        isolated_dast,
-        run_id,
-        target_name="estate",
-        network_assets=["alias.example.invalid"],
-        check_results=[
-            dict(
-                _vuln_check("NET-alias-example-invalid: alias exposure", target="alias.example.invalid"),
-                reasoning="The alias answers on 443 with the shared listener's response.",
-            )
-        ],
-        activity_rows=[
-            {
-                "seq": 4,
-                "ts": "2026-06-30T12:00:40",
-                "tool": "Bash",
-                "agent": "agent-1",
-                "command": "curl -ks https://alias.example.invalid/ -o /dev/null",
-                "exit_code": 0,
-                "out_bytes": 3,
-                "out_sha1": "aaaabbbbcccc",
-                "evidence_file": "evidence/auto/0004.txt",
-            },
-            {
-                "seq": 5,
-                "ts": "2026-06-30T12:00:50",
-                "tool": "Bash",
-                "agent": "recorder-with-no-probes",
-                "command": (
-                    "for h in alias.example.invalid; do\n"
-                    '  dast check --target "$h" --item "NET-${h%%.*}-alias: alias exposure" --status vuln\n'
-                    "done"
-                ),
-                "exit_code": 0,
-                "out_bytes": 1,
-                "out_sha1": "ddddeeeeffff",
-                "evidence_file": "evidence/auto/0005.txt",
-            },
-        ],
-    )
-    isolated_dast.run("reindex")
-    runtime = isolated_dast.load_runtime()
-
-    isolated_dast.load_command("backfill-decisions", runtime)(
-        Namespace(cmd="backfill-decisions", run_id=run_id, from_reasoning=True)
-    )
-    capsys.readouterr()
-
-    traces = analysis_models_mod.DecisionTraceSet.from_dict(
-        json.loads(Path(run_folder.decisions_file(runtime.layout.runs_dir, run_id)).read_text(encoding="utf-8"))
-    )
-    trace = traces.get(result_identity(
-        _vuln_check("NET-alias-example-invalid: alias exposure", target="alias.example.invalid")
-    ))
-    assert trace is not None
-    assert [step.seq for step in trace.flow] == [4]
 
 
 def test_the_retract_finding_row_reaches_the_report_tree_the_runtime_names(isolated_dast, capsys):

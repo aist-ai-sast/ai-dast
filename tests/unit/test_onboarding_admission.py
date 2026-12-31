@@ -311,7 +311,12 @@ def test_an_existing_directory_that_is_no_target_is_the_operators_to_settle(isol
 def test_the_operator_reads_what_changed_and_the_last_proposal_stays_while_it_is_reworked(isolated_dast):
     isolated_dast.own_project()
     accounts = {"accounts": [{"ref": "buyer", "role": "customer", "required": True}, {"ref": "viewer"}]}
-    existing = isolated_dast.add_target("shop", public_api_target("shop", auth=accounts, exclude=["old.example.test"]))
+    existing = isolated_dast.add_target("shop", public_api_target(
+        "shop", auth=accounts, exclude=["old.example.test"],
+        depends_on=[
+            {"target": "db", "why": "orders", "on_unavailable": "pause"},
+            {"target": "mail", "why": "receipts"},
+        ]))
     (existing / "setup.md").write_text("Start the shop\n")
     research = Research(isolated_dast)
     research.run("start-draft", "shop")
@@ -332,6 +337,9 @@ def test_the_operator_reads_what_changed_and_the_last_proposal_stays_while_it_is
     facts = {fact["icon"]: (fact["value"], fact["detail"]) for fact in data["target-shop"]["items"]}
     assert facts["accounts"] == ("buyer, viewer", "Required: buyer")
     assert facts["exclusions"] == ("1 host", "old.example.test")
+    assert facts["dependencies"] == (
+        "db, mail", "The run goes on when it cannot bring back mail; "
+        "The run waits for an operator when it cannot bring back db")
     assert facts["checks"] == ("1 check", "1 required, 0 exploration")
     assert data["target-shop"]["description"] == "A shop people buy from"
     assert data["components-shop"] == [{"asset": "api", "purpose": "Why api matters", "checks": 1}]

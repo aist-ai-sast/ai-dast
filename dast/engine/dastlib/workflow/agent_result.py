@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from dastlib import run_folder, secret_scrub as secret_scrub_mod
+from dastlib import kernel as kernel_mod, run_folder, secret_scrub as secret_scrub_mod
 from dastlib.domain.workflow_models import JobStatus
 from dastlib.workflow import (
-    agent_result_evidence as result_evidence_mod,
     agent_result_publication as result_publication_mod,
     engine as workflow_engine_mod,
 )
@@ -14,6 +13,7 @@ from dastlib.workflow.agent_result_application import (
     AgentResultApplicationServices,
 )
 from dastlib.workflow.agent_result_models import (
+    AgentProposalsReturned,
     AgentResultApplicator,
     AgentResultInvalid,
     AgentResultRejected,
@@ -22,14 +22,12 @@ from dastlib.workflow.agent_result_models import (
     PreparedDiscovery,
     PreparedRunbookPublication,
     PreparedToolGrowth,
-    PreparedToolHistory,
     PreparedVerification,
     ResultApplicationContext,
 )
 from dastlib.workflow.agent_result_policy import AGENT_CHECK_PHASE
 from dastlib.workflow.agent_result_validation import (
     validate_agent_result,
-    without_runbook_surplus as _without_runbook_surplus,
     without_withheld_fields as _without_withheld_fields,
 )
 from dastlib.workflow.agent_tool_growth import (
@@ -39,6 +37,7 @@ from dastlib.workflow.agent_tool_growth import (
 
 __all__ = (
     "AgentResultApplicator",
+    "AgentProposalsReturned",
     "AgentResultInvalid",
     "AgentResultRejected",
     "AGENT_CHECK_PHASE",
@@ -47,7 +46,6 @@ __all__ = (
     "PreparedDiscovery",
     "PreparedRunbookPublication",
     "PreparedToolGrowth",
-    "PreparedToolHistory",
     "PreparedVerification",
     "ResultApplicationContext",
     "apply_agent_result",
@@ -65,7 +63,6 @@ for _public_type in (
     PreparedDiscovery,
     PreparedRunbookPublication,
     PreparedToolGrowth,
-    PreparedToolHistory,
     PreparedVerification,
     ResultApplicationContext,
 ):
@@ -122,14 +119,15 @@ def replay_agent_result(*, layout, run_id, job_id):
         return store.defer_agent_publication(run_id, job_id, error=str(error))
 
 
-def apply_agent_result(*, layout, decision, raw_result, replayed=False):
+def apply_agent_result(*, layout, decision, raw_result, replayed=False, returns_proposals=False):
     """Apply a fully validated terminal result and settle the exact held claim last.
 
     `replayed` says the result is the one already on record for this attempt, read back to be published.
+    `returns_proposals` says the session can still correct a check it proposed: one refused for a field its author
+    could restate raises `AgentProposalsReturned` before anything is written, and is otherwise kept for a person.
     """
     services = AgentResultApplicationServices(
         project_redactor=secret_scrub_mod.project_redactor,
-        normalize_runbook=_without_runbook_surplus,
         normalize_withheld=_without_withheld_fields,
         validate_result=validate_agent_result,
         read_job=_read_job,
@@ -137,6 +135,7 @@ def apply_agent_result(*, layout, decision, raw_result, replayed=False):
         close_tool_estate=_close_tool_estate,
         prepare_scope_and_jobs=result_publication_mod.prepare_scope_and_jobs,
         apply_scope_and_jobs=result_publication_mod.apply_scope_and_jobs,
-        store_json=result_evidence_mod.store_redacted_json,
+        store_json=kernel_mod.store_redacted_json,
     )
-    return AgentResultApplication(layout, services, replayed=replayed).apply(decision, raw_result)
+    application = AgentResultApplication(layout, services, replayed=replayed, returns_proposals=returns_proposals)
+    return application.apply(decision, raw_result)

@@ -16,6 +16,11 @@ def read(runs_dir, run_id) -> RunbookArtifact:
     )
 
 
+def write(runs_dir, run_id, runbook: RunbookArtifact, redactor) -> None:
+    """Replace the run's record with `runbook`."""
+    kernel_mod.store_redacted_json(run_folder.runbook_file(runs_dir, run_id), runbook.model_dump(mode="json"), redactor)
+
+
 def held_for(runs_dir, run_id, validation_asset) -> tuple[PreparedResource, ...]:
     """The resources a job may use: none for a production re-test, because the record describes the tested stand."""
     return () if validation_asset else read(runs_dir, run_id).in_use()

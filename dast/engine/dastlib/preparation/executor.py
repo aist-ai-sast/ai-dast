@@ -249,7 +249,7 @@ class PreparationExecutor:
                     )
                 receipt = receipt.model_copy(update={"state": OperationState.ISSUED})
                 save(receipt)
-            receipt = self.containers.wait(receipt, request, profile, guard=guard, save=save)
+            receipt = self.containers.wait(receipt, intent, guard=guard, save=save)
             guard()
             receipt = self._collect(intent, directory, receipt)
             save(receipt)

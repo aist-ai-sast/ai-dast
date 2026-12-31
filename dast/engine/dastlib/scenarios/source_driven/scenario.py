@@ -313,7 +313,6 @@ def steps():
             seed_agent_job=JobPurpose.ANALYSE,
             agent_contract=AgentContractName.CHANGE_ANALYSIS,
             concurrency_key="source-analysis",
-            inputs=("artifacts/change-intelligence.json",),
             completion=OutputKind.ARTIFACT.of("change-analysis.json"),
             requires_stages=(workflow_handlers.PHASE_4_CHANGESET,),
         ),
@@ -384,11 +383,6 @@ def audit_requirements():
 
 
 finding_assets = fixed_host_mod.finding_assets
-
-
-def command_assets(spec, *, workspace_dir, command_texts):
-    """The assets, by id, each command names."""
-    return fixed_host_mod.command_assets(spec, workspace_dir=workspace_dir, command_texts=command_texts)
 
 
 def coverage(spec, *, workspace_dir, check_ids=(), plan=None):

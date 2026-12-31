@@ -83,7 +83,7 @@ def request_stop(runtime, *, integrator_id, run_id):
     if status.status.terminal:
         return status, False
     supervisor_mod.request_stop(run_id, runs_dir=runtime.layout.runs_dir)
-    run_records_mod.set_state(
+    if not run_records_mod.set_state(
         runtime,
         run_id,
         status.correlation_id,
@@ -91,9 +91,11 @@ def request_stop(runtime, *, integrator_id, run_id):
         code=RunEventCode.STOP_REQUESTED,
         message="cooperative stop requested",
         stop_requested=1,
-    )
+    ):
+        return get_run_status(runtime.history_db, integrator_id=integrator_id, run_id=run_id), False
     handle = supervisor_mod.get_handle(run_id)
     if handle is not None:
         with handle.lock:
-            handle.status = DastRunState.STOP_REQUESTED
+            if not handle.status.terminal:
+                handle.status = DastRunState.STOP_REQUESTED
     return get_run_status(runtime.history_db, integrator_id=integrator_id, run_id=run_id), True

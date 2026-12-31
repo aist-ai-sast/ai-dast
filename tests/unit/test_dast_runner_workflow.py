@@ -39,7 +39,7 @@ from dastlib.run.runner_models import PreparedJobDecision
 from dastlib.run.runner_session import JobSessionRequest, PreparedLaunch
 from dastlib.secret_scrub import ProjectRedactor
 
-from tests.conftest import check_handout, register_plan_rows
+from tests.conftest import check_handout, register_plan_rows, write_sealed_launch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: Distinct from every other module's, because a run's driver authority is a machine-wide name derived
@@ -236,6 +236,7 @@ class _Engine:
                     ),
                     **payload,
                 }
+            payload = {"run_id": RUN_ID, **payload}
             payload.setdefault("session_read_boundary", [])
             return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         if subcommand == "workflow-job":
@@ -1488,6 +1489,20 @@ def test_the_closing_session_does_not_see_the_stop_an_earlier_session_mirrored(s
     assert Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).exists()
 
 
+def test_a_stop_no_session_was_there_to_see_reaches_the_run_s_own_tree(spool_root, tmp_path):
+    """The engine reads the stop there: without it a paused queue withholds the closing work."""
+    runner = _runner()
+    _complete_the_run(tmp_path)
+    _arm_the_run(tmp_path)
+    runs_dir = Path(tmp_path) / "dast" / "runtime" / "runs"
+    Path(spool_root, RUN_ID, run_folder.STOP_SENTINEL_FILENAME).write_text("stop\n", encoding="utf-8")
+    assert not run_folder.stop_requested(runs_dir, RUN_ID)
+
+    _drive(runner, spool_root, tmp_path, _Engine([{"kind": "DONE", "complete": False}]))
+
+    assert run_folder.stop_requested(runs_dir, RUN_ID)
+
+
 def test_a_run_the_dispatcher_will_not_drive_still_gets_terminal_connection_release(spool_root, tmp_path, caplog):
     """Exhausting the agent closing path must not strand the runner's VPN or Tor connection."""
     runner = _runner()
@@ -1892,7 +1907,10 @@ def test_real_one_shot_boundary_applies_the_result_and_settles_the_held_claim(sp
                         "evidence_seqs": "1",
                         "evidence_files": "evidence/auto/0001.txt",
                         "check_id": "AUTH-1",
-                    }
+                        "blocking_precondition": [],
+                        "severity": None,
+                    },
+                    "decision": None,
                 }
             ]
         },
@@ -1932,7 +1950,7 @@ def test_a_wait_that_ends_unanswered_is_settled_by_one_correction_turn_of_the_sa
     store, claim, decision = _real_claimed_check(runner, tmp_path)
     deadline = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=10)).isoformat()
     waiting = {"run_id": RUN_ID, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "waiting",
-               "payload": {}, "operation": {"deadline": deadline, "description": "nuclei over the login host"}}
+               "payload": None, "operation": {"deadline": deadline, "description": "nuclei over the login host"}}
     sessions = iter([
         # Nothing of its own is running, so nothing will wake it: the wait cannot be answered.
         _FakeProcess(lines=[json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
@@ -1982,6 +2000,44 @@ def test_a_handed_over_command_the_host_refuses_is_corrected_in_the_same_session
     assert (settled.status, settled.attempt) == ("completed", claim.attempt)
 
 
+@pytest.mark.parametrize(("correction", "retained"), [
+    ("dropped", 0),
+    ("repeated", 1),
+    ("nothing", 1),
+])
+def test_a_faulty_proposal_gets_one_correction_turn_and_never_costs_the_verdict(
+    spool_root, tmp_path, correction, retained,
+):
+    runner = _runner()
+    _arm_the_run(tmp_path)
+    store, claim, decision = _real_claimed_check(runner, tmp_path)
+    layout = runner_jobs.job_layout(str(tmp_path), gateway_spool.scan_run_dir(str(tmp_path), RUN_ID))
+    write_sealed_launch(layout.runs_dir, RUN_ID, target=TARGET, mode="unattended", database_path=layout.database_path)
+    proposing = {**_check_result(claim), "new_jobs": [
+        {"objective": "read another customer's invoice", "skill": "idor", "scope": ["GET /orders/{id}/invoice"],
+         "inputs": ["the first response"]}]}
+    second = {
+        "dropped": lambda: _FakeProcess(output=terminal_event(_check_result(claim))),
+        "repeated": lambda: _FakeProcess(output=terminal_event(proposing)),
+        "nothing": lambda: _FakeProcess(status=1, lines=[], diagnostics=[]),
+    }[correction]()
+    sessions = iter([_FakeProcess(output=terminal_event(proposing)), second])
+    launched = []
+
+    def popen(command, **_kwargs):
+        launched.append((command, next(sessions)))
+        return launched[-1][1]
+
+    _drive_job_session(runner, spool_root, tmp_path, decision, popen)
+
+    assert len(launched) == 2 and "--resume" in launched[1][0]
+    assert "names no host" in "".join(launched[1][1].instructions)
+    ledger = store.ledger(RUN_ID)
+    settled = next(row for row in ledger.jobs if row.job_id == claim.job_id)
+    assert (settled.status, settled.attempt) == ("completed", claim.attempt)
+    assert len(ledger.rejected_proposals) == retained
+
+
 @pytest.mark.parametrize(("correction", "outcome"), [
     ("refused result", "rejected"),
     ("nothing", "failed"),
@@ -1993,7 +2049,7 @@ def test_an_unanswered_wait_is_rejected_only_if_its_correction_returned_a_result
     runner = _runner()
     _arm_the_run(tmp_path)
     store, claim, decision = _real_claimed_check(runner, tmp_path)
-    second = (_FakeProcess(output=terminal_event({**_check_result(claim), "payload": {}}))
+    second = (_FakeProcess(output=terminal_event({**_check_result(claim), "payload": None}))
               if correction == "refused result" else _FakeProcess(status=1, lines=[], diagnostics=[]))
     sessions = iter([
         _FakeProcess(lines=[json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
@@ -2033,7 +2089,7 @@ def _own_work_wait(claim):
 
     deadline = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=10)).isoformat()
     return {"run_id": RUN_ID, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "waiting",
-            "payload": {}, "operation": {"deadline": deadline, "description": "nuclei over the login host"}}
+            "payload": None, "operation": {"deadline": deadline, "description": "nuclei over the login host"}}
 
 
 def test_a_wait_on_the_sessions_own_work_is_refused_where_a_result_is_applied(spool_root, tmp_path):
@@ -2100,7 +2156,10 @@ def _check_result(claim, *, item="login", extra=None):
                         "evidence_seqs": "1",
                         "evidence_files": "evidence/auto/0001.txt",
                         "check_id": "AUTH-1",
-                    }
+                        "blocking_precondition": [],
+                        "severity": None,
+                    },
+                    "decision": None,
                 }
             ]
         },
@@ -2232,7 +2291,7 @@ def test_a_repair_job_whose_result_is_refused_releases_its_claim(spool_root, tmp
             "job_id": claim.job_id,
             "attempt": claim.attempt,
             "outcome": "completed",
-            "payload": {"repair_result": {}},
+            "payload": {},
         }
     )
 
@@ -3626,7 +3685,7 @@ def test_a_handout_continuing_a_session_resumes_it_instead_of_opening_another(sp
                     "attempt": 2,
                     "outcome": "failed",
                     "detail": "rehearsed",
-                    "payload": {},
+                    "payload": None,
                 }
             )
         )

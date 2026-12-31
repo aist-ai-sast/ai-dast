@@ -7,6 +7,8 @@ import os
 import shutil
 import uuid
 
+from dastlib.domain.workflow_models import AskedAgain
+
 # Fixed launch grants for autonomous sessions. Project settings may add grants; only
 # `permissions.deny` is an absolute prohibition. Tenant readers are intentionally absent.
 ALLOWED_TOOLS = [
@@ -180,8 +182,9 @@ def resume_job_launch_command(command: list[str], session: str = "") -> list[str
 
 
 RESULT_REPAIR = (
-    "Do not run commands and do not revisit your conclusions. Return the same result through "
-    "StructuredOutput with only the refused parts corrected."
+    "Do not revisit your conclusions and send nothing to the target. Run a command only where a refusal names it. "
+    "Return the same result through StructuredOutput with only the refused parts corrected. Leave a refused part out "
+    "only if it is not true; otherwise correct it."
 )
 
 
@@ -228,33 +231,45 @@ def build_wait_settlement_input(ended) -> str:
     )
 
 
-def build_continuation_input(agent_input: str) -> str:
+def build_continuation_input(agent_input: str, assignment_file: str) -> str:
     """The sole message a session is given when its job is handed out again to it.
 
     Distinct from `build_correction_input`, which repairs a refused RESULT and forbids new work. One message
-    serves every reason a session is continued — a failed attempt, a finished host operation, material revised
-    since its answer — because the sections the packet carries say what happened before this handout, and more
-    than one can apply. The packet is carried whole: it names the
-    attempt being answered, and a session that compacted its history no longer holds the first one.
+    serves every reason a session is continued: the packet states it, and more than one can apply.
 
-    A packet's skill invocations are not repeated as the message's opening. The session expanded them when
-    it was opened, and a second expansion would hand it the whole methodology again.
+    A session told everything new by that reason is not sent the assignment it already holds; `assignment_file` is
+    where the packet of this handout is kept, for one that compacted it away. Every other packet is carried whole.
+    Its skill invocations are not repeated as the message's opening: the session expanded them when it was opened,
+    and a second expansion would hand it the whole methodology again.
     """
     if not str(agent_input or "").strip():
         raise ValueError("a continuation needs the assignment it is continuing")
-    return (
+    packet = json.loads(agent_input)
+    opening = (
         "This session already holds your earlier work on this assignment and the methodology it was opened "
         "with. Continue from there: do not start over, and do not repeat work whose result you already hold. "
         "Processes you left running in the session and files under `/tmp` are gone.\n\n"
+    )
+    asked_again = AskedAgain.model_validate(packet["prepared_context"].get("asked_again") or {})
+    if asked_again.is_all_that_is_new:
+        return (
+            f"{opening}"
+            f"You are asked again because of this (`prepared_context.asked_again`):\n{asked_again.reason}\n\n"
+            "Nothing else in your assignment changed. Only if you can no longer recall it, read it in "
+            f"{assignment_file}.\n\n"
+            f"Then answer again through StructuredOutput, for attempt {packet['identity']['attempt']}.\n"
+        )
+    return (
+        f"{opening}"
         "AGENT_INPUT below is the assignment as it stands now and replaces the earlier copy. It states why "
         "you are asked again:\n"
         "- `prepared_context.recovery`: the previous attempt did not settle the job. Resolve every refusal it "
         "lists. A command that was cut off may still have taken effect, so check the state it left before "
         "repeating any write.\n"
-        "- otherwise, an `operations` row of the attempt before this one: the command you handed to the host "
-        "has finished, and its outcome is recorded there.\n"
-        "- neither: this packet holds material or a ruling that is new since your answer. Work from it and "
-        "from the paths it names.\n\n"
+        "- an `operations` row of the attempt before this one: the command you handed to the host has finished, "
+        "and its outcome is recorded there.\n"
+        "- `prepared_context.asked_again`: what happened since this job last ended. Work from it and from the "
+        "material this packet holds now.\n\n"
         "Then answer again through StructuredOutput, for the attempt this AGENT_INPUT names.\n\n"
         f"AGENT_INPUT:\n{agent_input}\n"
     )

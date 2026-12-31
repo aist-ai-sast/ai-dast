@@ -1144,14 +1144,11 @@ def test_two_targets_sharing_a_source_mirror_do_not_reserve_concurrently(isolate
     assert other.target == "camstack"
 
 
-def test_lock_path_sanitization_does_not_collide_distinct_target_ids(isolated_dast):
-    """The lock filename's charset is a superset of `_IDENTITY_RE`, so "foo:bar" and "foo_bar" —
-    both valid target ids — cannot map to one lock file."""
+def test_a_lock_is_named_only_after_a_name_a_target_can_have(isolated_dast):
     runtime = _fresh_run_supervisor(isolated_dast)
 
-    assert run_supervisor._lock_path(runtime.layout.history_dir, "foo:bar") != run_supervisor._lock_path(
-        runtime.layout.history_dir, "foo_bar"
-    )
+    with pytest.raises(spool.HostRunSpoolError):
+        run_supervisor._lock_path(runtime.layout.history_dir, "../foo")
 
 
 def test_request_stop_writes_the_sentinel_the_runner_polls(isolated_dast):

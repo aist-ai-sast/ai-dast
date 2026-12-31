@@ -55,6 +55,10 @@ class JobFieldInvalid(JobInvalid):
         self.allowed = tuple(str(value) for value in allowed)
 
 
+class JobOutsideEngagement(JobFieldInvalid):
+    """The scope is well formed and this run may not reach it, so no rewording of the job would admit it."""
+
+
 class JobBudgetExceeded(JobInvalid):
     """The work is retained but this run has no remaining check-population capacity."""
 

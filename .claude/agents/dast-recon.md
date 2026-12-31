@@ -11,5 +11,4 @@ Execute the reconnaissance assignment in `AGENT_INPUT` under its authority and s
 - Treat `prepared_context.recon_collection` as collected facts, not conclusions. Add target research only
   where it helps interpret the selected surface.
 - Keep every hypothesis tied to an admitted asset and observed evidence.
-- Author the required `ReconArtifact`, and put distinct bounded follow-up work in the envelope fields the
-  schema permits.
+- Propose distinct bounded follow-up work as new jobs.

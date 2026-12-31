@@ -151,3 +151,9 @@ class PreparationIntent(BaseModel):
     profile: ExecutionProfile
     inputs: dict[str, str]
     credential_targets: tuple[str, ...] | None = None
+
+    @property
+    def longest_seconds(self) -> float | None:
+        """The bound on the operation: the shorter of what was asked for and what the profile allows, or None."""
+        return min((bound for bound in (self.request.timeout_seconds, self.profile.maximum_seconds)
+                    if bound is not None), default=None)

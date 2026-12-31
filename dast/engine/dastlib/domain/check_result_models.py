@@ -7,9 +7,9 @@ import dataclasses
 import json
 import uuid
 from enum import StrEnum
-from typing import Literal
+from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from dastlib.domain.analysis_models import (
     PROD_NOT_VALIDATED,
@@ -18,9 +18,16 @@ from dastlib.domain.analysis_models import (
     DecisionTrace,
     ProdStatus,
 )
+from dastlib.domain.answer_facts import answer_facts
 from dastlib.domain.authorship import AgentContractName, stated_by
 from dastlib.domain.domain_base import ArtifactModel, Bullets, Rows, Text, comma_values
 from dastlib.domain.finding_models import GRADES, FindingSeverity
+
+#: What an unsettled answer names; `verdict` is how the contract spells such an answer.
+BLOCKING_PRECONDITION = (
+    "What was missing to settle {verdict}: one short sentence per missing thing, naming it first and then what showed "
+    "it was missing, as in \"VPN access from the scan host: the site answers 403 on every page.\" Empty on any other."
+)
 
 
 class VerdictStatus(StrEnum):
@@ -224,6 +231,11 @@ def not_derived_verdict_sql(alias: str = "") -> str:
 
 
 NOT_DERIVED_VERDICT_SQL = not_derived_verdict_sql()
+#: A row's status as the audit left it: its ruling where it made one, else the status the check recorded.
+AUDITED_STATUS_SQL = "COALESCE(NULLIF(audit_status,''),status)"
+#: The audit's ruling on a row it cannot accept: no readable status, or nothing backs it. The recorded status
+#: stays beside it.
+UNVERIFIED_STATUS = "UNVERIFIED"
 NOT_PRODUCTION_VALIDATION_SQL = f"check_id NOT LIKE '{PRODVAL_PREFIX}%'"
 
 
@@ -347,10 +359,7 @@ class RecordedCheckResult(ArtifactModel):
 
     #: What a queue row and the finding's report both show; written once, by whoever settled the verdict.
     blocking_precondition: Bullets = Field(
-        default=[], description="What was missing to settle an `inconclusive` verdict: one short sentence per missing "
-        "thing, naming it first and then what showed it was missing, as in \"VPN access from the scan host: the site "
-        "answers 403 on every page.\" Empty on any other verdict.",
-    )
+        default=[], description=BLOCKING_PRECONDITION.format(verdict="an `inconclusive` verdict"))
 
     #: Whoever settles the verdict grades it; the report takes the grade from here (`reported_severity`).
     severity: stated_by(
@@ -412,15 +421,112 @@ def _stated(name: str):
     return Field(description=RecordedCheckResult.model_fields[name].description)
 
 
-class AuthoredCheckResult(RecordedCheckResult):
-    """A verdict as an agent returns it: what a stored row may lack, its author must state."""
+def _vector_faults(severity: FindingSeverity | None) -> list[str]:
+    return [] if severity and severity.cvss_vector.strip() else ["lacks the CVSS 3.1 vector in `severity.cvss_vector`"]
 
-    target: Text = _stated("target")
+
+def settlement_faults(status, *, blocking_precondition, severity, graded) -> list[str]:
+    """What settling a verdict as `status` lacks or contradicts; `graded` are the statuses its author grades."""
+    faults = []
+    stated = any(line.strip() for line in blocking_precondition)
+    if stated != (status == VerdictStatus.INCONCLUSIVE):
+        faults.append("states a `blocking_precondition`" if stated
+                      else "lacks the `blocking_precondition` naming what was missing to settle it")
+    if status in graded:
+        if severity is None or not severity.label:
+            faults.append(f"lacks a `severity.label` from {list(GRADES)}")
+        if status == VerdictStatus.VULN:
+            faults += _vector_faults(severity)
+    return faults
+
+
+_LEFT_OPEN = "Required of an `inconclusive` verdict: `label` alone, the realistic estimate should the defect be real. "
+
+
+class AuthoredCheckResult(RecordedCheckResult):
+    """A verdict as a check returns it: what a stored row may lack, its author must state."""
+
+    #: The statuses this author grades; the verifier grades what a check confirms.
+    graded: ClassVar[tuple[VerdictStatus, ...]] = (VerdictStatus.INCONCLUSIVE,)
+
+    target: Text = Field(description="The `target` of this verdict's own `assignment.result_slots` entry.")
     item: Text = _stated("item")
     #: Members rather than the enum, so the result schema states the values inline.
-    status: Literal[*VERDICT_STATUSES, *NON_VERDICT_STATUSES] = _stated("status")
+    status: Literal[*VERDICT_STATUSES, *NON_VERDICT_STATUSES] = Field(
+        description="`safe` is no answer when it rests on a callback and this job's channel could not have received "
+        "one: that is `inconclusive`, naming the channel.")
     check_id: Text = _stated("check_id")
-    evidence_seqs: Text = _stated("evidence_seqs")
+    evidence_seqs: Text = Field(
+        description="Comma-separated sequence numbers of the activity log whose commands and responses back this "
+        "verdict. Empty only on `not-tested`.")
+    blocking_precondition: Bullets = _stated("blocking_precondition")
+    severity: stated_by(FindingSeverity | None, AgentContractName.CHECK) = Field(
+        description=_LEFT_OPEN + "No other verdict states it.")
+
+    @model_validator(mode="after")
+    def _holds_what_its_status_needs(self, info: ValidationInfo):
+        if faults := [*self._own_faults(), *self._run_faults(answer_facts(info))]:
+            raise ValueError(f"`{self.status}` " + "; and ".join(faults))
+        return self
+
+    def _own_faults(self) -> list[str]:
+        return settlement_faults(self.status, blocking_precondition=self.blocking_precondition,
+                                 severity=self.severity, graded=self.graded)
+
+    def _run_faults(self, facts) -> list[str]:
+        """What the run's own records say against this verdict."""
+        if facts is None or self.status not in VERDICT_STATUSES:
+            return []
+        faults = []
+        if fault := facts.evidence_fault(cited_evidence_seqs(self.evidence_seqs)):
+            faults.append(f"{fault}, in `evidence_seqs`")
+        if self.status == VerdictStatus.SAFE and (fault := facts.callback_fault()):
+            faults.append(f"rests on a callback that did not arrive, while {fault}")
+        return faults + facts.recorded_results.cede_faults(self)
+
+
+class ProdvalCheckResult(AuthoredCheckResult):
+    """A verdict on whether a finding of the tested stand reproduces on production."""
+
+    graded: ClassVar[tuple[VerdictStatus, ...]] = ()
+
+    item: Text = Field(description="The entry of `assignment.inputs` this verdict answers, word for word.")
+    severity: stated_by(FindingSeverity | None, AgentContractName.PRODVAL) = Field(
+        default=None, description="Stated only when the defect works here with another impact than the source "
+        "verdict's, and then replaces that verdict's in the report: `label`, `cvss_vector` and `score`.")
+
+    def _own_faults(self) -> list[str]:
+        regraded = self.status == VerdictStatus.VULN and self.grade
+        return super()._own_faults() + (_vector_faults(self.severity) if regraded else [])
+
+
+class RetestCheckResult(AuthoredCheckResult):
+    """A verdict on what is left of a reported finding."""
+
+    graded: ClassVar[tuple[VerdictStatus, ...]] = (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE)
+
+    severity: stated_by(FindingSeverity | None, AgentContractName.RETEST) = Field(
+        description="Required of a `vuln` verdict: `label`, `cvss_vector` and `score` of what "
+        "still works. "
+        + _LEFT_OPEN + "Absent on `safe`.")
+    retested_addresses: stated_by(Rows[RetestedAddress], AgentContractName.RETEST) = Field(
+        description="The addresses the defect was tried at, each once, with what was seen there. The "
+        "verdict is `vuln` while one address has the defect, `inconclusive` while one could not be told, and `safe` "
+        "only when every one is. Empty only on `inconclusive`.")
+
+    def _own_faults(self) -> list[str]:
+        faults = super()._own_faults()
+        if self.fixed_part.strip() and self.status != VerdictStatus.VULN:
+            faults.append("states a `fixed_part`: a partial fix leaves the defect `vuln`")
+        named = [row.address.strip() for row in self.retested_addresses]
+        if not all(named) or len(set(named)) != len(named):
+            faults.append("does not name each of its `retested_addresses`, each once")
+        together = RetestedAddress.together(self.retested_addresses)
+        if together is None and self.status != VerdictStatus.INCONCLUSIVE:
+            faults.append("names no address it checked in `retested_addresses`")
+        if together is not None and together != self.status:
+            faults.append(f"contradicts its `retested_addresses`, which say `{together}`")
+        return faults
 
 
 class CheckResultRevision(BaseModel):
@@ -447,6 +553,10 @@ class CheckResultPublication(BaseModel):
     history: tuple[CheckResultRevision, ...] = ()
 
 
+#: What the host records beside a verdict; no author states it.
+HOST_OWNED_VERDICT_FIELDS = frozenset(("publication", "verdict_id", "finding_key"))
+
+
 class PublishedCheckResult(RecordedCheckResult):
     verdict_id: str = ""
     finding_key: str = ""
@@ -468,7 +578,7 @@ class PublishedCheckResult(RecordedCheckResult):
     def verdict(self) -> RecordedCheckResult:
         """Return only authored verdict data, never publication authority or revision history."""
         return RecordedCheckResult.model_validate(
-            self.model_dump(mode="json", exclude_unset=True, exclude={"publication", "verdict_id", "finding_key"})
+            self.model_dump(mode="json", exclude_unset=True, exclude=HOST_OWNED_VERDICT_FIELDS)
         )
 
 
@@ -549,6 +659,31 @@ class RecordedCheckResults:
         if len(matches) > 1:
             raise ValueError("verdict label is ambiguous; select its engine-assigned verdict_id")
         return matches[0] if matches else None
+
+    def cede_faults(self, verdict: RecordedCheckResult) -> list[str]:
+        """Why `verdict` may not leave its `ceded` subjects to the owners it names.
+
+        Each goes to another verdict recorded here that claims something: a `not-tested` owner would leave it to no
+        one. Verdicts wholly ceded to each other would leave their finding with no report.
+        """
+        owners = list(dict.fromkeys(row.owner_verdict_id for row in verdict.ceded))
+        held = {owner: self.select(verdict_id=owner) if owner else None for owner in owners}
+        unusable = [owner for owner, row in held.items()
+                    if row is None or owner == verdict.identity or row.status not in VERDICT_STATUSES]
+        if unusable:
+            return [f"cedes to {', '.join(map(repr, unusable))}, which this run has not recorded as another verdict "
+                    f"with status {', '.join(VERDICT_STATUSES)}"]
+        pending, reached = list(owners) if verdict.wholly_ceded else [], set()
+        while pending:
+            owner = pending.pop()
+            if owner == verdict.identity:
+                return [f"is wholly ceded to {', '.join(owners)}, which leads back to it, so nothing would be left "
+                        "to report"]
+            row = None if owner in reached else self.select(verdict_id=owner)
+            reached.add(owner)
+            if row is not None and row.wholly_ceded:
+                pending.extend(ceded.owner_verdict_id for ceded in row.ceded)
+        return []
 
     def source_verdicts(self) -> RecordedCheckResults:
         """Only the checks' own verdicts, without the results derived from them."""

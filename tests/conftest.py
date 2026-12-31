@@ -531,9 +531,13 @@ def check_handout(runs_dir, run_id, job, *, objective=None, authority=None, prep
             scope=list(job.scope),
             inputs=list(job.inputs),
             required_outputs=list(job.required_outputs),
+            validation_requirements=[
+                execution_models.AgentValidationRequirement(id=row.id, objective=row.objective, required=row.required)
+                for row in job.validation_requirements
+            ],
             result_slots=result_identity.assigned_result_slots(str(runs_dir), run_id, job),
         ),
-        authority=authority or execution_models.AgentAuthority(),
+        authority=authority or execution_models.AgentAuthority(env_rules=job.env_rules),
         scenario=execution_models.AgentScenario(type="source-driven", contract=scenario_contract),
         target=execution_models.AgentTarget(target_id="qa-target"),
         prepared_context=prepared_context or {},
@@ -830,8 +834,9 @@ def write_closing_run(runs_dir, run_id, *, mode="direct", env_rules="", runbook=
     if runbook is not None:
         kernel_mod.jdump(run_folder.runbook_file(str(runs_dir), run_id), runbook)
     if cleanup is not None:
-        kernel_mod.jdump(run_folder.cleanup_file(str(runs_dir), run_id),
-                         {"version": 1, "run_id": run_id, **PHASE_NINE_CLOSER, **cleanup})
+        artifact = {"version": 1, "run_id": run_id, **PHASE_NINE_CLOSER, **cleanup}
+        artifact["resources"] = [{"attempt": artifact["attempt"], **row} for row in artifact["resources"]]
+        kernel_mod.jdump(run_folder.cleanup_file(str(runs_dir), run_id), artifact)
     return str(runs_dir), run_id
 
 

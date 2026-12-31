@@ -187,12 +187,12 @@ def test_a_waiting_result_may_not_also_publish_and_a_settling_one_may_not_delega
     base = {"run_id": "r", "job_id": "j", "attempt": 1}
     experiment = {"argv": ["sleep", "5"], "deadline": "2099-01-01T00:00:00+00:00", "description": "observe"}
 
-    with pytest.raises(ValidationError, match="waiting needs one operation"):
-        ReconResult.model_validate({**base, "outcome": "waiting", "payload": {}})
+    with pytest.raises(ValidationError, match="`waiting` states no `operation`"):
+        ReconResult.model_validate({**base, "outcome": "waiting", "payload": None})
 
-    with pytest.raises(ValidationError, match="only waiting can register an operation"):
+    with pytest.raises(ValidationError, match="`failed` states an `operation`"):
         ReconResult.model_validate({
-            **base, "outcome": "failed", "detail": "the stand refused", "payload": {},
+            **base, "outcome": "failed", "detail": "the stand refused", "payload": None,
             "operation": experiment,
         })
 

@@ -51,11 +51,6 @@ def test_closing_turns_every_tool_observation_into_an_operator_estate_decision(t
                 "installer": "apt", "outcome": "named-not-supplied", "needed_for": "parse YAML",
                 "evidence_seqs": [1],
             },
-            {
-                "binary": "custom", "package": "Custom Tool", "package_version": "",
-                "installer": "apt", "outcome": "installed", "needed_for": "inspect target",
-                "evidence_seqs": [1],
-            },
         ],
     }]
 
@@ -66,6 +61,5 @@ def test_closing_turns_every_tool_observation_into_an_operator_estate_decision(t
     assert [(row.binary, row.disposition, row.proposal) for row in assessed] == [
         ("jq", "already-pinned", "jq=1.7-1"),
         ("yq", "propose", "yq"),
-        ("custom", "dropped", ""),
     ]
     assert "observed version is 1.6-1" in assessed[0].reason

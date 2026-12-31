@@ -111,7 +111,8 @@ def _hand_out(store, run_id, growths, skill):
         store.add_job(run_id, _job(turn, skill))
     elif job.status == JobStatus.COMPLETED:
         # Its session holds the text it wrote or judged, so the next round continues it.
-        store.reopen(run_id, job.job_id)
+        store.reopen(run_id, job.job_id, asked_again=workflow_models_mod.AskedAgain(
+            reason="The other side of this check's revision has answered since you did."))
     elif job.status == JobStatus.FAILED and not job.handed_out_again:
         _give_up(growths, skill)
 

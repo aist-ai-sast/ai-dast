@@ -4,7 +4,6 @@ Every member here is pure: the inputs are target specs and scenario objects buil
 directory is needed.
 """
 
-import json
 import os
 import subprocess
 from pathlib import Path
@@ -227,19 +226,6 @@ def _assert_scenario_members(scenario_type):
     )
     assert isinstance(placed, tuple) and len(placed) == 3
     assert all(isinstance(asset, str) for asset in placed)
-
-    # One answer per command, in order, so the caller can zip them back onto the rows it asked about — the same
-    # obligation `finding_assets` carries. A scenario pointed at a workspace holding no pool still has to answer:
-    # `dast audit` derives this for every run, including one that never reached discovery, and a scenario that
-    # raised there would fail the audit of a run whose verdicts were fine.
-    named = scenario.command_assets(
-        _SpecStub(),
-        workspace_dir="/nonexistent-workspace",
-        command_texts=["curl -ks https://a.example/", "dig +short a.example"],
-    )
-    assert isinstance(named, tuple) and len(named) == 2
-    assert all(isinstance(per_command, tuple) for per_command in named)
-    assert all(isinstance(asset, str) for per_command in named for asset in per_command)
 
     # What this scenario's sessions may not read. Called, not merely present: the launcher applies whatever
     # comes back, and a scenario that answered with a string would mask its characters one path at a time.
@@ -880,81 +866,6 @@ def test_the_route53_gate_stays_operator_input_with_its_own_policy_key():
     assert gate.degrades_to == "skip-source"
     stand_gate = next(gate for gate in registry.resolve("blackbox").gates() if gate.name == "aws-sso-login")
     assert stand_gate.policy_key != "aws_asset_source"
-
-
-def test_the_network_scenario_names_the_pooled_assets_a_command_visited(tmp_path):
-    """A command is annotated with the pooled assets it named, and with nothing that merely resembles one.
-
-    Derived once for a run's whole trail, so no later reader searches the text again. Each negative here is a way
-    a host name sits inside text that is not the asset, and each is one a per-verdict text search got wrong at
-    least once: a subdomain extending it on the left, a longer name extending it on the right, a neighbouring
-    address, and a name that is not in the pool at all.
-    """
-    from pathlib import Path
-
-    from dastlib.registry import targets as targets_mod
-    from dastlib.scenarios.network import assets as assets_mod
-
-    pool = Path(assets_mod.pool_file(str(tmp_path)))
-    pool.parent.mkdir(parents=True, exist_ok=True)
-    pool.write_text(json.dumps({"all": ["example.invalid", "sub.example.invalid", "10.0.0.1"]}), encoding="utf-8")
-    spec = targets_mod.TargetSpec.from_mapping(
-        {"name": "net", "scenario_type": "network", "network_checks": [{"skill": "network-services"}]}
-    )
-    scenario = registry.resolve("network")
-
-    def named(command_text):
-        return scenario.command_assets(spec, workspace_dir=str(tmp_path), command_texts=[command_text])[0]
-
-    assert named("curl -ks https://example.invalid/health") == ("example.invalid",)
-    assert named('curl -H "Host: EXAMPLE.Invalid" https://10.0.0.1/') == ("example.invalid", "10.0.0.1")
-    assert named("dig +short example.invalid.") == ("example.invalid",)
-    # The left delimiter settles this one on its own: `example.invalid` inside `sub.example.invalid` is preceded
-    # by a dot. What the ordering settles is the CIDR pair, in its own test below.
-    assert named("curl -ks https://sub.example.invalid/") == ("sub.example.invalid",)
-    assert named("curl -ks https://example.invalid:8443/") == ("example.invalid",)
-    assert named("curl -ks https://example.invalid.cdn.net/") == ()
-    assert named("curl -ks https://example.invalidate.test/") == ()
-    assert named("nmap -Pn 10.0.0.15") == ()
-    assert named("curl -ks https://unpooled.example.invalid/") == ()
-
-
-def test_a_pooled_network_wins_over_the_address_that_prefixes_it(tmp_path):
-    """A pool holding both an address and a network starting at it credits the network, every time.
-
-    `/` sits outside the right-hand delimiter class — deliberately, so `host/path` matches — so both pooled names
-    match at one position and the delimiters do not settle which. Without an order the answer came from set
-    iteration, which varies with the process hash seed: two audits of one run would credit different assets.
-    """
-    from pathlib import Path
-
-    from dastlib.registry import targets as targets_mod
-    from dastlib.scenarios.network import assets as assets_mod
-
-    pool = Path(assets_mod.pool_file(str(tmp_path)))
-    pool.parent.mkdir(parents=True, exist_ok=True)
-    networks = [f"203.0.{octet}.0/24" for octet in range(8)]
-    pool.write_text(
-        json.dumps({"all": [network.removesuffix("/24") for network in networks] + networks}), encoding="utf-8"
-    )
-    spec = targets_mod.TargetSpec.from_mapping({"name": "net", "scenario_type": "network"})
-
-    # Several pairs, not one: with the ordering removed each pair resolves by set iteration, so a single pair
-    # would pass on the seeds that happen to place the network first — this asserts every one of eight.
-    assert registry.resolve("network").command_assets(
-        spec, workspace_dir=str(tmp_path), command_texts=[f"nmap -sn {network}" for network in networks]
-    ) == tuple((network,) for network in networks)
-
-
-def test_a_scenario_with_no_pool_yet_names_nothing_rather_than_failing(tmp_path):
-    """A run that never reached discovery has no pool, and its audit still has to derive an answer."""
-    from dastlib.registry import targets as targets_mod
-
-    spec = targets_mod.TargetSpec.from_mapping({"name": "net", "scenario_type": "network"})
-
-    assert registry.resolve("network").command_assets(
-        spec, workspace_dir=str(tmp_path), command_texts=["dig +short example.invalid"]
-    ) == ((),)
 
 
 def test_a_host_the_target_excludes_is_left_out_before_the_slice_is_ranked():

@@ -54,4 +54,4 @@ Write the next version of the check `skill` by editing `draft_file`.
   sentence saying what the check now does.
 - `techniques` — the whole list from step 4, on every attempt, as the text stands now. Give each entry the `section`
   that holds it, or the reason in `left_out`: covered by another section or check, specific to this target, or
-  unproven by the evidence. When `source_verdict` is empty, take the techniques from `lesson`. Return an empty list when `lesson` is empty.
+  unproven by the evidence. When `source_verdict` is empty, take the techniques from `lesson`.

@@ -125,15 +125,6 @@ class CheckGrowth(_Record):
         return next((version.text for version in reversed(self.versions) if version.ruling is not None),
                     self.origin.text)
 
-    def refused_text(self, text: str, techniques: list[SkillTechnique]) -> str:
-        """Why the author's text is not taken, or blank. An unchanged one answers only verdicts that teach nothing."""
-        if text != self.text:
-            return ""
-        nothing_taught = techniques and all(row.left_out.strip() for row in techniques)
-        if nothing_taught and self.ruling is None and not self.conflicted:
-            return ""
-        return f"the draft of {self.skill!r} is unchanged"
-
     def written(self, text: str, techniques: list[SkillTechnique]) -> None:
         """Take the author's text, written over the text as it stood, and the author's account of the verdicts."""
         self._expect(Turn.AUTHOR)
@@ -269,20 +260,20 @@ class GrowthStore:
 
 
 def accepted_lessons(growth: SkillGrowthArtifact, *, runs_dir: str, project_root: str, run_id: str) -> None:
-    """Refuse, by ValueError, lessons about no existing check, about one check twice, or taught by no finding."""
+    """Refuse, by ValueError, lessons that cannot be written into this installation's checks."""
     if growth.run_id != run_id:
         raise ValueError(f"the lessons belong to run {growth.run_id!r}")
-    confirmed = {str(row.check_id or "") for row in check_publication_mod.recorded_results(runs_dir, run_id).rows
-                 if row.status == VerdictStatus.VULN}
-    seen = set()
-    for lesson in growth.lessons:
-        check = check_namespace_mod.check_skill_path(project_root, lesson.skill)
-        # By its own name, under which its lesson, its record and its jobs are looked up.
-        if not check or check_namespace_mod.skill_of_filename(os.path.basename(check)) != lesson.skill:
-            raise ValueError(check_namespace_mod.no_such_check_reason(lesson.skill))
-        if check in seen:
-            raise ValueError(f"two lessons for one check; combine them: {lesson.skill!r}")
-        if unconfirmed := sorted(set(lesson.check_ids) - confirmed):
-            raise ValueError(f"the lesson for {lesson.skill!r} cites what this run did not confirm: "
-                             f"{', '.join(unconfirmed)}")
-        seen.add(check)
+    if faults := growth.faults(
+        confirmed={str(row.check_id or "") for row in check_publication_mod.recorded_results(runs_dir, run_id).rows
+                   if row.status == VerdictStatus.VULN},
+        checks={row.skill: _unusable_check(project_root, row.skill) for row in growth.lessons},
+    ):
+        raise ValueError("; ".join(faults))
+
+
+def _unusable_check(project_root, skill) -> str:
+    """Why no lesson can be written for `skill`, or "" when it is a check's own name: its jobs are found by it."""
+    check = check_namespace_mod.check_skill_path(project_root, skill)
+    if check and check_namespace_mod.skill_of_filename(os.path.basename(check)) == skill:
+        return ""
+    return check_namespace_mod.no_such_check_reason(skill)

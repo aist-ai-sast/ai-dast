@@ -245,7 +245,8 @@ def test_an_attended_run_s_connection_answer_is_credited_to_its_operator_not_its
     run_id = "2026-08-20_qa_deep_credited"
     Path(runtime.layout.runs_dir, run_id).mkdir(parents=True)
     Path(run_folder.integration_context_file(runtime.layout.runs_dir, run_id)).write_text(
-        json.dumps({"autonomous_policy": {"connection": {"mode": "direct", "on_failure": "abort"}}}),
+        json.dumps({"contract_version": "2.0",
+                    "autonomous_policy": {"connection": {"mode": "direct", "on_failure": "abort"}}}),
         encoding="utf-8",
     )
     spec = SimpleNamespace(

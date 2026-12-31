@@ -10,7 +10,6 @@ from __future__ import annotations
 import fcntl
 import functools
 import os
-import re
 import threading
 import time
 
@@ -27,16 +26,12 @@ from dastlib.gateway import (
     supervisor_settlement as settlement_mod,
     supervisor_stream as stream_mod,
 )
+from dastlib.host_run_spool import validate_target
 from dastlib.integration_contract import IN_FLIGHT_STATES, DastRunState
 
 # One lock per target: two runs of the same target race on its stand state and pinned checkout.
 # Targets sharing a source mirror are held apart by `reserve_v2_run`, not by this file.
 LOCK_FILENAME_TEMPLATE = ".integration-run-{target}.lock"
-# Same allowed charset as `_IDENTITY_RE` (dastlib.integration_contract) — a target name is
-# already restricted to that set before it ever reaches here, but matching it exactly (rather
-# than a narrower one) means sanitization can never map two distinct valid target ids onto the
-# same lock filename by dropping a character neither regex actually forbids.
-_UNSAFE_LOCK_CHARS = re.compile(r"[^A-Za-z0-9_.:-]")
 
 # Last-resort escalation: if the headless session has not exited this long
 # after a cooperative stop was requested (e.g. stuck mid-step, never reaching a wave boundary),
@@ -87,8 +82,7 @@ _ACTIVE_LOCK = threading.Lock()
 
 
 def _lock_path(hist_dir, target):
-    safe_target = _UNSAFE_LOCK_CHARS.sub("_", target)
-    return os.path.join(hist_dir, LOCK_FILENAME_TEMPLATE.format(target=safe_target))
+    return os.path.join(hist_dir, LOCK_FILENAME_TEMPLATE.format(target=validate_target(target)))
 
 
 def _acquire_lock(hist_dir, target):
@@ -165,9 +159,7 @@ class _HostRunRef:
 
 def write_stop_sentinel(runs_dir, run_id):
     """Write the cooperative-stop sentinel observed by the host session."""
-    path = run_folder.stop_sentinel_file(runs_dir, run_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    open(path, "w").close()
+    run_folder.write_stop_marker(run_folder.stop_sentinel_file(runs_dir, run_id))
 
 
 def _stop_grace_seconds():

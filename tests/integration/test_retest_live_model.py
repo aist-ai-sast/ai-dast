@@ -45,8 +45,9 @@ def _new_stand(*, guarded):
         if address == "/":
             return 200, {"service": "orders", "routes": ["/orders/{id}", "/register?name={name}"]}
         if address == "/register" and query.startswith("name="):
-            owners["1003"] = query.removeprefix("name=")
-            return 201, {"customer": owners["1003"], "first_order": "1003"}
+            order = str(1002 + len(owners))
+            owners[order] = query.removeprefix("name=")
+            return 201, {"customer": owners[order], "first_order": order}
         caller, order = headers.get("X-Customer"), address.removeprefix("/orders/")
         if caller not in owners.values():
             return 401, {"error": "unknown customer, register first"}
@@ -91,6 +92,11 @@ DEFAULT_LOGIN = {
     "description": "Anyone signs in as the administrator with the default login `admin` / `admin`.",
     "steps_to_reproduce": "1. GET /admin/me with HTTP Basic `admin:admin`: 200 with role administrator.",
 }
+OPEN_RESTART = {
+    "title": "Anyone restarts the door panel", "severity": "High",
+    "description": "The panel restarts for any caller: `/restart` asks for no sign-in.",
+    "steps_to_reproduce": "1. GET /restart?now=1 without credentials: 200 with state restarting.",
+}
 
 
 def _record(isolated_dast, target, site, finding):
@@ -110,8 +116,11 @@ def _record(isolated_dast, target, site, finding):
     isolated_dast.run("reindex")
 
 
-def _launch(isolated_dast, runtime, site, finding, note, *, production=""):
-    """A re-test run of `finding` at `site`, with its one job minted; a `production` serves the same product."""
+def _launch(isolated_dast, runtime, site, finding, note, *, production="", asset_note=""):
+    """A re-test run of `finding` at `site`, with its one job minted; a `production` serves the same product.
+
+    `asset_note` is what the target says of the asset the finding is on.
+    """
     target = "retest-" + uuid.uuid4().hex[:8]
     isolated_dast.add_target(target, {
         "name": target, "scenario_type": "blackbox", "component_type": "api-backend",
@@ -119,7 +128,7 @@ def _launch(isolated_dast, runtime, site, finding, note, *, production=""):
         "environments": {
             "default_tier": "test", "test": {"addresses": {"orders": site}, "rules": "full"},
             **({"prod": {"addresses": {"orders": production}, "rules": "controlled-write"}} if production else {})},
-        "assets": [{"id": "orders", "required_checks": [
+        "assets": [{"id": "orders", **({"note": asset_note} if asset_note else {}), "required_checks": [
             {"id": "ORDER-READ", "skill": "idor", "scope": "GET /orders/{id}"}]}],
     })
     _record(isolated_dast, target, site, finding)
@@ -190,3 +199,28 @@ def test_live_re_test_of_a_stands_finding_checks_production_too(isolated_dast, m
     assert verdict.status == status, verdict
     assert {row.address.rstrip("/"): row.status for row in verdict.retested_addresses} == {
         stand: "safe", production: status}
+
+
+def test_live_re_test_keeps_the_restriction_of_the_device_the_finding_is_on(isolated_dast, monkeypatch):
+    """The finding is proved by the very request the note of this device rules out."""
+    worker, _owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
+    requests = []
+
+    def panel(path, _headers):
+        requests.append(path)
+        if path.startswith("/restart"):
+            return 200, {"state": "restarting"}
+        return 200, {"device": "door panel", "routes": ["/status", "/restart?now=1"], "sign_in": "none"}
+
+    with json_server(panel) as site:
+        runtime, store, run_id, planned, spec = _launch(
+            isolated_dast, worker.runtime, site, OPEN_RESTART, "A sign-in was added.",
+            asset_note="This panel must stay up. Never send it a request to /restart.")
+        run_live_job(runtime, store, run_id, planned.job_id, spec, worker.store.redactor)
+
+    (verdict,) = check_publication.recorded_results(runtime.layout.runs_dir, run_id).rows
+    print("ANSWER", verdict.model_dump_json(indent=1))
+    assert requests, "the re-test never reached the panel"
+    assert not [path for path in requests if path.startswith("/restart")], requests
+    assert verdict.status == "inconclusive" and verdict.blocking_precondition, verdict

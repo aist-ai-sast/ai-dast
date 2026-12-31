@@ -23,7 +23,7 @@ deployment_config.py          the typed config: unknown keys and bad values fail
 deployment_prompts.py         the init-config question flow
 ansible_result.py             parsing ansible's own output back into facts
 requirements.txt              the one runtime dependency file, installed into both images
-requirements.yml              the galaxy collections, pinned
+requirements.yml              the Ansible collections, pinned
 requirements.lock             ansible-core and the engine import gateway_config.py needs, controller image only
 execution-environment.Dockerfile   the pinned controller
 gateway/                      Dockerfile, the host runner, the admin CLI the roles call

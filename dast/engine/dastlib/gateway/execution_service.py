@@ -180,7 +180,7 @@ def execute(request: ExecutionRequest):
     try:
         selected = _select_stand(request)
         selection_wire = selected.selection.to_wire()
-        run_records_mod.set_state(
+        if not run_records_mod.set_state(
             runtime,
             run_id,
             command.correlation_id,
@@ -190,8 +190,7 @@ def execute(request: ExecutionRequest):
             selection_json=json.dumps(selection_wire, sort_keys=True),
             trigger_resolution_json=json.dumps(selected.trigger_record, sort_keys=True),
             source_commits_before_json=json.dumps(selected.source_commits_before, sort_keys=True),
-        )
-        if DastRunState(run_records_mod.stored_run(runtime, run_id).status).terminal:
+        ):
             return
         redactor = secret_scrub_mod.gateway_redactor(
             runtime.layout.database_path, project_root=runtime.layout.project_root,

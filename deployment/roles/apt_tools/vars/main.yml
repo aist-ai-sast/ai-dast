@@ -48,6 +48,8 @@ apt_tools_apt_security_tools:
   # `.support/pci-network` sweeps layer 2 with it; the `capabilities` role grants it cap_net_raw so the
   # tools user can run it unattended.
   - "arp-scan=1.10.0-2+b1"
+  # The `capabilities` role lets the tools user capture with it unattended.
+  - "tcpdump"
   # dumpcap: `dns-rebinding` captures with it as a member of the `wireshark` group (the `capabilities`
   # role), which the package's own `root:wireshark` capability-bearing dumpcap is built for.
   - "wireshark-common=4.6.10-1"

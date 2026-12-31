@@ -11,6 +11,7 @@ from dastlib import (
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     check_result_models as check_result_models_mod,
+    plan_models as plan_models_mod,
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
 )
@@ -289,12 +290,14 @@ def _insert_check_result_rows(runs_dir, c, run_id):
     with open(check_results_path) as f:
         check_results_data = json.load(f)
     recorded_results = check_result_models_mod.RecordedCheckResults.from_list(check_results_data)
+    unverified = set(plan_models_mod.RunState.model_validate(
+        kernel_mod.jload(run_folder.run_state_file(runs_dir, run_id), {})).unverified_verdicts)
     for row in recorded_results.rows:
         c.execute(
             "INSERT INTO check_results "
             "(run_id,target,item,status,hypothesis,reasoning,evidence_seqs,evidence_files,check_id,audited,"
-            "verdict_id,finding_key,fixed_part) "
-            "VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)",
+            "verdict_id,finding_key,fixed_part,audit_status) "
+            "VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?)",
             (
                 run_id,
                 row.target,
@@ -308,6 +311,7 @@ def _insert_check_result_rows(runs_dir, c, run_id):
                 row.identity,
                 row.finding_key,
                 row.fixed_part,
+                check_result_models_mod.UNVERIFIED_STATUS if row.identity in unverified else "",
             ),
         )
 
@@ -320,17 +324,11 @@ def set_check_evidence_seqs(c, run_id, verdict_id, evidence_seqs):
     )
 
 
-def mark_check_audited(c, run_id, verdict_id, *, status=None):
-    """Mark a verdict row as audited, replacing its status when `status` is given and keeping it otherwise."""
-    if status is None:
-        c.execute(
-            "UPDATE check_results SET audited=1 WHERE run_id=? AND verdict_id=?",
-            (run_id, verdict_id),
-        )
-        return
+def mark_check_audited(c, run_id, verdict_id, *, status=None, unverified=False):
+    """Mark a verdict row as audited: whether it was ruled unverified, and its status respelled when given."""
     c.execute(
-        "UPDATE check_results SET status=?, audited=1 WHERE run_id=? AND verdict_id=?",
-        (status, run_id, verdict_id),
+        "UPDATE check_results SET status=COALESCE(?,status), audit_status=?, audited=1 WHERE run_id=? AND verdict_id=?",
+        (status, check_result_models_mod.UNVERIFIED_STATUS if unverified else "", run_id, verdict_id),
     )
 
 

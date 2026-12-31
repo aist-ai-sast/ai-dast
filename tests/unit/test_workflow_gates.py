@@ -34,7 +34,8 @@ def _run(tmp_path, *, scenario, run_id="2026-08-20_qa_deep_gates", policy=None, 
         )
     )
     if policy is not None:
-        (runs_dir / run_id / "integration-context.json").write_text(json.dumps({"autonomous_policy": policy}))
+        (runs_dir / run_id / "integration-context.json").write_text(json.dumps(
+            {"contract_version": "2.0", "autonomous_policy": policy}))
     return str(runs_dir), run_id
 
 
@@ -96,7 +97,7 @@ def test_who_authorised_a_gate_answer_is_decided_by_the_mode_not_by_a_file(tmp_p
     the test."""
     gate = gates_mod.declared_gate(gates_mod.for_run(*_run(tmp_path, scenario="network")), "connection")
     carried = policy.RunPolicy.from_context(IntegrationContext(
-        autonomous_policy={"connection": {"mode": "direct"}},
+        contract_version="2.0", autonomous_policy={"connection": {"mode": "direct"}},
         autonomous_policy_assumed=[["connection", "on_failure"]],
     ))
 
@@ -109,7 +110,7 @@ def test_who_authorised_a_gate_answer_is_decided_by_the_mode_not_by_a_file(tmp_p
     )
     assert policy.answer_source(
         policy.RunPolicy.from_context(IntegrationContext(
-            autonomous_policy={},
+            contract_version="2.0", autonomous_policy={},
             autonomous_policy_assumed=[[assumed_gate.policy_key, assumed_gate.policy_field]],
         )),
         assumed_gate,

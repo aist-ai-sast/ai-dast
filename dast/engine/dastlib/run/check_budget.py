@@ -46,9 +46,8 @@ def resolve_budget(target_spec, parameters, *, org_default):
             override = 0
     if override > 0:
         return override
-    spec_value = int(target_spec.checks_setting("max_per_run", 0) or 0)
-    if spec_value > 0:
-        return spec_value
+    if target_spec.check_settings.max_per_run:
+        return target_spec.check_settings.max_per_run
     if org_default and int(org_default) > 0:
         return int(org_default)
     return None

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from dastlib.scan_launch import resume_job_launch_command
+from dastlib.run.session_continuation import continue_session
 
 Accepted = TypeVar("Accepted")
 
@@ -23,11 +23,10 @@ def correct_in_session(
 ) -> CorrectionResult:
     """Reuse the held session and its evidence; wording, transport and publication stay with their owners."""
     try:
-        resumed = resume_job_launch_command(command)
         instruction = compose([refusal])
+        outcome = continue_session(command=command, instruction=instruction, launch=launch).outcome
     except (TypeError, ValueError) as error:
         return CorrectionResult(False, refusal=str(error))
-    outcome = launch(resumed, instruction)
     if outcome.structured_output is None:
         return CorrectionResult(False, refusal=outcome.detail)
     try:

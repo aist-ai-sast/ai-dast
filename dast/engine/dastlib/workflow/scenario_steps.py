@@ -170,7 +170,6 @@ def agent_job_for_step(step, authority):
             purpose=step.seed_agent_job,
             objective=getattr(step, "objective", "")
             or f"Perform this run's {step.id} step",
-            inputs=list(step.inputs),
             required_outputs=[step.completion],
             origin=JobOrigin.SCENARIO,
             phase=step.phase,

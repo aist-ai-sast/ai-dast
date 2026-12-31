@@ -334,6 +334,36 @@ requirements, changes technique after a failed first route and resolves a reprod
 operator input; all must survive restart and all required children must delay phase completion. Separate cases prove
 that the same mechanism cannot leave the engagement boundary — a target's `exclude` included — or weaken tier rules.
 
+**R27 — What the engine requires of an agent's answer is stated once, in that contract's result model.** `required`
+This is `R20` for the border between an agent and the engine. The result model is the class
+`workflow/agent_contracts.py` names as the contract's `result_model`, with the domain types it is built from. The
+schema the agent is handed and the check of its answer both read it. Where each kind of requirement lives:
+
+| The requirement | Its home | What the agent sees |
+|---|---|---|
+| the shape or the closed values of a field | the field's type | the schema |
+| a condition between fields of the answer | a pydantic validator of the model; the description of the field or the model states it, and the refusal uses that same text | the text, in the schema |
+| a comparison with a fact of this run | a pydantic validator of the model that reads the fact from the validation context; without a context, as when a stored artifact is read, it asks nothing | the text, and the fact in its packet |
+| a value the engine already holds | the engine fills it | no such field |
+| something that can change after the packet was built — a claim, a revision | the owner of that state, outside the model | nothing: no answer could have met it |
+
+A refusal repeats the text the agent was given and names the value that broke it. A result applicator stores an accepted
+answer and adds no requirement to it. A contract file says what work to do and never restates the answer's format.
+*If it breaks:* the agent finishes its work, is refused for something it was never told, and spends another turn or a
+whole attempt; the usual repair, one more sentence in a contract, adds the next copy to drift.
+*Checked by:* the architecture reviewer on every new or changed refusal of an agent's answer, and the contract
+reviewer on the contract files.
+
+**R28 — What a run does when a condition holds is decided in one class, and the code that drives the run only asks it.**
+`required`
+A condition is a target's setting, a run type, a launch mode, or a state such as a dependency that stopped serving.
+One class owns it: it reads the setting, tests the condition and states the consequence. A dispatcher, a phase, a
+report or a gateway view asks that owner and does not compare the setting itself. A new situation is a new class in
+the owner's table and leaves its callers unchanged. `domain/run_work.py` for run types and
+`workflow/run_conditions.py` for what a run needs around it have this form.
+*If it breaks:* a new setting means finding every branch, and the branch that was missed runs the old behaviour.
+*Checked by:* the architecture reviewer, on every comparison with such a setting outside its owner.
+
 ---
 
 ## What is not here yet

@@ -15,8 +15,10 @@ ENV ANSIBLE_COLLECTIONS_PATH=/usr/share/ansible/collections \
 # `rsync` for the same reason: the application tree is installed with `ansible.posix.synchronize`,
 # which wraps rsync and needs the binary on the controller as well as the target. Without it the
 # play stops at the tree install with 'Failed to find required executable "rsync"'.
+#
+# `git` because `requirements.yml` names the collections by their source repositories.
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends openssh-client rsync curl \
+    && apt-get install --yes --no-install-recommends openssh-client rsync curl git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY deployment/requirements.lock /build/requirements.lock

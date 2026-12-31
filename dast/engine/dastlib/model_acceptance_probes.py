@@ -199,7 +199,8 @@ def _contract_example(marker):
             "hypothesis": "The probe asks nothing of a target.",
             "reasoning": "No target was contacted; this probe measures the result schema.",
             "evidence_seqs": "1", "evidence_files": "evidence/auto/0001.txt",
-        }}]},
+            "blocking_precondition": [], "severity": None,
+        }, "decision": None}]},
     }
     return contract_for("check").result_model.model_validate(example).model_dump(mode="json", exclude_defaults=True)
 

@@ -25,6 +25,11 @@ predate the change included.
 3. Gateway code does not gain access to host-run execution or credentials.
 4. A writer does not bypass the owner of a store or artifact.
 5. A changed public signature remains coherent for callers outside its module.
+6. Every refusal of an agent's answer comes from the home R27 gives that kind of requirement. For each one in
+   scope, name the requirement, its home, and where the agent reads it before it answers. A requirement the agent
+   cannot read, or one stated in a second place, is a finding.
+7. Every comparison with a target's setting, run type, launch mode or run state sits in the owner R28 names. For
+   each one outside it, name the owner that should have been asked.
 
 Judge coupling by connascence: strength, degree and locality. A distant dependency must be weaker than a
 local one. Name the two coupled elements and the forced change between them; do not report preferences or
@@ -41,8 +46,9 @@ longitudinal state.
 
 ## When to run
 
-Run for a new module, a new cross-module dependency, a public signature change, or a new writer to shared
-state. A change confined to one module's implementation belongs to code review.
+Run for a new module, a new cross-module dependency, a public signature change, a new writer to shared state, a
+new or changed refusal of an agent's answer, or a new comparison with a setting R28 covers. Any other change confined
+to one module's implementation belongs to code review.
 
 ## Output
 

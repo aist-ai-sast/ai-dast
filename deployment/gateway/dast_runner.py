@@ -126,7 +126,7 @@ def _claimed_unfinished_runs(runs_root: str) -> list[tuple[str, str]]:
         directory = os.path.join(runs_root, entry)
         if not os.path.exists(_claimed_marker(directory)):
             continue
-        if os.path.exists(os.path.join(directory, spool.EXIT_STATUS_FILENAME)):
+        if spool.read_exit_status(runs_root, entry) is not None:
             continue
         unfinished.append((entry, directory))
     return unfinished
@@ -246,7 +246,7 @@ def _pending_run_ids(runs_root: str) -> list[str]:
             continue
         if not os.path.isfile(os.path.join(directory, spool.LAUNCH_REQUEST_FILENAME)):
             continue
-        if os.path.exists(os.path.join(directory, spool.EXIT_STATUS_FILENAME)):
+        if spool.read_exit_status(runs_root, entry) is not None:
             continue
         if os.path.exists(_claimed_marker(directory)):
             continue

@@ -10,6 +10,7 @@ from dastlib.integration_contract import DastRunState
 from dastlib.run import repair as repair_mod
 
 from tests.conftest import completed_check_job, register_plan_rows, write_check_plan
+from tests.helpers.answer_classes import each_answer_class
 
 
 def test_projection_validation_accepts_the_publishable_shape_and_names_each_invalid_field(isolated_dast):
@@ -1193,7 +1194,6 @@ def test_no_contract_hands_the_agent_cli_a_schema_its_strict_validator_objects_t
     """
     from dastlib.domain import aist_envelope as envelope_mod, finding_models as finding_models_mod
     from dastlib.domain.workflow_models import LaunchMode
-    from dastlib.workflow import agent_contracts as agent_contracts_mod
 
     def mappings(node, path="#"):
         """Every mapping at every depth, so a `$defs` entry is reached with the path that names it."""
@@ -1220,7 +1220,7 @@ def test_no_contract_hands_the_agent_cli_a_schema_its_strict_validator_objects_t
     assert enforced, "no field declares a width, so this proves nothing about the ones that do"
 
     advertised = set()
-    for name, contract in agent_contracts_mod.AGENT_CONTRACTS.items():
+    for name, contract in each_answer_class():
         for mode in LaunchMode:
             for path, node in mappings(contract.result_schema(mode)):
                 vendor = sorted(key for key in node if key.startswith("x-"))

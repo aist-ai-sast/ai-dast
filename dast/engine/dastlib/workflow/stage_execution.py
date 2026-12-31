@@ -73,14 +73,14 @@ def prepare_mechanical_job(
         row = store.ledger(run_id).job(job.job_id)
     if row is not None and row.spent_its_bound:
         return store.abandon_exhausted_retry(run_id, job.job_id)
-    if row is not None and row.status == JobStatus.FAILED and not row.restart_blocked:
+    if row is not None and row.status == JobStatus.FAILED and not row.held_for_operator:
         row = store.requeue(run_id, job.job_id)
     return row
 
 
 def retry_delay_decision(store, run_id, row):
     """The wait a failed mechanical row's retry delay holds dispatch with, or `None` when no delay is running."""
-    if row is None or row.status != JobStatus.FAILED or row.restart_blocked or job_is_due(row, store.now()):
+    if row is None or row.status != JobStatus.FAILED or row.held_for_operator or job_is_due(row, store.now()):
         return None
     return Decision(
         kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=row.phase, stage=row.job_id,
@@ -94,7 +94,7 @@ def held_decision(run_id, phase, row):
     A row that may already have produced its non-repeatable effect, and one that spent its retry bound,
     each wait for an operator to release it with `workflow-retry-stage`; the reason names the command.
     """
-    if row is None or row.status != JobStatus.FAILED:
+    if row is None or not row.held_for_operator:
         return None
     if row.restart_blocked:
         reason = (
@@ -102,13 +102,11 @@ def held_decision(run_id, phase, row):
             "the durable destination, explicitly acknowledge a retry with "
             f"`{workflow_models_mod.retry_stage_command(run_id, row.job_id)}`"
         )
-    elif row.spent_its_bound:
+    else:
         reason = (
             f"{row.job_id} spent its retry bound; after the operator resolves the cause its operator action "
             f"names, release it with `{workflow_models_mod.retry_stage_command(run_id, row.job_id)}`"
         )
-    else:
-        return None
     return Decision(kind=DecisionKind.WAIT_WORK, run_id=run_id, phase=phase, stage=row.job_id, reasons=(reason,))
 
 

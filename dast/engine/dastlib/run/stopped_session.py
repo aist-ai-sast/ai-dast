@@ -7,11 +7,10 @@ which session it was and what it had read, and decides when the work goes on.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import NamedTuple
 
 from dastlib.run.runner_models import SessionOutcome
+from dastlib.run.session_continuation import Continued, continue_session
 from dastlib.run.session_registry import SessionAttribution
-from dastlib.scan_launch import resume_job_launch_command
 
 #: Opens the turn that continues a session, ahead of what its owner tells it.
 _NOTICE = (
@@ -30,13 +29,6 @@ class SessionStopped(Exception):
         self.took_no_turn = took_no_turn
 
 
-class Continued(NamedTuple):
-    """The turn a session went on with, and the command that reached it."""
-
-    command: list[str]
-    outcome: SessionOutcome
-
-
 def answer_or_stopped(
     outcome: SessionOutcome, attribution: SessionAttribution, *, answered: bool = False,
 ) -> SessionOutcome:
@@ -50,6 +42,6 @@ def continue_stopped(
     *, command: list[str], session: str, instruction: str, launch: Callable[[list[str], str], SessionOutcome],
 ) -> Continued | None:
     """Give the session its next turn, or None when the client no longer has the conversation."""
-    resumed = resume_job_launch_command(command, session)
-    outcome = launch(resumed, f"{_NOTICE}\n\n{instruction}")
-    return None if outcome.took_no_turn else Continued(resumed, outcome)
+    continued = continue_session(
+        command=command, session=session, instruction=f"{_NOTICE}\n\n{instruction}", launch=launch)
+    return None if continued.outcome.took_no_turn else continued

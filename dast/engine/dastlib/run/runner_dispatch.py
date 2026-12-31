@@ -14,9 +14,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from dastlib.domain.domain_base import refused_fields
 from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.workflow_models import LaunchMode, OperatorClassification, OperatorImpact
 from dastlib.observability import token_usage
+from dastlib.run import gateway_spool
 from dastlib.run.runner_models import (
     PreparedJobDecision,
     RecoveredJobClaim,
@@ -98,12 +100,53 @@ _CONTINUE = _Step(_Action.CONTINUE)
 _STOP = _Step(_Action.STOP)
 
 
+class _Attended:
+    """An operator's session drives the run: what needs a person or a session goes back to it."""
+
+    def bootstrap_arguments(self, _request) -> list[str]:
+        return []
+
+    def hand_over(self, decision: dict) -> _Step | None:
+        """The step that gives `decision` to whoever called, or None when this process acts on it."""
+        return _Step(_Action.RETURN, decision)
+
+    def settle(self, request, services, *, stopped: bool = False) -> int | dict:
+        del stopped
+        return services.terminal_outcome_status(request.scan_run_dir)
+
+
+class _Unattended:
+    """Nobody is asked: this process runs the sessions and settles the run it was given."""
+
+    def bootstrap_arguments(self, request) -> list[str]:
+        return ["--target", request.target, "--mode", request.mode]
+
+    def hand_over(self, decision: dict) -> _Step | None:
+        del decision
+        return None
+
+    def settle(self, request, services, *, stopped: bool = False) -> int | dict:
+        return services.settle_workflow_run(
+            request.runs_root,
+            request.project_root,
+            request.run_id,
+            request.scan_run_dir,
+            request.spool_dir,
+            stopped=stopped,
+            run=request.engine_run,
+        )
+
+
+#: What differs between the launch modes. The dispatcher asks it and never the mode.
+_SUPERVISION = {LaunchMode.ATTENDED: _Attended(), LaunchMode.UNATTENDED: _Unattended()}
+
+
 def drive_workflow_run(
     request: WorkflowRunRequest,
     services: WorkflowRunServices,
 ) -> int | dict:
     """Drive one run through bootstrap, dispatch, and terminal hand-back."""
-    if request.mode not in set(LaunchMode):
+    if request.mode not in _SUPERVISION:
         raise ValueError(f"unsupported immutable workflow mode {request.mode!r}")
     services.bind_run(request.run_id)
     logger.info(
@@ -113,7 +156,7 @@ def drive_workflow_run(
     )
     capacity = services.configured_session_capacity(request.session_capacity)
     services.record_execution_policy(request.scan_run_dir, capacity)
-    stopped_before_dispatch = services.stop_requested(request.spool_dir)
+    stopped_before_dispatch = _stop_requested(request, services)
     early_result = _stop_before_start(request, services, stopped_before_dispatch)
     if early_result is not None:
         return early_result
@@ -151,26 +194,15 @@ def _stop_before_start(
         "run %s: stop requested before it started; nothing is dispatched",
         request.run_id,
     )
-    if request.mode == LaunchMode.ATTENDED:
-        return services.terminal_outcome_status(request.scan_run_dir)
-    return services.settle_workflow_run(
-        request.runs_root,
-        request.project_root,
-        request.run_id,
-        request.scan_run_dir,
-        request.spool_dir,
-        stopped=True,
-        run=request.engine_run,
-    )
+    return _SUPERVISION[request.mode].settle(request, services, stopped=True)
 
 
 def _bootstrap(
     request: WorkflowRunRequest,
     services: WorkflowRunServices,
 ) -> int | dict | None:
-    arguments = ["workflow-bootstrap", request.run_id]
-    if request.mode == LaunchMode.UNATTENDED:
-        arguments.extend(["--target", request.target, "--mode", request.mode])
+    supervision = _SUPERVISION[request.mode]
+    arguments = ["workflow-bootstrap", request.run_id, *supervision.bootstrap_arguments(request)]
     status, decision = services.engine_json(
         request.project_root,
         [*arguments, "--json"],
@@ -182,8 +214,8 @@ def _bootstrap(
         outcome = None
     if status == 0 and outcome is not None and outcome.kind is engine_models.BootstrapKind.READY:
         return None
-    if request.mode == LaunchMode.ATTENDED and status == 0 and isinstance(decision, dict):
-        return decision
+    if status == 0 and isinstance(decision, dict) and (handed := supervision.hand_over(decision)) is not None:
+        return handed.result
     reasons = "; ".join(outcome.reasons) if outcome is not None else ""
     logger.error(
         "run %s: its mechanical bootstrap did not become READY (exit %s)%s",
@@ -204,16 +236,7 @@ def _bootstrap(
             run=request.engine_run,
         )
         _close_run(request, services)
-    if request.mode == LaunchMode.ATTENDED:
-        return services.terminal_outcome_status(request.scan_run_dir)
-    return services.settle_workflow_run(
-        request.runs_root,
-        request.project_root,
-        request.run_id,
-        request.scan_run_dir,
-        request.spool_dir,
-        run=request.engine_run,
-    )
+    return _SUPERVISION[request.mode].settle(request, services)
 
 
 def _dispatch(
@@ -270,12 +293,20 @@ def _drain(request: WorkflowRunRequest, services: WorkflowRunServices, pool: Any
         _reap_completions(request, services, pool)
 
 
+def _stop_requested(request: WorkflowRunRequest, services: WorkflowRunServices) -> bool:
+    """Whether the run was asked to stop, recorded in its own tree, where the engine reads it."""
+    if not services.stop_requested(request.spool_dir):
+        return False
+    gateway_spool.carry_stop_into_run(request.scan_run_dir)
+    return True
+
+
 def _observe_stop(
     request: WorkflowRunRequest,
     services: WorkflowRunServices,
     state: _DispatchState,
 ) -> None:
-    if state.closing or not services.stop_requested(request.spool_dir):
+    if state.closing or not _stop_requested(request, services):
         return
     logger.info(
         "run %s: stop requested, draining active work before the closing assignment",
@@ -297,6 +328,14 @@ def _install_requested_packages(
         state.attempted_package_sets,
         run=request.engine_run,
     )
+
+
+@dataclass(frozen=True)
+class _Reply:
+    """One decision of the dispatcher: `raw` as an attended caller receives it, `said` as this process reads it."""
+
+    raw: dict
+    said: engine_models.Decision
 
 
 def _next_step(
@@ -340,6 +379,21 @@ def _next_step(
             run=request.engine_run,
         )
         return _STOP
+    try:
+        reply = _Reply(decision, engine_models.Decision.model_validate(decision))
+    except ValidationError as error:
+        logger.error("run %s: the dispatcher's decision is not one: %s", request.run_id, error)
+        services.record_terminal_issue(
+            request.project_root,
+            request.run_id,
+            classification=OperatorClassification.ENGINE_DEFECT,
+            impact=OperatorImpact.COVERAGE,
+            action="Repair the engine: the runner cannot read what its dispatcher answered",
+            error=f"invalid dispatcher decision: {refused_fields(error, 'decision')}",
+            stage="workflow-next",
+            run=request.engine_run,
+        )
+        return _STOP
     handlers = {
         DecisionKind.DONE: _handle_done,
         DecisionKind.WAIT_GATE: _handle_wait_gate,
@@ -348,27 +402,27 @@ def _next_step(
         DecisionKind.RUN_AGENT: _handle_run_agent,
         DecisionKind.RUN_OPERATION: _handle_run_operation,
     }
-    handler = handlers.get(str(decision.get("kind") or ""), _handle_other)
-    if operations_only and decision.get("kind") == DecisionKind.WAIT_WORK:
+    handler = handlers.get(reply.said.kind, _handle_other)
+    if operations_only and reply.said.kind == DecisionKind.WAIT_WORK:
         return _CONTINUE
-    return handler(request, services, state, pool, decision)
+    return handler(request, services, state, pool, reply)
 
 
-def _handle_run_operation(request, services, state, pool, decision):
+def _handle_run_operation(request, services, state, pool, reply):
     """Run the experiment this claim delegated to the host; it occupies no model session."""
 
     def execute():
         status, _result = services.engine_json(
             request.project_root,
-            ["workflow-operation", request.run_id, "--job", decision["job_id"],
-             "--claim", decision["claim_token"], "--attempt", str(decision["attempt"])],
+            ["workflow-operation", request.run_id, "--job", reply.said.job_id,
+             "--claim", reply.said.claim_token, "--attempt", str(reply.said.attempt)],
             run=request.engine_run,
         )
         if status:
-            raise RuntimeError(f"host experiment for {decision['job_id']} exited {status}")
+            raise RuntimeError(f"host experiment for {reply.said.job_id} exited {status}")
 
     submitted = pool.submit(
-        job_id=decision["job_id"], attempt=decision["attempt"], function=execute,
+        job_id=reply.said.job_id, attempt=reply.said.attempt, function=execute,
         execution_kind=ExecutionKind.OPERATION,
     )
     if not submitted:
@@ -381,7 +435,7 @@ def _handle_done(
     services: WorkflowRunServices,
     state: _DispatchState,
     pool: Any,
-    decision: dict,
+    reply: _Reply,
 ) -> _Step:
     del state
     if pool.active:
@@ -390,7 +444,7 @@ def _handle_done(
     logger.info(
         "run %s: the workflow reports it complete=%s",
         request.run_id,
-        decision.get("complete"),
+        reply.said.complete,
     )
     return _STOP
 
@@ -400,15 +454,15 @@ def _handle_wait_gate(
     services: WorkflowRunServices,
     state: _DispatchState,
     pool: Any,
-    decision: dict,
+    reply: _Reply,
 ) -> _Step:
     del state
     if pool.active:
         _reap_completions(request, services, pool)
         return _CONTINUE
-    if request.mode == LaunchMode.ATTENDED:
-        return _Step(_Action.RETURN, decision)
-    reasons = "; ".join(decision.get("reasons", ()))
+    if (handed := _SUPERVISION[request.mode].hand_over(reply.raw)) is not None:
+        return handed
+    reasons = "; ".join(reply.said.reasons)
     logger.error("run %s: blocked on a gate — %s", request.run_id, reasons)
     services.record_terminal_issue(
         request.project_root,
@@ -417,8 +471,8 @@ def _handle_wait_gate(
         impact=OperatorImpact.COVERAGE,
         action="Resolve the named gate before launching a replacement run",
         error=reasons or "unattended gate cannot be resolved",
-        phase=str(decision.get("phase") or ""),
-        stage=str(decision.get("stage") or ""),
+        phase=reply.said.phase,
+        stage=reply.said.stage,
         run=request.engine_run,
     )
     return _STOP
@@ -429,14 +483,14 @@ def _handle_commit_repair(
     services: WorkflowRunServices,
     state: _DispatchState,
     pool: Any,
-    decision: dict,
+    reply: _Reply,
 ) -> _Step:
     del state
     if pool.active:
         _reap_completions(request, services, pool)
         return _CONTINUE
     try:
-        prepared = RepairFinalizationDecision.model_validate(decision)
+        prepared = RepairFinalizationDecision.model_validate(reply.raw)
     except (TypeError, ValueError) as error:
         logger.error(
             "run %s: invalid repair finalization decision: %s",
@@ -462,13 +516,13 @@ def _handle_commit_repair(
     return _CONTINUE
 
 
-def _handle_commit_result(request, services, state, pool, decision):
+def _handle_commit_result(request, services, state, pool, reply):
     """Finish an accepted result's local publication; no model session is started."""
     del state
     if pool.active:
         _reap_completions(request, services, pool)
         return _CONTINUE
-    services.replay_agent_result(request.project_root, request.scan_run_dir, request.run_id, decision["job_id"])
+    services.replay_agent_result(request.project_root, request.scan_run_dir, request.run_id, reply.said.job_id)
     return _CONTINUE
 
 
@@ -477,11 +531,11 @@ def _handle_run_agent(
     services: WorkflowRunServices,
     state: _DispatchState,
     pool: Any,
-    decision: dict,
+    reply: _Reply,
 ) -> _Step:
     _install_requested_packages(request, services, state)
     try:
-        prepared = PreparedJobDecision.model_validate(decision, context={"expected_run_id": request.run_id})
+        prepared = PreparedJobDecision.model_validate(reply.raw, context={"expected_run_id": request.run_id})
     except (TypeError, ValueError) as error:
         logger.error("run %s: invalid prepared job decision: %s", request.run_id, error)
         services.record_terminal_issue(
@@ -491,20 +545,20 @@ def _handle_run_agent(
             impact=OperatorImpact.AUDIT,
             action="Align the workflow engine and runner execution contracts",
             error=f"invalid prepared job decision: {error}",
-            phase=str(decision.get("phase") or ""),
-            stage=str(decision.get("stage") or ""),
-            job=str(decision.get("job_id") or ""),
+            phase=reply.said.phase,
+            stage=reply.said.stage,
+            job=reply.said.job_id,
             run=request.engine_run,
         )
         return _STOP
-    if request.mode == LaunchMode.ATTENDED:
+    if (handed := _SUPERVISION[request.mode].hand_over(reply.raw)) is not None:
         logger.info(
             "run %s: handing job %s (phase %s) to the operator's session",
             request.run_id,
             prepared.job_id,
             prepared.phase,
         )
-        return _Step(_Action.RETURN, decision)
+        return handed
     submitted = pool.submit(
         job_id=prepared.job_id,
         attempt=prepared.attempt,
@@ -528,7 +582,7 @@ def _handle_run_agent(
     logger.error(
         "run %s: engine handed out job %s that conflicts with active pool state",
         request.run_id,
-        decision.get("job_id"),
+        reply.said.job_id,
     )
     services.record_terminal_issue(
         request.project_root,
@@ -536,10 +590,10 @@ def _handle_run_agent(
         classification=OperatorClassification.ENGINE_DEFECT,
         impact=OperatorImpact.COVERAGE,
         action="Compare the run's session capacity with the jobs its ledger holds as running",
-        error=f"active session pool rejected job {decision.get('job_id')}",
-        phase=str(decision.get("phase") or ""),
-        stage=str(decision.get("stage") or ""),
-        job=str(decision.get("job_id") or ""),
+        error=f"active session pool rejected job {reply.said.job_id}",
+        phase=reply.said.phase,
+        stage=reply.said.stage,
+        job=reply.said.job_id,
         run=request.engine_run,
     )
     return _STOP
@@ -550,20 +604,20 @@ def _handle_other(
     services: WorkflowRunServices,
     state: _DispatchState,
     pool: Any,
-    decision: dict,
+    reply: _Reply,
 ) -> _Step:
     del state
-    if decision.get("call_again"):
+    if reply.said.call_again:
         return _CONTINUE
     if pool.active:
         _reap_completions(request, services, pool)
         return _CONTINUE
-    if request.mode == LaunchMode.ATTENDED:
-        return _Step(_Action.RETURN, decision)
-    if decision.get("wait_reason") in engine_models.TRANSIENT_WAIT_REASONS:
+    if (handed := _SUPERVISION[request.mode].hand_over(reply.raw)) is not None:
+        return handed
+    if reply.said.wait_reason in engine_models.TRANSIENT_WAIT_REASONS:
         threading.Event().wait(max(request.poll_seconds, 0.01))
         return _CONTINUE
-    reasons = "; ".join(decision.get("reasons", ()))
+    reasons = "; ".join(reply.said.reasons)
     logger.error(
         "run %s: workflow cannot progress without an active job: %s",
         request.run_id,
@@ -576,8 +630,8 @@ def _handle_other(
         impact=OperatorImpact.COVERAGE,
         action="Review the durable workflow blocker before launching a replacement run",
         error=reasons or "workflow has no autonomous next action",
-        phase=str(decision.get("phase") or ""),
-        stage=str(decision.get("stage") or ""),
+        phase=reply.said.phase,
+        stage=reply.said.stage,
         run=request.engine_run,
     )
     return _STOP
@@ -649,19 +703,9 @@ def _close_and_settle(
     request: WorkflowRunRequest,
     services: WorkflowRunServices,
 ) -> int | dict:
-    stopped = services.stop_requested(request.spool_dir)
+    stopped = _stop_requested(request, services)
     _close_run(request, services, stopped=stopped)
-    if request.mode == LaunchMode.ATTENDED:
-        return services.terminal_outcome_status(request.scan_run_dir)
-    return services.settle_workflow_run(
-        request.runs_root,
-        request.project_root,
-        request.run_id,
-        request.scan_run_dir,
-        request.spool_dir,
-        stopped=stopped,
-        run=request.engine_run,
-    )
+    return _SUPERVISION[request.mode].settle(request, services, stopped=stopped)
 
 
 def _close_run(

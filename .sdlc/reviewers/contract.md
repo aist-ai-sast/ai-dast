@@ -91,6 +91,11 @@ contract tree for the distinctive nouns and command names the change introduces 
 files — there are over a hundred, and reading them all is not achievable. Report the terms you
 searched for, so the bound of your search is visible.
 
+**A second home that is code.** `R27` in `.sdlc/architecture/system-architecture.md` puts the format of an agent's
+answer in its result model. A contract line that states which field is required, which values it takes, how fields
+depend on each other or what the host refuses is a second statement of it, and a finding even when the two agree. A
+line that says which work produces a value is the contract's own.
+
 ## E6 — Ambiguity that a machine will resolve differently than a human
 
 The base asks whether a requirement is "ambiguous enough to cause someone to build the wrong thing".

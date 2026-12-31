@@ -172,7 +172,7 @@ def test_a_refresh_does_not_erase_the_facts_no_stage_will_establish_again(tmp_pa
         setattr(facts, name, value)
     assert facts.needs_envelope is False
     # An artifact fact that must move, so a refresh that became a no-op is caught by the same case.
-    (runs_dir / run_id / "integration-context.json").write_text('{"request": "waiting"}', encoding="utf-8")
+    (runs_dir / run_id / "integration-context.json").write_text('{"contract_version": "2"}', encoding="utf-8")
 
     callables[engine_mod.REFRESH_ARTIFACT_FACTS](facts)
 

@@ -7,11 +7,12 @@ this module is the fields and their on-disk spellings, and nothing else.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 
 from pydantic import Field
 
-from dastlib.domain.domain_base import ArtifactModel, Flag, Rows, Text, Texts
+from dastlib.domain.domain_base import ArtifactModel, Flag, Rows, Text, Texts, TraitsEnum
 from dastlib.source_archives import SourceArchive
 
 
@@ -103,6 +104,23 @@ class RuntimeSourcePin(ArtifactModel):
     resolved_from: Text = ""
 
 
+@dataclass(frozen=True)
+class UnavailableTraits:
+    #: The whole queue holds until an operator resumes it.
+    holds_the_run: bool
+    #: What the run does, as an operator reads it.
+    effect: str
+
+
+class UnavailablePolicy(TraitsEnum):
+    """What a run does while something its remaining work needs does not answer."""
+
+    traits: UnavailableTraits
+
+    CONTINUE = "continue", UnavailableTraits(holds_the_run=False, effect="The run goes on")
+    PAUSE = "pause", UnavailableTraits(holds_the_run=True, effect="The run waits for an operator")
+
+
 class DependencyReference(ArtifactModel):
     """One entry of a target's `depends_on[]`. Shared by both spec-derived run artifacts."""
 
@@ -110,6 +128,7 @@ class DependencyReference(ArtifactModel):
     why: Text = ""
     optional: Flag = False
     setup: Text = ""
+    on_unavailable: UnavailablePolicy = UnavailablePolicy.CONTINUE
 
 
 class TargetRuntimeContext(ArtifactModel):

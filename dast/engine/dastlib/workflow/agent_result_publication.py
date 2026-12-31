@@ -6,19 +6,16 @@ import collections
 import sqlite3
 
 from dastlib import (
+    kernel as kernel_mod,
     prepared_runbook,
-    run_folder,
     tracker_publication,
 )
 from dastlib.domain import (
-    agent_execution_models,
     check_result_models,
-    runbook_artifact_models,
+    queue_review_models,
 )
 from dastlib.domain.agent_execution_models import SkillAuditPayload
-from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.workflow_models import (
-    AgentContractName,
     EventLevel,
     JobSettlement,
     JobStatus,
@@ -34,7 +31,6 @@ from dastlib.findings import (
 )
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
-    activity_evidence as activity_evidence_mod,
     repair as repair_mod,
     repair_staging as repair_staging_mod,
     teardown as teardown_mod,
@@ -42,9 +38,7 @@ from dastlib.run import (
 from dastlib.run.check_growth import GrowthStore, Turn
 from dastlib.workflow import (
     agent_check_admission as agent_check_admission_mod,
-    agent_input_models as input_models_mod,
     engine_jobs as engine_jobs_mod,
-    queue_review as queue_review_mod,
     relation_admission as relation_admission_mod,
 )
 from dastlib.workflow.agent_result_evidence import (
@@ -55,13 +49,7 @@ from dastlib.workflow.agent_result_evidence import (
     prepare_discovery,
     prepare_verification,
     refresh_production_status,
-    refuse_incomplete_regrade,
-    refuse_unproven_retest,
     reserved_revisions,
-    store_redacted_json,
-    validate_check_payload,
-    validate_report,
-    validate_research_evidence,
 )
 from dastlib.workflow.agent_result_models import (
     AgentResultApplicator,
@@ -111,13 +99,8 @@ def _judged_relations(store, layout, run_id, job, result):
     """`(accepted, refused)` for the result's scope relations, each judged by `relation_admission`, which
     also admits the relations accepted earlier in this same result: a later relation may be seeded from one.
     """
-    available_evidence = activity_evidence_mod.citable(layout.runs_dir, run_id)
     accepted_rows, refused_rows = [], []
     for relation in result.scope_relations:
-        # Integrity, not scope: a relation citing evidence the trail does not hold is a false statement,
-        # so the whole result is refused. A true relation the engagement does not admit is kept as a fact.
-        if fault := activity_evidence_mod.fault(relation.evidence_seqs, available_evidence):
-            raise AgentResultInvalid(f"the scope relation for {relation.asset!r} {fault}")
         try:
             accepted, because = relation_admission_mod.judge_related_asset(
                 layout.runs_dir, run_id, asset=relation.asset, seed=str(relation.seed_asset or ""),
@@ -148,24 +131,17 @@ def _retained_rejections(store, job, result):
             repository=texts.get("repository", ""),
         )
         candidate.job_id = store.agent_job_id({"parent_job_id": job.job_id, "raw_proposal": raw})
-        yield RejectedProposal(proposal=candidate, reason=reason, raw_proposal=raw, recorded_at=store.now())
+        yield RejectedProposal(
+            proposal=candidate, reason=reason, raw_proposal=raw, correctable=True, recorded_at=store.now())
 
 
 def apply_scope_and_jobs(store, run_id, prepared):
     store.add_scope_relations_and_jobs(run_id, prepared)
 
 
-def _prepare_runbook_publication(context, delta, *, require_postcondition=True):
-    current = prepared_runbook.read(context.layout.runs_dir, context.run_id)
-    # Refused for a failed job too: merging would drop one of the two, and nobody would then remove it.
-    problems = tuple(
-        f"resource {name!r} is listed more than once; give each its own key" for name in delta.repeated_resources()
-    )
-    merged = current.merged_with(delta)
-    if require_postcondition:
-        problems += context.store.environment_runbook_problems(context.job, merged, run_id=context.run_id)
-    if problems:
-        raise AgentResultInvalid("the run's runbook would not hold: " + "; ".join(problems))
+def _prepared_runbook(context, payload, _additional_scope):
+    """The run's one record with this job's rows merged into it."""
+    merged = prepared_runbook.read(context.layout.runs_dir, context.run_id).merged_with(payload.runbook)
     # The closer opens this path from its own working directory, so it is stored as the packet spells it.
     rows = [
         row.model_copy(update={"cleanup_runbook": reference})
@@ -173,80 +149,16 @@ def _prepare_runbook_publication(context, delta, *, require_postcondition=True):
         else row
         for row in merged.resources
     ]
-    return PreparedRunbookPublication(
-        merged.model_copy(update={"resources": rows}).model_dump(mode="json"),
-        context.ignored_runbook_fields,
-    )
-
-
-def _prepare_account_runbook(context, payload, *, require_all_available):
-    try:
-        packet = agent_execution_models.AgentExecutionInput.model_validate_json(context.decision.agent_input)
-        assigned = set(input_models_mod.AccountContext.handed(packet, "missing_account_refs") or ())
-    except Exception as error:
-        raise AgentResultInvalid(f"prepared account input is unavailable: {error}") from error
-    identity = packet.identity
-    if (
-        identity.run_id,
-        identity.job_id,
-        identity.attempt,
-        identity.agent_contract,
-    ) != (context.run_id, context.job_id, context.job.attempt, AgentContractName.ACCOUNT_PROVISION):
-        raise AgentResultInvalid("prepared account input identity differs from the held claim")
-    accounts = payload.runbook.of_kind(runbook_artifact_models.ResourceKind.ACCOUNT)
-    assigned_rows = [row for row in accounts if row.resource in assigned]
-    unanswered = sorted(assigned - {row.resource for row in assigned_rows})
-    if unanswered:
-        raise AgentResultInvalid(
-            "every assigned account ref needs a resource row of kind account under that exact ref; missing: "
-            + ", ".join(unanswered)
-        )
-    if require_all_available and any(not row.usable for row in assigned_rows):
-        raise AgentResultInvalid("completed account provisioning requires every ref available")
-    available = activity_evidence_mod.citable(context.layout.runs_dir, context.run_id)
-    unproven = [
-        f"{row.resource} {fault}" for row in assigned_rows
-        if row.usable and (fault := activity_evidence_mod.fault(row.evidence_seqs, available))
-    ]
-    if unproven:
-        raise AgentResultInvalid(
-            "every provisioned account ref needs `evidence_seqs` that prove it: " + "; ".join(unproven)
-        )
-    return _prepare_runbook_publication(
-        context,
-        payload.runbook,
-        require_postcondition=require_all_available,
-    )
-
-
-def _prepared_account(context, payload, _additional_scope):
-    return _prepare_account_runbook(context, payload, require_all_available=True)
-
-
-def _prepared_failed_account(context, payload, _additional_scope):
-    return _prepare_account_runbook(context, payload, require_all_available=False)
+    return PreparedRunbookPublication(merged.model_copy(update={"resources": rows}))
 
 
 def _apply_account(context, _payload, prepared):
-    store_redacted_json(
-        run_folder.runbook_file(context.layout.runs_dir, context.run_id),
-        prepared.payload,
-        context.redactor,
-    )
-    if prepared.ignored_fields:
-        _announce(
-            context,
-            WorkflowOperation.AGENT_RESULT_NORMALIZED,
-            "ignored non-canonical runbook fields: " + ", ".join(prepared.ignored_fields),
-            level=EventLevel.WARN,
-        )
+    prepared_runbook.write(context.layout.runs_dir, context.run_id, prepared.runbook, context.redactor)
     return AppliedContractResult()
 
 
-def _prepared_recon(_context, payload, _additional_scope):
-    recon = payload.recon
-    if not recon.target or not (recon.observations or recon.candidate_surfaces or recon.anomalies):
-        raise AgentResultInvalid("recon result is empty or has no target")
+def _nothing_to_prepare(_context, _payload, _additional_scope):
+    """The answer is stored as its model accepted it."""
 
 
 def _apply_recon(context, payload, _prepared):
@@ -259,29 +171,6 @@ def _apply_recon(context, payload, _prepared):
     return AppliedContractResult()
 
 
-def _prepared_environment(context, payload, _additional_scope):
-    return _prepare_runbook_publication(
-        context,
-        payload.runbook,
-    )
-
-
-def _prepared_failed_environment(context, payload, _additional_scope):
-    return _prepare_runbook_publication(
-        context,
-        payload.runbook,
-        require_postcondition=False,
-    )
-
-
-def _apply_environment(context, payload, _prepared):
-    return _apply_account(context, payload, _prepared)
-
-
-def _prepared_change(_context, payload, _additional_scope):
-    payload.analysis.model_dump(by_alias=True, exclude_unset=True)
-
-
 def _apply_change(context, payload, _prepared):
     artifact_store_mod.store_change_analysis(
         context.layout.runs_dir,
@@ -292,9 +181,8 @@ def _apply_change(context, payload, _prepared):
     return AppliedContractResult()
 
 
-def _prepared_verdicts(context, payload, *, graded=()):
-    """Validate the verdicts and resolve the revisions they replace, before any write."""
-    validate_check_payload(context.layout.runs_dir, context.run_id, context.job, payload.results, graded=graded)
+def _prepared_verdicts(context, payload, _additional_scope):
+    """Resolve the revisions the verdicts replace, before any write."""
     for entry in payload.results:
         try:
             check_publication_mod.validate_check(
@@ -307,26 +195,7 @@ def _prepared_verdicts(context, payload, *, graded=()):
             raise AgentResultRejected(str(error)) from error
         except ValueError as error:
             raise AgentResultInvalid(str(error)) from error
-    return reserved_revisions(context.decision.agent_input, payload.results)
-
-
-def _prepared_check(context, payload, _additional_scope):
-    """The verifier grades what a check confirms, so the check grades only what it leaves open."""
-    return _prepared_verdicts(context, payload, graded=(VerdictStatus.INCONCLUSIVE,))
-
-
-def _prepared_prodval(context, payload, _additional_scope):
-    """The source verdict's grade stands for production unless the re-test states another."""
-    for entry in payload.results:
-        refuse_incomplete_regrade(entry.verdict)
-    return _prepared_verdicts(context, payload)
-
-
-def _prepared_retest(context, payload, _additional_scope):
-    """A re-test closes a finding or says what of it remains, so its answer is held to more than a check's."""
-    for entry in payload.results:
-        refuse_unproven_retest(entry.verdict, entry.decision)
-    return _prepared_verdicts(context, payload, graded=(VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE))
+    return reserved_revisions(context.packet)
 
 
 def _apply_check(context, payload, prepared):
@@ -405,7 +274,7 @@ def _prepared_verify(context, payload, _additional_scope):
         context.job,
         payload,
         context.redactor,
-        context.decision.agent_input,
+        context.packet,
     )
 
 
@@ -426,10 +295,6 @@ def _apply_verify(context, payload, prepared):
         f"(job {context.job_id})",
     )
     return AppliedContractResult()
-
-
-def _prepared_report(context, payload, _additional_scope):
-    validate_report(context.job, payload, context.redactor)
 
 
 def _apply_report_result(context, payload, _prepared):
@@ -480,26 +345,9 @@ def _apply_close(context, _payload, prepared):
 
 
 def _prepared_queue_review(context, payload, _additional_scope):
-    """The answer as it is to be recorded, or every reason it cannot be, for the same session to correct."""
+    """The verdicts that leave a subject to another, as they are to be recorded."""
     results = check_publication_mod.recorded_results(context.layout.runs_dir, context.run_id)
-    packet = agent_execution_models.AgentExecutionInput.model_validate_json(context.decision.agent_input)
-    found = queue_review_mod.faults(
-        payload, results,
-        questions=[row.question for row in input_models_mod.QueueReviewContext.handed(packet, "questions") or ()],
-        verdicts=[row.verdict_id for row in input_models_mod.QueueReviewContext.handed(packet, "verdicts") or ()],
-        job_id=context.job_id,
-    )
-    if found:
-        raise AgentResultInvalid("; ".join(found))
-    ceded = queue_review_mod.ceded_verdicts(payload, results, job_id=context.job_id)
-    for verdict in ceded:
-        results.replace(verdict)
-    try:
-        for verdict in ceded:
-            check_publication_mod.refuse_unusable_cedes(verdict, results)
-    except ValueError as error:
-        raise AgentResultInvalid(str(error)) from error
-    return ceded
+    return queue_review_models.ceded_verdicts(payload, results, job_id=context.job_id)
 
 
 def _apply_queue_review(context, payload, ceded):
@@ -512,7 +360,7 @@ def _apply_queue_review(context, payload, ceded):
     counts = collections.Counter(row.decision for row in payload.questions)
     _announce(
         context, WorkflowOperation.QUEUE_REVIEWED,
-        "queue review: " + ", ".join(f"{counts[name]} {name}" for name in queue_review_mod.QuestionDecision)
+        "queue review: " + ", ".join(f"{counts[name]} {name}" for name in queue_review_models.QuestionDecision)
         + f" question(s); {len(ceded)} verdict(s) leave a finding to another (job {context.job_id})",
     )
     return AppliedContractResult()
@@ -533,17 +381,7 @@ def _apply_skill_audit(context, _payload, ruling):
 
 
 def _prepared_skill_revision(context, payload, _additional_scope):
-    if context.draft_fault:
-        raise AgentResultInvalid(context.draft_fault)
-    growths = GrowthStore(context.layout.runs_dir, context.run_id)
-    if growths.lesson(context.job.skill) is not None and not payload.techniques:
-        raise AgentResultInvalid("`techniques` accounts for nothing the source verdicts of this lesson teach")
-    prepared = payload.model_validate(context.redactor.payload(payload.model_dump(mode="json")))
-    growth = growths.begun(context.job.skill)
-    if growth is not None and growth.turn() == Turn.AUTHOR and (
-            refused := growth.refused_text(prepared.content, prepared.techniques)):
-        raise AgentResultInvalid(refused)
-    return prepared
+    return payload.model_validate(context.redactor.payload(payload.model_dump(mode="json")))
 
 
 def _apply_skill_revision(context, _payload, prepared):
@@ -583,7 +421,7 @@ def _apply_repair(context, _payload, prepared):
         context.job_id,
         context.job.session_attempts.start,
     )
-    store_redacted_json(result_path, settlement, context.redactor)
+    kernel_mod.store_redacted_json(result_path, settlement, context.redactor)
     try:
         context.store.complete(
             context.run_id,
@@ -596,38 +434,34 @@ def _apply_repair(context, _payload, prepared):
     return AppliedContractResult(status=JobStatus.PUBLICATION_PENDING)
 
 
-def _prepared_research(context, payload, _additional_scope):
-    validate_research_evidence(context.layout.runs_dir, context.run_id, payload)
-
-
 def _apply_research(_context, payload, _prepared):
     return AppliedContractResult(
         settlement=JobSettlement(operator_objective_result=payload.model_dump(mode="json")),
     )
 
 
-RECON_APPLICATOR = AgentResultApplicator(_prepared_recon, _apply_recon)
+RECON_APPLICATOR = AgentResultApplicator(_nothing_to_prepare, _apply_recon)
 ACCOUNT_APPLICATOR = AgentResultApplicator(
-    _prepared_account,
+    _prepared_runbook,
     _apply_account,
-    prepare_failed=_prepared_failed_account,
+    prepare_failed=_prepared_runbook,
 )
 ENVIRONMENT_APPLICATOR = AgentResultApplicator(
-    _prepared_environment,
-    _apply_environment,
-    prepare_failed=_prepared_failed_environment,
+    _prepared_runbook,
+    _apply_account,
+    prepare_failed=_prepared_runbook,
 )
-CHANGE_APPLICATOR = AgentResultApplicator(_prepared_change, _apply_change)
-CHECK_APPLICATOR = AgentResultApplicator(_prepared_check, _apply_check)
+CHANGE_APPLICATOR = AgentResultApplicator(_nothing_to_prepare, _apply_change)
+CHECK_APPLICATOR = AgentResultApplicator(_prepared_verdicts, _apply_check)
 DISCOVERY_APPLICATOR = AgentResultApplicator(_prepared_discovery_result, _apply_discovery_result)
 VERIFY_APPLICATOR = AgentResultApplicator(_prepared_verify, _apply_verify)
 #: Every verdict-authoring contract applies through `_apply_check`; what its answer must state is its own.
-PRODVAL_APPLICATOR = AgentResultApplicator(_prepared_prodval, _apply_check)
-RETEST_APPLICATOR = AgentResultApplicator(_prepared_retest, _apply_check)
-REPORT_APPLICATOR = AgentResultApplicator(_prepared_report, _apply_report_result)
+PRODVAL_APPLICATOR = AgentResultApplicator(_prepared_verdicts, _apply_check)
+RETEST_APPLICATOR = AgentResultApplicator(_prepared_verdicts, _apply_check)
+REPORT_APPLICATOR = AgentResultApplicator(_nothing_to_prepare, _apply_report_result)
 CLOSE_APPLICATOR = AgentResultApplicator(prepared_close, _apply_close)
 QUEUE_REVIEW_APPLICATOR = AgentResultApplicator(_prepared_queue_review, _apply_queue_review)
 SKILL_AUDIT_APPLICATOR = AgentResultApplicator(_prepared_skill_audit, _apply_skill_audit)
 SKILL_REVISION_APPLICATOR = AgentResultApplicator(_prepared_skill_revision, _apply_skill_revision)
 REPAIR_APPLICATOR = AgentResultApplicator(_prepared_repair, _apply_repair)
-RESEARCH_APPLICATOR = AgentResultApplicator(_prepared_research, _apply_research)
+RESEARCH_APPLICATOR = AgentResultApplicator(_nothing_to_prepare, _apply_research)

@@ -1,5 +1,6 @@
 ---
-# Raw-socket privileges for SYN scanning and layer-2 sweeps (nmap -sS, masscan, rustscan, arp-scan).
+# Raw-socket privileges for SYN scanning and layer-2 sweeps (nmap -sS, masscan, rustscan, arp-scan)
+# and for capture with tcpdump.
 #
 # File capabilities are opt-in through `grant_rawsocket_caps` (group_vars sets it, with why). They let the
 # tools user — which has no sudo for these — open raw sockets unattended. They take effect only while the
@@ -23,8 +24,7 @@
 
 # dumpcap is `root:wireshark 0754` with cap_net_raw/cap_net_admin only when the package was configured
 # to allow non-root capture; Debian's non-interactive default is not to. So the answer is preseeded and the
-# package reconfigured when it changes, and capture rights then come from the group rather than a new
-# capability on tcpdump.
+# package reconfigured when it changes, and its capture rights come from the group.
 - name: Allow members of the wireshark group to capture
   ansible.builtin.debconf:
     name: wireshark-common

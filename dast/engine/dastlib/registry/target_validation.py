@@ -231,6 +231,11 @@ def _inventory_problems(spec, inventory, launch):
             f"integration: an autonomous run tests default_tier {default_tier!r}, whose scannable stands are "
             f"{', '.join(sorted(scannable)) or 'none'}; the inventory names " + ", ".join(foreign)
         ]
+    if inventory.dynamic is not None and inventory.dynamic.tier != default_tier:
+        return [
+            f"integration: an autonomous run tests default_tier {default_tier!r}; the dynamic inventory resolves a "
+            f"stand of {inventory.dynamic.tier!r}"
+        ]
     if launch.requires_repository():
         bare = [stand.id for stand in inventory.stands or () if not stand.source_commits]
         return [

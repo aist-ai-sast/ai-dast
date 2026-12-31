@@ -17,7 +17,8 @@ class ExecutionPolicy(ArtifactModel):
 
 
 class IntegrationContext(ArtifactModel):
-    """The one per-run store of an integrator's request. An interactive run has none, and reads as an empty one."""
+    """The one per-run store of an integrator's request. An interactive run holds at most what its
+    host recorded."""
 
     contract_version: Text = ""
     run_id: Text = ""
@@ -38,6 +39,14 @@ class IntegrationContext(ArtifactModel):
     #: Added by the host runner. One this engine cannot read states nothing.
     execution_policy: ExecutionPolicy = ExecutionPolicy()
     source_commits: Mapping = {}
+
+    @property
+    def awaits_report(self) -> bool:
+        """Whether an integrator requested this run, and so waits for its report.
+
+        The host records its execution policy here for every run, so the file alone does not say it.
+        """
+        return bool(self.contract_version)
 
     @classmethod
     def read(cls, document: Any) -> Self | None:

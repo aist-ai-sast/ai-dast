@@ -131,12 +131,20 @@ RecordedLeadStatus = Annotated[
 ]
 
 
+#: What a proposed check's scope is, for every answer that proposes one.
+CHECK_SCOPE = "The one host or URL the check works on: an asset's address, not its id, and a route with its host."
+
+
+#: Which check it names, for the same answers.
+CHECK_SKILL = "The check to run, by a name `dast job checks --run <run_id> --job <job_id>` lists."
+
+
 class DiscoveryCheck(Evidenced):
     item: Text = _named_by("item", "check_id", fallback="item")
     status: RecordedLeadStatus = ""
-    check_id: Text = ""
-    skill: Text = ""
-    scope: Text = ""
+    check_id: stated_by(Text) = ""
+    skill: Text = Field(default="", description=CHECK_SKILL)
+    scope: Text = Field(default="", description=CHECK_SCOPE)
     repository: Text = Field(
         default="", description="The one of `target.source_repositories` a source-reading lead reads.",
     )
@@ -311,7 +319,9 @@ class CleanupRow(ArtifactModel):
     """The outcome of closing one resource. What the resource is stays in the run's runbook."""
 
     resource: Text = Field(default="", description="The key the packet's `resources` row names it by.")
-    ownership_verified: Flag = False
+    ownership_verified: Flag = Field(
+        default=False, description="Whether the run's marker was read on the resource again before it was removed. "
+        "Required of `cleaned`.")
     action: Text = ""
     outcome: RecordedDisposition = Field(
         default="", description="cleaned: run-owned resource removed and its absence verified. "
@@ -326,10 +336,10 @@ class CleanupRow(ArtifactModel):
         default="", description="For a cloud resource, the provider account that owns it (an AWS account id), "
         "as observed rather than assumed. The host names the access a person needs from it.",
     )
-    detail: Text = ""
+    detail: Text = Field(default="", description="Required of `unverified`: what blocked the removal.")
     evidence_seqs: EvidenceSeqs = Field(
-        default=[], description="The activity sequences this closing attempt recorded for the resource: the "
-        "marker check, the removal and the post-check, or the access it tried.",
+        default=[], description="Required of `cleaned` and `unverified`: the activity sequences this closing attempt "
+        "recorded for the resource: the marker check, the removal and the post-check, or the access it tried.",
     )
 
 
@@ -338,7 +348,8 @@ class CleanupReport(ArtifactModel):
 
     #: Every row kept, not the tolerant `Rows`: a row it would drop is one the ledger then reads as
     #: having no outcome, which is a different failure from the one the closer made.
-    resources: list[CleanupRow] = []
+    resources: list[CleanupRow] = Field(
+        default=[], description="One row for each entry of the packet's `resources`, and no other.")
 
     @model_validator(mode="after")
     def _each_resource_named_once(self):
@@ -358,12 +369,9 @@ class CleanupReport(ArtifactModel):
 
 
 class RecordedCleanupRow(CleanupRow):
-    """One outcome as the host keeps it: the closing attempt whose evidence proves it, and the id it was settled for.
+    """One outcome as the host keeps it: the closing attempt whose evidence proves it, and the id it was settled for."""
 
-    Attempt zero is a row an earlier engine wrote: the attempt that wrote its record settled it.
-    """
-
-    attempt: StrictInt = 0
+    attempt: StrictInt
     resource_id: Text = ""
 
 

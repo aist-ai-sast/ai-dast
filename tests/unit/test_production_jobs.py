@@ -104,8 +104,8 @@ def test_the_schema_a_job_is_handed_offers_the_one_verdict_it_owes(run):
     """The host refuses two rows for one owed verdict, and each refusal counts against the job's attempts."""
     schema = _invocation(run).result_schema
 
-    assert schema["$defs"]["AuthoredCheckResult"]["properties"]["check_id"]["enum"] == ["PRODVAL-AUTHZ"]
-    assert schema["$defs"]["CheckPayload"]["properties"]["results"]["maxItems"] == 1
+    assert schema["$defs"]["ProdvalCheckResult"]["properties"]["check_id"]["enum"] == ["PRODVAL-AUTHZ"]
+    assert schema["$defs"]["ProdvalPayload"]["properties"]["results"]["maxItems"] == 1
 
 
 def test_a_production_job_is_told_production_s_environment_and_never_the_tested_stand_s(run):

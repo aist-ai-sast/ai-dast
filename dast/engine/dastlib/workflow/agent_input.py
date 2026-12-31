@@ -150,6 +150,7 @@ def build_agent_invocation(
         projection_factory=context_mod._Projection,
         contract_for=contract_for,
         recovery_context=context_mod._recovery_context,
+        asked_again=context_mod._asked_again,
         callback_facts=_callback_facts,
         job_work_dir=_job_work_dir,
         job_draft=_job_draft,

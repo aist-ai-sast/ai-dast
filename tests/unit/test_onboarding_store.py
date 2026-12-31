@@ -222,6 +222,19 @@ def test_new_input_during_research_is_processed_before_proposal_can_be_approved(
     assert store.get("a", task.id) == revised
 
 
+@pytest.mark.parametrize("state", [
+    OnboardingState.PUBLISHED, OnboardingState.PUBLISHING, OnboardingState.DELETING])
+def test_a_task_with_nothing_left_to_stop_refuses_a_cancellation(tmp_path, state):
+    store = _store(tmp_path)
+    task = store.create("a", "create", _request())
+    with store._transaction() as connection:
+        store._write(connection, task.model_copy(update={"state": state}))
+
+    with pytest.raises(OnboardingConflict):
+        store.cancel("a", task.id, "cancel", expected_revision=task.revision)
+    assert store.get("a", task.id).state == state
+
+
 def test_expired_worker_and_cancelled_worker_cannot_publish_a_response(tmp_path):
     clock = [100]
     store = _store(tmp_path, now=lambda: clock[0])

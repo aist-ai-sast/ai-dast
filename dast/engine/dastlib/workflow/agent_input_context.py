@@ -25,12 +25,13 @@ from dastlib.domain import (
 from dastlib.domain.launch_models import RunPreparation, WorkflowLaunch
 from dastlib.domain.workflow_models import (
     SESSION_OPEN_JOB_STATUSES,
+    AttemptOutcome,
     JobLedger,
     JobPurpose,
     may_have_external_side_effects,
 )
 from dastlib.layout import document_reference
-from dastlib.registry.target_bundles import reviewed_document_roots
+from dastlib.registry.target_bundles import document_path, reviewed_document_roots
 from dastlib.run.activity_writer import ActivityEvidence
 from dastlib.source_archives import archive_path, materialize_source_archive
 from dastlib.workflow import check_namespace, job_refusals as job_refusals_mod, skill_arguments
@@ -309,6 +310,17 @@ def _recovery_context(projection, job):
     )
 
 
+def _asked_again(job):
+    """Why this job is asked for again after it ended, or None.
+
+    A handout that failed since leaves its own record in the packet, so the reason is no longer all that is new.
+    """
+    why = job.asked_again
+    if why is None or job.attempt_outcome(job.attempt - 1) is AttemptOutcome.ACCEPTED:
+        return why
+    return why.model_copy(update={"is_all_that_is_new": False})
+
+
 def _prior_refusals(projection, job):
     """Each refusal this job collected, read through the boundary by the log's one reader."""
     path = run_folder.workflow_refusals_file(projection.runs_dir, projection.run_id, job.job_id)
@@ -569,9 +581,7 @@ def _prepared_runbooks(p, *, references=(), generic=()):
     paths = {os.path.realpath(os.path.join(shared_root, value)) for value in generic if str(value).strip()}
     for reference in references:
         if str(reference).strip():
-            path = (manifest.runbook_path(current_target, str(reference)) if manifest is not None
-                    else os.path.join(current_target, str(reference)))
-            paths.add(os.path.realpath(path))
+            paths.add(document_path(current_target, reference, manifest))
     if manifest is not None and any(str(reference).strip() for reference in references):
         # Approved procedures can link supporting documents. The bundle manifest owns that
         # closed document set; interpreting Markdown links remains the researcher's work.

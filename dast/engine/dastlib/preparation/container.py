@@ -18,6 +18,10 @@ from dastlib.preparation.container_models import (
 from dastlib.preparation.models import PreparationReceipt, PreparationSettings
 from dastlib.run import memory_kills, session_processes
 
+
+class OperationDeadlineReached(TimeoutError):
+    """The host stopped waiting for a container command, whose outcome it then does not know."""
+
 _IMAGE_INSPECTION = TypeAdapter(tuple[ObjectInspection], config=ConfigDict(hide_input_in_errors=True))
 _CONTAINER_INSPECTION = TypeAdapter(tuple[ContainerInspection], config=ConfigDict(hide_input_in_errors=True))
 
@@ -135,9 +139,8 @@ class ContainerExecutor:
         arguments.extend((receipt.image_id, *request.argv[1:]))
         self.command(*arguments)
 
-    def wait(self, receipt: PreparationReceipt, request, profile, *, guard, save):
-        limits = [limit for limit in (request.timeout_seconds, profile.maximum_seconds) if limit is not None]
-        maximum = min(limits) if limits else None
+    def wait(self, receipt: PreparationReceipt, intent, *, guard, save):
+        maximum = intent.longest_seconds
         while True:
             guard()
             container = self._owned(receipt)
@@ -223,7 +226,7 @@ class ContainerExecutor:
                     if failures:
                         raise failures[0]
                     if deadline is not None and time.time() >= deadline:
-                        raise TimeoutError("container operation reached its configured deadline")
+                        raise OperationDeadlineReached("container operation reached its configured deadline")
                     try:
                         process.wait(timeout=self.settings.poll_seconds)
                     except subprocess.TimeoutExpired:

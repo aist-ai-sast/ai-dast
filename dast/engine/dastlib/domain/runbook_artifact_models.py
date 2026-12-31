@@ -9,9 +9,9 @@ from typing import Annotated, Any
 from pydantic import BeforeValidator, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from dastlib.domain.domain_base import ArtifactModel, Bullets, EvidenceSeqs, Mapping, Rows, Text
+from dastlib.domain.domain_base import ArtifactModel, Bullets, EvidenceSeqs, Flag, Mapping, Rows, Text
 from dastlib.domain.resource_vocabulary import ResourceKind as ResourceKind, ResourceStatus as ResourceStatus
-from dastlib.domain.target_context_models import EnvRules
+from dastlib.domain.target_context_models import DependencyReference, EnvRules
 
 
 class ResourceState(ArtifactModel):
@@ -54,20 +54,42 @@ class ResourceState(ArtifactModel):
 
 
 class PreparedResource(ResourceState):
-    """One resource with what the closer needs to prove ownership and remove it."""
+    """One resource with what the host needs to tell that it serves and the closer needs to remove it."""
 
-    ownership_marker: Text = Field(default="", description="The run's marker on a resource this run created.")
+    alive_command: Text = Field(
+        default="", description="Required of a dependency not marked `optional`: one shell command that exits 0 while "
+        "it serves and non-zero once it does not. The host runs it when a `completed` answer names the dependency "
+        "usable, and before later jobs. It reads only, ends by itself and holds no credential value.",
+    )
+    ownership_marker: Text = Field(
+        default="", description="The run's marker on a resource this run created, which has to have one.",
+    )
     cleanup_runbook: Text = Field(
-        default="", description="Exact path of the reviewed Markdown procedure that removes a resource this run "
-        "created, as listed in the prepared documents. No prose, commands or heading suffix.",
+        default="", description="Required of a resource this run created: the path of the existing reviewed Markdown "
+        "document by which it is removed. That is a document your packet lists, the one a dependency was set up by "
+        "included, or another below the same target or shared-runbook directory. The path alone.",
     )
 
     #: The key a later resource took over from this one. The host writes it, so no author is offered it.
     replaced_by: SkipJsonSchema[Text] = ""
+    #: Set while a resource its preparation answered for does not serve. The host writes it, and a later answer about
+    #: the resource settles it.
+    stopped: SkipJsonSchema[Flag] = False
 
     def for_checks(self) -> ResourceState:
-        """This resource without its cleanup fields, which only the closer acts on."""
+        """This resource as a check sees it, without the host's and the closer's fields."""
         return ResourceState.model_validate(self.model_dump(mode="json", include=set(ResourceState.model_fields)))
+
+    def fell(self) -> PreparedResource:
+        """This resource as the host found it: prepared, and serving no more."""
+        return self.model_copy(update={
+            "status": ResourceStatus.UNAVAILABLE, "stopped": True,
+            "detail": f"It stopped serving after it was prepared. Before that: {self.detail}"})
+
+    def returned(self) -> PreparedResource:
+        """This resource serving again without a job that repaired it."""
+        return self.model_copy(update={
+            "status": ResourceStatus.READY, "stopped": False, "detail": f"It serves again. Before that: {self.detail}"})
 
     @property
     def never_existed(self) -> bool:
@@ -92,7 +114,7 @@ class PreparedResource(ResourceState):
         that never yielded an id is only an attempt, so a job that finds nothing there may say so. Being
         replaced is the host's to say, so a report of the same resource leaves that as it was.
         """
-        update = update.model_copy(update={"replaced_by": self.replaced_by})
+        update = update.model_copy(update={"replaced_by": self.replaced_by, "stopped": False})
         nothing_came_of_it = self.created_this_run and not self.resource_id and update.never_existed
         if self.never_existed or nothing_came_of_it:
             return update
@@ -102,6 +124,7 @@ class PreparedResource(ResourceState):
             "ownership_marker": self.ownership_marker or update.ownership_marker,
             # The procedure proves nothing about ownership, so a corrected path replaces a wrong one.
             "cleanup_runbook": update.cleanup_runbook or self.cleanup_runbook,
+            "alive_command": update.alive_command or self.alive_command,
         })
 
 
@@ -130,7 +153,10 @@ class RunbookArtifact(ArtifactModel):
         "of a built artifact. The key is the argument name. Never a credential value.",
     )
     spec_edits: Bullets = Field(default=[], description="Corrections the target spec needs, one sentence each.")
-    notes: Bullets = Field(default=[], description="Facts for later phases that belong to no resource.")
+    notes: Bullets = Field(
+        default=[], description="Facts for later phases that belong to no resource. A preparation that needed nothing "
+        "says here what it inspected and why.",
+    )
 
     def of_kind(self, *kinds: ResourceKind) -> tuple[PreparedResource, ...]:
         return tuple(row for row in self.resources if row.kind in kinds)
@@ -154,20 +180,28 @@ class RunbookArtifact(ArtifactModel):
         return tuple(dict.fromkeys(repeated))
 
     def problems_when_prepared(
-        self, *, env_rules: str, dependencies: Iterable[str], is_cleanup_document: Callable[[str], bool],
+        self, *, env_rules: str, dependencies: Iterable[DependencyReference],
+        is_cleanup_document: Callable[[str], bool],
     ) -> tuple[str, ...]:
         """Everything a finished preparation still owes, so the one correction a session is given answers all of it.
 
-        The caller supplies the facts of the run: its rules, the dependencies it declared, and whether a path
-        names a reviewed document the closer can open.
+        The caller supplies the facts of the run: its rules, the dependencies the preparation answers for, and
+        whether a path names a reviewed document the closer can open.
         """
-        problems = [f"resource {name!r} is listed more than once" for name in self.repeated_resources()]
+        problems = []
         if not (self.resources or self.values or self.notes):
             problems.append("an empty preparation must state in `notes` what was inspected and why nothing was needed")
         recorded = {row.resource for row in self.of_kind(ResourceKind.DEPENDENCY)}
+        dependencies = tuple(dependencies)
+        required = {row.target for row in dependencies if not row.optional}
         problems.extend(
             f"dependency {name!r} needs a resource row of kind dependency under that exact key"
-            for name in dict.fromkeys(dependencies) if name not in recorded
+            for name in dict.fromkeys(row.target for row in dependencies) if name not in recorded
+        )
+        problems.extend(
+            f"dependency {row.resource!r}: alive_command must state how the host can tell that it serves"
+            for row in self.of_kind(ResourceKind.DEPENDENCY)
+            if row.resource in required and not row.alive_command.strip()
         )
         problems.extend(
             f"resource {row.resource!r}: detail must state why it is unavailable"
@@ -179,16 +213,16 @@ class RunbookArtifact(ArtifactModel):
                 problems.extend(_missing_for_removal(row, is_cleanup_document))
         return tuple(problems)
 
-    @classmethod
-    def accepted_fields(cls) -> frozenset[str]:
-        """Every top-level field a runbook is read from."""
-        return frozenset(cls.model_fields)
+    def with_resource(self, resource: PreparedResource) -> RunbookArtifact:
+        """This record with the host's own state of one resource it holds."""
+        return self.model_copy(update={
+            "resources": [resource if row.resource == resource.resource else row for row in self.resources]})
 
     def merged_with(self, update: RunbookArtifact) -> RunbookArtifact:
         """This record with a later job's delta applied; no resource the run created ever leaves it."""
         rows = {row.resource: row for row in self.resources}
         for row in update.resources:
-            _record(rows, row.model_copy(update={"replaced_by": ""}))
+            _record(rows, row.model_copy(update={"replaced_by": "", "stopped": False}))
         return RunbookArtifact(
             resources=list(rows.values()),
             values={**self.values, **update.values},

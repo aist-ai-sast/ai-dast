@@ -1,5 +1,6 @@
 import pytest
 from dastlib.domain import agent_execution_models, finding_models as finding_models_mod
+from dastlib.domain.answer_schema import closed_json_schema
 from dastlib.findings import aist_validation
 from jsonschema import Draft202012Validator
 
@@ -230,7 +231,7 @@ def test_authored_schema_and_publication_accept_the_same_finding(kind, fields, a
     finding = (_finding if kind == "curated" else _inconclusive)(**fields)
     payload_model = (agent_execution_models.CuratedReportPayload if kind == "curated"
                      else agent_execution_models.InconclusiveReportPayload)
-    schema = agent_execution_models.closed_json_schema(payload_model)
+    schema = closed_json_schema(payload_model)
     output = {"kind": kind, "finding": finding.model_dump(mode="json")}
     assert Draft202012Validator(schema).is_valid(output) is accepted
     assert (not finding_models_mod.integration_signal_errors(finding)) is accepted

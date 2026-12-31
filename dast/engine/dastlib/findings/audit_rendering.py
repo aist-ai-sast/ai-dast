@@ -250,15 +250,6 @@ def render_assessment(assessment, *, runs_dir):
         f"downgraded to UNVERIFIED: {len(assessment.downgraded_rows)} | "
         f"not-tested: {assessment.not_tested_count}"
     )
-    if assessment.annotation_error:
-        print(f"  (could not derive this run's asset annotation: {assessment.annotation_error})")
-    if assessment.annotated_rows and not assessment.named_assets and assessment.requirements.assets_named:
-        print(
-            f"  ASSET-ANNOTATION EMPTY: {assessment.annotated_rows} logged command(s) named none of this "
-            "target's assets. On a target whose verdicts must name an asset, that points at an unpopulated "
-            "discovery pool rather than at unprobed checks — every asset-scoped verdict below falls back to "
-            "its recorder's own probes."
-        )
     _print_run_economy(runs_dir, assessment.run_id)
     if assessment.exploration_metrics:
         _print_exploration_summary(assessment.exploration_metrics)

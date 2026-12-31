@@ -11,8 +11,6 @@ the whole verdict.
 
 ## Questions
 
-Answer every entry of `questions` once.
-
 - Choose `duplicate` or `answered` only for the same question: the same behaviour, principal and place. A shared
   endpoint, skill or class of defect does not make two questions the same.
 - Before `answered`, open the verdict and find the sentence that settles this exact question; `settled_by` is that
@@ -25,7 +23,7 @@ Answer every entry of `questions` once.
 
 ## Verdicts
 
-Answer every entry of `verdicts` once. A verdict answers a whole checklist item and usually carries several subjects:
+A verdict answers a whole checklist item and usually carries several subjects:
 defects it proved, leads it could not settle and points it cleared. A reader of the reports must meet each defect or
 lead once, so relate single subjects, never whole verdicts.
 

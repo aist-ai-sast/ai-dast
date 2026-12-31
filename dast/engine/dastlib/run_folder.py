@@ -232,18 +232,6 @@ def activity_log_file(runs_dir, run_id):
     return run_file(runs_dir, run_id, "activity.jsonl")
 
 
-def command_assets_file(runs_dir, run_id):
-    """Which of the target's assets each logged command named, one `{seq, assets}` line per logged row.
-
-    Beside the command trail rather than inside it: the trail is ground truth for what happened, and an answer
-    derived from it afterwards must stay distinguishable from what was recorded live.
-
-    Replaced whole on each derivation, never appended. `run/command_assets.py` derives it and owns that
-    discipline, including why appending would double the seqs credited to an asset.
-    """
-    return artifact_file(runs_dir, run_id, "command-assets.jsonl")
-
-
 def activity_lock_file(runs_dir, run_id):
     """The lock every appender to the activity trail holds, so two writers cannot interleave a line."""
     return run_file(runs_dir, run_id, ".activity.lock")
@@ -376,6 +364,13 @@ STOP_SENTINEL_FILENAME = ".stop-requested"
 def stop_requested(runs_dir, run_id):
     """Whether this run was asked to stop."""
     return os.path.exists(stop_sentinel_file(runs_dir, run_id))
+
+
+def write_stop_marker(path):
+    """Leave the marker a run's session and its runner stop on, creating the folder that holds it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("stop requested\n")
 
 
 def stop_sentinel_file(runs_dir, run_id):
@@ -554,7 +549,6 @@ RUN_ARTIFACTS = (
     RunArtifact("check_results.json", check_results_file, ArtifactKind.JSON, content_query=True),
     RunArtifact(DECISIONS_FILE, decisions_file, ArtifactKind.JSON, content_query=True),
     RunArtifact("activity.jsonl", activity_log_file, ArtifactKind.JSONL, content_query=True),
-    RunArtifact("artifacts/command-assets.jsonl", command_assets_file, ArtifactKind.JSONL),
     RunArtifact("phase-timeline.jsonl", phase_timeline_file, ArtifactKind.JSONL),
     RunArtifact("token-usage.json", token_usage_file, ArtifactKind.JSON),
     RunArtifact("integration-context.json", integration_context_file, ArtifactKind.JSON),

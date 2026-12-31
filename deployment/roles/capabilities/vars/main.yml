@@ -9,5 +9,7 @@ capabilities_rawsocket_grants:
   - { path: /usr/bin/masscan, cap: "cap_net_admin=eip" }
   - { path: /usr/bin/rustscan, cap: "cap_net_raw=eip" }
   - { path: /usr/bin/rustscan, cap: "cap_net_admin=eip" }
+  - { path: /usr/bin/tcpdump, cap: "cap_net_raw=eip" }
+  - { path: /usr/bin/tcpdump, cap: "cap_net_admin=eip" }
   # arp-scan only needs to send and receive raw frames.
   - { path: /usr/sbin/arp-scan, cap: "cap_net_raw=ep" }

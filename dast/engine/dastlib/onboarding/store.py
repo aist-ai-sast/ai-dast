@@ -692,10 +692,8 @@ class OnboardingStore:
 
     def cancel(self, owner, task_id, request_id, *, expected_revision):
         def change(task):
-            if task.state == OnboardingState.PUBLISHING:
-                raise OnboardingConflict("publication must settle before cancellation")
-            if task.state in {OnboardingState.DELETING, OnboardingState.DELETED}:
-                raise OnboardingConflict("task deletion is already in progress")
+            if not task.cancellable:
+                raise OnboardingConflict(f"a task that is {task.state} cannot be cancelled")
             task.state = OnboardingState.CANCELLED
             self._settle_report(task)
             task.lease_token = ""

@@ -390,7 +390,7 @@ def test_run_files_answers_what_the_run_has_produced_without_listing_the_folder(
 def test_every_listed_artifact_is_addressable_by_the_name_it_prints(isolated_dast, capsys):
     """`--name` is a machine-matched key: a caller narrows with a name it read out of the listing.
 
-    A row whose printed name is not its path — `command-assets.jsonl` for a file under `artifacts/` — is a
+    A row whose printed name is not its path — `discovery.json` for a file under `artifacts/` — is a
     name the engine prints and then refuses, and the caller has no way to tell which spelling is meant.
 
     Every name, because the claim is over the whole listing rather than a representative; and through the

@@ -34,23 +34,17 @@ they say about the defect and its fix is a claim to check.
     what stopped it. The defect may still be there.
 - Work on this finding only. An unrelated defect is out of scope: do not test it or report it.
 
-List in `retested_addresses` every address you were to check, once, as scheme, host and port, with its own `status`:
-`safe`, `vuln` or `inconclusive`. One you could not test is `inconclusive`; only what `note` leaves out is not listed.
-Then settle the one assigned verdict for the finding as a whole. It is `vuln` when one of those addresses is, otherwise
-`inconclusive` when one of them is, and `safe` only when every one is:
+List in `retested_addresses` every address you were to check. One you could not test is `inconclusive`; only what `note`
+leaves out is not listed. Then settle the one assigned verdict for the finding as a whole:
 
-- `safe`: the defect is gone, the positive control passed, and the other ways to the same defect were tried. It
-  needs a decision trace like a `vuln` does, showing the control and what now refuses the attack.
+- `safe`: the defect is gone, the positive control passed, and the other ways to the same defect were tried.
+  Its decision trace shows the control and what now refuses the attack.
 - `vuln` with `fixed_part` stating what no longer works: at least one host, route or role the report names, or one that
   gave the same access, is now refused, and at least one other still works. `reasoning` states what remains and how
   it is reached.
 - `vuln` with `fixed_part` blank: every other case where the defect still works, including the reported request
   refused while a rewritten form of the same request succeeds.
-- `inconclusive`: the test could not run or its control failed. Name the exact missing fact, account or access in
-  `blocking_precondition`.
-
-Grade what is still open in `severity`: for a `vuln`, what still works, with the CVSS 3.1 vector and score; for an
-`inconclusive`, the reported label unless the evidence changes it.
+- `inconclusive`: the test could not run or its control failed. Keep the reported grade unless the evidence changes it.
 
 `reasoning` becomes the comment on the finding. Its reader has not seen this run, and must be able to run the check
 from the comment alone and tell from what comes back whether the defect is fixed. Write it in plain words, as Markdown:

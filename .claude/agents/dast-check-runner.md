@@ -35,20 +35,9 @@ the assigned surface.
   read what arrived with `dast oob poll`; the `oob-callback` reference states how.
 - A poll that reports the channel was unusable means nothing was tested, so that claim is `inconclusive`
   naming the channel.
-- Return one verdict per assigned row/item. A `vuln` result includes an authored decision trace and real
-  evidence sequences. A worked lead blocked on a named missing artifact is `inconclusive`.
-- An `inconclusive` verdict names that artifact in `blocking_precondition`, for the operator who will supply it. The
-  finding's report shows it as you wrote it.
-- Grade an `inconclusive` verdict in `severity`. The verifier grades a `vuln`. For `prodval`, leave `severity` out while
-  the source verdict's grade holds on production too; when the defect works there with another impact, state the grade
-  it has there, with its CVSS 3.1 vector and score.
+- A worked lead blocked on a named missing artifact is `inconclusive`. Write `blocking_precondition` for the operator
+  who will supply that artifact: the finding's report shows it as you wrote it.
 - A variant of an assigned claim is part of that claim's verdict, so investigate it before calling the verdict
   complete. A separate asset, item or claim is `new_jobs`; a proved related asset is `scope_relations`.
-- Do not execute a returned child job inside this claim. Once every assigned verdict and its evidence/decision
-  are complete, return — so a finished result is not held in memory while adjacent work consumes the rest of
-  this one-shot process.
-- For `prodval`, the `item` is the assigned `inputs` item, exactly. The run reads your answer at
-  `(check_id, item, target)`, and the check id and target are the ones your `assignment.result_slots`
-  entry already carries — take them from it rather than composing them, as every result does. An item
-  you relabel is refused where you hear it, because a relabelled row satisfies no required output and
-  the job would otherwise be accepted and then unable to complete.
+- Do not execute a returned child job inside this claim. Return once every assigned verdict and its evidence are
+  complete.

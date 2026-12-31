@@ -131,5 +131,5 @@ def no_such_check_reason(skill: str) -> str:
     return (
         f"no check skill named `{skill}`: a plan row's skill is invoked as "
         f"`/{COMMAND_NAMESPACE}:{skill}`, and `{os.path.join(*COMMAND_ROOT, COMMAND_NAMESPACE)}/` "
-        f"holds no such file"
+        f"holds no such file; `dast job checks --run <run_id> --job <job_id>` lists the names it holds"
     )

@@ -119,9 +119,8 @@ class RunPolicy(BaseModel):
     has one answer rather than one per reader. `registered` is what the gateway stored; `assumed` are
     the fields admission filled from `DEFAULT_POLICY` rather than from the integrator.
 
-    `carried` distinguishes a run with a readable context from one whose policy is empty: the second is
-    a policy that declined, and read as one, absence becomes permission. A context this engine cannot
-    read as a mapping is carried by nobody and answers like an absent one.
+    `carried` distinguishes a run an integrator requested from one whose policy is empty: the second is
+    a policy that declined, and read as one, absence becomes permission.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -136,7 +135,7 @@ class RunPolicy(BaseModel):
         if context is None:
             return cls()
         return cls(
-            carried=True,
+            carried=context.awaits_report,
             registered=without_retired_keys(context.autonomous_policy),
             assumed=tuple(
                 (str(pair[0]), str(pair[1]))

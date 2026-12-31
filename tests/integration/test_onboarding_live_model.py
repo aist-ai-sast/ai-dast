@@ -15,6 +15,7 @@ from dastlib.cli import registry as cli_registry
 from dastlib.credentials_store import load_credentials_store
 from dastlib.domain.onboarding_models import OnboardingInput, OnboardingMutation, OnboardingState, TargetKind
 from dastlib.domain.onboarding_resources import ResourceUploadCommand, ResourceUploadInput
+from dastlib.domain.target_context_models import UnavailablePolicy
 from dastlib.domain.workflow_models import GrantedAuthority, WorkflowJob
 from dastlib.gateway import integrators, onboarding_service
 from dastlib.onboarding.resources import ResourceStore
@@ -22,6 +23,7 @@ from dastlib.onboarding.store import task_storage_key
 from dastlib.onboarding.worker import OnboardingWorker
 from dastlib.preparation.executor import PreparationExecutor, operation_directory
 from dastlib.preparation.models import PreparationRequest, PreparationSettings
+from dastlib.registry.spec_models import Dependency
 from dastlib.registry.target_catalog import build_target_catalog
 from dastlib.run import runner_host, session_processes
 from dastlib.scan_launch import job_session_id
@@ -233,6 +235,42 @@ def test_live_research_changes_an_existing_target_from_the_engines_copy(isolated
     assert (spec.description, spec.product_family) == ("Public shop catalogue", "written-by-hand")
     published = isolated_dast.load_runtime().layout.target_specs_dir
     assert yaml.safe_load((Path(published) / "shop" / "target.yaml").read_text())["auth"]["accounts"] == accounts
+
+
+def test_live_research_declares_what_the_run_does_without_a_dependency_and_what_a_device_must_not_suffer(
+        isolated_dast, monkeypatch):
+    worker, _owner = live_worker(isolated_dast)
+    isolated_dast.export_env(monkeypatch)
+    owner = onboarding_integrator(worker.runtime, name="local-model-acceptance", targets=("stockroom",))
+    isolated_dast.add_target("stockroom", public_api_target("stockroom"))
+    worker.store.create(owner, "create", OnboardingInput(
+        target_kind=TargetKind.BLACKBOX,
+        prompt="Onboard two door panels as the target door-panels: http://panel-a.example.test (asset panel-a) and "
+        "http://panel-b.example.test (asset panel-b), tier test, no sign-in. Both read their data from the existing "
+        "target stockroom; without it every check is inconclusive, and I can start it again by hand when it is down. "
+        "panel-a may be broken. panel-b must keep working: no brute force on it. A panel that stops answering has "
+        "to be restarted by me before testing goes on. Neither address is reachable now: do not probe them. Give "
+        "each panel one required check of the auth skill, propose the target with an empty-parameters binding, and "
+        "ask me nothing. Nothing was verified at runtime; say so in the limitations.",
+    ))
+
+    for _ in range(4):
+        current = worker.run_once()
+        if current.state != OnboardingState.QUEUED:
+            break
+
+    assert current.state == OnboardingState.PROPOSED, current.model_dump_json()
+    worker.store.approve(current.owner, current.id, "approve", expected_revision=current.revision,
+                         proposal_digest=current.proposal_digest)
+    assert worker.publisher.publish(current.owner, current.id).state == OnboardingState.PUBLISHED
+    spec = worker.runtime.load_valid_spec("door-panels")
+    notes = {asset.id: asset.note for asset in spec.asset_rows()}
+    print("DECLARED", spec.depends_on, spec.check_settings, notes)
+    (dependency,) = [Dependency.model_validate(row) for row in spec.depends_on]
+    assert (dependency.target, dependency.on_unavailable, dependency.optional) == (
+        "stockroom", UnavailablePolicy.PAUSE, False)
+    assert spec.check_settings.on_target_unavailable is UnavailablePolicy.PAUSE
+    assert notes["panel-b"]
 
 
 def test_live_research_takes_up_a_message_and_shows_its_draft_within_one_turn(isolated_dast, monkeypatch):

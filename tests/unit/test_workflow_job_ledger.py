@@ -17,6 +17,7 @@ from dastlib.domain.workflow_models import (
     ValidationRequirement,
     WorkflowJob as _WorkflowJob,
 )
+from dastlib.findings import check_publication
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import metrics as metrics_mod
 from dastlib.secret_scrub import ProjectRedactor
@@ -558,6 +559,7 @@ def test_queue_jobs_close_only_after_their_owned_durable_result_exists(tmp_path,
     (verify_dir / "AUTHZ.json").write_text(
         json.dumps(
             {
+                "source_verdict_id": next(iter(jobs.values())).source_verdict_id,
                 "item": item,
                 "verdict": "CONFIRMED",
                 "decisive_evidence": "HTTP 200",
@@ -1080,7 +1082,7 @@ def test_same_exact_item_on_two_assets_keeps_two_item_owned_queue_jobs(tmp_path)
     assert all(job.inputs == ["Forged role header reaches an admin action"] for job in jobs)
 
 
-def test_same_item_verification_requires_target_only_for_the_ambiguous_assets(tmp_path):
+def test_a_ruling_on_another_verdict_of_the_same_item_does_not_close_the_job(tmp_path):
     runs_dir, run_id = _runs(tmp_path)
     store = _store(runs_dir)
     item = "Forged role header reaches an admin action"
@@ -1097,13 +1099,16 @@ def test_same_item_verification_requires_target_only_for_the_ambiguous_assets(tm
     verify_dir = runs_dir / run_id / "artifacts" / "verify"
     verify_dir.mkdir(parents=True)
     artifact = verify_dir / f"{job.job_id}.json"
-    artifact.write_text(json.dumps({"item": item, "verdict": "CONFIRMED"}), encoding="utf-8")
+    other = next(row.identity for row in check_publication.recorded_results(str(runs_dir), run_id).rows
+                 if row.target == "admin.example.test")
+    artifact.write_text(
+        json.dumps({"source_verdict_id": other, "item": item, "verdict": "CONFIRMED"}), encoding="utf-8")
 
     with pytest.raises(JobInvalid, match="verification:inputs"):
         store.complete(run_id, job.job_id, claim.claim_token, {"outcome": "settled"})
 
     artifact.write_text(
-        json.dumps({"item": item, "target": "api.example.test", "verdict": "CONFIRMED"}),
+        json.dumps({"source_verdict_id": job.source_verdict_id, "item": item, "verdict": "CONFIRMED"}),
         encoding="utf-8",
     )
     assert store.complete(run_id, job.job_id, claim.claim_token, {"outcome": "settled"}).status == "completed"
@@ -1139,7 +1144,8 @@ def test_report_job_is_satisfied_only_by_its_items_report_on_its_asset(tmp_path)
 
 def test_an_integrator_report_job_owes_only_the_curated_finding(tmp_path):
     runs_dir, run_id = _runs(tmp_path)
-    (runs_dir / run_id / "integration-context.json").write_text("{}", encoding="utf-8")
+    (runs_dir / run_id / "integration-context.json").write_text(
+        '{"contract_version": "2.0"}', encoding="utf-8")
     reports_dir = tmp_path / "reports"
     program_dir = reports_dir / "program"
     program_dir.mkdir(parents=True)
@@ -1729,3 +1735,15 @@ def test_a_child_job_takes_its_parent_s_phase(tmp_path):
 
     rows = {job.job_id: job.phase for job in store.ledger(run_id).jobs}
     assert rows["child"] == "6"
+
+
+@pytest.mark.parametrize(("executor", "changes", "again"), [
+    ("engine", {}, True), ("engine", {"restart_blocked": True}, False), ("engine", {"futile_attempts": 99}, False),
+    ("agent", {}, False),
+])
+def test_a_failed_engine_stage_is_unfinished_until_a_person_has_to_release_it(executor, changes, again):
+    """The dispatcher performs it again although its policy fails an attempt whose outcome is unknown."""
+    job = WorkflowJob(
+        job_id="stage", status="failed", executor=executor, retry=RetryPolicy(on_restart="fail"), **changes)
+
+    assert job.handed_out_again is again

@@ -24,7 +24,7 @@ Execute the account-provisioning or environment-preparation assignment in `AGENT
   every create, list the existing resources and skip an exact resource already present; creation is additive and
   idempotent.
 - For environment preparation, start a process that later jobs need, such as a local server or an emulator, in this
-  run's `tmux` server, whose socket is in `DAST_SERVICES_SOCKET`:
+  run's `tmux` server when `DAST_SERVICES_SOCKET` holds its socket:
   `tmux -N -S "$DAST_SERVICES_SOCKET" new-session -d -s <name> '<command> >>"<log>" 2>&1'`.
   The host keeps it running until the run's teardown and ends it there. Everything else this session starts ends with
   the session.
@@ -42,40 +42,39 @@ Execute the account-provisioning or environment-preparation assignment in `AGENT
     this engagement owns it and this run's own server runs it: later checks change only what the record calls
     ours. What the service creates beyond its own process, such as a container or an object in the product, is a
     resource this run created and has its own row.
-  - Without `DAST_SERVICES_SOCKET`, as in an attended run, start it detached with `setsid --fork` from this session, because
-    a command handed over to the host ends with everything it started. Record it as a resource this run created. The
-    closing job ends it on `full` only, so say in `detail` how to find and stop it.
+  - When `DAST_SERVICES_SOCKET` is empty, as in an attended run, run no `tmux` command: start the process detached with
+    `setsid --fork` from this session, because a command handed over to the host ends with everything it started.
+    Record it as a resource this run created. The closing job ends it on `full` only, so say in `detail` how to find
+    and stop it.
 - An unreadable required setup document is a preparation failure. Return its exact path and the read
   error; it does not establish that no fixtures are needed. Use the packet's path verbatim, including
   instance documents stored outside the engine checkout.
 - Follow the entry point's linked procedures among the supplied documents. Completion means their required
   postconditions were observed; a missing or unexecuted required procedure is a failed preparation, even
   when the target itself exists. Preserve partial ownership records on that failure. A dependency marked
-  `optional` is the exception: attempt it, and when it cannot be prepared record it `unavailable` with the
-  reason; neither it nor a fixture only it makes possible then fails the preparation.
+  `optional`, and one that `prepared_context.asked_again` says stopped serving, are the exceptions: attempt it, and
+  when it cannot be prepared record it `unavailable` with the reason; neither it nor a fixture only it makes possible then
+  fails the preparation.
 - Never modify or delete a pre-existing resource during preparation; reuse it without claiming ownership.
 - Return one `resources` row for every account, dependency and object this attempt prepared, reused, or looked
   for and found unavailable. The result schema defines the fields; these rules decide their values:
-  - `resource` is the key every later phase uses. An account's is its exact ref as the packet spells it: in
-    `missing_account_refs` when provisioning accounts, in `target.resolved.account_refs` when preparing the
-    environment. A dependency's is the exact `target` of its `depends_on` entry, and every declared dependency
-    needs a row. Keep the key of a resource already in `prepared_context.prepared_resources`. When you replace
+  - Account refs are in `missing_account_refs` when provisioning accounts and in `target.resolved.account_refs` when
+    preparing the environment. Keep the key of a resource already in `prepared_context.prepared_resources`. When you replace
     one that cannot be used, report the replacement under that same key: the host sees the new `resource_id`,
     keeps the earlier resource on record and gives those this run created to the closer. Give an additional
     resource a key no row holds.
+  - In a dependency's `alive_command`, also when it is `unavailable`, ask the service or
+    device itself, with a timeout on the client. For a process without an address in the run's `tmux` server, ask it:
+    `tmux -N -S "$DAST_SERVICES_SOCKET" has-session -t <name>`. When the socket is empty, ask the process you started
+    by the id you recorded for it: `kill -0 <pid>`.
+  - Restore a dependency that `prepared_context.asked_again` says stopped serving from what is left of it, with its
+    data and identity; start it anew only when nothing usable is left. Return the rows of this restoration alone.
   - `created_this_run: true` only for a resource this run itself created; an attempt that provably created
-    nothing is `unavailable` with `created_this_run: false`. On `full`, a row with `created_this_run: true`
-    carries the exact `resource_id`, the `ownership_marker` and the reviewed `cleanup_runbook`: the closer
-    removes nothing else.
-  - A resource that is absent or could not be prepared is `status: unavailable` with the reason in `detail`.
+    nothing is `unavailable` with `created_this_run: false`.
 - A named value a check binds as an argument, such as the path of a built artifact, goes in `values` under that
   argument's name. Everything about a resource goes in its own row, never in `values` as well.
-- When the setup needs nothing prepared, return no resources and say in `notes` what you inspected.
 - Propose corrections to an immutable target bundle through target onboarding. Correct a mutable repository
   runbook only when executing it proves a reusable factual instruction is stale. Every
   corrected live fact says `verified YYYY-MM-DD on <stand>`; do not add edit-history prose.
-- For account provisioning, cite in the row's `evidence_seqs` the activity that proved the account signs in; the
-  host refuses a usable account without it.
-- Return the same ownership delta on failure, including every side effect
-  completed before the blocker; the host preserves existing records, and the failed outcome remains failed rather
-  than claiming that preparation succeeded.
+- For account provisioning, sign in with each account before you report it usable, and cite that activity.
+- Return the same ownership delta on failure, including every side effect completed before the blocker.

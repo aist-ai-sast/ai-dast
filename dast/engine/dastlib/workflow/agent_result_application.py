@@ -27,12 +27,13 @@ from dastlib.run import (
     session_sandbox as session_sandbox_mod,
     teardown as teardown_mod,
 )
-from dastlib.run.check_growth import GrowthStore
 from dastlib.workflow import (
     run_operations,
     store as workflow_store_mod,
 )
+from dastlib.workflow.agent_answer_facts import RunAnswerFacts
 from dastlib.workflow.agent_result_models import (
+    AgentProposalsReturned,
     AgentResultInvalid,
     HeldAgentDecision,
     ResultApplicationContext,
@@ -45,11 +46,10 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class AgentResultApplicationServices:
     project_redactor: Callable[[str, str], Any]
-    normalize_runbook: Callable[[Any, str], tuple[Any, tuple[str, ...]]]
     normalize_withheld: Callable[..., tuple[Any, tuple[str, ...]]]
-    validate_result: Callable[[HeldAgentDecision, Any], Any]
+    validate_result: Callable[..., Any]
     read_job: Callable[[Any, str, str], Any]
-    prepare_tool_growth: Callable[[Any, HeldAgentDecision, Any, Any], Any]
+    prepare_tool_growth: Callable[[Any, agent_execution_models.AgentExecutionInput, Any, Any], Any]
     close_tool_estate: Callable[[Any, HeldAgentDecision], Any]
     prepare_scope_and_jobs: Callable[[Any, Any, str, Any, Any], Any]
     apply_scope_and_jobs: Callable[[Any, str, Any], None]
@@ -59,10 +59,12 @@ class AgentResultApplicationServices:
 class AgentResultApplication:
     """Validate, publish, and finally settle an exact held claim."""
 
-    def __init__(self, layout, services: AgentResultApplicationServices, *, replayed=False):
+    def __init__(self, layout, services: AgentResultApplicationServices, *, replayed=False,
+                 returns_proposals=False):
         self.layout = layout
         self.services = services
         self.replayed = replayed
+        self.returns_proposals = returns_proposals
 
     def apply(self, decision, raw_result):
         decision = HeldAgentDecision.model_validate(decision)
@@ -87,9 +89,14 @@ class AgentResultApplication:
             logger.exception("run %s: the refusal of %s was not recorded", decision.run_id, decision.job_id)
 
     def _apply(self, decision, raw_result):
-        result, ignored_runbook_fields, withheld_fields, draft_fault = self._validated_result(decision, raw_result)
         redactor = self.services.project_redactor(self.layout.project_root, self.layout.database_path)
         store = self._application_store(redactor)
+        facts = RunAnswerFacts(self.layout, decision, store=store, redactor=redactor)
+        try:
+            result, withheld_fields = self._validated_result(decision, raw_result, facts)
+        except AgentResultInvalid:
+            facts.keep_what_was_proved()
+            raise
         job = self.services.read_job(store, result.run_id, result.job_id)
         self._announce_normalized_fields(store, job, result, withheld_fields)
         self._require_held_claim(decision, result, job)
@@ -102,7 +109,7 @@ class AgentResultApplication:
                 raise AgentResultInvalid(str(error)) from error
             return JobStatus.WAITING
 
-        prepared_tool_growth = self.services.prepare_tool_growth(self.layout, decision, job, result)
+        prepared_tool_growth = self.services.prepare_tool_growth(self.layout, facts.packet, job, result)
         closing_the_run = job.agent_contract == AgentContractName.CLOSE
         tool_estate = self.services.close_tool_estate(self.layout, decision) if closing_the_run else ()
         with store.held_claim(result.run_id, result.job_id, decision.claim_token, attempt=result.attempt) as held:
@@ -113,8 +120,6 @@ class AgentResultApplication:
                 store,
                 held,
                 redactor,
-                ignored_runbook_fields,
-                draft_fault,
             )
             if result.outcome == AgentOutcome.FAILED:
                 return self._apply_failed(context, result, prepared_tool_growth, tool_estate)
@@ -127,44 +132,36 @@ class AgentResultApplication:
                     context.run_id, context.job_id, error=str(error)
                 )
 
-    def _validated_result(self, decision, raw_result):
-        normalized, ignored_runbook_fields = self.services.normalize_runbook(raw_result, decision.agent_contract)
+    def _validated_result(self, decision, raw_result, facts):
         normalized, withheld_fields = self.services.normalize_withheld(
-            normalized, decision.agent_contract, accepted=self.replayed)
-        draft_fault = ""
+            raw_result, decision.agent_contract, accepted=self.replayed)
         if not self.replayed:  # an accepted result already holds them as they were when it was accepted
-            normalized, draft_fault = self._with_host_fields(decision, normalized)
-        result = self.services.validate_result(decision, normalized)
-        return result, ignored_runbook_fields, withheld_fields, draft_fault
+            normalized = self._with_host_fields(decision, normalized, facts)
+        result = self.services.validate_result(decision, normalized, facts=None if self.replayed else facts)
+        return result, withheld_fields
 
-    def _with_host_fields(self, decision, raw):
-        """`raw` with what the host knows better than the session, and why a drafted body is not among it, or "".
+    def _with_host_fields(self, decision, raw, facts):
+        """`raw` with what the host knows better than the session.
 
         The contract names the fields the job's packet settles, and the host reads the text a session wrote from
-        its draft.
+        its draft; one that cannot be read is left empty, and the contract refuses it.
         """
         from dastlib.workflow.agent_contracts import contract_for
 
         contract = contract_for(decision.agent_contract)
         if not isinstance(raw, dict) or not isinstance(raw.get("payload"), dict):
-            return raw, ""
+            return raw
         if raw.get("outcome") != AgentOutcome.COMPLETED:
-            return raw, ""
-        filled, fault = copy.deepcopy(raw), ""
+            return raw
+        filled = copy.deepcopy(raw)
         if contract.stated_payload is not None:
             payload = filled["payload"]
-            packet = agent_execution_models.AgentExecutionInput.model_validate_json(decision.agent_input)
-            for name, value in contract.host_payload(packet).items():
+            for name, value in contract.host_payload(facts.packet).items():
                 merges = isinstance(value, dict) and isinstance(payload.get(name), dict)
                 payload[name] = {**payload[name], **value} if merges else value
-        if not contract.writes_draft:
-            return filled, ""
-        try:
-            filled["payload"]["content"] = GrowthStore(self.layout.runs_dir, decision.run_id).drafted(
-                decision.job_id, decision.work_order.skill)
-        except ValueError as error:
-            filled["payload"]["content"], fault = "", str(error)
-        return filled, fault
+        if contract.writes_draft:
+            filled["payload"]["content"] = "" if facts.draft_fault() else facts.drafted()
+        return filled
 
     def _application_store(self, redactor):
         return run_operations.workflow_store(
@@ -243,9 +240,7 @@ class AgentResultApplication:
 
         partial_domain_published = False
         contract = contract_for(context.job.agent_contract)
-        if contract.applicator.prepare_failed is not None and not isinstance(
-            result.payload, agent_execution_models.EmptyPayload
-        ):
+        if contract.applicator.prepare_failed is not None and result.payload is not None:
             prepared_contract = contract.applicator.prepare_failed(context, result.payload, ())
             contract.applicator.apply(context, result.payload, prepared_contract)
             partial_domain_published = True
@@ -258,8 +253,8 @@ class AgentResultApplication:
         return self._fail(context, result, failed, prepared_tool_growth)
 
     def _apply_failed_repair(self, context, result, prepared_tool_growth):
-        repair_result = result.payload.repair_result
-        if isinstance(repair_result, agent_execution_models.EmptyPayload):
+        issue = result.payload.repair_terminal_issue
+        if issue is None:
             failed = JobFailure(
                 outcome=AgentOutcome.FAILED,
                 detail=context.redactor(result.detail),
@@ -275,8 +270,8 @@ class AgentResultApplication:
             )
         except session_sandbox_mod.SandboxUnavailable as error:
             raise AgentResultInvalid(str(error)) from error
-        self.services.store_json(error_path, repair_result.model_dump(mode="json"), context.redactor)
-        failed = JobFailure(repair_terminal_issue=repair_result.repair_terminal_issue)
+        failed = JobFailure(repair_terminal_issue=issue)
+        self.services.store_json(error_path, failed.model_dump(mode="json", exclude_unset=True), context.redactor)
         return self._fail(context, result, failed, prepared_tool_growth)
 
     def _fail(self, context, result, failed, prepared_tool_growth, *, tool_gap=False):
@@ -307,6 +302,10 @@ class AgentResultApplication:
         )
         additional_scope = tuple(row.asset for row in common.relations)
         prepared_contract = contract.applicator.prepare(context, payload, additional_scope)
+        rejected = (*common.rejected, *getattr(prepared_contract, "rejected", ()))
+        if self.returns_proposals and (faults := [
+                f"proposed check {row.proposal.objective!r}: {row.reason}" for row in rejected if row.correctable]):
+            raise AgentProposalsReturned("; ".join(faults))
         # A replayed result is the record itself, so there is nothing to retain and nothing it could conflict with.
         if context.job.agent_contract != AgentContractName.REPAIR and not self.replayed:
             context.store.begin_agent_publication(
@@ -320,7 +319,7 @@ class AgentResultApplication:
         common = dataclasses.replace(
             common,
             jobs=(*common.jobs, *getattr(prepared_contract, "jobs", ())),
-            rejected=(*common.rejected, *getattr(prepared_contract, "rejected", ())),
+            rejected=rejected,
         )
         self.services.apply_scope_and_jobs(context.store, context.run_id, common)
         self._store_prepared_tool_growth(prepared_tool_growth, context.redactor)

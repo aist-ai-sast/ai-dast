@@ -83,14 +83,15 @@ def recorded_corrections():
         yield refused
 
 
-def run_live_job(runtime, store, run_id, job_id, spec, redactor, *, settled=(JobStatus.COMPLETED,)):
+def run_live_job(runtime, store, run_id, job_id, spec, redactor, *, settled=(JobStatus.COMPLETED,),
+                 scenario_type="blackbox"):
     """Drive only the selected existing job contract, using the deployed model/result/operation owners.
 
     A result the host sent back for correction fails here even when the correction was accepted: that turn is
     the cost a contract the model can follow does not have.
     """
     layout = runtime.layout
-    scenario = scenarios.resolve("blackbox")
+    scenario = scenarios.resolve(scenario_type)
     boundary = (*scenario.read_boundary(layout), layout.preparation_dir)
     run_directory = str(Path(layout.runs_dir) / run_id)
     for _ in range(8):

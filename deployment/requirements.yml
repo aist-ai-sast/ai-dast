@@ -1,13 +1,20 @@
 ---
+# Installed from their source repositories at a commit, so an install needs no Galaxy API.
+# A dependency of a collection is listed too: one left out is looked up on Galaxy.
 collections:
-  - name: community.docker
-    version: "4.4.0"
-    source: https://galaxy.ansible.com
-  # Required by pipx/capabilities modules and delete-sync deployment.
-  # Version 10.7.0 supports the pinned ansible-core 2.17.14.
-  - name: ansible.posix
-    version: "1.6.2"
-    source: https://galaxy.ansible.com
-  - name: community.general
-    version: "10.7.0"
-    source: https://galaxy.ansible.com
+  # 4.4.0
+  - name: https://github.com/ansible-collections/community.docker.git
+    type: git
+    version: e36ee04ea6eb94c6de8731db94aa79a9c6e6180b
+  # 1.1.5, required by community.docker.
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    type: git
+    version: 5f70dd8678885157cb186e8b64382a30cab3e12f
+  # 1.6.2, required by delete-sync deployment.
+  - name: https://github.com/ansible-collections/ansible.posix.git
+    type: git
+    version: 31376a3ee6bda4ff735ce43bf76e808a6593873f
+  # 10.7.0, required by pipx/capabilities modules; supports the pinned ansible-core 2.17.14.
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: 207ea056a76703f07d3e6f2dffad2feeb4d5d25a

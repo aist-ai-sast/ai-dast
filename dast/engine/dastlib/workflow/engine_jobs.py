@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import re
 
 from pydantic import ConfigDict, field_validator
 
@@ -45,13 +44,6 @@ SKILL_GROWTH_JOB = CoreJob.SKILL_GROWTH
 #: durably syncs the run tree. A failure is recorded as a failed required job and the run continues —
 #: the decision-trace guard that runs before it is what can hold a wave.
 WAVE_BARRIER = "wave_barrier"
-_WAVE_BARRIER_ID = re.compile(r"phase-6-wave-[1-9][0-9]*-barrier")
-
-
-def is_wave_barrier_id(stage_id):
-    """Whether an id names the dynamically materialised non-repeatable Phase-6 checkpoint."""
-    return bool(_WAVE_BARRIER_ID.fullmatch(str(stage_id or "")))
-
 
 #: The callables the engine invokes outside a stage: announcing the phase the run has moved into,
 #: and the operations the dispatch loop performs itself rather than looking up by handler id. They
@@ -191,11 +183,10 @@ CORE_JOBS = (
         agent_contract=AgentContractName.ACCOUNT_PROVISION,
         agent_execution_version=workflow_models_mod.AGENT_EXECUTION_VERSION,
         purpose=JobPurpose.TROUBLESHOOT,
-        objective="Provision and self-verify every credential ref named as missing in "
-        "`work/launch.json` under this run's environment rules. Store secrets only in the "
+        objective="Provision and self-verify every credential ref in "
+        "`missing_account_refs` under this run's environment rules. Store secrets only in the "
         "configured credential store and preserve any existing runbook records.",
         phase=RunPhase.AUTH,
-        inputs=["work/launch.json"],
         required_outputs=["account-preconditions-result"],
         applies="missing_account_refs",
     ),
@@ -208,7 +199,6 @@ CORE_JOBS = (
         "the product fixtures/resources needed for meaningful depth, and return the exact identity of "
         "every resource; reuse but never claim pre-existing resources",
         phase=RunPhase.PRECONDITIONS,
-        inputs=["snapshot/resolved-target.json"],
         required_outputs=["artifacts/runbook.json"],
         validation_requirements=[workflow_models_mod.ValidationRequirement(
             id="preparation-postconditions",
@@ -216,8 +206,8 @@ CORE_JOBS = (
             "procedure against the live environment, including authenticated identity and ownership. "
             "Cite the observations in detail. An unread procedure, denied probe, unavailable account or "
             "unprepared required fixture means this requirement failed; merely recording the target URL "
-            "or deferring preparation to checks does not pass it. A dependency marked `optional` that could not be "
-            "prepared, and a fixture only it makes possible, do not fail it once their reason is recorded.",
+            "or deferring preparation to checks does not pass it. A dependency your contract lets be recorded "
+            "`unavailable`, and a fixture only it makes possible, do not fail it once their reason is recorded.",
         )],
         applies="needs_environment_preparation",
     ),
@@ -245,7 +235,6 @@ CORE_JOBS = (
         "the runbook ledger proves were created by this run, return each one's evidenced outcome, and "
         "name what each CONFIRMED finding teaches the check it belongs to",
         phase=RunPhase.TEARDOWN,
-        inputs=["artifacts/runbook.json", "artifacts/discovery.json", "artifacts/tool-growth/"],
         required_outputs=list(teardown_mod.CLOSER_OUTPUTS),
     ),
 )

@@ -5,7 +5,7 @@ import time
 from pathlib import PurePosixPath
 
 from dastlib.domain.operation_models import OperationState
-from dastlib.preparation.container import cgroup_placement
+from dastlib.preparation.container import OperationDeadlineReached, cgroup_placement
 
 
 class BuildKit:
@@ -52,14 +52,17 @@ class BuildKit:
             receipt = receipt.model_copy(update={"state": OperationState.ISSUED, "started_at": time.time()})
             arguments = self._arguments(receipt, request, profile)
             save(receipt)
-            limits = [value for value in (request.timeout_seconds, profile.maximum_seconds) if value is not None]
-            status = self.containers.logged_command(
-                arguments,
-                self.directory / "build.log",
-                redact=self.redactor,
-                guard=guard,
-                deadline=receipt.started_at + min(limits) if limits else None,
-            )
+            try:
+                status = self.containers.logged_command(
+                    arguments,
+                    self.directory / "build.log",
+                    redact=self.redactor,
+                    guard=guard,
+                    deadline=None if intent.longest_seconds is None else receipt.started_at + intent.longest_seconds,
+                )
+            except OperationDeadlineReached:
+                # The builder may still finish what its client was stopped waiting for.
+                status = 0
             image_id = self._image(receipt)
             if status and not image_id:
                 return receipt.model_copy(

@@ -873,14 +873,16 @@ def test_a_cross_validation_on_production_answers_for_a_finding_found_on_a_test_
 
 def _report_context(isolated_dast, run_dir, *, asset="https://qa.example"):
     """What a report session is handed for the run's finding, built by the contract's own projector."""
+    from dastlib.domain.check_result_models import assigned_verdict_id
     from dastlib.domain.verify_artifact_models import VerificationArtifact
     from dastlib.domain.workflow_models import WorkflowJob
     from dastlib.workflow import agent_input_context, agent_input_projection
 
+    reported = assigned_verdict_id(asset, "XTENANT")
     verify_dir = pathlib.Path(run_folder.verify_dir(str(run_dir.parent), run_dir.name))
     verify_dir.mkdir(parents=True, exist_ok=True)
     (verify_dir / "verify.json").write_text(VerificationArtifact(
-        item="Cross-tenant read", target=asset, verdict="CONFIRMED",
+        source_verdict_id=reported, item="Cross-tenant read", target=asset, verdict="CONFIRMED",
         decisive_evidence="the independent request reproduced it",
     ).model_dump_json(), encoding="utf-8")
     projection = agent_input_context._Projection(
@@ -889,7 +891,7 @@ def _report_context(isolated_dast, run_dir, *, asset="https://qa.example"):
     )
     return agent_input_projection.project_report(projection, WorkflowJob(
         job_id="report", agent_contract="report", queue_name="report", queue_item="Cross-tenant read",
-        scope=[asset],
+        scope=[asset], source_verdict_id=reported,
     )).context
 
 

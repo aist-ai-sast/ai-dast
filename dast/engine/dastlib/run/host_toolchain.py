@@ -15,11 +15,8 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - deployment installs PyYAML; callers still fail closed.
     yaml = None
 
-from dastlib.domain.agent_execution_models import AgentToolGrowthArtifact, ToolOutcome, is_package_name
+from dastlib.domain.agent_execution_models import MAX_PACKAGES, AgentToolGrowthArtifact, ToolOutcome, is_package_name
 from dastlib.domain.workflow_models import EstateDisposition, ToolEstateAssessment
-
-#: Above the handful a real tool gap needs, so a malformed request refuses instead of installing a list.
-MAX_PACKAGES = 8
 
 
 def _validated_names(packages) -> tuple[str, ...]:
@@ -87,29 +84,23 @@ def assess_tool_growth(
             binary, package, needed_for = row.binary, row.package, row.needed_for
             version, outcome = row.package_version, row.outcome
             current = pins.get(package, "")
-            if not binary or not needed_for or not is_package_name(package):
-                disposition, proposal = EstateDisposition.DROPPED, ""
-                reason = "tool row lacks an apt package, binary, or purpose"
-            elif current:
+            if current:
                 disposition, proposal = EstateDisposition.ALREADY_PINNED, current
                 reason = (
                     "estate already carries the measured version"
                     if version and current == f"{package}={version}"
                     else f"estate carries {current}; observed version is {version or 'unmeasured'}"
                 )
-            elif outcome == ToolOutcome.INSTALLED and version:
+            elif outcome == ToolOutcome.INSTALLED:
                 disposition, proposal = EstateDisposition.PROPOSE, f"{package}={version}"
                 reason = "installed during the run and absent from the declared estate"
-            elif outcome in {ToolOutcome.NAMED_NOT_SUPPLIED, ToolOutcome.NOT_ATTEMPTED_ON_TIER} and not version:
+            else:
                 disposition, proposal = EstateDisposition.PROPOSE, package
                 reason = (
                     "host did not supply the named package"
                     if outcome == ToolOutcome.NAMED_NOT_SUPPLIED
                     else "the run tier or assignment authority barred installation"
                 )
-            else:
-                disposition, proposal = EstateDisposition.DROPPED, ""
-                reason = "tool row has no supported estate state or measured installed version"
             assessments.append(ToolEstateAssessment(
                 job_id=job_id,
                 binary=binary,

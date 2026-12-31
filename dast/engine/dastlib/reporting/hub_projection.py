@@ -4,6 +4,7 @@ import os
 
 from dastlib import report_tree
 from dastlib.domain import report_models as report_models_mod
+from dastlib.domain.check_result_models import AUDITED_STATUS_SQL, VerdictStatus
 
 
 def _tree_href(reports_dir, path):
@@ -33,7 +34,8 @@ def build_hub_data(db_connection, *, layout, load_spec, engagement, product_fami
     run_entries = []
     for run_id, run_date, stand, run_type in runs:
         counts = dict(
-            db_connection.execute("SELECT status,COUNT(*) FROM check_results WHERE run_id=? GROUP BY status", (run_id,))
+            db_connection.execute(
+                f"SELECT {AUDITED_STATUS_SQL},COUNT(*) FROM check_results WHERE run_id=? GROUP BY 1", (run_id,))
         )
         run_entries.append(
             report_models_mod.HubRunEntry(
@@ -42,9 +44,9 @@ def build_hub_data(db_connection, *, layout, load_spec, engagement, product_fami
                 stand=stand,
                 type=run_type,
                 status=report_models_mod.HubRunStatus(
-                    vuln=counts.get("vuln", 0),
-                    safe=counts.get("safe", 0),
-                    not_tested=counts.get("not-tested", 0),
+                    vuln=counts.get(VerdictStatus.VULN, 0),
+                    safe=counts.get(VerdictStatus.SAFE, 0),
+                    not_tested=counts.get(VerdictStatus.NOT_TESTED, 0),
                 ),
                 href=_tree_href(reports_dir, report_tree.run_index(reports_dir, run_id)),
             )

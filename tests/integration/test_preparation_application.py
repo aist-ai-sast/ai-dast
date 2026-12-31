@@ -164,7 +164,7 @@ def test_run_prepares_uses_and_cleans_its_fixture_and_recovers_without_repeating
         decision = HeldAgentDecision(run_id=run_id, job_id=mode, attempt=held.attempt,
             claim_token=held.claim_token, agent_contract=contract, agent_input="{}", work_order=held)
         assert agent_result.apply_agent_result(layout=runtime.layout, decision=decision, raw_result={
-            "run_id": run_id, "job_id": mode, "attempt": held.attempt, "outcome": "waiting", "payload": {},
+            "run_id": run_id, "job_id": mode, "attempt": held.attempt, "outcome": "waiting", "payload": None,
             "operation": request.model_dump(mode="json"),
         }) == "waiting"
         assert operations.next_action(store, run_id).job_id == mode

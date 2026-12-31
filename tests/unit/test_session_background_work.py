@@ -34,7 +34,7 @@ def _result(*, outcome="completed", detail="", operation=None, num_turns=3, stru
     if structured:
         event["structured_output"] = {
             "run_id": RUN_ID, "job_id": "job", "attempt": 1, "outcome": outcome, "detail": detail,
-            "payload": {} if outcome == "waiting" else
+            "payload": None if outcome == "waiting" else
             {"results": [{"verdict": {"check_id": "C-1", "status": "safe", "evidence_seqs": "1"}}]},
             **({"operation": operation} if operation is not None else {}),
         }

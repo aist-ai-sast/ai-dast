@@ -17,7 +17,7 @@ from enum import StrEnum
 
 from dastlib import kernel, run_folder
 from dastlib.domain import run_phases
-from dastlib.domain.check_result_models import VERDICT_STATUSES
+from dastlib.domain.check_result_models import AUDITED_STATUS_SQL, VERDICT_STATUSES
 from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.queue_control_models import HandoffState, QueueHandoff
 from dastlib.domain.queue_review_models import QuestionHistory
@@ -100,7 +100,7 @@ def drain(history_db, target):
         conn.execute(
             "DELETE FROM check_backlog WHERE target=? AND work_order_json='' AND check_id IN "  # noqa: S608 - placeholders only
             "(SELECT check_id FROM check_results WHERE target=? AND check_id!='' "
-            f"AND status IN ({placeholders}))",
+            f"AND {AUDITED_STATUS_SQL} IN ({placeholders}))",
             (target, target, *_SETTLED_VERDICTS),
         )
         conn.commit()
@@ -135,7 +135,7 @@ def _compatibility(runs_dir, run_id, history_db):
     if not target or not resolved.get("env_rules") or not spec:
         return None
     owner = "local-operator"
-    if IntegrationContext.load(runs_dir, run_id).says_anything():
+    if IntegrationContext.load(runs_dir, run_id).awaits_report:
         connection = history_db.connect()
         try:
             record = connection.execute(
@@ -299,12 +299,13 @@ def _offer_is_ready(offer, *, started, store, run_id):
 def _can_place(store, run_id, phase):
     """Whether the run can still judge and hand out work of `phase`: it has reached it and is not closing.
 
-    A run stopped early goes straight to its last phase, where taking work up would only keep it from others.
+    A stopped run goes straight to its last phase, where taking work up would only keep it from others.
     """
     current, phases = store.strict_state(run_id).phase, run_phases.PHASES
     if current not in phases or phase not in phases or phases.index(current) < phases.index(phase):
         return False
-    return current != run_phases.RunPhase.TEARDOWN or phase == run_phases.RunPhase.TEARDOWN
+    closing = current == run_phases.RunPhase.TEARDOWN or run_folder.stop_requested(store.runs_dir, run_id)
+    return not closing or phase == run_phases.RunPhase.TEARDOWN
 
 
 def _leads_without_work_order(history_db, store, run_id, target):

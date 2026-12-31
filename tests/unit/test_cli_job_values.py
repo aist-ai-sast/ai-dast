@@ -21,6 +21,7 @@ import subprocess
 import time
 from argparse import Namespace
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -92,7 +93,8 @@ def test_job_cli_reads_persisted_plan_target_and_auth_descriptors(isolated_dast)
 def test_an_unattended_run_uses_sqlmap_only_where_its_registered_policy_allows_it(tmp_path, mode, policy, allowed):
     runs_dir = tmp_path / "runs"
     write_sealed_launch(runs_dir, "run-1", mode=mode)
-    kernel.jdump(run_folder.integration_context_file(str(runs_dir), "run-1"), {"autonomous_policy": policy})
+    kernel.jdump(run_folder.integration_context_file(str(runs_dir), "run-1"),
+                 {"contract_version": "2.0", "autonomous_policy": policy})
 
     assert facts.sqlmap_allowed(str(runs_dir), "run-1") is allowed
 
@@ -247,6 +249,20 @@ def test_a_run_wide_value_is_answered_for_any_job_and_none_is_an_answer(monkeypa
                  {"name": "t", "exclude": ["*.example.org", "help.example.net"]})
     assert cli_registry_mod._run_job(Namespace(what="excluded_hosts", run="run-1", job=""), runtime) is None
     assert capsys.readouterr().out.split() == ["*.example.org", "help.example.net"]
+
+
+def test_a_job_about_to_propose_a_check_can_list_the_ones_it_may_name(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime, writes=False: _store([_job()]))
+    runtime = _runtime(tmp_path)
+    (tmp_path / "runs" / "run-1").mkdir(parents=True)
+    checks = Path(runtime.layout.project_root) / ".claude/commands/checks"
+    checks.mkdir(parents=True)
+    (checks / "idor.md").write_text(
+        "---\nname: idor\ndescription: |-\n  Read what belongs\n  to another account\n---\nbody\n")
+    (checks / "README.md").write_text("not a check\n")
+
+    assert cli_registry_mod._run_job(Namespace(what="checks", run="run-1", job=""), runtime) is None
+    assert capsys.readouterr().out.splitlines() == ["idor\tRead what belongs to another account"]
 
 
 def test_a_run_that_resolved_no_auth_method_is_refused_rather_than_answered_empty(monkeypatch, tmp_path, capsys):

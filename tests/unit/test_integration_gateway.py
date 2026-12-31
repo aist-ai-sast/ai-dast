@@ -1041,6 +1041,21 @@ def test_stop_is_cooperative_not_sigterm(isolated_dast, monkeypatch):
     assert os.path.exists(run_folder.stop_sentinel_file(str(isolated_dast.history_dir / "runs"), run_id))
 
 
+def test_a_stop_that_arrives_as_the_run_ends_does_not_return_it_to_flight(isolated_dast, monkeypatch):
+    gateway, client = _gateway(isolated_dast, monkeypatch)
+    monkeypatch.setattr(gateway.admission_mod, "_start_background", lambda *args: None)
+    public_id, secret = _register(gateway)
+    run_id = client.post(
+        "/integrations/v2/runs", headers=_auth(public_id, secret), json=_v2_body(gateway)).get_json()["run_id"]
+    runtime = gateway.RUNTIME.admission_runtime()
+    run_records.set_state(runtime, run_id, "c", gateway.DastRunState.FAILED, code="INTERNAL_ERROR", message="ended")
+
+    assert not run_records.set_state(
+        runtime, run_id, "c", gateway.DastRunState.STOP_REQUESTED, code="STOP_REQUESTED", message="stop")
+
+    assert run_records.stored_run(runtime, run_id).status == gateway.DastRunState.FAILED
+
+
 def test_target_not_opted_in_is_403_and_never_launches(isolated_dast, monkeypatch):
     gateway, client = _gateway(isolated_dast, monkeypatch)
     target_spec = _v2_spec(gateway)

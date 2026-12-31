@@ -48,6 +48,17 @@ def bridge_context_into_scan_tree(spool_dir: str, project_root: str, run_id: str
     return destination_dir
 
 
+def carry_stop_into_run(scan_run_dir: str) -> None:
+    """Record in the run's tree the stop its spool holds; a run without a folder has nothing to stop."""
+    marker = os.path.join(scan_run_dir, run_folder.STOP_SENTINEL_FILENAME)
+    if not os.path.isdir(scan_run_dir) or os.path.exists(marker):
+        return
+    try:
+        run_folder.write_stop_marker(marker)
+    except OSError:
+        logger.exception("Could not record the stop request in %s", scan_run_dir)
+
+
 def bridge_result_into_spool(scan_run_dir: str, spool_dir: str) -> None:
     """Copy the report and audited run state back to the gateway spool."""
     if not scan_run_dir:

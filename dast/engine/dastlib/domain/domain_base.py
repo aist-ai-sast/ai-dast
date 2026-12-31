@@ -324,4 +324,6 @@ def refused_fields(error: ValidationError, whole: str) -> str:
 
     The input is not added, though a validator's own message may quote it.
     """
-    return "; ".join(f"{'.'.join(map(str, row['loc'])) or whole}: {row['msg']}" for row in error.errors())
+    return "; ".join(
+        f"{'.'.join(str(part) for part in row['loc'] if part != '') or whole}: "
+        f"{row.get('ctx', {}).get('error') or row['msg']}" for row in error.errors())

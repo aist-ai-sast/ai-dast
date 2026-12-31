@@ -377,8 +377,7 @@ def _actions(task: OnboardingTask, resources, *, approvable: bool) -> list[Docum
                 confirmation=_approval(task.proposal),
             )
         )
-    if task.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING, OnboardingState.PUBLISHED,
-                          OnboardingState.DELETING, OnboardingState.DELETED}:
+    if task.cancellable:
         actions.append(
             DocumentAction(
                 id="cancel",

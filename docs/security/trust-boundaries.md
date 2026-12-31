@@ -136,6 +136,10 @@ isolation: every session the runner starts, except a repair, sees the whole acco
 preparation state, `/tmp` and `/var/tmp`, including its cloud and SSH material and the credentials store for every target. It
 writes wherever the account may, except in `/etc` and `/usr`.
 
+The host also runs one command a preparation wrote: a dependency's `alive_command`, asked when the answer is accepted
+and before later jobs are handed out. It runs behind the boundary of the run's own sessions, with the preparation's
+socket, and gains nothing the preparation did not have. Only its exit code is read.
+
 ### The repair process is confined whatever the scenario says
 
 A late-phase process sent to reconstruct a derived artifact the run is missing — not to test anything

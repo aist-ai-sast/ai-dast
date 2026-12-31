@@ -10,6 +10,7 @@ import os
 from dataclasses import dataclass
 
 from dastlib import kernel as kernel_mod, run_folder
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
 from dastlib.run import activity_writer as activity_writer_mod
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
@@ -44,23 +45,24 @@ def _option(arguments, name, *, multiword=False):
 
 @dataclass(frozen=True)
 class AgentIndex:
-    """Who ran what in a run's activity log: the agent of each sequence, each agent's probes, the probes of
-    each asset, and each agent's `dast check` commands."""
+    """Who ran what in a run's activity log: the agent of each sequence, each agent's and each job's probes, and
+    each agent's `dast check` commands; and who recorded each verdict."""
 
     seq_agent: dict[int, str]
     agent_probes: dict[str, list[int]]
-    asset_probes: dict[str, list[int]]
+    job_probes: dict[str, list[int]]
+    verdict_authors: dict[str, tuple[str, ...]]
     checkcalls: list[tuple[str, str]]
     #: Whether the log attributes rows to agents at all; a log that does not cannot name a recorder.
     has_agent: bool
 
 
 def agent_index(runs_dir, run_id) -> AgentIndex:
-    """Map activity sequences to agents, probe sequences, per-asset probe sequences, and check commands."""
+    """Map activity sequences to agents, probe sequences, per-job probe sequences, and check commands."""
     activity_log_path = run_folder.activity_log_file(runs_dir, run_id)
     sequence_to_agent = {}
     agent_probe_sequences = {}
-    probe_sequences = set()
+    job_probe_sequences = {}
     agent_check_commands = []
     has_agent_ids = False
     if os.path.exists(activity_log_path):
@@ -79,11 +81,13 @@ def agent_index(runs_dir, run_id) -> AgentIndex:
                 agent_check_commands.append((agent_id, command))
             elif not invocations and sequence_number is not None:
                 agent_probe_sequences.setdefault(agent_id, []).append(sequence_number)
-                probe_sequences.add(sequence_number)
+                if job_id := activity_row.get("job_id"):
+                    job_probe_sequences.setdefault(job_id, []).append(sequence_number)
     return AgentIndex(
         seq_agent=sequence_to_agent,
         agent_probes=agent_probe_sequences,
-        asset_probes=_asset_probe_sequences(runs_dir, run_id, probe_sequences),
+        job_probes=job_probe_sequences,
+        verdict_authors=_verdict_authors(runs_dir, run_id),
         checkcalls=agent_check_commands,
         has_agent=has_agent_ids,
     )
@@ -114,58 +118,27 @@ def verdict_assets(rows, *, target_spec, workspace_dir):
     return {pair: asset for pair, asset in zip(pairs, assets, strict=True) if asset}
 
 
-def _asset_probe_sequences(runs_dir, run_id, probe_sequences):
-    """`asset -> probe seqs`, from the annotation written beside the run's command trail.
-
-    Only probe rows count, the same rows `agent_probes` holds: a `dast check` names its own asset in its
-    arguments, and crediting a verdict with the command that recorded it is not evidence of anything.
-
-    A run with no annotation file yields `{}` — the annotation is derived by `dast audit`, so a run read before
-    its audit resolves through the recording agent instead, and `dast backfill-assets` writes one for a run
-    audited before this existed. Nothing here reads command text: which assets a command named is the scenario's
-    answer, settled once per derivation and never re-derived per verdict from the text.
-    """
-    sequences_by_asset = {}
-    path = run_folder.command_assets_file(runs_dir, run_id)
-    if not os.path.exists(path):
-        return sequences_by_asset
-    for row, _line in kernel_mod.jsonl_rows(path):
-        if row is None:
-            continue
-        sequence_number = row.get("seq")
-        if sequence_number not in probe_sequences:
-            continue
-        for asset in row.get("assets") or []:
-            sequences_by_asset.setdefault(str(asset).lower(), []).append(sequence_number)
-    return sequences_by_asset
+def _verdict_authors(runs_dir, run_id):
+    """`verdict id -> who recorded it`, the latest revision first."""
+    results = check_publication_mod.projected_recorded_results(runs_dir, run_id)
+    return {
+        row.identity: (row.publication.author, *(revision.author for revision in reversed(row.publication.history)))
+        for row in results.rows if row.publication is not None
+    }
 
 
-def verdict_asset_seqs(asset, agent_index_payload):
-    """Probe sequences that visited this asset, as the annotation beside the command trail records it."""
-    if not asset:
-        return []
-    return agent_index_payload.asset_probes.get(asset.lower(), [])
+def verdict_evidence_seqs(verdict_id, item, agent_index_payload):
+    """The probes behind one verdict: those of the latest job that recorded it and probed, else its recording
+    agent's, for a session that worked outside the ledger."""
+    probes = agent_index_payload.job_probes
+    author = next((name for name in agent_index_payload.verdict_authors.get(verdict_id, ()) if name in probes), "")
+    return probes[author] if author else verdict_agent_seqs(item, agent_index_payload)
 
 
-def verdict_evidence_seqs(asset, item, check_id, agent_index_payload):
-    """The probe sequences backing one verdict: those naming its asset, else its recording agent's.
-
-    Asset first because the asset comes from a recorded column, so this path cannot be broken by how the
-    recording command happened to be written — the agent path reads that command's text, and a wrapped,
-    batched or `$var`-built `dast check` is a verdict it cannot attribute. The agent path is not a residue:
-    it carries every scenario whose verdicts name a component rather than a host, where `verdict_asset`
-    answers `""` for all of them.
-    """
-    return verdict_asset_seqs(asset, agent_index_payload) or verdict_agent_seqs(item, check_id, agent_index_payload)
-
-
-def verdict_recording_agent(item, check_id, agent_index_payload):
+def verdict_recording_agent(item, agent_index_payload):
     """The agent whose logged `dast check` recorded this verdict, or `""`.
 
-    Read separately from the verdict's evidence because the two answer different questions: a verdict is the
-    recorder's claim, while the probes backing it may be anyone's — the asset path credits whoever visited the
-    asset. Naming the prober as the author of a verdict it did not record is a misattribution a reader has no
-    way to see.
+    Read separately from the verdict's evidence: a later job may have revised the verdict and probed for it.
     """
     if not agent_index_payload.has_agent:
         return ""
@@ -180,9 +153,9 @@ def verdict_recording_agent(item, check_id, agent_index_payload):
     )
 
 
-def verdict_agent_seqs(item, check_id, agent_index_payload):
+def verdict_agent_seqs(item, agent_index_payload):
     """Return probe sequences for the agent that recorded the verdict."""
-    recorder = verdict_recording_agent(item, check_id, agent_index_payload)
+    recorder = verdict_recording_agent(item, agent_index_payload)
     return agent_index_payload.agent_probes.get(recorder, []) if recorder else []
 
 

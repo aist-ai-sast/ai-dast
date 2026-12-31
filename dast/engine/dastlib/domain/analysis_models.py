@@ -71,7 +71,9 @@ _STATUS_WORDS = {"", "vuln", "safe", "inconclusive", "unverified", "not-tested"}
 
 
 class DecisionFlowStep(ArtifactModel):
-    seq: Seq = ""
+    seq: Annotated[Seq, Field(
+        description="The activity sequence whose command and answer show this step; empty for a source reading, which "
+        "`why` names by file and line.")] = ""
     why: Text = ""
     #: `exclude_unset` alone would not omit it: `cmd_set_decision` builds every step naming every field, so an
     #: empty observation would start appearing in every step of every trace this engine records.

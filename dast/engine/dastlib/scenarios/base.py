@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
@@ -316,28 +315,12 @@ class ScenarioSubcommand:
     milestone: str = ""
 
 
-#: One label of a hostname, after IDNA: letters, digits and hyphens, and never empty.
-_HOST_LABEL = re.compile(r"[a-z0-9-]+")
-
-
-def normalised_host(value):
-    """Return a validated lower-case host, or ``""`` for non-host input."""
-    host = str(host_scope_mod.normalize_host(value) or "").strip().lower()
-    if not host or any(character.isspace() for character in host):
-        return ""
-    if host_scope_mod.is_ip_or_cidr(host):
-        return host
-    # It keeps the host but not a hostname's shape rules: a comma or an underscore survives, and a lax
-    # character set is what lets a foreign name END in an armed one (`evil.example,.qa.internal`).
-    return host if all(_HOST_LABEL.fullmatch(label) for label in host.split(".")) else ""
-
-
 def host_is_within(asset, hosts):
     """Return whether a parsed host equals or is below an armed host, plus the reason."""
-    candidate = normalised_host(asset)
+    candidate = host_scope_mod.normalised_host(asset)
     if not candidate:
         return False, "not a host this check can read, so it is not inside any engagement"
-    armed = {normalised_host(host) for host in hosts}
+    armed = {host_scope_mod.normalised_host(host) for host in hosts}
     armed.discard("")
     if candidate in armed:
         return True, "an armed host of this run"
@@ -346,15 +329,10 @@ def host_is_within(asset, hosts):
     return False, "not an armed host of this run, so it belongs to another engagement"
 
 
-def scope_head(entry):
-    """The host a scope entry names: its first word, since an entry may carry a path or note after it."""
-    return next(iter(str(entry).split()), "")
-
-
 def asset_is_within(asset, permitted):
     """Check a scoped host/path entry against the permitted host or exact-entry set."""
     text = str(asset)
-    accepted, because = host_is_within(scope_head(text), permitted)
+    accepted, because = host_is_within(host_scope_mod.scope_head(text), permitted)
     if accepted or text in permitted:
         return True, because if accepted else "named verbatim in this run's permitted set"
     return False, because
@@ -372,8 +350,6 @@ class ScenarioStep:
     phase: RunPhase
     completion: str = ""
     objective: str = ""
-    #: Durable research inputs produced by mechanical prerequisites.
-    inputs: tuple[str, ...] = ()
     handler_id: str = ""
     #: The purpose of the agent job this step seeds; blank for a step another executor performs.
     seed_agent_job: JobPurpose | Literal[""] = ""
@@ -474,12 +450,8 @@ class Scenario(Protocol):
     #: Coverage of this run's verdicts over the scenario surface, or ``None`` when not enumerable.
     def coverage(self, spec, *, workspace_dir, check_ids=(), plan=None) -> SurfaceCoverage | None: ...
 
-    #: Place recorded verdicts on scenario assets for evidence: a verdict naming an asset is backed by any
-    #: probe of it, a blank one by its own agent's probes alone.
+    #: The asset each recorded verdict is on, blank where the scenario places none.
     def finding_assets(self, spec, *, workspace_dir, findings) -> tuple[str, ...]: ...
-
-    #: Place command text on scenario assets, preserving input order.
-    def command_assets(self, spec, *, workspace_dir, command_texts) -> tuple[tuple[str, ...], ...]: ...
 
     #: Absolute paths hidden from this scenario's sessions by the launcher.
     def read_boundary(self, layout) -> tuple[str, ...]: ...

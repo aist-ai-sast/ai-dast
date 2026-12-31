@@ -19,6 +19,7 @@ from dastlib.domain.onboarding_models import (
     ProposedTarget,
 )
 from dastlib.domain.plan_models import PlanSection
+from dastlib.domain.target_context_models import UnavailablePolicy
 from dastlib.registry.target_bundles import TARGET_FILE_ERRORS, BundleInvalid, TargetBundleStore
 from dastlib.registry.target_spec import SpecDeclarationInvalid, TargetSpec
 
@@ -232,9 +233,19 @@ def _spec_facts(spec: TargetSpec):
         yield _fact("stands", "Runs on", ", ".join(tiers),
                     f"Production: {', '.join(production)}" if production else "No production stand")
     autonomous = spec.autonomous_block()
-    limit = spec.checks_setting("max_per_run", 0)
+    limit = spec.check_settings.max_per_run
     yield _fact("launch", "Launch", "Automatic and on request" if autonomous and autonomous.enabled else "On request",
                 f"Up to {limit} checks per run" if limit else "")
+    dependencies = spec.dependency_rows()
+    if dependencies:
+        by_policy = {policy: [str(row.target) for row in dependencies if row.on_unavailable is policy]
+                     for policy in UnavailablePolicy}
+        yield _fact("dependencies", "Depends on", ", ".join(str(row.target) for row in dependencies),
+                    "; ".join(f"{policy.traits.effect} when it cannot bring back {', '.join(names)}"
+                              for policy, names in by_policy.items() if names))
+    silent = spec.check_settings.on_target_unavailable
+    if silent.traits.holds_the_run:
+        yield _fact("availability", "When the target stops answering", silent.traits.effect)
     accounts = spec.auth_accounts()
     if accounts:
         required = [account.ref for account in accounts if account.required]

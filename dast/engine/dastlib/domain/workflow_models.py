@@ -6,7 +6,6 @@ hypotheses, techniques, related assets, job purposes or validation requirements.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Any, Literal
@@ -33,6 +32,7 @@ from dastlib.domain.queue_card_fields import CardPlace, FieldKind, on_card
 from dastlib.domain.queue_control_models import QueueHold, QueueReceipt, QueueState, RunAnnotation
 from dastlib.domain.queue_review_models import QuestionDecision, QuestionGrounds, QuestionHistory
 from dastlib.domain.target_context_models import EnvRules
+from dastlib.names import is_lower_hex, is_plain_name
 
 
 class JobStatus(StrEnum):
@@ -67,12 +67,9 @@ UNCOVERED_JOB_STATUSES = (JobStatus.CANCELLED, JobStatus.DELAYED)
 HELD_JOB_STATUSES = (JobStatus.RUNNING, JobStatus.WAITING, JobStatus.PUBLICATION_PENDING)
 REPAIR_SCOPE = "derived-artifacts"
 
-_SAFE_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-
-
 def is_safe_job_id(value) -> bool:
     """Whether ``value`` is a stable job id that is also safe as a file or directory name."""
-    return bool(_SAFE_JOB_ID.fullmatch(str(value or "")))
+    return is_plain_name(value, marks="._:-", longest=128)
 
 
 class AttemptOutcome(StrEnum):
@@ -91,6 +88,15 @@ class EndedAttempt(ArtifactModel):
 
     attempt: Count = 0
     outcome: Identifier[Text] = AttemptOutcome.FAILED
+class AskedAgain(ArtifactModel):
+    """Why a job that ended is asked for again."""
+
+    #: What happened since it ended: facts for the agent, never what to do about them.
+    reason: Text = ""
+    #: The reason is everything new, so a session that still holds the assignment needs nothing else.
+    is_all_that_is_new: Flag = False
+
+
 class RestartPolicy(StrEnum):
     """What a restart does to a job interrupted mid-flight."""
 
@@ -380,6 +386,7 @@ LIFECYCLE_FIELDS = (
     "futile_attempts",
     "ended_attempts",
     "raised_for",
+    "asked_again",
     "answers_again",
     "not_before",
     "publication_failures",
@@ -425,6 +432,8 @@ class WorkflowOperation(StrEnum):
     BOOTSTRAP_OUTCOME = "bootstrap-outcome"
     DISPATCH_DECISION = "dispatch-decision"
     OPERATION_WAIT = "operation-wait"
+    #: Something the remaining work needs stopped answering, or answers again.
+    RUN_CONDITION = "run-condition"
     OPERATION_COMPLETED = "operation-completed"
     AGENT_RESULT_NORMALIZED = "agent-result-normalized"
     #: An agent's answer was returned to it with the reason, whether or not it then corrected it.
@@ -546,7 +555,7 @@ class FinalizationRecord(BaseModel):
 
 
 def _content_hash(value: str) -> str:
-    if value != ABSENT_DESTINATION and not re.fullmatch(r"[0-9a-f]{64}", value):
+    if value != ABSENT_DESTINATION and not is_lower_hex(value, 64):
         raise ValueError(f"must be a lowercase sha256 or {ABSENT_DESTINATION!r}")
     return value
 
@@ -587,7 +596,8 @@ class SuccessfulRepairResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     outcome: Literal[SettlementOutcome.SETTLED]
-    repair_publications: list[RepairPublication] = Field(min_length=1)
+    repair_publications: list[RepairPublication] = Field(
+        min_length=1, description="One row for each of `authorized_staged_destinations`, and no other.")
 
 
 class CommittedPublication(BaseModel):
@@ -670,7 +680,6 @@ class EstateDisposition(StrEnum):
 
     PROPOSE = "propose"
     ALREADY_PINNED = "already-pinned"
-    DROPPED = "dropped"
 
 
 @dataclass(frozen=True)
@@ -978,6 +987,11 @@ class WorkflowJob(ArtifactModel):
         return self.status == JobStatus.FAILED and self.exhausted_bound is not None
 
     @property
+    def held_for_operator(self) -> bool:
+        """Failed work only a person releases: its effect may already have happened, or it spent its retry bound."""
+        return self.status == JobStatus.FAILED and (self.restart_blocked or self.spent_its_bound)
+
+    @property
     def awaits_retry(self) -> bool:
         """Failed work its restart policy hands back to the dispatcher.
 
@@ -991,11 +1005,22 @@ class WorkflowJob(ArtifactModel):
         if self.attempt and all(row.attempt != self.attempt for row in self.ended_attempts):
             self.ended_attempts = [*self.ended_attempts, EndedAttempt(attempt=self.attempt, outcome=outcome)]
 
-    def start_over(self) -> None:
-        """Return a job that ended to pending as new work: a new session, with its retries whole."""
+    def ask_again(self, why: AskedAgain | None = None) -> None:
+        """Return completed work to pending in the session that answered it, which is told `why`.
+
+        Its accepted answer closed the count of failures before it, so the new question has its retries whole.
+        """
+        self.end_attempt(AttemptOutcome.ACCEPTED)
+        self.asked_again = why
+        self.status = JobStatus.PENDING
+        self.failed_attempts = self.futile_attempts = self.publication_failures = 0
+
+    def start_over(self, why: AskedAgain | None = None) -> None:
+        """Return a job that ended to pending as new work: a new session, told `why`, with its retries whole."""
         self.end_attempt(AttemptOutcome.ACCEPTED if self.status == JobStatus.COMPLETED else AttemptOutcome.FAILED)
         self.status, self.not_before = JobStatus.PENDING, ""
         self.session_attempt = self.wave = 0
+        self.asked_again = why
         self.failed_attempts = self.futile_attempts = self.publication_failures = 0
         self.retry = self.retry.model_copy(update={"on_restart": RestartPolicy.REQUEUE})
 
@@ -1049,8 +1074,14 @@ class WorkflowJob(ArtifactModel):
 
     @property
     def handed_out_again(self) -> bool:
-        """Whether the dispatcher will hand this job out again without a person acting on it."""
-        return self.status in OPEN_JOB_STATUSES or (self.awaits_retry and self.exhausted_bound is None)
+        """Whether the run takes this work up again without a person acting on it.
+
+        A failed stage of the engine's own is performed again whatever its restart policy says: that policy rules an
+        attempt whose outcome is unknown.
+        """
+        return self.status in OPEN_JOB_STATUSES or (
+            self.status == JobStatus.FAILED and not self.held_for_operator
+            and (self.awaits_retry or self.executor == JobExecutor.ENGINE))
 
     required_outputs: on_card(Identifier[Texts], CardPlace.ASSIGNMENT, "Required outputs") = []
     validation_requirements: Rows[ValidationRequirement] = []
@@ -1088,6 +1119,8 @@ class WorkflowJob(ArtifactModel):
     #: None once its report was withdrawn or its verdict was answered again: whatever the verdict owes then has to
     #: be done.
     raised_for: dict[str, list[str]] | None = {}
+    #: Set by the reopening of a completed job, and replaced by the next one.
+    asked_again: AskedAgain | None = None
     #: The verdicts an operator had this completed job answer again, by identity; empty once it has, or once it
     #: could not and its earlier answer stands. Work that rests on one of them waits.
     answers_again: Identifier[Texts] = []
@@ -1193,6 +1226,8 @@ class RejectedProposal(QuestionHistory):
     resolved_at: Text = ""
     admitted_job_id: Identifier[Text] = ""
     raw_proposal: Any = None
+    #: Whether its author could have it admitted by restating a field. Read while the answer is judged, never stored.
+    correctable: bool = Field(default=False, exclude=True)
 
     @classmethod
     def waiting_for_review(cls, proposal, history: QuestionHistory) -> RejectedProposal:

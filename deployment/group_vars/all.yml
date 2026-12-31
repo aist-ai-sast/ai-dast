@@ -526,7 +526,7 @@ dast_metrics_listener_port: 9464
 github_cli_keyring_sha256: "6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b"
 
 # File capabilities for the raw-socket scanners (the `capabilities` role). On: the checks run unattended as
-# the tools user, which has no sudo for these, so without the grant masscan and arp-scan cannot open a raw
+# the tools user, which has no sudo for these, so without the grant masscan, arp-scan and tcpdump cannot open a raw
 # socket at all and their checks fall back or report nothing. The grant only works while the runner unit
 # keeps `NoNewPrivileges=no`; hardening it to `yes` silently voids every file capability.
 grant_rawsocket_caps: true

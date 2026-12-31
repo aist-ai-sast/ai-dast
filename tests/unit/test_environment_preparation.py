@@ -1,11 +1,13 @@
 """How a finished environment preparation is judged when the targets live outside the engine checkout."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
 from dastlib import run_folder
-from dastlib.domain.workflow_models import WorkflowJob
+from dastlib.domain.workflow_models import WorkflowJob, WorkflowOperation
+from dastlib.run import liveness
 from dastlib.secret_scrub import ProjectRedactor
 from dastlib.workflow import agent_result as agent_result_mod
 from dastlib.workflow.store import WorkflowStore
@@ -41,12 +43,14 @@ def preparation(tmp_path):
         phase="3", env_rules="full", required_outputs=["artifacts/runbook.json"]))
     claim = store.claim(RUN_ID, "runner", job_id=JOB_ID)
     packet = check_handout(layout.runs_dir, RUN_ID, claim, objective="prepare fixtures")
-    decision = agent_result_mod.HeldAgentDecision(
-        run_id=RUN_ID, job_id=JOB_ID, attempt=claim.attempt, claim_token=claim.claim_token,
-        agent_contract="environment-preparation", agent_input=packet.model_dump_json(),
-        work_order=WorkflowJob(required_outputs=tuple(claim.required_outputs)))
+    declared = []
 
     def submit(resources, **runbook):
+        handed = packet.model_copy(update={"prepared_context": {"unmet_dependencies": declared}})
+        decision = agent_result_mod.HeldAgentDecision(
+            run_id=RUN_ID, job_id=JOB_ID, attempt=claim.attempt, claim_token=claim.claim_token,
+            agent_contract="environment-preparation", agent_input=handed.model_dump_json(),
+            work_order=WorkflowJob(required_outputs=tuple(claim.required_outputs)))
         return agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result={
             "run_id": RUN_ID, "job_id": JOB_ID, "attempt": claim.attempt, "outcome": "completed",
             "payload": {"runbook": {"resources": resources, **runbook}}})
@@ -54,9 +58,11 @@ def preparation(tmp_path):
     def declare(*names):
         path = Path(run_folder.resolved_target_file(layout.runs_dir, RUN_ID))
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"depends_on": [{"target": name} for name in names]}), encoding="utf-8")
+        declared[:] = [{"target": name} for name in names]
+        path.write_text(json.dumps({"depends_on": declared}), encoding="utf-8")
 
     submit.cleanup = cleanup
+    submit.store = store
     submit.declare = declare
     submit.stored = lambda: json.loads(
         Path(run_folder.runbook_file(layout.runs_dir, RUN_ID)).read_text(encoding="utf-8"))["resources"]
@@ -96,7 +102,7 @@ def test_a_resource_found_absent_needs_a_reason_and_no_id(preparation):
 def test_every_declared_dependency_is_answered_for_under_its_declared_name(preparation):
     """Under any other name the next job reads the dependency as never prepared."""
     preparation.declare("database", "queue")
-    database = {"resource": "database", "kind": "dependency", "status": "ready"}
+    database = {"resource": "database", "kind": "dependency", "status": "ready", "alive_command": "probe"}
 
     with pytest.raises(agent_result_mod.AgentResultInvalid) as refused:
         preparation([database, {**database, "resource": "dep-queue"}])
@@ -111,3 +117,40 @@ def test_a_target_that_needs_nothing_prepared_completes_by_saying_so(preparation
     with pytest.raises(agent_result_mod.AgentResultInvalid, match="`notes`"):
         preparation([])
     assert preparation([], notes=["the setup document asks for no fixture; the stand answers"]) == "completed"
+
+
+def _backend(**changes):
+    return {"resource": "backend", "kind": "dependency", "status": "ready", "alive_command": "probe", **changes}
+
+
+def test_a_required_dependency_states_how_the_host_can_tell_that_it_serves(preparation):
+    preparation.declare("backend")
+
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="'backend': alive_command"):
+        preparation([_backend(alive_command="")])
+
+
+def test_a_dependency_reported_ready_has_to_serve_when_the_host_asks(preparation, monkeypatch):
+    preparation.declare("backend")
+    monkeypatch.setattr(liveness, "serves", lambda *_args, **_options: False)
+
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="backend"):
+        preparation([_backend()])
+    assert preparation([_backend(status="unavailable", detail="the image did not start")]) == "completed"
+
+
+def test_the_queue_stays_usable_while_the_host_asks_a_dependency(preparation, monkeypatch):
+    """The command may take as long as the operator lets one operation take, and nobody else waits for it."""
+    wrote = []
+
+    def ask(*_args, **_options):
+        other = threading.Thread(daemon=True, target=lambda: wrote.append(
+            preparation.store.record_event(RUN_ID, WorkflowOperation.RUN_CONDITION, "written meanwhile")))
+        other.start()
+        other.join(timeout=10)
+        return bool(wrote)
+
+    preparation.declare("backend")
+    monkeypatch.setattr(liveness, "serves", ask)
+
+    assert preparation([_backend()]) == "completed"

@@ -172,8 +172,8 @@ GROUNDS_LABEL = {
 _WAIT = {
     WaitReason.OPERATOR_HOLD: VocabularyEntry(
         label="Paused", icon="pause", severity=ATTENTION,
-        help="A pause stands on the whole queue, placed by an operator or because the target stopped "
-             "answering; releasing it resumes issuance.",
+        help="A pause stands on the whole queue, placed by an operator or because the target or a "
+             "dependency stopped answering; releasing it resumes issuance.",
     ),
     WaitReason.OPERATION_WAIT: VocabularyEntry(
         label="Supervised experiment running", icon="hourglass",

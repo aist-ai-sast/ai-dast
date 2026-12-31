@@ -16,6 +16,7 @@ from dastlib.domain import (
     check_result_models,
     finding_models as finding_models_mod,
     plan_models,
+    queue_review_models,
     resolved_target_models,
     runbook_artifact_models,
 )
@@ -31,7 +32,6 @@ from dastlib.run.check_growth import GrowthStore
 from dastlib.workflow import (
     check_namespace,
     facts as facts_mod,
-    queue_review,
     result_identity as result_identity_mod,
     skill_arguments,
 )
@@ -460,15 +460,11 @@ def _verification_for(p, job, *, required):
     except OSError as error:
         raise AgentInputBuildError(f"verification directory is unreadable: {error}") from error
     matches = []
-    results = _recorded_results(p)
     for name in names:
         payload = p.json(os.path.join(verify_dir, name))
         if (
             isinstance(payload, dict)
-            and VerificationArtifact.model_validate(payload).matches(
-                item=job.queue_item, target=job.scope[0] if job.scope else "",
-                source_verdict_id=job.source_verdict_id, results=results,
-            )
+            and VerificationArtifact.model_validate(payload).rules_on(job.source_verdict_id)
         ):
             matches.append(payload)
     if not matches and not required:
@@ -609,7 +605,7 @@ def project_queue_review(p, job):
     """The review's inputs as short rows; the session opens a full verdict with `dast verdict`."""
     ledger = JobLedger.model_validate(p.json(run_folder.workflow_jobs_file(p.runs_dir, p.run_id), required=True))
     given = set(job.inputs)
-    rows = _in_short(p, queue_review.reviewable(_recorded_results(p)))
+    rows = _in_short(p, queue_review_models.reviewable(_recorded_results(p)))
     return ProjectionData(QueueReviewContext(
         questions=tuple(
             ReviewQuestion(

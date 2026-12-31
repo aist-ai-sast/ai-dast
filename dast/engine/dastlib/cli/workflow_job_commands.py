@@ -10,11 +10,11 @@ from dataclasses import dataclass
 import pydantic
 
 from dastlib.domain.agent_execution_models import AgentNewJob, AgentOutcome
+from dastlib.domain.domain_base import refused_fields
 from dastlib.domain.run_phases import phase_name
 from dastlib.domain.workflow_models import (
     SESSION_OPEN_JOB_STATUSES,
     FailureCause,
-    JobExecutor,
     JobFailure,
     JobSettlement,
     JobStatus,
@@ -123,11 +123,11 @@ def configure_workflow_retry_stage(parser):
 
 
 def run_workflow_retry_stage(args, runtime, *, services):
-    """Release a stage, wave barrier or scenario step the run holds, through `requeue`.
+    """Release work the run holds for a person, through `requeue`.
 
-    Two holds are released here: a non-repeatable stage recovery found interrupted, which needs the
-    operator's acknowledgement that its possible prior effect was checked, and an engine-run row that spent
-    its retry bound. The released row keeps its counts, so its next failure holds it again.
+    Two holds are released here: a non-repeatable stage recovery found interrupted, which needs the operator's
+    acknowledgement that its possible prior effect was checked, and work that spent its retry bound. The released
+    row keeps its counts, so its next failure holds it again.
     """
     store = services.workflow_store(runtime, writes=True)
     try:
@@ -139,7 +139,7 @@ def run_workflow_retry_stage(args, runtime, *, services):
             if not args.acknowledge_possible_prior_effect:
                 print("workflow-retry-stage: --acknowledge-possible-prior-effect is required", file=sys.stderr)
                 return 3
-        elif row is None or row.executor != JobExecutor.ENGINE or not row.spent_its_bound:
+        elif row is None or not row.held_for_operator:
             raise workflow_store_mod.JobConflict(
                 f"stage {args.stage!r} is neither held after an interrupted non-repeatable effect "
                 "nor at its retry bound"
@@ -250,11 +250,6 @@ def configure_workflow_add_job(parser):
     parser.add_argument("--file", required=True, help="path to the work order to add")
 
 
-def _first_validation_message(error):
-    rows = error.errors()
-    return str(rows[0].get("msg") or error) if rows else str(error)
-
-
 def run_workflow_add_job(args, runtime, *, services):
     """Validate and add one agent-authored check job.
 
@@ -283,7 +278,7 @@ def run_workflow_add_job(args, runtime, *, services):
         return services.workflow_refusal("workflow-add-job", args.run_id, error)
     except pydantic.ValidationError as error:
         print(
-            f"workflow-add-job: this is not a work order: {_first_validation_message(error)}",
+            f"workflow-add-job: this is not a work order: {refused_fields(error, 'work order')}",
             file=sys.stderr,
         )
         return 3
@@ -339,7 +334,7 @@ def run_workflow_add_scope(args, runtime, *, services):
         return services.workflow_refusal("workflow-add-scope", args.run_id, error)
     except pydantic.ValidationError as error:
         print(
-            f"workflow-add-scope: this is not a relation: {_first_validation_message(error)}",
+            f"workflow-add-scope: this is not a relation: {refused_fields(error, 'relation')}",
             file=sys.stderr,
         )
         return 3

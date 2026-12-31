@@ -1,11 +1,12 @@
 import copy
 import dataclasses
 import json
+from types import SimpleNamespace
 
 import pytest
 import yaml
 from dastlib.domain import domain_base, resolved_target_models as resolved_target_models_mod
-from dastlib.registry import targets as targets_mod
+from dastlib.registry import target_validation, targets as targets_mod
 from dastlib.run import plan_state as plan_state_mod, run_prep as run_prep_mod
 from dastlib.scenarios import registry as scenarios_registry, registry as scenarios_registry_mod
 
@@ -1577,3 +1578,14 @@ def test_a_check_row_is_refused_unless_it_both_binds_a_checkout_and_has_a_sectio
 
     unsectioned["integration"]["repository_keys"] = ["app", "ui"]
     assert _problems(unsectioned) == []
+
+
+@pytest.mark.parametrize(("resolved", "refused"), [("test", False), ("staging", True)])
+def test_a_dynamic_inventory_resolves_a_stand_of_the_tier_an_unattended_run_tests(resolved, refused):
+    spec = SimpleNamespace(default_tier=lambda: "test", scannable_stand_ids=lambda _tier: ())
+    inventory = SimpleNamespace(stands=(), dynamic=SimpleNamespace(tier=resolved, commit_repo="app"))
+    launch = SimpleNamespace(requires_repository=lambda: True)
+
+    problems = target_validation._inventory_problems(spec, inventory, launch)
+
+    assert any("'staging'" in problem for problem in problems) is refused

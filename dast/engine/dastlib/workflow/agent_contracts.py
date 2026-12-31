@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from dastlib.domain import agent_execution_models as execution_models
+from dastlib.domain.answer_schema import closed_json_schema
 from dastlib.domain.authorship import withheld_fields
-from dastlib.domain.finding_models import FINDING_BY_KIND
+from dastlib.domain.finding_models import FINDING_BY_KIND, ReportKind
 from dastlib.domain.operation_models import SessionWait
 from dastlib.domain.workflow_models import AgentContractName, LaunchMode
 from dastlib.scan_launch import CANDIDATE_REPAIR, DRAFT_REPAIR, RESULT_REPAIR
@@ -27,7 +28,7 @@ class AgentContract:
     profile: str
     projector: Callable
     context_model: type[input_models.AgentContextModel]
-    result_model: type
+    result_model: type | None
     applicator: AgentResultApplicator
     mandatory: tuple[str, ...]
     optional: tuple[str, ...] = ()
@@ -62,9 +63,13 @@ class AgentContract:
     #: offered the field.
     writes_draft: bool = False
 
-    #: The payload fields the host states from the job's prepared context, or None. They choose which payload model
-    #: the schema offers, and fill the answer before it is validated.
+    #: The payload fields the host states from the job's prepared context, or None. They fill the answer before it
+    #: is validated.
     stated_payload: Callable[[execution_models.AgentExecutionInput], Mapping[str, Any]] | None = None
+
+    #: The answer's class by the `kind` the host states in its payload, where the packet decides it. Such a contract
+    #: names no `result_model`.
+    result_kinds: Mapping[str, type] = field(default_factory=dict)
 
     #: Payload fields this contract does not accept, read from the marks its result model's fields carry
     #: (`authorship.stated_by`) when the registry is built. The schema the agent is given and the applicator
@@ -94,6 +99,10 @@ class AgentContract:
         """What the host states in the payload of the job `packet` was built for."""
         return self.stated_payload(packet) if self.stated_payload and packet is not None else {}
 
+    def answer_model(self, packet) -> type:
+        """The one class that states and judges the answer to the job `packet` was built for."""
+        return self.result_model or self.result_kinds[self.host_payload(packet)["kind"]]
+
     def result_schema(self, launch_mode=LaunchMode.UNATTENDED, packet=None):
         """The exact schema an agent under this contract is handed with `packet`, in a run launched this way.
 
@@ -102,8 +111,8 @@ class AgentContract:
         check that built its own copy still agreed with itself.
         """
         delegating = self.delegates_operations(launch_mode)
-        return execution_models.closed_json_schema(
-            self.result_model,
+        return closed_json_schema(
+            self.answer_model(packet),
             self.withheld_result_fields(launch_mode),
             self.withheld_payload_fields,
             outcomes=() if delegating else execution_models.SETTLING_OUTCOMES,
@@ -113,10 +122,8 @@ class AgentContract:
         )
 
     def withheld_result_fields(self, launch_mode=LaunchMode.UNATTENDED) -> tuple[str, ...]:
-        """Envelope fields this contract's result may not carry.
-
-        One answer serves the schema the agent is given and the validator that refuses a result, so a
-        field can never be advertised by one and punished by the other.
+        """Envelope fields this contract does not accept. One answer serves the schema that withholds them and the
+        reader that drops them.
         """
         return tuple(
             field
@@ -131,13 +138,15 @@ class AgentContract:
 
 
 def _stated_report(packet):
-    """What the verdict already settled about its report: which kind it is, and its grade."""
+    """What the verdict already settled about its report: which kind it is, its grade and its item."""
     kind, severity = (input_models.ReportContext.handed(packet, name) for name in ("report_kind", "severity"))
     if kind is None or severity is None:
         raise ValueError("the report's prepared context states no kind or no severity")
     model = FINDING_BY_KIND[kind]
     graded = model.model_construct(**model.graded(severity))
-    return {"kind": kind.value, "finding": graded.model_dump(mode="json", exclude_unset=True)}
+    verdict = input_models.ReportContext.handed(packet, "verdict")
+    return {"kind": kind.value, "finding": {
+        **graded.model_dump(mode="json", exclude_unset=True), "source_item": verdict.item}}
 
 
 AGENT_CONTRACTS = {
@@ -290,7 +299,7 @@ AGENT_CONTRACTS = {
         profile="dast-retest",
         projector=input_projection_mod.project_retest,
         context_model=input_models.RetestContext,
-        result_model=execution_models.CheckResult,
+        result_model=execution_models.RetestResult,
         applicator=result_publication_mod.RETEST_APPLICATOR,
         mandatory=("finding", "addresses", "prepared_resources"),
         optional=("original", "callback", "production"),
@@ -304,7 +313,11 @@ AGENT_CONTRACTS = {
         profile="dast-report-writer",
         projector=input_projection_mod.project_report,
         context_model=input_models.ReportContext,
-        result_model=execution_models.ReportResult,
+        result_model=None,
+        result_kinds={
+            ReportKind.CURATED.value: execution_models.CuratedReportResult,
+            ReportKind.INCONCLUSIVE.value: execution_models.InconclusiveReportResult,
+        },
         applicator=result_publication_mod.REPORT_APPLICATOR,
         stated_payload=_stated_report,
         allow_new_jobs=True,
@@ -416,7 +429,9 @@ AGENT_CONTRACTS = {
 }
 
 AGENT_CONTRACTS = {
-    name: replace(contract, withheld_payload_fields=withheld_fields(contract.result_model, AgentContractName(name)))
+    name: replace(contract, withheld_payload_fields=tuple(dict.fromkeys(
+        withheld for model in (contract.result_model, *contract.result_kinds.values()) if model is not None
+        for withheld in withheld_fields(model, AgentContractName(name)))))
     for name, contract in AGENT_CONTRACTS.items()
 }
 

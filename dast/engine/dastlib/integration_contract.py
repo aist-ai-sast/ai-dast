@@ -16,6 +16,7 @@ from werkzeug.routing import Map, Rule
 
 from dastlib.domain.git_ref import valid_git_ref
 from dastlib.domain.retest_models import RetestSubject
+from dastlib.names import is_lower_hex, is_plain_name
 
 CONTRACT_VERSION = "2.0"
 
@@ -102,29 +103,8 @@ def queue_href(action: str, **values: str) -> str:
 
 
 
-def _lower_hex(value: object, length: int) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == length
-        and all(character in "0123456789abcdef" for character in value)
-    )
-
-
 def _sha256_revision(value: object) -> bool:
-    return isinstance(value, str) and value.startswith("sha256:") and _lower_hex(value[7:], 64)
-
-
-def _identifier(value: object, punctuation: str) -> bool:
-    return (
-        isinstance(value, str)
-        and 1 <= len(value) <= 128
-        and value[0].isascii()
-        and value[0].isalnum()
-        and all(
-            character.isascii() and (character.isalnum() or character in punctuation)
-            for character in value[1:]
-        )
-    )
+    return isinstance(value, str) and value.startswith("sha256:") and is_lower_hex(value[7:], 64)
 
 
 class RunEventCode(StrEnum):
@@ -258,7 +238,7 @@ class DastTrigger:
     ref: str
 
     def __post_init__(self) -> None:
-        if not _identifier(self.repository_key, "._-"):
+        if not is_plain_name(self.repository_key, marks="._-", longest=128):
             raise DastContractError(ContractErrorCode.INVALID_REQUEST, "trigger.repository_key is invalid")
         try:
             trigger_type = DastTriggerType(self.type)
@@ -270,7 +250,7 @@ class DastTrigger:
                 ContractErrorCode.UNSUPPORTED_TRIGGER_TYPE,
                 "FILE_HASH is not supported for autonomous launches",
             )
-        if trigger_type == DastTriggerType.GIT_HASH and not _lower_hex(self.ref, 40):
+        if trigger_type == DastTriggerType.GIT_HASH and not is_lower_hex(self.ref, 40):
             raise DastContractError(
                 ContractErrorCode.INVALID_REQUEST,
                 "trigger.ref must be a lowercase full 40-character git SHA for GIT_HASH",
@@ -318,7 +298,7 @@ class DastTriggerResolution:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "type", DastTriggerType(self.type))
-        if not _lower_hex(self.resolved_commit, 40):
+        if not is_lower_hex(self.resolved_commit, 40):
             raise DastContractError(ContractErrorCode.INVALID_REQUEST, "resolved trigger commit is invalid")
         _require_string(self.ref, "trigger resolution ref", max_length=255)
         _require_string(self.resolved_at, "trigger resolution timestamp", max_length=64)
@@ -420,7 +400,7 @@ class DastStartCommand:
             (self.correlation_id, "correlation_id"),
             (self.target_id, "target_id"),
         ):
-            if not _identifier(value, "._:-"):
+            if not is_plain_name(value, marks="._:-", longest=128):
                 raise DastContractError(ContractErrorCode.INVALID_REQUEST, f"{name} is invalid")
         if not _sha256_revision(self.capability_revision):
             raise DastContractError(ContractErrorCode.INVALID_REQUEST, "capability_revision is invalid")

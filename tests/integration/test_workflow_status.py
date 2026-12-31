@@ -674,6 +674,7 @@ def _settled_result(isolated_dast, run_id, decision):
             (verify_dir / f"test-{index}.json").write_text(
                 json.dumps(
                     {
+                        "source_verdict_id": work["source_verdict_id"],
                         "item": item,
                         "target": target,
                         "verdict": "CONFIRMED",

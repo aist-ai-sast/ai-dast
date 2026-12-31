@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
@@ -13,6 +14,7 @@ from dastlib.domain import (
     agent_execution_models,
     artifact_models,
     check_result_models,
+    runbook_artifact_models,
     verify_artifact_models,
 )
 from dastlib.domain.workflow_models import (
@@ -25,6 +27,10 @@ from dastlib.domain.workflow_models import (
 
 class AgentResultInvalid(ValueError):
     """A terminal model result cannot be applied to its held claim."""
+
+
+class AgentProposalsReturned(AgentResultInvalid):
+    """The answer stands; checks it proposes could be admitted once their author restates a field."""
 
 
 class AgentResultRejected(AgentResultInvalid):
@@ -43,8 +49,16 @@ class HeldAgentDecision(BaseModel):
     work_order: WorkflowJob
 
     @property
+    def packet(self) -> agent_execution_models.AgentExecutionInput:
+        """The packet this job was handed. Not kept here: a copy of a decision may carry another input."""
+        try:
+            return agent_execution_models.AgentExecutionInput.model_validate_json(self.agent_input)
+        except ValueError as error:
+            raise AgentResultInvalid(f"the packet this job was handed cannot be read: {error}") from error
+
+    @property
     def input_digest(self):
-        """Bind publication to the exact retained handout, including legacy packets."""
+        """Bind publication to the exact retained handout."""
         return hashlib.sha256(self.agent_input.encode("utf-8")).hexdigest()
 
 
@@ -61,7 +75,6 @@ class PreparedVerification:
     artifact: verify_artifact_models.VerificationArtifact
     updated_verdict: check_result_models.RecordedCheckResult
     expected_revision: int
-    source_verdict_id: str
 
 
 @dataclass(frozen=True)
@@ -72,21 +85,16 @@ class PreparedToolGrowth:
 
 
 @dataclass(frozen=True)
-class PreparedToolHistory:
-    rows: tuple[Any, ...]
-    by_identity: Mapping[tuple[str, str], Any]
-
-
-@dataclass(frozen=True)
 class ResultApplicationContext:
     layout: Any
     decision: HeldAgentDecision
     store: Any
     job: WorkflowJob
     redactor: Callable[[str], str]
-    ignored_runbook_fields: tuple[str, ...] = ()
-    #: Why the text this session drafted cannot be taken, or "". The contract refuses the answer with it.
-    draft_fault: str = ""
+
+    @cached_property
+    def packet(self) -> agent_execution_models.AgentExecutionInput:
+        return self.decision.packet
 
     @property
     def run_id(self):
@@ -117,5 +125,4 @@ class AgentResultApplicator:
 
 @dataclass(frozen=True)
 class PreparedRunbookPublication:
-    payload: Mapping[str, Any]
-    ignored_fields: tuple[str, ...] = ()
+    runbook: runbook_artifact_models.RunbookArtifact

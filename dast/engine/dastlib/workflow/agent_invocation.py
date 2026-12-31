@@ -24,6 +24,7 @@ from dastlib.domain.workflow_models import (
     JobLedger,
     LaunchMode,
     WorkflowJob,
+    holds_research_reservation,
 )
 from dastlib.run import lifecycle, run_prep as run_prep_mod
 from dastlib.workflow import facts, result_identity
@@ -43,6 +44,7 @@ class AgentInvocationServices:
     projection_factory: type
     contract_for: Callable[[str], Any]
     recovery_context: Callable[..., Any]
+    asked_again: Callable[..., Any]
     callback_facts: Callable[..., Any]
     job_work_dir: Callable[..., str]
     job_draft: Callable[..., str]
@@ -115,6 +117,9 @@ class AgentInvocationBuilder:
         recovery = self.services.recovery_context(projection, self.job)
         if recovery is not None:
             prepared["recovery"] = recovery.model_dump(mode="json")
+        asked_again = self.services.asked_again(self.job)
+        if asked_again is not None:
+            prepared["asked_again"] = asked_again.model_dump(mode="json")
         prior_tool_growth = projection.json(
             os.path.join(
                 run_folder.tool_growth_dir(self.runs_dir, self.decision.run_id),
@@ -126,6 +131,7 @@ class AgentInvocationBuilder:
         target = self._resolved_target(projection, projected, launch, spec_payload)
         target = target.model_copy(update={
             "account_gaps": self._account_gaps(target.tier, str(target.resolved.get("stand") or "")),
+            "asset_notes": self._asset_notes(),
         })
         packet = self._packet(
             prepared=prepared,
@@ -292,6 +298,12 @@ class AgentInvocationBuilder:
                 self.target_spec.source_repository_names() if self.target_spec is not None else ()
             ),
         )
+
+    def _asset_notes(self):
+        """What the target states about its assets, for a research job."""
+        if self.target_spec is None or not holds_research_reservation(self.job):
+            return []
+        return [f"{asset.id}: {asset.note}" for asset in self.target_spec.asset_rows() if asset.note]
 
     def _account_gaps(self, tier, stand):
         """The accounts a verdict-writing job must treat as unavailable, with what that settles: operator-supplied

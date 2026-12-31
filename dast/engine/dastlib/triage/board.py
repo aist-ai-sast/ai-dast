@@ -19,7 +19,9 @@ from dastlib import (
 )
 from dastlib.domain import triage_models as triage_models_mod
 from dastlib.domain.check_result_models import (
+    AUDITED_STATUS_SQL,
     NOT_DERIVED_VERDICT_SQL,
+    UNVERIFIED_STATUS,
     ResultAddress,
     VerdictStatus,
     is_derived_check_id,
@@ -599,8 +601,8 @@ def triage_runs(c, *, runs_dir, reports_dir, load_spec):
         coverage_by_status = {
             status: count
             for status, count in c.execute(
-                "SELECT status,COUNT(*) FROM check_results WHERE run_id=? "
-                f"AND {NOT_DERIVED_VERDICT_SQL} GROUP BY status",
+                f"SELECT {AUDITED_STATUS_SQL},COUNT(*) FROM check_results WHERE run_id=? "
+                f"AND {NOT_DERIVED_VERDICT_SQL} GROUP BY 1",
                 (run_id,),
             )
         }
@@ -625,11 +627,11 @@ def triage_runs(c, *, runs_dir, reports_dir, load_spec):
                     target_names=(target or "",),
                     default="misc",
                 ),
-                vuln=coverage_by_status.get("vuln", 0),
-                safe=coverage_by_status.get("safe", 0),
-                nottested=coverage_by_status.get("not-tested", 0),
-                unverified=coverage_by_status.get("UNVERIFIED", 0),
-                inconclusive=coverage_by_status.get("inconclusive", 0),
+                vuln=coverage_by_status.get(VerdictStatus.VULN, 0),
+                safe=coverage_by_status.get(VerdictStatus.SAFE, 0),
+                nottested=coverage_by_status.get(VerdictStatus.NOT_TESTED, 0),
+                unverified=coverage_by_status.get(UNVERIFIED_STATUS, 0),
+                inconclusive=coverage_by_status.get(VerdictStatus.INCONCLUSIVE, 0),
                 report=run_artifact_link("index.html"),
                 verdicts=run_artifact_link("VERDICT-EVIDENCE.html"),
                 change=run_artifact_link("CHANGE-REPORT.html"),

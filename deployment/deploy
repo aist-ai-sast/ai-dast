@@ -37,21 +37,12 @@ if ! python3 -c 'import yaml' >/dev/null 2>&1; then
 fi
 readonly PYTHON="$(command -v python3)"
 
-# The controller image's tag names the two versions inside it. READ from the files that pin them, not
-# restated here: a bump in `requirements.lock` with a literal in this file produces an image tagged
-# with a version it does not contain, so `docker images` misreports what the controller is and a
-# rollback by tag lands on the wrong build.
-ansible_core_version="$(sed -n 's/^ansible-core==//p' "${SCRIPT_DIR}/requirements.lock")"
-community_docker_version="$("${PYTHON}" -c '
-import sys, yaml
-spec = yaml.safe_load(open(sys.argv[1]))
-print(next(c["version"] for c in spec["collections"] if c["name"] == "community.docker"))
-' "${SCRIPT_DIR}/requirements.yml")"
-if [[ -z "${ansible_core_version}" || -z "${community_docker_version}" ]]; then
-    echo "deploy: could not read the controller's pins from requirements.lock/requirements.yml" >&2
-    exit 2
-fi
-readonly EXECUTION_IMAGE="dast-integration-ansible:${ansible_core_version}-community.docker-${community_docker_version}"
+# The controller image's tag is the content of the files that pin what it holds, so a changed pin is another image.
+controller_pins="$("${PYTHON}" -c '
+import hashlib, pathlib, sys
+print(hashlib.sha256(b"".join(pathlib.Path(path).read_bytes() for path in sys.argv[1:])).hexdigest())
+' "${SCRIPT_DIR}/requirements.lock" "${SCRIPT_DIR}/requirements.yml")"
+readonly EXECUTION_IMAGE="dast-integration-ansible:${controller_pins}"
 
 usage() {
     cat >&2 <<'USAGE'

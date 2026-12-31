@@ -6,6 +6,8 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from dastlib.integration_contract import IN_FLIGHT_STATES
+
 
 @dataclass(frozen=True)
 class HistoryDatabase:
@@ -108,7 +110,10 @@ def insert_integration_run(conn, run_id, **columns):
 
 
 def update_integration_run(conn, run_id, *, status, now, **fields):
-    """Move a run to `status` at `now`, setting any further columns given. Raises on an unlisted field."""
+    """Move a run to `status` at `now`, setting any further columns given. Raises on an unlisted field.
+
+    Returns whether it moved: a run that ended is never returned to a state in flight.
+    """
     unknown_fields = set(fields) - UPDATABLE_RUN_COLUMNS
     if unknown_fields:
         raise ValueError(f"unsupported integration run fields: {sorted(unknown_fields)}")
@@ -118,4 +123,9 @@ def update_integration_run(conn, run_id, *, status, now, **fields):
         assignments.append(f"{name}=?")
         values.append(value)
     values.append(run_id)
-    conn.execute(f"UPDATE integration_runs SET {', '.join(assignments)} WHERE run_id=?", values)  # noqa: S608
+    condition = "run_id=?"
+    if status in IN_FLIGHT_STATES:
+        condition += f" AND status IN ({', '.join('?' for _ in IN_FLIGHT_STATES)})"
+        values.extend(IN_FLIGHT_STATES)
+    return conn.execute(
+        f"UPDATE integration_runs SET {', '.join(assignments)} WHERE {condition}", values).rowcount > 0  # noqa: S608

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ipaddress
-import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,11 +23,12 @@ from dastlib.domain.policy import (  # noqa: E402
     INTEGRATION_CAPABILITIES as _INTEGRATION_CAPABILITIES,
     without_retired_keys as _without_retired_policy_keys,
 )
+from dastlib.host_run_spool import HostRunSpoolError, validate_target  # noqa: E402
+from dastlib.names import is_plain_name  # noqa: E402
 
-_HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.IGNORECASE)
-_POSIX_NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-_INTERFACE_NAME = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
-_TARGET_NAME = re.compile(r"^[a-zA-Z0-9_.-]{1,128}$")
+#: What a public key's first word may be.
+_PUBLIC_KEY_TYPES = frozenset((
+    "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"))
 _REQUIRED_FIELDS = {
     "dast_gateway_host",
     "dast_gateway_ssh_user",
@@ -120,6 +120,12 @@ class TLSMode(StrEnum):
     PROVIDED_CERTIFICATE = "provided_certificate"
 
 
+def _is_posix_user(name):
+    """An account name: lower case, no leading digit; one leading underscore is a system account's."""
+    return name == name.lower() and not name[0].isdigit() and is_plain_name(
+        name.removeprefix("_"), marks="_-", longest=32)
+
+
 def _required_string(payload: Mapping[str, Any], name: str) -> str:
     value = payload.get(name)
     if not isinstance(value, str) or not value.strip():
@@ -138,7 +144,8 @@ def _validate_hostname(value: str, *, field: str, fqdn: bool) -> str:
             raise DeploymentConfigError(f"{field} fqdn must be a DNS hostname, not an IP address")
         return candidate
     labels = candidate.split(".")
-    if len(candidate) > 253 or any(not _HOST_LABEL.fullmatch(label) for label in labels):
+    if len(candidate) > 253 or any(
+            not is_plain_name(label, marks="-", longest=63) or label.endswith("-") for label in labels):
         raise DeploymentConfigError(f"{field} is not a valid DNS hostname")
     if fqdn and len(labels) < 2:
         raise DeploymentConfigError(f"{field} fqdn must contain a DNS suffix")
@@ -309,10 +316,10 @@ class _GatewayConfigParser:
             if not isinstance(item, Mapping) or set(item) - {"key", "from"} or not isinstance(item.get("key"), str):
                 raise DeploymentConfigError("each oob_relay_stage_authorized_keys entry is {key, from}")
             parts = item["key"].split()
-            if len(parts) < 2 or not re.fullmatch(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))", parts[0]):
+            if len(parts) < 2 or parts[0] not in _PUBLIC_KEY_TYPES:
                 raise DeploymentConfigError("oob_relay_stage_authorized_keys holds public keys only")
             source = item.get("from", "")
-            if not isinstance(source, str) or re.search(r'[\s"\\]', source):
+            if not isinstance(source, str) or any(character.isspace() or character in '"\\' for character in source):
                 raise DeploymentConfigError("oob_relay_stage_authorized_keys `from` is a bare address list")
 
     def _validate_boolean_flags(self):
@@ -342,12 +349,12 @@ class _GatewayConfigParser:
         )
         ssh_user = _required_string(self.payload, "dast_gateway_ssh_user")
         service_user = _required_string(self.payload, "dast_gateway_service_user")
-        if not _POSIX_NAME.fullmatch(ssh_user):
+        if not _is_posix_user(ssh_user):
             raise DeploymentConfigError("dast_gateway_ssh_user is not a valid POSIX user")
-        if service_user == "root" or not _POSIX_NAME.fullmatch(service_user):
+        if service_user == "root" or not _is_posix_user(service_user):
             raise DeploymentConfigError("dast_gateway_service_user must be an unprivileged POSIX user")
         runner_user = _required_string(self.payload, "dast_runner_user")
-        if runner_user == "root" or not _POSIX_NAME.fullmatch(runner_user):
+        if runner_user == "root" or not _is_posix_user(runner_user):
             raise DeploymentConfigError("dast_runner_user must be an unprivileged POSIX user")
         if runner_user == service_user:
             raise DeploymentConfigError(
@@ -415,7 +422,7 @@ class _GatewayConfigParser:
 
     def _network_values(self):
         interface_name = _required_string(self.payload, "dast_gateway_bind_interface")
-        if not _INTERFACE_NAME.fullmatch(interface_name):
+        if not is_plain_name(interface_name, marks="_.:-", longest=64):
             raise DeploymentConfigError("dast_gateway_bind_interface is invalid")
         if self.available_interfaces is not None and interface_name not in self.available_interfaces:
             raise DeploymentConfigError("configured bind interface is not present on the target host")
@@ -466,7 +473,7 @@ class _GatewayConfigParser:
         profiles = self.payload.get("dast_gateway_aws_sso_profiles", [])
         if (
             not isinstance(profiles, list)
-            or any(not isinstance(item, str) or not _TARGET_NAME.fullmatch(item) for item in profiles)
+            or any(not is_plain_name(item, marks="_.-", longest=128) for item in profiles)
             or len(set(profiles)) != len(profiles)
         ):
             raise DeploymentConfigError("dast_gateway_aws_sso_profiles must contain unique safe profile names")
@@ -495,13 +502,16 @@ class _GatewayConfigParser:
 
     def _allowed_targets(self):
         values = self.payload["dast_gateway_allowed_targets"]
-        if (
-            not isinstance(values, list)
-            or any(not isinstance(item, str) or not _TARGET_NAME.fullmatch(item) for item in values)
-            or len(set(values)) != len(values)
-        ):
-            raise DeploymentConfigError("dast_gateway_allowed_targets must contain unique safe target names")
-        return tuple(values)
+        refusal = "dast_gateway_allowed_targets must contain unique safe target names"
+        if not isinstance(values, list):
+            raise DeploymentConfigError(refusal)
+        try:
+            names = tuple(validate_target(item) for item in values)
+        except HostRunSpoolError as error:
+            raise DeploymentConfigError(f"{refusal}: {error}") from error
+        if len(set(names)) != len(names):
+            raise DeploymentConfigError(refusal)
+        return names
 
     def _capabilities(self):
         """Which queue capabilities this integrator is granted; none unless the deployment says so."""

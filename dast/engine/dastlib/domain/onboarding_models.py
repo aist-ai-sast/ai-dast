@@ -285,6 +285,11 @@ class OnboardingTask(Conversation):
                               OnboardingState.DELETING, OnboardingState.DELETED}
 
     @property
+    def cancellable(self) -> bool:
+        """Whether there is still an investigation to stop: neither over nor being published."""
+        return not self.closed and self.state != OnboardingState.PUBLISHING
+
+    @property
     def accepts_input(self) -> bool:
         """Whether the operator can still write to this task or change what it works from."""
         return self.state not in {OnboardingState.CANCELLED, OnboardingState.PUBLISHING,

@@ -74,7 +74,9 @@ def test_a_recipe_whose_tool_was_killed_for_memory_says_so_beside_its_clean_exit
         "State": {"Status": "exited", "Running": False, "ExitCode": 0, "StartedAt": "", "OOMKilled": killed},
     }]))
 
-    settled = daemon.containers.wait(RECEIPT, REQUEST, PROFILE, guard=lambda: None, save=lambda _receipt: None)
+    settled = daemon.containers.wait(
+        RECEIPT, PreparationIntent(namespace="n", request=REQUEST, profile=PROFILE, inputs={}),
+        guard=lambda: None, save=lambda _receipt: None)
 
     assert (settled.state, settled.exit_code, settled.memory_killed) == (OperationState.COMPLETED, 0, killed)
     assert ("lack of memory" in settled.detail) is killed
@@ -111,3 +113,19 @@ def test_a_restarted_runner_still_knows_a_recipe_was_killed_for_memory(tmp_path)
     assert run().memory_killed
     stored = json.loads(next(tmp_path.rglob("receipt.json")).read_text(encoding="utf-8"))
     assert "memory_killed" not in stored
+
+
+def test_a_build_the_host_stopped_waiting_for_has_an_unknown_outcome(daemon, tmp_path):
+    """The builder may finish it, so it is neither a failed recipe nor a reason to lose the task."""
+    (tmp_path / "recipe").mkdir()
+    client = tmp_path / "client"
+    client.write_text(client.read_text() + "import time\nif sys.argv[1:3] == ['buildx', 'build']: time.sleep(60)\n")
+
+    settled = BuildKit(daemon.containers, lambda text: text, directory=tmp_path, inputs=[]).prepare(
+        RECEIPT.model_copy(update={"image_id": "", "state": OperationState.QUEUED}),
+        PreparationIntent(namespace="n", request=REQUEST.model_copy(update={"timeout_seconds": 1}), profile=PROFILE,
+                          inputs={}),
+        guard=lambda: None, save=lambda _receipt: None,
+    )
+
+    assert settled.state == OperationState.UNCERTAIN

@@ -78,6 +78,7 @@ from tests.conftest import (
     write_run_state,
     write_sealed_launch,
 )
+from tests.helpers.answer_classes import each_answer_class
 
 
 def _runs(tmp_path, run_id="2026-08-20_qa_deep_dispatcher", *, armed=True, gates_answered=True):
@@ -376,6 +377,7 @@ def _complete_declared_outputs(store, run_id, decision, runs_dir):
                         {
                             "resource": row["resource"],
                             "resource_id": row["resource_id"],
+                            "attempt": decision.attempt,
                             "created_this_run": True,
                             "ownership_verified": cleaned,
                             "outcome": "cleaned" if cleaned else "left-standing",
@@ -949,7 +951,7 @@ def test_missing_account_refs_are_agent_work_then_verified_before_restore(tmp_pa
 
     assert decision.kind == "RUN_AGENT"
     assert decision.job_id == "phase-1-provision-accounts"
-    assert decision.work_order.inputs == ["work/launch.json"]
+    assert decision.agent_contract == "account-provision"
     assert "account_preconditions" not in stages.calls
 
     _complete_declared_outputs(store, run_id, decision, runs_dir)
@@ -1262,7 +1264,6 @@ def test_source_change_research_receives_the_artifact_the_mechanical_stage_prepa
 
     assert decision.kind == "RUN_AGENT"
     assert decision.job_id == "step-source-driven-change-analysis"
-    assert decision.work_order.inputs == ["artifacts/change-intelligence.json"]
     assert stages.calls == ["changeset"]
     assert "plan_build" not in stages.calls
 
@@ -2083,7 +2084,8 @@ def _phase_eight_run_owing_an_envelope(tmp_path):
     runs_dir, run_id = _runs(tmp_path)
     _write_state(runs_dir, run_id, phase="8", audit_done=True, coverage={"unit": "check", "analysed": 2})
     _write_plan(runs_dir, run_id, {"floor": []})
-    (runs_dir / run_id / "integration-context.json").write_text("{}", encoding="utf-8")
+    (runs_dir / run_id / "integration-context.json").write_text(
+        '{"contract_version": "2.0"}', encoding="utf-8")
     (runs_dir / run_id / "check_results.json").write_text("[]", encoding="utf-8")
     store = _store(runs_dir)
     _settled_stage(store, run_id, "phase-2-selftest", phase="2")
@@ -2413,7 +2415,7 @@ def test_a_dynamic_mechanical_gate_uses_only_registered_policy_unattended(tmp_pa
     _write_plan(runs_dir, run_id, {"floor": []})
     _armed(runs_dir, run_id, {"name": "t", "sources": [{"repo": "r", "path": "."}]})
     (runs_dir / run_id / "integration-context.json").write_text(
-        json.dumps({"autonomous_policy": {"source_pin": {"on_failure": "continue-caveat"}}}),
+        json.dumps({"contract_version": "2.0", "autonomous_policy": {"source_pin": {"on_failure": "continue-caveat"}}}),
         encoding="utf-8",
     )
     store = _store(runs_dir)
@@ -2510,7 +2512,8 @@ def test_a_finding_is_validated_on_production_whatever_a_run_holds_for_logging_i
         },
     )
     (runs_dir / run_id / "integration-context.json").write_text(
-        json.dumps({"autonomous_policy": {"prod_validation": {"on_unavailable": "abort"}}}), encoding="utf-8"
+        json.dumps({"contract_version": "2.0",
+                    "autonomous_policy": {"prod_validation": {"on_unavailable": "abort"}}}), encoding="utf-8"
     )
     store = _store(runs_dir)
     _settled_stage(store, run_id, "phase-2-selftest", phase="2")
@@ -3279,11 +3282,6 @@ def test_normal_phase_nine_cleans_then_python_verifies_and_disconnects(tmp_path)
 
     assert decision.kind == "RUN_AGENT"
     assert decision.job_id == engine_jobs_mod.SKILL_GROWTH_JOB
-    assert decision.work_order.inputs == [
-        "artifacts/runbook.json",
-        "artifacts/discovery.json",
-        "artifacts/tool-growth/",
-    ]
     assert stages.calls == []
 
     _complete_declared_outputs(store, run_id, decision, runs_dir)
@@ -5343,7 +5341,8 @@ def test_a_packet_carries_each_fact_once_and_no_artifact_the_job_did_not_ask_abo
     packet = json.loads(invocation.agent_input)
 
     # The target's own spec file, and every field only it declares, stays out.
-    assert set(packet["target"]) == {"target_id", "tier", "account_gaps", "resolved", "source_repositories"}
+    assert set(packet["target"]) == {
+        "target_id", "tier", "account_gaps", "asset_notes", "resolved", "source_repositories"}
     assert "launch" not in packet["prepared_context"]
     assert "resolved_asset" not in packet["prepared_context"]
     assert invocation.agent_input.count('"target_host":"https://qa.example.test"') == 1
@@ -5633,7 +5632,8 @@ def test_a_dependency_the_runbook_prepared_is_reported_met_and_an_unprepared_one
     # The agent reads the packet, not the model, and must answer under exactly this `target`, so the packet's
     # keys are asserted rather than the attributes.
     assert environment.model_dump(mode="json")["unmet_dependencies"] == [
-        {"target": name, "why": "", "optional": False, "setup": ""} for name in ("mediaserver", "queue")
+        {"target": name, "why": "", "optional": False, "setup": "", "on_unavailable": "continue"}
+        for name in ("mediaserver", "queue")
     ]
 
 
@@ -6159,7 +6159,7 @@ def test_a_failed_close_with_a_defective_artifact_is_refused_for_correction_and_
         "detail": "a removal did not take",
         "payload": {
             "cleanup": {"resources": [{"resource": "never-declared", "outcome": "cleaned"}]},
-            "skill_growth": {"version": 2, "run_id": decision.run_id, "lessons": []},
+            "skill_growth": {"lessons": []},
         },
     }
 
@@ -6498,7 +6498,7 @@ def test_report_strategy_redacts_model_text_before_json_and_html_publication(tmp
         tmp_path,
         "report",
         job_fields={"queue_item": source_item, "inputs": [source_item]},
-        prepared_context={"report_kind": "curated", "severity": {"label": "High"}},
+        prepared_context=_report_context(source_item, "curated"),
     )
     monkeypatch.setattr(
         agent_result_mod.secret_scrub_mod,
@@ -6603,6 +6603,12 @@ def _packet_of(decision):
     return execution_models.AgentExecutionInput.model_validate_json(decision.agent_input)
 
 
+def _report_context(source_item, kind):
+    return {"report_kind": kind, "severity": {"label": "High"}, "verdict": {
+        "verdict_id": "verdict-1", "result_revision": 1, "target": "https://qa.example.test", "item": source_item,
+        "check_id": "ACCESS", "status": "vuln" if kind == "curated" else "inconclusive"}}
+
+
 def _report_strategy_fixture(tmp_path, monkeypatch, source_item, kind="curated"):
     from types import SimpleNamespace
 
@@ -6610,7 +6616,7 @@ def _report_strategy_fixture(tmp_path, monkeypatch, source_item, kind="curated")
 
     agent_result_mod, layout, store, claim, decision = _claimed_contract_result_job(
         tmp_path, "report", job_fields={"queue_item": source_item, "inputs": [source_item]},
-        prepared_context={"report_kind": kind, "severity": {"label": "High"}},
+        prepared_context=_report_context(source_item, kind),
     )
     monkeypatch.setattr(
         result_evidence_mod.targets_mod,
@@ -6694,7 +6700,7 @@ def test_every_contracts_agent_schema_omits_exactly_what_that_contract_refuses()
 
     judged_payload_withholding = set()
     judged_modes = set()
-    for name, contract in agent_contracts_mod.AGENT_CONTRACTS.items():
+    for name, contract in each_answer_class():
         for mode in LaunchMode:
             # Expectation comes from the permissions the registry declares, never from the derivation
             # under test: reading both from one side would pass however the schema behaved.
@@ -6731,7 +6737,8 @@ def test_every_contracts_agent_schema_omits_exactly_what_that_contract_refuses()
             # declared no payload properties whatsoever would satisfy the assertion above.
             sibling = {"report": "finding", "close": "check_id", "skill-revision": "addressed",
                        "skill-audit": "defects", "check": "evidence_seqs",
-                       "prodval": "evidence_seqs", "retest": "evidence_seqs"}.get(name, "new_checks")
+                       "prodval": "evidence_seqs", "retest": "evidence_seqs",
+                       "verify": "ruling"}.get(name, "new_checks")
             assert sibling in everywhere, (
                 f"{name}'s payload model is absent from the schema, so withholding proves nothing"
             )
@@ -6772,19 +6779,30 @@ def test_the_result_schema_demands_exactly_the_requirements_the_job_was_assigned
     assert unassigned["properties"]["validation_requirements"]["maxItems"] == 0
 
 
-@pytest.mark.parametrize("contract", ["check", "prodval"])
-def test_the_result_schema_demands_the_verdicts_the_job_was_assigned(contract):
-    """The host refuses a verdict without these fields, so the schema must not offer them as optional."""
+@pytest.mark.parametrize(("contract", "verdict_model", "entry_model", "payload_model", "own"), [
+    ("check", "AuthoredCheckResult", "CheckResultEntry", "CheckPayload", {"severity"}),
+    ("prodval", "ProdvalCheckResult", "ProdvalResultEntry", "ProdvalPayload", set()),
+    ("retest", "RetestCheckResult", "RetestResultEntry", "RetestPayload", {"severity", "retested_addresses"}),
+])
+def test_the_result_schema_demands_the_verdicts_the_job_was_assigned(
+        contract, verdict_model, entry_model, payload_model, own):
+    """The host refuses a verdict without these fields, so the schema must not offer them as optional.
+
+    One a status decides is stated too, empty where that status needs none: left optional, a model omits it.
+    """
     from dastlib.workflow.agent_contracts import contract_for
 
     schema = contract_for(contract).result_schema(packet=_packet_assigning(result_slots=[
         {"check_id": name, "target": "https://qa.example.test", "expected_revision": 0} for name in ("AUTHZ", "CSRF")
     ]))
-    verdict = schema["$defs"]["AuthoredCheckResult"]
-    results = schema["$defs"]["CheckPayload"]["properties"]["results"]
+    verdict = schema["$defs"][verdict_model]
+    results = schema["$defs"][payload_model]["properties"]["results"]
 
-    assert {"target", "item", "status", "check_id", "evidence_seqs"} == set(verdict["required"])
+    assert set(verdict["required"]) == own | {
+        "target", "item", "status", "check_id", "evidence_seqs", "blocking_precondition"}
+    assert set(schema["$defs"][entry_model]["required"]) == {"verdict", "decision"}
     assert verdict["properties"]["check_id"]["enum"] == ["AUTHZ", "CSRF"]
+    assert verdict["properties"]["target"]["enum"] == ["https://qa.example.test"]
     assert set(verdict["properties"]["status"]["enum"]) == {"vuln", "safe", "inconclusive", "not-tested"}
     assert (results["minItems"], results["maxItems"]) == (2, 2)
 
@@ -6828,6 +6846,20 @@ def test_a_refused_requirement_answer_names_the_ids_the_job_was_assigned(tmp_pat
             "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
             "payload": {"runbook": {"notes": ["nothing to prepare"]}},
         })
+
+
+def test_an_answer_citing_evidence_the_run_does_not_hold_is_refused_whole(tmp_path):
+    """A relation resting on a call nobody made is a false statement, so nothing of the answer is recorded."""
+    application, layout, store, claim, decision = _claimed_contract_result_job(tmp_path, "recon", phase="0")
+
+    with pytest.raises(application.AgentResultInvalid, match=r"scope_relations.0.evidence_seqs: .*cites \[41\]"):
+        application.apply_agent_result(layout=layout, decision=decision, raw_result={
+            "run_id": decision.run_id, "job_id": claim.job_id, "attempt": claim.attempt, "outcome": "completed",
+            "payload": {"recon": {"target": "qa.example", "observations": ["answers on 443"]}},
+            "scope_relations": [{"asset": "api.qa.example", "seed_asset": "qa.example",
+                                 "relation": "same TLS certificate", "evidence_seqs": [41]}],
+        })
+    assert store.accepted_agent_result(decision.run_id, claim.job_id) is None
 
 
 def test_a_result_carrying_a_refused_field_is_settled_and_the_drop_is_announced(tmp_path, monkeypatch):
@@ -7131,13 +7163,14 @@ def test_a_confirmed_ruling_with_a_trace_the_audit_rejects_is_refused_for_correc
             },
             "ruling": "CONFIRMED",
             "decision": {"verdict": "vuln", "flow": [{"seq": "1", "why": ""}], "conclusion": "vuln"},
+            "blocking_precondition": [], "severity": None,
         },
     }
 
     with pytest.raises(agent_result_mod.AgentResultInvalid) as refused:
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
     # One correction turn follows, so everything the ruling lacks is named at once.
-    for lacking in ("decision trace the audit rejects", "severity.label", "severity.cvss_vector"):
+    for lacking in ("carries no more than the status word", "severity.label", "severity.cvss_vector"):
         assert lacking in str(refused.value)
     held = next(row for row in store.ledger(decision.run_id).jobs if row.job_id == claim.job_id)
     assert held.status == "running"
@@ -7182,7 +7215,7 @@ def test_verify_and_prodval_strategies_publish_consumer_visible_verdicts(
                 "verdict": "FALSE-POSITIVE",
                 "decisive_evidence": "the independent request was denied",
             },
-            "ruling": "FALSE-POSITIVE",
+            "ruling": "FALSE-POSITIVE", "decision": None, "blocking_precondition": [], "severity": None,
         }
     else:
         # The engine assigns a production-validation slot from the source verdict, which this fixture
@@ -7207,7 +7240,9 @@ def test_verify_and_prodval_strategies_publish_consumer_visible_verdicts(
                         "evidence_seqs": "1",
                         "evidence_files": "evidence/auto/0001.txt",
                         "check_id": check_id,
-                    }
+                        "blocking_precondition": [],
+                    },
+                    "decision": None,
                 }
             ]
         }
@@ -7281,7 +7316,7 @@ def test_a_ruling_on_an_older_revision_of_its_verdict_is_refused_and_the_newer_r
                 "verdict": "FALSE-POSITIVE",
                 "decisive_evidence": "the independent request was denied",
             },
-            "ruling": "FALSE-POSITIVE",
+            "ruling": "FALSE-POSITIVE", "decision": None, "blocking_precondition": [], "severity": None,
         },
     }
 
@@ -7313,8 +7348,8 @@ def test_an_attended_answer_naming_an_unrecorded_owner_goes_back_to_its_session(
             "target": "https://prod.example.test", "item": "delegated object", "status": "safe",
             "hypothesis": "the issue may reproduce in production", "reasoning": "it did not", "evidence_seqs": "1",
             "evidence_files": "evidence/auto/0001.txt", "check_id": "PRODVAL-DISC-1",
-            "ceded": [{"subject": "the export route", "owner_verdict_id": "nobody"}],
-        }}]},
+            "ceded": [{"subject": "the export route", "owner_verdict_id": "nobody"}], "blocking_precondition": [],
+        }, "decision": None}]},
     })
 
     status = registry_mod._run_workflow_apply(_apply_args(decision.run_id, claim, result_file), _apply_runtime(layout))
@@ -7338,8 +7373,8 @@ def test_a_production_grade_without_its_vector_goes_back_to_its_session(tmp_path
             "target": "https://prod.example.test", "item": "delegated object", "status": "vuln",
             "hypothesis": "the issue may reproduce in production", "reasoning": "it did", "evidence_seqs": "1",
             "evidence_files": "evidence/auto/0001.txt", "check_id": "PRODVAL-DISC-1",
-            "severity": {"label": "Critical"},
-        }}]},
+            "severity": {"label": "Critical"}, "blocking_precondition": [],
+        }, "decision": None}]},
     }
 
     with pytest.raises(agent_result_mod.AgentResultInvalid, match="severity.cvss_vector"):
@@ -7403,6 +7438,7 @@ def test_a_re_test_job_that_settles_after_the_report_updates_the_published_findi
                 "target": "https://prod.example.test", "item": "delegated object", "status": "vuln",
                 "hypothesis": "the issue may reproduce in production", "reasoning": "it did", "evidence_seqs": "1",
                 "evidence_files": "evidence/auto/0001.txt", "check_id": "PRODVAL-DISC-1",
+                "blocking_precondition": [],
             }, "decision": {
                 "verdict": "vuln", "summary": "production returned the other tenant's object",
                 "flow": [{"seq": "1", "why": "the response names the other tenant"}],
@@ -7488,13 +7524,15 @@ def test_a_prodval_verdict_that_relabels_its_item_is_refused_where_the_agent_hea
                         "evidence_seqs": "1",
                         "evidence_files": "evidence/auto/0001.txt",
                         "check_id": "PRODVAL-DISC-1",
-                    }
+                        "blocking_precondition": [],
+                    },
+                    "decision": None,
                 }
             ]
         },
     }
 
-    with pytest.raises(agent_result_mod.AgentResultInvalid, match="exact item it was assigned"):
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="and this job was assigned"):
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
 
 
@@ -7509,6 +7547,8 @@ def _grouped_result(claim, *, second_target="qa.example.test", attempt=None):
             "evidence_seqs": str(seq),
             "evidence_files": f"evidence/auto/{seq:04d}.txt",
             "check_id": check_id,
+            "blocking_precondition": [],
+            "severity": None,
         }
 
     return {
@@ -7524,8 +7564,8 @@ def _grouped_result(claim, *, second_target="qa.example.test", attempt=None):
         "scope_relations": [],
         "payload": {
             "results": [
-                {"verdict": verdict("CHECK-A", "first", 1)},
-                {"verdict": verdict("CHECK-B", "second", 2, second_target)},
+                {"verdict": verdict("CHECK-A", "first", 1), "decision": None},
+                {"verdict": verdict("CHECK-B", "second", 2, second_target), "decision": None},
             ]
         },
     }
@@ -7645,6 +7685,40 @@ def test_incident_unknown_skill_keeps_parent_and_recoverable_child(tmp_path, ski
     assert not [job for job in ledger.jobs if job.parent_job_id == claim.job_id]
 
 
+@pytest.mark.parametrize(("fault", "returned"), [
+    ({"skill": "authz"}, True),
+    ({"scope": ["GET /orders/{id}/invoice"]}, True),
+    ({"scope": ["device-lobby"]}, True),
+    ({"inputs": []}, True),
+    ({"scope": ["https://another-customer.example"]}, False),
+])
+def test_only_a_proposal_its_author_could_restate_goes_back_to_it(tmp_path, fault, returned):
+    """Nothing is written before it goes back; a host this run may not reach is a person's to decide."""
+    agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
+    pathlib.Path(run_folder.scoped_assets_file(layout.runs_dir, decision.run_id)).write_text(
+        json.dumps({"all": ["qa.example.test"]}), encoding="utf-8",
+    )
+    skills = pathlib.Path(layout.project_root) / ".claude/commands/checks"
+    skills.mkdir(parents=True)
+    shutil.copy2(TEST_CHECKS / "idor.md", skills)
+    proposal = {"objective": "read another customer's invoice", "skill": "idor", "scope": ["qa.example.test"],
+                "inputs": ["account-reference"], **fault}
+    result = {**_grouped_result(claim), "run_id": decision.run_id, "new_jobs": [proposal]}
+
+    def apply(**mode):
+        return agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result, **mode)
+
+    if returned:
+        with pytest.raises(agent_result_mod.AgentProposalsReturned, match="read another customer's invoice"):
+            apply(returns_proposals=True)
+        assert not store.ledger(decision.run_id).rejected_proposals
+        assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
+        assert apply() == "completed"
+    else:
+        assert apply(returns_proposals=True) == "completed"
+    assert len(store.ledger(decision.run_id).rejected_proposals) == 1
+
+
 def test_proposals_each_naming_several_inputs_do_not_reject_the_parent_result(tmp_path):
     """A child job may name more than one input — several source files, or two accounts — and the parent's
     result is applied with every proposal spawned whole, not refused for the cardinality."""
@@ -7707,7 +7781,7 @@ def test_a_blind_check_may_not_settle_safe_when_its_channel_was_never_usable(tmp
     result = _grouped_result(claim)
     result["run_id"] = decision.run_id
 
-    with pytest.raises(agent_result_mod.AgentResultInvalid, match="absent callback"):
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="rests on a callback that did not arrive"):
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
 
     assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
@@ -7748,7 +7822,7 @@ def test_a_vuln_settles_only_with_the_trace_its_readers_will_accept(tmp_path):
         "flow": [{"seq": 1, "observed": "169.254.169.254 answered", "why": "link-local answered HTTP"}],
     }
     for broken, expected in (
-        (None, r"no decision trace"),
+        (None, r"`decision` is absent"),
         ({**adequate, "origin": "synthesized"}, r"`origin` is `synthesized`"),
         ({**adequate, "conclusion": "vuln"}, r"`conclusion` carries no more than the status word"),
     ):
@@ -7933,7 +8007,7 @@ def test_agent_result_rejects_all_publications_before_write_on_identity_or_paylo
     wrong_target = _grouped_result(claim, second_target="other.example.test")
     wrong_target["run_id"] = decision.run_id
 
-    with pytest.raises(ValueError, match="target does not match"):
+    with pytest.raises(ValueError, match="and this job was assigned"):
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=wrong_target)
 
     assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
@@ -7961,7 +8035,7 @@ def test_agent_result_must_preserve_every_assigned_degradation_caveat(tmp_path):
     missing = _grouped_result(claim)
     missing["run_id"] = decision.run_id
 
-    with pytest.raises(ValueError, match="did not preserve assigned degradation caveats"):
+    with pytest.raises(ValueError, match="leaves out the degradation caveat"):
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=missing)
     assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
 
@@ -8013,7 +8087,6 @@ def test_account_result_publishes_the_merged_runbook_for_downstream_cleanup(tmp_
         "outcome": "completed",
         "payload": {
             "runbook": {
-                "unexpectedVendorField": "target-specific-value-in-the-wrong-place",
                 "resources": [
                     {
                         "resource": "qa-secondary",
@@ -8063,11 +8136,7 @@ def test_account_result_publishes_the_merged_runbook_for_downstream_cleanup(tmp_
         "fixture:existing": ("fixture-7", True),
         "qa-secondary": ("account-42", True),
     }
-    assert "unexpectedVendorField" not in stored
     assert "cloudSystemId" not in stored
-    normalized = [event for event in store.ledger(run_id).events if event.operation == "agent-result-normalized"]
-    assert len(normalized) == 1
-    assert "unexpectedVendorField" in normalized[0].message
 
 
 @pytest.mark.parametrize("outcome", ["failed", "completed"])
@@ -8166,9 +8235,6 @@ def test_failed_agent_package_request_persists_typed_tool_growth_and_cannot_repe
         "detail": "jq is absent",
         "host_packages": ["jq"],
         "tool_growth": {
-            "version": 1,
-            "run_id": decision.run_id,
-            "job_id": claim.job_id,
             "tools": [
                 {
                     "binary": "jq",
@@ -8181,14 +8247,14 @@ def test_failed_agent_package_request_persists_typed_tool_growth_and_cannot_repe
                 }
             ],
         },
-        "payload": {},
+        "payload": None,
     }
 
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "failed"
     growth_path = pathlib.Path(run_folder.tool_growth_dir(layout.runs_dir, decision.run_id)) / f"{claim.job_id}.json"
     assert json.loads(growth_path.read_text(encoding="utf-8"))["tools"][0]["binary"] == "jq"
 
-    prior = execution_models.AgentToolGrowthArtifact.model_validate(result["tool_growth"])
+    prior = execution_models.AgentToolGrowthArtifact.model_validate_json(growth_path.read_text(encoding="utf-8"))
     store.requeue(decision.run_id, claim.job_id)
     retry = store.claim(decision.run_id, "runner", job_id=claim.job_id)
     repeated_packet = packet.model_copy(
@@ -8205,7 +8271,7 @@ def test_failed_agent_package_request_persists_typed_tool_growth_and_cannot_repe
         }
     )
     repeated = {**result, "attempt": retry.attempt}
-    with pytest.raises(ValueError, match="cannot be requested again"):
+    with pytest.raises(ValueError, match=r"asks for \['jq'\] in `host_packages`"):
         agent_result_mod.apply_agent_result(layout=layout, decision=repeated_decision, raw_result=repeated)
 
     second_gap = {
@@ -8327,8 +8393,6 @@ def test_repair_records_a_missing_host_tool_without_requesting_or_misclassifying
         "detail": "the confined repair cannot use missing yq",
         "host_packages": [],
         "tool_growth": {
-            "run_id": run_id,
-            "job_id": claim.job_id,
             "tools": [
                 {
                     "binary": "yq",
@@ -8340,7 +8404,7 @@ def test_repair_records_a_missing_host_tool_without_requesting_or_misclassifying
                 }
             ],
         },
-        "payload": {"repair_result": {}},
+        "payload": {},
     }
     layout = instance_layout(tmp_path, runs_dir=runs_dir, target_specs_dir=tmp_path / "dast" / "targets")
 
@@ -8415,7 +8479,7 @@ def test_a_close_result_lands_both_phase_nine_artifacts_whichever_way_it_settles
         "detail": detail,
         "payload": {
             "cleanup": {"resources": resources},
-            "skill_growth": {"version": 2, "run_id": run_id, "lessons": []},
+            "skill_growth": {"lessons": []},
         },
     }
 
@@ -8482,7 +8546,7 @@ def test_a_close_settles_with_the_estate_proposals_for_the_tools_the_run_lacked(
         "detail": "the scan finished without the template scanner",
         "payload": {
             "cleanup": {"resources": []},
-            "skill_growth": {"version": 2, "run_id": run_id, "lessons": []},
+            "skill_growth": {"lessons": []},
         },
     }
 
@@ -8532,8 +8596,9 @@ def _retest_answer(tmp_path, *, decision=None, **verdict):
             "verdict": {
                 "check_id": row, "item": "Order read", "target": "qa-source", "hypothesis": "still readable",
                 "reasoning": "1. Open the order.", "evidence_seqs": "1", "evidence_files": "evidence/auto/0001.txt",
+                "blocking_precondition": [], "severity": None, "retested_addresses": [],
                 **verdict},
-            **({"decision": decision} if decision else {}),
+            "decision": decision,
         }]},
     }
     stored = pathlib.Path(run_folder.check_results_file(layout.runs_dir, held.run_id))
@@ -8541,15 +8606,15 @@ def _retest_answer(tmp_path, *, decision=None, **verdict):
 
 
 @pytest.mark.parametrize(("answer", "problem"), [
-    ({"status": "safe", "retested_addresses": _seen(qa="safe")}, "no decision trace"),
+    ({"status": "safe", "retested_addresses": _seen(qa="safe")}, "`decision` is absent"),
     ({"status": "safe", "retested_addresses": _seen(qa="safe"), "fixed_part": "The list route.",
-      "decision": _FIX_SHOWN}, "states `fixed_part`"),
+      "decision": _FIX_SHOWN}, "states a `fixed_part`"),
     ({"status": "inconclusive", "fixed_part": "The list route.", "blocking_precondition": ["VPN access."]},
-     "states `fixed_part`"),
-    ({"status": "inconclusive"}, "without a `blocking_precondition`"),
-    ({"status": "inconclusive", "blocking_precondition": [" "]}, "without a `blocking_precondition`"),
+     "states a `fixed_part`"),
+    ({"status": "inconclusive"}, "lacks the `blocking_precondition`"),
+    ({"status": "inconclusive", "blocking_precondition": [" "]}, "lacks the `blocking_precondition`"),
     ({"status": "safe", "retested_addresses": _seen(qa="safe"), "blocking_precondition": ["VPN access."],
-      "decision": _FIX_SHOWN}, "which only an `inconclusive` verdict states"),
+      "decision": _FIX_SHOWN}, "states a `blocking_precondition`"),
     ({"status": "safe", "decision": _FIX_SHOWN}, "names no address it checked"),
     ({"status": "safe", "retested_addresses": _seen(qa="safe", prod="vuln"), "decision": _FIX_SHOWN}, "say `vuln`"),
     ({"status": "safe", "retested_addresses": _seen(qa="safe", prod="inconclusive"), "decision": _FIX_SHOWN},
@@ -8637,10 +8702,11 @@ def test_repair_applicator_stages_the_typed_manifest_then_the_host_owner_publish
         attempt=claim.attempt,
         claim_token=claim.claim_token,
         agent_contract="repair",
-        agent_input="{}",
+        agent_input=check_handout(runs_dir, run_id, claim).model_dump_json(),
         work_order=WorkflowJob(
             env_rules=claim.env_rules,
             required_outputs=tuple(claim.required_outputs),
+            repair_destinations=claim.repair_destinations,
         ),
     )
     result = {
@@ -8757,36 +8823,30 @@ def test_expected_result_check_ids_names_the_registration_per_origin(tmp_path):
     assert store_mod.expected_result_check_ids(str(runs_dir), run_id, agent_job) == ["agent-abc"]
 
 
-def test_a_verdict_outside_the_registered_asset_is_a_typed_pre_write_rejection(tmp_path):
-    """A verdict naming an asset the job was not registered against is refused before any write, as the
-    typed rejection the settle counts against the retry cap."""
+def test_a_verdict_outside_the_registered_asset_goes_back_to_its_session_before_any_write(tmp_path):
+    """The session can name the right asset in the same answer, so its attempt is not spent."""
     agent_result_mod, layout, _store, claim, decision = _claimed_grouped_result_job(tmp_path)
     result = _grouped_result(claim, second_target="attacker.example.test")
     result["run_id"] = decision.run_id
-    with pytest.raises(agent_result_mod.AgentResultRejected, match="does not match registered work"):
+    with pytest.raises(agent_result_mod.AgentResultInvalid, match="attacker.example.test") as refused:
         agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
+    assert not isinstance(refused.value, agent_result_mod.AgentResultRejected)
+    assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
 
 
-@pytest.mark.parametrize("rejection", ["target", "ownership"])
-def test_a_deterministic_identity_rejection_counts_against_the_retry_cap(tmp_path, rejection):
+def test_a_result_no_session_can_correct_counts_against_the_retry_cap(tmp_path):
     """The settle records a deterministic, pre-write rejection as a failed attempt that increments the
-    futile counter, so the dispatcher's cap bites — rather than requeuing it unbounded as an
-    unknown-outcome refusal (the 13-attempt runaway)."""
+    futile counter, so the dispatcher's cap bites rather than requeuing it unbounded as an
+    unknown-outcome refusal."""
     from dastlib.cli import registry as registry_mod
 
     _agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
     _stage_handout_packet(layout, decision, claim)
-    result = _grouped_result(
-        claim, second_target="attacker.example.test" if rejection == "target" else "qa.example.test",
-    )
+    result = _grouped_result(claim)
     result["run_id"] = decision.run_id
-    if rejection == "ownership":
-        path = pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id))
-        previous = {
-            **result["payload"]["results"][1]["verdict"], "check_id": "another-owner", "status": "vuln",
-        }
-        path.write_text(json.dumps([previous]), encoding="utf-8")
-        result["payload"]["results"][1]["verdict"]["check_id"] = "another-owner"
+    path = pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id))
+    held_twice = [result["payload"]["results"][1]["verdict"]] * 2
+    path.write_text(json.dumps(held_twice), encoding="utf-8")
     result_file = _written(tmp_path / "result.json", result)
 
     status = registry_mod._run_workflow_apply(_apply_args(decision.run_id, claim, result_file), _apply_runtime(layout))
@@ -8796,15 +8856,14 @@ def test_a_deterministic_identity_rejection_counts_against_the_retry_cap(tmp_pat
     assert settled.status == "failed"
     assert settled.futile_attempts == 1
     assert settled.attempt_outcome(claim.attempt) == "rejected", "the session returned a result the run refused"
-    if rejection == "ownership":
-        assert json.loads(path.read_text(encoding="utf-8")) == [previous]
+    assert json.loads(path.read_text(encoding="utf-8")) == held_twice
 
 
 def test_a_session_that_answered_with_a_failure_has_its_attempt_recorded_rejected(tmp_path):
     """The session returned a result — its own report that the work failed — which the run did not accept."""
     agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
     result = {**_grouped_result(claim), "run_id": decision.run_id, "outcome": "failed",
-              "detail": "the stand refused every login", "payload": {}}
+              "detail": "the stand refused every login", "payload": None}
 
     assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "failed"
 
@@ -8818,6 +8877,21 @@ def test_a_built_check_packet_reserves_the_exact_result_slot(tmp_path):
     invocation, _secret = _prepared_check_invocation(tmp_path)
     slots = json.loads(invocation.agent_input)["assignment"]["result_slots"]
     assert [(slot["check_id"], slot["expected_revision"]) for slot in slots] == [("AUTH-1", 0)]
+
+
+def test_a_job_is_given_every_note_of_its_target(tmp_path):
+    """Whatever address the job works on: which note matters there is the agent's to judge."""
+    spec = TargetSpec.from_mapping({
+        "name": "typed-target", "scenario_type": "source-driven",
+        "environments": {"default_tier": "test", "test": {
+            "rules": "read-only", "addresses": {"device": "https://other.example.test", "plain": "https://plain.example.test"}}},
+        "assets": [{"id": "device", "note": "never repeat here what took the other device down"}, {"id": "plain"}],
+    })
+
+    invocation, _secret = _prepared_check_invocation(tmp_path, target_spec=spec)
+
+    assert json.loads(invocation.agent_input)["target"]["asset_notes"] == [
+        "device: never repeat here what took the other device down"]
 
 
 def _spec_with_operator_supplied_account():

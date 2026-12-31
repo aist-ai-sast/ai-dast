@@ -46,7 +46,8 @@ def _write_discovery_artifact(run_dir, payload):
 def _index(**fields):
     """An agent index holding exactly `fields`, everything else empty."""
     return agent_attribution_mod.AgentIndex(
-        **{"seq_agent": {}, "agent_probes": {}, "asset_probes": {}, "checkcalls": [], "has_agent": False, **fields})
+        **{"seq_agent": {}, "agent_probes": {}, "job_probes": {}, "verdict_authors": {}, "checkcalls": [],
+           "has_agent": False, **fields})
 
 
 def test_cve_swept_and_evidenced_true_with_populated_sweep(isolated_dast):
@@ -224,7 +225,7 @@ def test_agent_index_labels_and_verdict_resolution_use_recording_agent(isolated_
 
     agent_index = agent_attribution_mod.agent_index(runtime.layout.runs_dir, run_id)
     labels = agent_attribution_mod.agent_labels(agent_index)
-    authn_sequences = agent_attribution_mod.verdict_agent_seqs("Broken auth chain", "AUTHN", agent_index)
+    authn_sequences = agent_attribution_mod.verdict_agent_seqs("Broken auth chain", agent_index)
     agent_summary = agent_attribution_mod.agent_summary(
         [
             {"agent_label": labels["agent-a"]},
@@ -252,7 +253,7 @@ def test_a_check_option_without_a_value_does_not_create_a_false_match():
         agent_probes={"agent-a": [1]},
     )
 
-    assert agent_attribution_mod.verdict_agent_seqs("different item", "AUTHN", payload) == []
+    assert agent_attribution_mod.verdict_agent_seqs("different item", payload) == []
 
 
 def test_a_mentioned_check_command_is_not_recorded_as_execution(isolated_dast):
@@ -293,15 +294,13 @@ def test_option_equals_item_matches_the_recording_agent():
         agent_probes={"agent-a": [3, 4]},
     )
 
-    assert agent_attribution_mod.verdict_agent_seqs("Broken auth chain", "", payload) == [3, 4]
+    assert agent_attribution_mod.verdict_agent_seqs("Broken auth chain", payload) == [3, 4]
 
 
 def test_only_the_scenario_decides_which_asset_a_verdict_names(tmp_path):
     """The asset comes from the target's own scenario, so a scenario that places none gets none.
 
-    A scenario answering `""` for every row is saying its verdicts name a component rather than a host. If this
-    module decided instead, a single-host target would hand back the host out of its own recorded URL and every
-    verdict would be credited by any probe of the one host the run tests — the evidence gate, emptied.
+    A scenario answering `""` for every row is saying its verdicts name a component rather than a host.
     """
     write_asset_pool(tmp_path, ["alias.example.invalid"])
     rows = [("https://alias.example.invalid:8443/admin", ""), ("some-component", "")]
@@ -316,78 +315,40 @@ def test_only_the_scenario_decides_which_asset_a_verdict_names(tmp_path):
     assert unplaced == {}
 
 
-def test_the_asset_probe_is_preferred_to_the_recording_agents_probes():
-    """Which branch answers decides the seqs recorded as the verdict's evidence, so the order is the contract.
-
-    The second call is the case that keeps the agent branch: a verdict whose subject is not one of the target's
-    assets — every non-network scenario — has no annotation to read and still has to resolve its evidence.
-    """
+def test_a_verdicts_evidence_is_the_probes_of_the_latest_job_that_recorded_it_and_probed():
+    """A job that revised the verdict without probing leaves the evidence with the job before it; a verdict no
+    job recorded resolves through its recording agent."""
     payload = _index(
         has_agent=True,
         checkcalls=[("recorder", 'dast check --item "Reachable both ways" --status safe')],
         agent_probes={"recorder": [2]},
-        asset_probes={"alias.example.invalid": [1]},
+        job_probes={"job-first": [1], "job-later": [5]},
+        verdict_authors={
+            "revised": ("job-later", "job-first"),
+            "reworded": ("job-silent", "job-first"),
+            "by-hand": ("CHECK-1",),
+        },
     )
 
     evidence_seqs = agent_attribution_mod.verdict_evidence_seqs
-    assert evidence_seqs("alias.example.invalid", "Reachable both ways", None, payload) == [1]
-    assert evidence_seqs("", "Reachable both ways", None, payload) == [2]
+    assert evidence_seqs("revised", "Reachable both ways", payload) == [5]
+    assert evidence_seqs("reworded", "Reachable both ways", payload) == [1]
+    assert evidence_seqs("by-hand", "Reachable both ways", payload) == [2]
 
 
-def test_only_an_annotated_probe_backs_its_asset(isolated_dast):
-    """The annotation beside the trail is the answer, and a command's text is never searched for a host.
-
-    Row 1 names its asset nowhere in the command — it reached the host through a variable, the shape no reader
-    of the text can resolve — and it backs the verdict because the annotation says it visited the asset. Row 2
-    is the inverse and the reason this replaced text matching: the asset's name is right there in the command,
-    and it backs nothing, because the annotation says that command visited nothing.
-    """
+def test_the_index_reads_each_jobs_probes_and_not_its_recording_command(isolated_dast):
+    """Crediting a verdict with the command that recorded it would make it its own evidence."""
     runtime = isolated_dast.load_runtime()
-    run_id = "annotated-run"
-    run_dir = isolated_dast.history_dir / "runs" / run_id
-    (run_dir / "artifacts").mkdir(parents=True, exist_ok=True)
-    (run_dir / "activity.jsonl").write_text(
-        "\n".join(
-            [
-                json.dumps({"seq": 1, "agent": "prober", "command": 'curl -ks "https://$h/health"'}),
-                json.dumps({"seq": 2, "agent": "prober", "command": "curl -ks https://alias.example.invalid/"}),
-                json.dumps(
-                    {
-                        "seq": 3,
-                        "agent": "recorder",
-                        "command": 'dast check --item "Recorded here" --status safe',
-                    }
-                ),
-                json.dumps({"seq": 4, "agent": "prober", "command": 'curl -ks "https://$h/again"'}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    (run_dir / "artifacts" / "command-assets.jsonl").write_text(
-        "\n".join(
-            [
-                json.dumps({"seq": 1, "assets": ["alias.example.invalid"]}),
-                # A truncated final line is what a killed writer leaves; skipping it must not cost the rows
-                # after it, because a missing row reads downstream as a command that visited nothing.
-                '{"seq": 2, "asse',
-                json.dumps({"seq": 2, "assets": []}),
-                # The recording command names the asset in its own arguments; crediting it would make a
-                # verdict its own evidence, so a check call is not a probe and this row must not count.
-                json.dumps({"seq": 3, "assets": ["alias.example.invalid"]}),
-                # A row AFTER the torn one that contributes, so skipping the bad line is distinguishable from
-                # stopping at it: a reader that stopped would return the same answer without this.
-                json.dumps({"seq": 4, "assets": ["alias.example.invalid"]}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    run_dir = isolated_dast.history_dir / "runs" / "job-run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "activity.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (
+        {"seq": 1, "agent": "a", "job_id": "job-a", "command": 'curl -ks "https://$h/"'},
+        {"seq": 2, "agent": "a", "job_id": "job-a", "command": 'dast check --item "X" --status safe'},
+        {"seq": 3, "agent": "b", "job_id": "job-b", "command": "id"},
+    )), encoding="utf-8")
 
-    index = agent_attribution_mod.agent_index(runtime.layout.runs_dir, run_id)
-
-    assert index.asset_probes == {"alias.example.invalid": [1, 4]}
-    assert agent_attribution_mod.verdict_asset_seqs("alias.example.invalid", index) == [1, 4]
+    assert agent_attribution_mod.agent_index(runtime.layout.runs_dir, "job-run").job_probes == {
+        "job-a": [1], "job-b": [3]}
 
 
 def test_the_recording_agent_is_read_from_the_check_call_and_is_blank_for_an_unstamped_log():
@@ -403,9 +364,9 @@ def test_the_recording_agent_is_read_from_the_check_call_and_is_blank_for_an_uns
     )
     unstamped = dataclasses.replace(stamped, has_agent=False)
 
-    assert agent_attribution_mod.verdict_recording_agent("Broken auth chain", "", stamped) == "recorder"
-    assert agent_attribution_mod.verdict_recording_agent("A verdict nobody recorded", "", stamped) == ""
-    assert agent_attribution_mod.verdict_recording_agent("Broken auth chain", "", unstamped) == ""
+    assert agent_attribution_mod.verdict_recording_agent("Broken auth chain", stamped) == "recorder"
+    assert agent_attribution_mod.verdict_recording_agent("A verdict nobody recorded", stamped) == ""
+    assert agent_attribution_mod.verdict_recording_agent("Broken auth chain", unstamped) == ""
 
 
 def test_a_label_counts_every_check_id_in_one_batched_command():

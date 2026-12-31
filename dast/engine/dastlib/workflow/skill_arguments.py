@@ -21,6 +21,7 @@ from dastlib.domain import host_scope as host_scope_mod, resolved_target_models
 from dastlib.domain.agent_execution_models import AgentEngagementBoundary
 from dastlib.domain.runbook_artifact_models import PreparedResource
 from dastlib.domain.target_context_models import EnvRules
+from dastlib.kernel import one_line
 from dastlib.registry import spec_models as spec_models_mod
 from dastlib.workflow.check_namespace import COMMAND_NAMESPACE, UnsafeCheckName, check_catalog, skill_path
 
@@ -432,6 +433,13 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
         query_only=True,
         empty_is_none=True,
     ),
+    "checks": ArgumentSource(
+        "the checks a job may propose, one per line, tab-separated: its name and what it looks for",
+        "the check files of this project",
+        lambda values: _checks_table(values.project_root),
+        job_queryable=True,
+        query_only=True,
+    ),
     "sqlmap_allowed": ArgumentSource(
         "whether this run may run sqlmap, `yes` or `no`",
         "the operator's presence in an attended run, the registered policy in an unattended one",
@@ -560,12 +568,11 @@ def dictionaries_dir(project_root: str) -> str:
 
 def target_shapes(target: str) -> tuple[str, str]:
     """Return the normalized host and path-preserving absolute URL, or two blanks for non-host input."""
-    from dastlib.scenarios import base as scenarios_base
 
     value = str(target or "").strip()
     if not value:
         return "", ""
-    host = scenarios_base.normalised_host(value)
+    host = host_scope_mod.normalised_host(value)
     if not host:
         return "", ""
     if "://" in value:
@@ -617,6 +624,16 @@ def check_description(project_root: str, skill: str) -> str:
             return str(_front_matter(stream.read()).get("description") or "").strip()
     except (OSError, SkillArgumentError, UnsafeCheckName):
         return ""
+
+
+#: What of a check's description tells it apart in a list; its file holds the rest.
+_LISTED_DESCRIPTION = 200
+
+
+def _checks_table(project_root: str) -> str:
+    return "\n".join(
+        f"{row['name']}\t{one_line(check_description(project_root, row['name']), _LISTED_DESCRIPTION)}"
+        for row in check_catalog(project_root))
 
 
 def _names(skill_text: str, field: str) -> tuple[str, ...]:

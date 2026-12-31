@@ -101,6 +101,7 @@ def run_claimed_job(
         finalize_settled_repair=runner_engine_mod.finalize_settled_repair,
         sandbox_errors=(OSError, ValueError, session_sandbox_mod.SandboxUnavailable),
         invalid_agent_result=agent_result_mod.AgentResultInvalid,
+        proposals_returned=agent_result_mod.AgentProposalsReturned,
         result_apply_errors=(OSError, ValueError, workflow_store_mod.JobConflict),
     )
     return run_job_session(request, decision, services)

@@ -1,7 +1,6 @@
 """Atomic workflow job lifecycle transitions."""
 
 import os
-import re
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -33,6 +32,7 @@ from dastlib.domain.workflow_models import (
     WorkflowOperation,
 )
 from dastlib.findings import check_publication as check_publication_mod
+from dastlib.names import is_plain_name
 from dastlib.run import operator_actions as operator_actions_mod
 from dastlib.workflow import (
     facts as facts_mod,
@@ -42,8 +42,10 @@ from dastlib.workflow import (
 from dastlib.workflow.engine_models import WaitReason
 from dastlib.workflow.errors import (
     JobConflict as JobConflict,
+    JobFieldInvalid,
     JobInvalid as JobInvalid,
     JobNotFound as JobNotFound,
+    JobOutsideEngagement,
     WorkflowRunInvalid as WorkflowRunInvalid,
     WorkflowRunNotFound as WorkflowRunNotFound,
 )
@@ -242,6 +244,7 @@ class WorkflowTransitionsMixin:
             return workflow_models_mod.RejectedProposal(
                 proposal=candidate,
                 reason=str(error),
+                correctable=isinstance(error, JobFieldInvalid) and not isinstance(error, JobOutsideEngagement),
                 recorded_at=self.now(),
             )
 
@@ -572,6 +575,14 @@ class WorkflowTransitionsMixin:
                 raise JobInvalid("accepted result does not match its current job attempt")
             return accepted
 
+    def reported(self, run_id, job_id):
+        """The sentence a job that ended gave for itself: its accepted answer's, or its failure's."""
+        accepted = self.accepted_agent_result(run_id, job_id)
+        if accepted is not None:
+            return accepted["result"].get("detail") or ""
+        return JobFailure.model_validate(
+            _json_if_present(run_folder.workflow_result_file(self.runs_dir, run_id, job_id), {})).reason
+
     def defer_agent_publication(self, run_id, job_id, *, error):
         """Retry local publication without another model turn, or settle the job when retries are spent.
 
@@ -614,7 +625,7 @@ class WorkflowTransitionsMixin:
         if not isinstance(intent, dict) or set(intent) != {"publication_id"}:
             raise JobInvalid("publication_intent must contain exactly publication_id")
         publication_id = str(intent.get("publication_id") or "")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,255}", publication_id):
+        if not is_plain_name(publication_id, marks=":._-", longest=256):
             raise JobInvalid("publication_id is not a safe durable identity")
         return {"publication_id": publication_id}
 
@@ -962,12 +973,12 @@ class WorkflowTransitionsMixin:
             self._log_error(run_id, "abandon_exhausted_retry", error, job_id=job_id)
             raise
 
-    def reopen(self, run_id, job_id, *, expected_revision=None, raised_for=None):
+    def reopen(self, run_id, job_id, *, expected_revision=None, raised_for=None, asked_again=None):
         """Return ended, now-stale work to pending without taking a live claim.
 
-        The session that answered is asked again: it holds what the answer was made from. Failed work owed anew
-        starts over in a new one. `raised_for` replaces
-        what a derived job was raised for.
+        The session that answered is asked again: it holds what the answer was made from. Failed work starts over in a
+        new one, with its retries whole. Either is told `asked_again`. `raised_for` replaces what a derived job was
+        raised for.
         """
         try:
             with self._ledger_lock(run_id):
@@ -975,13 +986,12 @@ class WorkflowTransitionsMixin:
                 if expected_revision is not None and ledger.revision != expected_revision:
                     raise JobConflict(f"ledger revision is {ledger.revision}, expected {expected_revision}")
                 job = self._job(ledger, job_id)
-                if job.status == JobStatus.FAILED and job.raised_for is None:
-                    job.start_over()
+                if job.status == JobStatus.FAILED:
+                    job.start_over(asked_again)
                 elif job.status == JobStatus.COMPLETED:
-                    job.end_attempt(AttemptOutcome.ACCEPTED)
-                    job.status = JobStatus.PENDING
+                    job.ask_again(asked_again)
                 else:
-                    raise JobConflict(f"job {job_id!r} is not completed, so there is nothing to reopen")
+                    raise JobConflict(f"job {job_id!r} has not ended, so there is nothing to reopen")
                 if raised_for is not None:
                     job.raised_for = raised_for
                 job.updated_at = self.now()

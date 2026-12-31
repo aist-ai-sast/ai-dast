@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from pydantic import ValidationError
 
-from dastlib import kernel as kernel_mod, run_folder
+from dastlib import kernel as kernel_mod, prepared_runbook, run_folder
 from dastlib.domain import (
     plan_models as plan_models_mod,
     workflow_models as workflow_models_mod,
@@ -191,7 +191,7 @@ class WorkflowPersistenceMixin:
         return tuple(
             workflow_models_mod.retry_stage_command(run_id, job.job_id)
             for job in ledger.jobs
-            if job.required and job.status == JobStatus.FAILED and job.restart_blocked
+            if job.required and job.held_for_operator
         )
 
     @staticmethod
@@ -305,6 +305,14 @@ class WorkflowPersistenceMixin:
                 run_id, operation, message, level=level, phase=phase, once=once
             ),
         )
+
+    def record_resource_state(self, run_id, resource, observed):
+        """Record what the host saw of a prepared resource after its preparation, and say so on the ledger."""
+        runbook = prepared_runbook.read(self.runs_dir, run_id).with_resource(resource)
+        prepared_runbook.write(self.runs_dir, run_id, runbook, self._require_redactor())
+        self.record_event(
+            run_id, workflow_models_mod.WorkflowOperation.RUN_CONDITION, f"{resource.resource}: {observed}",
+            level=workflow_models_mod.EventLevel.WARN)
 
     def _record_operation_error(self, run_id, operation, error, job_id):
         summary = self._short(error)

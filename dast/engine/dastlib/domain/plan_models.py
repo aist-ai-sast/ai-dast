@@ -382,6 +382,8 @@ class RunState(ArtifactModel):
     runbook_done: Flag = False
     change_analysis_done: Flag = False
     audit_done: Flag = False
+    #: The verdicts the last audit ruled `UNVERIFIED_STATUS`, by identity. The index is rebuilt from this.
+    unverified_verdicts: Texts = []
     #: The sole persisted terminal status. Quality details live in ``terminal_outcome`` but never repeat it.
     lifecycle: Lifecycle = DastRunState.RUNNING.value
     terminal_outcome: TerminalOutcome | None = None

@@ -153,7 +153,7 @@ def seeded(runs_dir, run_id, scenario=None, *, spec=None):
 
 def needs_envelope(runs_dir, run_id):
     """Return whether an integration request requires the Phase-8 envelope."""
-    return os.path.exists(run_folder.integration_context_file(runs_dir, run_id))
+    return IntegrationContext.load(runs_dir, run_id).awaits_report
 
 
 def missing_account_refs(runs_dir, run_id):
@@ -165,6 +165,11 @@ def missing_account_refs(runs_dir, run_id):
 def declared_dependencies(runs_dir, run_id):
     """The `depends_on` rows of the run's resolved target, each identified by its `target`."""
     return tuple(row for row in job_target(runs_dir, run_id).depends_on if row.target.strip())
+
+
+def required_dependencies(runs_dir, run_id):
+    """The declared dependencies this run's work cannot do without."""
+    return tuple(row for row in declared_dependencies(runs_dir, run_id) if not row.optional)
 
 
 def needs_environment_preparation(runs_dir, run_id):

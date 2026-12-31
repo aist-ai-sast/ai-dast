@@ -198,6 +198,11 @@ def atomic_jdump(path, obj, *, sort_keys=False, ensure_ascii=True, mode=0o666, d
                  mode=mode, durable=durable)
 
 
+def store_redacted_json(path, payload, redactor):
+    """Replace `path` with `payload` as `redactor` leaves it."""
+    atomic_jdump(path, redactor.payload(payload), ensure_ascii=False)
+
+
 @contextmanager
 def locked_json(path: str) -> Iterator[dict]:
     """A JSON object to change in place: read under its lock and stored on leaving, unless the block raised.

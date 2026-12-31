@@ -10,6 +10,7 @@ import subprocess
 import time
 from typing import Protocol
 
+from dastlib import run_folder
 from dastlib.run import session_registry, session_sandbox
 from dastlib.run.activity_writer import ActivitySource
 from dastlib.scan_launch import AGENT_EXECUTION_PROMPT, RESUME_FLAG, SESSION_FLAG, job_session_id
@@ -51,8 +52,7 @@ def watch_for_stop(
         if stop_seen_at is None and (run_stop or (requested and requested())):
             if mirror_path and run_stop:
                 try:
-                    with open(mirror_path, "w", encoding="utf-8") as handle:
-                        handle.write("stop requested\n")
+                    run_folder.write_stop_marker(mirror_path)
                 except OSError:
                     logger.exception("Could not mirror the stop sentinel to %s", mirror_path)
             owed = grace_seconds if owed_grace is None else owed_grace(run_stop)

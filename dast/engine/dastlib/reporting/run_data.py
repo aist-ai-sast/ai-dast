@@ -17,7 +17,9 @@ from dastlib.domain import (
     target_context_models as target_context_models_mod,
 )
 from dastlib.domain.check_result_models import (
+    AUDITED_STATUS_SQL,
     NOT_DERIVED_VERDICT_SQL,
+    UNVERIFIED_STATUS,
     VERDICT_STATUSES,
     VerdictStatus,
     cited_evidence_seqs,
@@ -137,7 +139,7 @@ def _build_activity_entries(runs_dir, run_id, activity_rows):
     return agent_index, agent_label, activities_by_seq, activities
 
 
-def _verdict_steps(asset, item, check_id, evidence_seqs, agent_index, activities_by_seq):
+def _verdict_steps(verdict_id, item, evidence_seqs, agent_index, activities_by_seq):
     """The steps shown against one verdict: its cited seqs, else the ones the audit's own rule resolves.
 
     The same resolver the audit and the decision trace use, so one `dast report` cannot publish a trace
@@ -152,7 +154,7 @@ def _verdict_steps(asset, item, check_id, evidence_seqs, agent_index, activities
         return steps
     return [
         activities_by_seq[str(seq)]
-        for seq in agent_attribution_mod.verdict_evidence_seqs(asset, item, check_id, agent_index)
+        for seq in agent_attribution_mod.verdict_evidence_seqs(verdict_id, item, agent_index)
         if str(seq) in activities_by_seq
     ]
 
@@ -169,10 +171,9 @@ def _build_verdict_entries(
     runs_dir,
     reports_dir,
     load_spec,
-    workspace_dir,
 ):
     verdict_rows = db_connection.execute(
-        "SELECT target,item,status,hypothesis,reasoning,evidence_seqs,check_id,verdict_id "
+        f"SELECT target,item,{AUDITED_STATUS_SQL},hypothesis,reasoning,evidence_seqs,check_id,verdict_id "
         "FROM check_results WHERE run_id=? "
         f"AND {NOT_DERIVED_VERDICT_SQL}",
         (run_id,),
@@ -193,28 +194,15 @@ def _build_verdict_entries(
         target_names=(program_name,),
         default="misc",
     )
-    assets = agent_attribution_mod.verdict_assets(
-        [(row[0], row[6]) for row in verdict_rows],
-        target_spec=load_spec(program_name) if program_name else None,
-        workspace_dir=workspace_dir,
-    )
     for target_name, item, status, hypothesis, reasoning, evidence_seqs, check_id, verdict_id in verdict_rows:
         status_counts[status] = status_counts.get(status, 0) + 1
-        steps = _verdict_steps(
-            assets.get(((target_name or ""), (check_id or "")), ""),
-            item,
-            check_id,
-            evidence_seqs,
-            agent_index,
-            activities_by_seq,
-        )
-        # The recorder, not the prober: `steps` may come from the asset path, whose seqs belong to whoever
-        # visited the asset rather than to whoever recorded the verdict.
-        verdict_agent = agent_attribution_mod.verdict_recording_agent(item, check_id, agent_index) or (
+        steps = _verdict_steps(verdict_id, item, evidence_seqs, agent_index, activities_by_seq)
+        # The recorder, not the prober: a later job may have probed for a verdict another agent recorded.
+        verdict_agent = agent_attribution_mod.verdict_recording_agent(item, agent_index) or (
             steps[0].agent if steps else ""
         )
         reported = None
-        if status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE):
+        if status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE, UNVERIFIED_STATUS):
             # A finding another verdict's report carries is linked to that report.
             recorded = canonical_verdicts.select(verdict_id=verdict_id) if verdict_id else None
             told_by = next(iter(
@@ -254,7 +242,7 @@ def _integrity_summary(activities, verdicts):
     backed_verdicts_ok = all(
         verdict.steps for verdict in verdicts if verdict.status in VERDICT_STATUSES
     )
-    no_unverified = all(verdict.status != "UNVERIFIED" for verdict in verdicts)
+    no_unverified = all(verdict.status != UNVERIFIED_STATUS for verdict in verdicts)
     return report_models_mod.IntegritySummary(
         pass_value=(not sequence_gaps and backed_verdicts_ok and no_unverified),
         log_entries=len(activities),
@@ -535,7 +523,6 @@ def build_run_data(db_connection, run_id, *, settings, load_spec):
         runs_dir=runs_dir,
         reports_dir=reports_dir,
         load_spec=load_spec,
-        workspace_dir=layout.operator_workspace_dir,
     )
     total = len(verdicts)
     not_tested_count = counts.get("not-tested", 0)

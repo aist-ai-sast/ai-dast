@@ -16,10 +16,10 @@ from dastlib import (
 )
 from dastlib.domain import (
     check_result_models as check_result_models_mod,
-    plan_models as plan_models_mod,
     report_models as report_models_mod,
 )
-from dastlib.domain.check_result_models import VerdictStatus
+from dastlib.domain.check_result_models import AUDITED_STATUS_SQL, VerdictStatus
+from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.workflow_models import DerivedQueueName
 from dastlib.findings import (
     agent_attribution as agent_attribution_mod,
@@ -35,8 +35,7 @@ from dastlib.findings import (
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     activity_writer as activity_writer_mod,
-    command_assets as command_assets_mod,
-    lifecycle as lifecycle_mod,
+    run_state_store as run_state_store_mod,
 )
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 from dastlib.store import indexing as indexing_mod
@@ -78,12 +77,9 @@ def _logged_sequence_numbers(db_connection, run_id):
 #: read, which is what `_normalised_status` is for.
 VERDICT_STATUSES = check_result_models_mod.VERDICT_STATUSES
 NON_VERDICT_STATUSES = check_result_models_mod.NON_VERDICT_STATUSES
-#: Audit-owned status retained across repeated audits and reindexing.
-DOWNGRADED_STATUS = "UNVERIFIED"
 NO_VERDICT_RECORDED = "no verdict recorded"
 NO_BACKING_EVIDENCE = "no logged action/response"
 UNREADABLE_STATUS = "status outside the verdict vocabulary"
-ALREADY_DOWNGRADED = "downgraded by an earlier audit of this run"
 
 
 def _normalised_status(status):
@@ -95,12 +91,13 @@ def _normalised_status(status):
 
 
 class DowngradedRow(NamedTuple):
-    """One verdict row moved to ``UNVERIFIED``, including its prior status and reason."""
+    """One verdict row ruled ``UNVERIFIED``, with the status it was recorded under and the reason."""
 
     target: str
     item: str
     previous_status: str
     reason: str
+    verdict_id: str
 
 
 #: Declared where the panel is produced; named here because this module's own models carry it.
@@ -114,9 +111,6 @@ class AuditAssessment:
     evidence_backed_checks: int
     downgraded_rows: tuple[DowngradedRow, ...]
     not_tested_count: int
-    annotation_error: str
-    annotated_rows: int
-    named_assets: int
     requirements: scenarios_base.AuditRequirements
     exploration_metrics: report_models_mod.ExplorationMetrics | None
     extra_check_count: int
@@ -176,15 +170,15 @@ def _downgrade_unbacked_verdicts(
 ):
     """Downgrade verdicts that lack supporting command evidence."""
     downgraded_rows = []
-    for target_name, item, status, evidence_seqs, evidence_files, check_id, verdict_id in recorded_rows:
+    for target_name, item, status, evidence_seqs, evidence_files, _check_id, verdict_id in recorded_rows:
         cited_sequences = check_result_models_mod.cited_evidence_seqs(evidence_seqs)
         cited_and_logged = any(sequence_number in logged_sequences for sequence_number in cited_sequences)
-        attributed_sequences = attributed_sequences_of(target_name, item, check_id)
+        attributed_sequences = attributed_sequences_of(verdict_id, item)
         if cited_and_logged:
             # The recorder named the commands that settled it, and those are narrower than anything derived
             # here: a citation is the confirming probe, while attribution answers only which probes could
             # have been. Overwriting it costs the report and the decision trace their best steps, and the
-            # resolver now answers for nearly every asset-scoped row, so this arm has to come first.
+            # resolver answers for nearly every row, so this arm has to come first.
             has_backing_evidence = True
         elif attributed_sequences:
             has_backing_evidence = True
@@ -198,18 +192,16 @@ def _downgrade_unbacked_verdicts(
             has_backing_evidence = bool((evidence_files or "").strip())
 
         normalised = _normalised_status(status)
-        if (status or "").strip() == DOWNGRADED_STATUS:
-            downgraded_rows.append(DowngradedRow(target_name, item, status, ALREADY_DOWNGRADED))
-            indexing_mod.mark_check_audited(db_connection, run_id, verdict_id, status=None)
-        elif not (status or "").strip():
-            downgraded_rows.append(DowngradedRow(target_name, item, status, NO_VERDICT_RECORDED))
-            indexing_mod.mark_check_audited(db_connection, run_id, verdict_id, status=DOWNGRADED_STATUS)
+        reason = ""
+        if not (status or "").strip():
+            reason = NO_VERDICT_RECORDED
         elif normalised is None:
-            downgraded_rows.append(DowngradedRow(target_name, item, status, UNREADABLE_STATUS))
-            indexing_mod.mark_check_audited(db_connection, run_id, verdict_id, status=DOWNGRADED_STATUS)
+            reason = UNREADABLE_STATUS
         elif evidence_required and normalised in VERDICT_STATUSES and not has_backing_evidence:
-            downgraded_rows.append(DowngradedRow(target_name, item, status, NO_BACKING_EVIDENCE))
-            indexing_mod.mark_check_audited(db_connection, run_id, verdict_id, status=DOWNGRADED_STATUS)
+            reason = NO_BACKING_EVIDENCE
+        if reason:
+            downgraded_rows.append(DowngradedRow(target_name, item, status, reason, verdict_id))
+            indexing_mod.mark_check_audited(db_connection, run_id, verdict_id, unverified=True)
         else:
             # Written back under the normalised spelling, so a row recorded `"SAFE"` becomes one every gate
             # keyed on `safe` can see rather than one that survived the arm above by being nearly right.
@@ -268,7 +260,8 @@ def _unplaced_verdicts(db_connection, run_id, target_name, target_spec, requirem
     rows = [
         row
         for row in db_connection.execute(
-            "SELECT check_id, item, target, status FROM check_results WHERE run_id=?", (run_id,)
+            f"SELECT check_id, item, target, {check_result_models_mod.AUDITED_STATUS_SQL} FROM check_results "
+            "WHERE run_id=?", (run_id,)
         )
         if _normalised_status(row[3]) in VERDICT_STATUSES
     ]
@@ -380,8 +373,7 @@ def _validate_aist_envelope(envelope):
 
 def _aist_report_gate(runs_dir, run_id):
     """Require an AIST report for qualifying gateway-triggered runs."""
-    context_path = run_folder.integration_context_file(runs_dir, run_id)
-    if not os.path.exists(context_path):
+    if not IntegrationContext.load(runs_dir, run_id).awaits_report:
         return False, True, ""
     report_path = run_folder.run_file(runs_dir, run_id, aist_export_mod.REPORT_FILENAME)
     if not os.path.exists(report_path):
@@ -416,19 +408,15 @@ def cmd_list_inconclusive_candidates(args, *, layout, history_db, load_spec, kno
     print(json.dumps(items, indent=2))
 
 
-def _record_audit_outcome(runs_dir, run_id, *, passed):
-    """Persist the audit outcome used by terminal delivery."""
-    state_path = run_folder.run_state_file(runs_dir, run_id)
+def _record_audit_outcome(runs_dir, run_id, *, passed, unverified=None):
+    """Persist the audit outcome used by terminal delivery, and the verdicts it ruled `unverified` when it ruled."""
+    def change(run_state):
+        run_state.audit_done = bool(passed)
+        if unverified is not None:
+            run_state.unverified_verdicts = list(unverified)
+
     try:
-
-        def update(payload):
-            run_state = plan_models_mod.RunState.model_validate(payload)
-            run_state.run_id = run_state.run_id or run_id
-            run_state.audit_done = bool(passed)
-            run_state.updated_at = kernel_mod.now_iso()
-            return run_state.model_dump(by_alias=True, exclude_unset=True)
-
-        lifecycle_mod.mutate_json(runs_dir, run_id, state_path, {}, update)
+        run_state_store_mod.change_run_state(runs_dir, run_id, change)
     except OSError as error:
         print(f"  (could not record the audit outcome in run-state.json: {error})")
 
@@ -565,9 +553,9 @@ def _audit_target(db_connection, run_id, target_name, target_spec, requirements,
 
 def _audit_remaining_gates(db_connection, run_id, *, layout, load_spec, known_families):
     extra_check_count = _count_extra_checks(layout.runs_dir, run_id)
-    vuln_verdict_count = sum(
-        1 for row in _recorded_check_rows(db_connection, run_id) if _normalised_status(row[2]) == VerdictStatus.VULN
-    )
+    (vuln_verdict_count,) = db_connection.execute(
+        f"SELECT COUNT(*) FROM check_results WHERE run_id=? AND {AUDITED_STATUS_SQL}=?",
+        (run_id, VerdictStatus.VULN)).fetchone()
     prod_validation = production_gate_mod.prod_validation(
         check_publication_mod.recorded_results(layout.runs_dir, run_id),
         production=targets_mod.production_surface_for_run(layout.runs_dir, run_id),
@@ -614,29 +602,10 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
     requirements = _audit_requirements_for(target_spec)
 
     logged_sequences = _logged_sequence_numbers(db_connection, run_id)
-    # Which assets each logged command visited, derived here because this is the step that has what deriving
-    # it needs — the spec, the workspace, and a trail no longer being written to. Both readers that come after
-    # the audit (the run report and the decision trace) then look up what this recorded, and `agent_index` below
-    # reads it for this audit's own gate. Cheap to repeat: a re-audit rewrites the same answer from the same trail.
-    annotated_rows, named_assets, annotation_error = command_assets_mod.annotate_run(
-        run_id,
-        runs_dir=runs_dir,
-        load_spec=load_spec,
-        workspace_dir=layout.operator_workspace_dir,
-        target_spec=target_spec,
-    )
     raw_agent_index = agent_attribution_mod.agent_index(runs_dir, run_id)
-    # Asked once for the whole run, because the scenario answers a batch: the same call `_unplaced_verdicts`
-    # makes, so the gate that credits a verdict's asset and the gate that refuses a verdict naming none cannot
-    # disagree about which asset a row is on.
-    verdict_assets = agent_attribution_mod.verdict_assets(
-        [(row[0], row[5]) for row in recorded_rows],
-        target_spec=target_spec,
-        workspace_dir=layout.operator_workspace_dir,
-    )
-    def attributed_sequences_of(target, item, check_id):
-        return agent_attribution_mod.verdict_evidence_seqs(
-            verdict_assets.get(((target or ""), (check_id or "")), ""), item, None, raw_agent_index)
+
+    def attributed_sequences_of(verdict_id, item):
+        return agent_attribution_mod.verdict_evidence_seqs(verdict_id, item, raw_agent_index)
 
     downgraded_rows = _downgrade_unbacked_verdicts(
         db_connection,
@@ -686,9 +655,6 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
         evidence_backed_checks=evidence.evidence_backed_checks,
         downgraded_rows=tuple(downgraded_rows),
         not_tested_count=evidence.not_tested_count,
-        annotation_error=annotation_error,
-        annotated_rows=annotated_rows,
-        named_assets=named_assets,
         requirements=requirements,
         exploration_metrics=target.exploration_metrics,
         extra_check_count=remaining.extra_check_count,
@@ -733,7 +699,8 @@ def cmd_audit(args, *, layout, history_db, load_spec, known_families):
         spec_drift_status=spec_drift_status,
         target_unresolved=target_unresolved,
     )
-    _record_audit_outcome(layout.runs_dir, assessment.run_id, passed=not hard_fail)
+    _record_audit_outcome(layout.runs_dir, assessment.run_id, passed=not hard_fail,
+                          unverified=[row.verdict_id for row in assessment.downgraded_rows])
     if hard_fail:
         print(
             "RESULT: FAIL — unbacked verdicts, lost log entries, unmet required-check floor, "

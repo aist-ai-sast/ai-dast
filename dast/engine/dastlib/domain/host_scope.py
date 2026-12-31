@@ -13,6 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 import idna
 
 from dastlib.domain.domain_base import comma_values
+from dastlib.names import is_plain_name
 
 
 def split_address(text):
@@ -120,30 +121,21 @@ def normalize_host(value):
     return normalized
 
 
-#: What may sit either side of an asset name without the match being that asset: the characters a host name is
-#: made of mean the match is part of a longer one. Both sides are needed and each drops its own class —
-#: `example.com` inside `maps.example.com` on the left, `10.0.0.1` inside `10.0.0.15` on the right. The optional `.`
-#: on the right admits one form and one only, the trailing-dot FQDN a resolver prints (`dig example.com.`),
-#: while still refusing a longer name that extends the asset by a label. `/` and `:` are outside the class, so
-#: `host/path` and `host:port` match regardless.
-_LEFT_OF_ASSET = r"(?<![A-Za-z0-9.\-_])"
-_RIGHT_OF_ASSET = r"(?!\.?[A-Za-z0-9\-_])"
+def normalised_host(value):
+    """Return a validated lower-case host, or ``""`` for non-host input."""
+    host = str(normalize_host(value) or "").strip().lower()
+    if not host or any(character.isspace() for character in host):
+        return ""
+    if is_ip_or_cidr(host):
+        return host
+    # It keeps the host but not a hostname's shape rules: a comma or an underscore survives, and a lax
+    # character set is what lets a foreign name END in an armed one (`evil.example,.qa.internal`).
+    return host if all(is_plain_name(label, marks="-", longest=63) for label in host.split(".")) else ""
 
 
-def asset_matcher(names):
-    """Compile a case-insensitive whole-asset matcher, longest names first."""
-    wanted = sorted({str(name).strip() for name in names if str(name or "").strip()}, key=len, reverse=True)
-    if not wanted:
-        return None
-    alternatives = "|".join(re.escape(name) for name in wanted)
-    return re.compile(f"{_LEFT_OF_ASSET}({alternatives}){_RIGHT_OF_ASSET}", re.IGNORECASE)
-
-
-def matched_assets(text, matcher):
-    """The distinct asset names `matcher` finds in `text`, lower-cased, in first-seen order."""
-    if not (text and matcher):
-        return []
-    return list(dict.fromkeys(match.group(1).lower() for match in matcher.finditer(text)))
+def scope_head(entry):
+    """The host a scope entry names: its first word, since an entry may carry a path or note after it."""
+    return next(iter(str(entry).split()), "")
 
 
 def is_at_or_below(host, domain):

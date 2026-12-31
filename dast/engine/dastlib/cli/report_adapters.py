@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from dastlib import run_folder
 from dastlib.findings import decision_backfill as decision_backfill_mod
 from dastlib.reporting import commands as report_commands_mod
 
@@ -56,13 +55,10 @@ def run_dashboard(args, runtime):
 def run_report(args, runtime):
     """Backfill derived traces and render one report tree."""
     try:
-        target = run_folder.meta(runtime.layout.runs_dir, args.run_id).get("target") or ""
         decision_backfill_mod.backfill_decisions(
             args.run_id,
             runs_dir=runtime.layout.runs_dir,
             history_db=runtime.history_db(),
-            target_spec=runtime.load_spec(target) if target else None,
-            workspace_dir=runtime.layout.operator_workspace_dir,
         )
     except Exception as error:
         print(f"decision-trace backfill skipped: {type(error).__name__}: {error}")

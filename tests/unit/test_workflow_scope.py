@@ -155,15 +155,14 @@ def test_an_accepted_relation_is_recorded_once_with_the_reason_it_was_accepted(t
 
 def _prepared_relations(
     tmp_path, relations, *, new_jobs=(), engagement=("qa.example",), run_id="2026-08-20_qa_deep_scope",
-    sources=(), project_root="", unrecorded_seqs=(), exclude=(),
+    sources=(), project_root="", exclude=(),
 ):
     """Run one agent result's relations and child jobs through the applicator's own admission.
 
     `engagement` is the frozen authority pool and `scoped` is the slice this run selected from it. They
     differ in a real network run, and a case that leaves them equal cannot tell the two apart — which is
     exactly the distinction the child-job narrowing turns on. A `project_root` is a host composition: its
-    store judges whether the run could ever perform a proposed check, as the applicator's store does. A
-    sequence in `unrecorded_seqs` is cited by a relation but absent from the run's activity trail.
+    store judges whether the run could ever perform a proposed check, as the applicator's store does.
     """
     from types import SimpleNamespace
 
@@ -209,7 +208,7 @@ def _prepared_relations(
     evidence_dir = runs_dir / run_id / "evidence" / "auto"
     evidence_dir.mkdir(parents=True, exist_ok=True)
     evidence_rows = []
-    for sequence in sorted({seq for row in relations for seq in row.get("evidence_seqs", [])} - set(unrecorded_seqs)):
+    for sequence in sorted({seq for row in relations for seq in row.get("evidence_seqs", [])}):
         evidence_ref = f"evidence/auto/{sequence:04d}.txt"
         (runs_dir / run_id / evidence_ref).write_text("observed relation\n", encoding="utf-8")
         evidence_rows.append({"seq": sequence, "evidence_file": evidence_ref})
@@ -311,26 +310,6 @@ def test_a_relation_seeded_from_an_asset_the_run_never_admitted_is_refused(tmp_p
     assert "prod.other-company.example" in rejected[1]
 
 
-def test_a_relation_citing_evidence_the_trail_does_not_hold_refuses_the_whole_result(tmp_path):
-    """A relation resting on evidence that does not exist is a false statement, not a scope question, so
-    the result is refused outright rather than recorded as a refused relation."""
-    from dastlib.workflow.agent_result import AgentResultInvalid
-
-    with pytest.raises(AgentResultInvalid, match="cites \\[41\\], which the activity log holds no evidence for"):
-        _prepared_relations(
-            tmp_path,
-            [
-                {
-                    "asset": "api.qa.example",
-                    "seed_asset": "qa.example",
-                    "relation": "same TLS certificate",
-                    "evidence_seqs": [41],
-                },
-            ],
-            unrecorded_seqs=(41,),
-        )
-
-
 def test_a_follow_up_check_is_due_at_the_depth_phase_not_the_phase_that_found_it(tmp_path):
     """A recon job runs at Phase 0, before the plan exists. A check it proves is depth work, so it is
     queued for the depth phase rather than for the phase of the job that returned it."""
@@ -384,6 +363,21 @@ def test_a_child_job_may_scope_only_what_a_relation_admitted(tmp_path):
     assert not prepared.jobs
     assert len(prepared.rejected) == 1
     assert "may not reach" in prepared.rejected[0].reason
+
+
+def test_a_recorded_relation_lets_a_child_job_work_on_a_pool_host(tmp_path):
+    """The relation is the record of why the run went there, and the check it explains is admitted with it."""
+    _store, _run_id, prepared = _prepared_relations(
+        tmp_path,
+        [{"asset": "pool.example", "seed_asset": "qa.example", "relation": "the admin router forwards to it",
+          "evidence_seqs": [41]}],
+        engagement=("qa.example", "pool.example"),
+        new_jobs=[{"objective": "Probe the host behind the router", "skill": "403bypass", "scope": ["pool.example"],
+                   "inputs": ["admin router"]}],
+    )
+    assert not prepared.rejected
+    assert [job.scope for job in prepared.jobs] == [["pool.example"]]
+    assert [(row.asset, row.seed_asset) for row in prepared.relations] == [("pool.example", "qa.example")]
 
 
 def test_neither_a_relation_nor_a_child_job_reaches_a_host_the_engagement_excludes(tmp_path):

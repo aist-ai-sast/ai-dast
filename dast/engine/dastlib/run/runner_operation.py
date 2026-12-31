@@ -49,7 +49,7 @@ class _HeldOperation:
 
     def sandbox(self, environment, builder):
         """The boundary the experiment runs in, with the run's services where the job may reach them."""
-        boundary = _boundary(self.layout, self.run_id)
+        boundary = session_sandbox.boundary_of_run(self.layout, self.run_id)
         services_socket = prepared_services.reach(
             self.layout.run_services_dir, self.run_id, boundary, environment=environment,
             starts=contract_for(self.job.agent_contract).starts_services(self.job.launch_mode))
@@ -86,20 +86,6 @@ class _StopWatch:
     def _stop(self, detail):
         self.detail, self.uncertain = detail, True
         return True
-
-
-def _boundary(layout, run_id) -> session_sandbox.SessionBoundary:
-    """What this run's scenario hides from a process of its own, resolved from the run's own spec.
-
-    The same owner the session launcher reads, rather than the job's input packet: the packet sits in
-    a tree the session can write, and a boundary a process could widen for itself is not one. A
-    boundary that cannot be resolved raises, so the experiment does not run wide open.
-    """
-    from dastlib.registry import targets
-    from dastlib.scenarios import registry
-
-    scenario = registry.scenario_for(targets.launch_spec(layout.runs_dir, run_id))
-    return session_sandbox.SessionBoundary.of(layout, scenario.read_boundary(layout))
 
 
 def execute(store, run_id, job_id, claim_token, *, attempt, layout, popen=subprocess.Popen,
