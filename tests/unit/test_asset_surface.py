@@ -3,7 +3,7 @@
 import sqlite3
 
 import pytest
-from dastlib.domain import plan_models
+from dastlib.domain import host_scope, plan_models
 from dastlib.domain.launch_models import LaunchInvocation, RunPreparation
 from dastlib.registry.target_spec import TargetSpec
 from dastlib.run import plan_state
@@ -86,12 +86,12 @@ def test_assets_sharing_a_host_both_stay_in_a_run_confined_to_their_own_addresse
 
 
 def test_ownership_follows_the_longest_path_and_the_port():
-    spec = TargetSpec.from_mapping(SHARED_HOST)
-    assert spec.asset_of("https://app.example.com/api/v1/users/7") == "api"
-    assert spec.asset_of("https://app.example.com/login") == "site"
-    assert spec.asset_of("app.example.com") == "site"
-    assert spec.asset_of("10.1.2.3:6379") == "cache"
-    assert spec.asset_of("10.1.2.3:7000") == ""
+    prod = TargetSpec.from_mapping(SHARED_HOST).resolve_environment("", tier_override="prod").addresses
+    assert host_scope.owning_key("https://app.example.com/api/v1/users/7", prod) == "api"
+    assert host_scope.owning_key("https://app.example.com/login", prod) == "site"
+    assert host_scope.owning_key("app.example.com", prod) == "site"
+    assert host_scope.owning_key("10.1.2.3:6379", prod) == "cache"
+    assert host_scope.owning_key("10.1.2.3:7000", prod) == ""
 
 
 def test_a_named_host_on_another_port_is_another_stand_not_the_declared_one():
@@ -127,13 +127,6 @@ def test_a_single_asset_tier_takes_one_named_host_as_that_asset_elsewhere():
 def test_a_tier_of_several_assets_has_no_single_host():
     spec = TargetSpec.from_mapping(SPEC)
     assert spec.resolve_environment("", tier_override="prod").host == ""
-
-
-def test_the_asset_of_a_target_is_the_same_on_every_tier():
-    spec = TargetSpec.from_mapping(SPEC)
-    assert spec.asset_of("https://stage-admin.example.com/users") == "admin"
-    assert spec.asset_of("https://admin.example.com/users") == "admin"
-    assert spec.asset_of("https://unrelated.example.org") == ""
 
 
 def test_the_spec_model_accepts_the_shape():
@@ -196,19 +189,6 @@ def test_the_budget_defers_the_floor_row_tested_most_recently_so_the_next_run_st
     plan_state._budget_worklist(floor, [], [], target_spec=spec, parameters={}, org_default=None)
     deferred = [row.id for row in floor if row.status == plan_models.PlanRowStatus.DEFERRED_ROTATION]
     assert deferred == ["AUTH-site"]
-
-
-def test_a_fixed_host_verdict_is_backed_only_by_its_own_agents_probes():
-    """A verdict naming an asset is credited with ANY agent's probe of it; a fixed-host run's agents all probe
-    the same few hosts, so its verdicts name none and each stays on its recording agent's evidence."""
-    from dastlib.findings import agent_attribution
-    from dastlib.scenarios.base import RecordedFinding
-
-    spec = TargetSpec.from_mapping(SPEC)
-    findings = [RecordedFinding(recorded_target="https://admin.example.com/users", check_id="IDOR-admin")]
-    assert fixed_host.finding_assets(spec, workspace_dir="", findings=findings) == ("",)
-    assert agent_attribution.verdict_assets([("https://admin.example.com/users", "IDOR-admin")],
-                                       target_spec=spec, workspace_dir="") == {}
 
 
 @pytest.mark.parametrize("named", ["go.example.com", "https://go.example.com"])

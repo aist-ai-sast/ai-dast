@@ -7,7 +7,8 @@ from typing import Annotated, Any, Literal
 from pydantic import BeforeValidator
 
 from dastlib.domain.domain_base import ArtifactModel, Count, Flag, Loose, Mapping, Rows, Text, Texts, comma_values
-from dastlib.domain.retest_models import RetestSubject
+from dastlib.domain.resolved_target_models import ResolvedTarget
+from dastlib.domain.retest_models import LaunchedRetestSubject
 from dastlib.domain.stand_models import StandOption
 from dastlib.domain.workflow_models import LaunchMode
 
@@ -49,6 +50,20 @@ class OperatorGate(ArtifactModel):
     policy_path: Text = ""
 
 
+class DependencyProduction(ArtifactModel):
+    """The production a dependency's own target declared when the run was launched."""
+
+    target: ResolvedTarget
+    #: The hosts that target puts outside an engagement.
+    exclude: Texts = []
+
+    @property
+    def address(self) -> str:
+        """Where it is; "" when it is at no single address."""
+        addresses = tuple(self.target.addresses.values())
+        return addresses[0] if len(addresses) == 1 else ""
+
+
 class RunPreparation(ArtifactModel):
     """Mechanical facts resolved before Phase 0 performs external work."""
 
@@ -60,6 +75,8 @@ class RunPreparation(ArtifactModel):
     target_host: Text = ""
     #: Asset id -> its address on the resolved tier, as `TargetSpec.resolve_environment` answered.
     addresses: Mapping = {}
+    #: Dependency -> its production, for each one whose target declares it.
+    dependency_production: dict[str, DependencyProduction] = {}
     #: Hosts the operator named that no asset serves: part of the run, owed no asset's floor.
     extra_hosts: Texts = []
     aws_profile: Text = ""
@@ -110,7 +127,7 @@ class LaunchInvocation(ArtifactModel):
     hosts: NamedHosts = []
     env_rules: Text = ""
     note: Text = ""
-    retest: Rows[RetestSubject] = []
+    retest: Rows[LaunchedRetestSubject] = []
 
 
 class WorkflowLaunch(ArtifactModel):

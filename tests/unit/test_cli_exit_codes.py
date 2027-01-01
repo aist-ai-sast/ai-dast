@@ -22,6 +22,8 @@ import pytest
 from dastlib import run_folder
 from dastlib.store import sync_runtime as sync_runtime_mod
 
+from tests.conftest import write_callback_channel
+
 #: Registered by the case that lists it, so the listing's own answer is what is asserted and an edit to
 #: a live target cannot decide whether this case passes.
 _ADMINUI_SPEC = """\
@@ -857,14 +859,10 @@ def test_the_cli_refuses_to_run_as_root_in_a_tree_another_account_owns(isolated_
 
 def _run_with_channel(isolated_dast, run_id, job_id, channel):
     """A run whose job `job_id` has exactly `channel`, or no channel at all when it is None."""
-    from dastlib import oob as oob_mod
-
     runs_dir = isolated_dast.history_dir / "runs"
     (runs_dir / run_id).mkdir(parents=True, exist_ok=True)
     if channel is not None:
-        path = Path(oob_mod.channel_file(oob_mod.ChannelAddress(str(runs_dir), run_id, job_id)))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(channel), encoding="utf-8")
+        write_callback_channel(runs_dir, run_id, job_id, **channel)
     return runs_dir
 
 
@@ -913,37 +911,12 @@ def test_oob_poll_exits_4_when_this_job_has_no_usable_channel(isolated_dast, cap
     assert "unbound" in capsys.readouterr().err
 
 
-def test_oob_records_the_visit_even_when_it_refuses_so_a_blind_safe_can_be_caught(isolated_dast):
-    """Going to the channel is what marks a claim blind, and the refusal case is the one that matters.
-
-    A job told its channel is unusable is exactly the job whose `safe` the result validator must reject;
-    if the visit were recorded only on success, that job would look like one that never needed a
-    callback and its untested `safe` would stand.
-    """
-    from dastlib import oob as oob_mod
-
-    run_id = "2026-06-22_qa_light"
-    runs_dir = _run_with_channel(isolated_dast, run_id, _JOB, None)
-    runtime = isolated_dast.load_runtime()
-
-    assert _oob(isolated_dast, runtime, "poll", run_id) == 4
-    assert oob_mod.reached(oob_mod.ChannelAddress(str(runs_dir), run_id, _JOB))
-    assert not oob_mod.reached(oob_mod.ChannelAddress(str(runs_dir), run_id, "row-floor-XSS-2"))
-
-    # A mistyped run id is answered, not filed: it must not leave a run folder behind for a run that
-    # does not exist, which the history index would then have to explain.
-    assert _oob(isolated_dast, runtime, "poll", "2026-06-22_qa_lite") == 4
-    assert not (runs_dir / "2026-06-22_qa_lite").exists()
-
-
 @pytest.mark.parametrize("stored", [{}, {"oob": {"token": "filed under another field"}}])
 def test_oob_poll_without_the_declared_server_token_is_an_untested_claim(
         isolated_dast, monkeypatch, tmp_path, capsys, stored):
     """Polling without the token would fail for a reason the server's answer does not name."""
-    from dastlib import oob as oob_mod
-
     run_id = "2026-06-22_qa_light"
-    runs_dir = _run_with_channel(isolated_dast, run_id, _JOB, _BOUND_CHANNEL)
+    _run_with_channel(isolated_dast, run_id, _JOB, _BOUND_CHANNEL)
     store = tmp_path / "creds.json"
     store.write_text(json.dumps(stored))
     store.chmod(0o600)
@@ -953,7 +926,6 @@ def test_oob_poll_without_the_declared_server_token_is_an_untested_claim(
 
     assert _oob(isolated_dast, runtime, "poll", run_id) == 4
     assert "the credentials store" in capsys.readouterr().err
-    assert oob_mod.refused(oob_mod.ChannelAddress(str(runs_dir), run_id, _JOB))
     # What only reads this host's record needs no token: a check still finds what already arrived.
     capsys.readouterr()
     assert not _oob(isolated_dast, runtime, "status", run_id)

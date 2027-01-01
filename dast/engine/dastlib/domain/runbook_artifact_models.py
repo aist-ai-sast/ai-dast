@@ -36,14 +36,21 @@ class ResourceState(ArtifactModel):
         "unavailable: absent or could not be prepared, for the reason `detail` states.",
     )
     resource_id: Text = Field(
-        default="", description="The exact id the product gave it, or what addresses it where the product gives none, "
-        "such as a file's path. Required for a resource this run created, and for one it found existing even when "
-        "that one is unavailable.",
+        default="", description="What tells this one resource from every other of its kind, copied exactly and alone: "
+        "the id the product gave an account or an object, the full path of a file, the container or process id of a "
+        "service this run started. The closer removes a created "
+        "resource by it. Required for a resource this run created, and for one it found existing even when that one is "
+        "unavailable. Blank for a service found already running: its `address` is enough.",
+    )
+    address: Text = Field(
+        default="", description="The one URL a client reaches it at now, with its port: "
+        "`https://127.0.0.1:7001`. Blank for an account, a file or an application package.",
     )
     detail: Text = Field(default="", description="What was observed, and why it is not ready when it is not.")
     details: Mapping = Field(
-        default={}, description="Product facts a check needs to use it: endpoints, names, owner, credential ref. "
-        "Never a credential value.",
+        default={}, description="What a check needs to use it, by short keys: its name in the product, its owner, "
+        "the credential ref that signs in to it, its version, the routes it serves as paths. A credential is given by "
+        "its ref alone.",
     )
     created_this_run: bool = Field(default=False, description="True only for a resource this run itself created.")
     evidence_seqs: EvidenceSeqs = []
@@ -94,7 +101,7 @@ class PreparedResource(ResourceState):
     @property
     def never_existed(self) -> bool:
         """Looked for or attempted, and nothing by that key was ever observed."""
-        return not self.usable and not self.created_this_run and not self.resource_id
+        return not (self.usable or self.created_this_run or self.resource_id or self.address)
 
     def is_the_one_in(self, update: PreparedResource) -> bool:
         """Whether a later record under this key describes this resource rather than another one.
@@ -125,6 +132,7 @@ class PreparedResource(ResourceState):
             # The procedure proves nothing about ownership, so a corrected path replaces a wrong one.
             "cleanup_runbook": update.cleanup_runbook or self.cleanup_runbook,
             "alive_command": update.alive_command or self.alive_command,
+            "address": update.address or self.address,
         })
 
 

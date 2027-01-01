@@ -163,13 +163,7 @@ def accepts_related_asset(spec, *, asset, discovered=()):
     return host_is_within(asset, discovered)
 
 
-def finding_assets(spec, *, workspace_dir, findings):
-    """Name no asset for any verdict: a fixed-host verdict names a component of the few hosts the run tests."""
-    del spec, workspace_dir
-    return tuple("" for _ in findings)
-
-
-def coverage(spec, *, workspace_dir, check_ids=(), plan=None):
+def coverage(spec, *, workspace_dir, verdicts=(), plan=None):
     """The run's assets as its plan addressed them: those it planned, and those its verdicts analysed.
 
     `None` for a run whose rows name no host — an artifact-only target has no enumerable surface.
@@ -183,7 +177,8 @@ def coverage(spec, *, workspace_dir, check_ids=(), plan=None):
     if not declared:
         return None
     planned = {row.target for row in rows if row.status not in SETTLED_PLAN_ROW_STATUSES}
-    analysed = {row.target for row in rows if row.id in set(check_ids)}
+    answered = {row.check_id for row in verdicts}
+    analysed = {row.target for row in rows if row.id in answered}
     return SurfaceCoverage(
         unit=CoverageUnit.ASSET,
         discovered=len(declared),

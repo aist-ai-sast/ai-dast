@@ -211,21 +211,10 @@ def _assert_scenario_members(scenario_type):
     # what is returned, not on its presence. Pointed at a directory with no artifacts, a counting scenario still
     # has to answer: that is the run that died before recon finished, and the coverage it found so far is what an
     # operator asks for.
-    surface = scenario.coverage(_SpecStub(), workspace_dir="/nonexistent-workspace", check_ids=())
+    surface = scenario.coverage(_SpecStub(), workspace_dir="/nonexistent-workspace", verdicts=())
     assert surface is None or isinstance(surface, plan_models.SurfaceCoverage)
     if surface is not None:
         assert surface.unit, "a scenario that counts a surface has to name the unit it counts"
-
-    # One answer per finding, in order, so the caller can zip them back onto the rows it asked about. A scenario
-    # returning a bare string, or one answer for three findings, silently shifts every asset onto the wrong
-    # finding, and the audit then credits verdicts with probes of another asset.
-    placed = scenario.finding_assets(
-        _SpecStub(),
-        workspace_dir="/nonexistent-workspace",
-        findings=[base.RecordedFinding(recorded_target="a.example", check_id="NET-a-example-x")] * 3,
-    )
-    assert isinstance(placed, tuple) and len(placed) == 3
-    assert all(isinstance(asset, str) for asset in placed)
 
     # What this scenario's sessions may not read. Called, not merely present: the launcher applies whatever
     # comes back, and a scenario that answered with a string would mask its characters one path at a time.
@@ -820,8 +809,6 @@ class _SpecStub:
         """The fixed-host scenarios place findings and commands on the spec's assets, by id."""
         return (("app", "https://a.example"),)
 
-    def asset_of(self, target):
-        return "app" if "a.example" in str(target) else ""
 
 
 def test_only_source_driven_sessions_can_read_the_target_source_tree():

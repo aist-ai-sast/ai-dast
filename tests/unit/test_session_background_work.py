@@ -213,7 +213,7 @@ def test_a_session_that_may_not_wait_is_ended_at_once(tmp_path):
 
 def test_a_run_stop_during_a_wait_stops_the_idle_session_without_the_cooperative_grace(tmp_path):
     sentinel = tmp_path / "stop"
-    outcome, elapsed, _row = _session(tmp_path, [_tasks("nuclei"), _waiting(600), "stop-run"], sentinel=sentinel)
+    outcome, elapsed, _row = _session(tmp_path, [_tasks("nuclei"), _waiting(600), 1, "stop-run"], sentinel=sentinel)
 
     assert outcome.structured_output is None
     assert not outcome.wait_unanswered

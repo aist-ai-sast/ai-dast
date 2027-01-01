@@ -76,10 +76,9 @@ class RetestPreview:
 
     @staticmethod
     def _places(spec, row):
-        asset = spec.asset_of(row.target)
         return tuple(
-            RetestPlace(tier, stand, spec.tier_addresses(tier, stand)[asset]) for tier, stand in spec.places()
-            if asset and spec.tier_addresses(tier, stand).get(asset)
+            RetestPlace(tier, stand, spec.tier_addresses(tier, stand)[row.asset]) for tier, stand in spec.places()
+            if spec.tier_addresses(tier, stand).get(row.asset)
         )
 
     def to_wire(self):

@@ -49,7 +49,7 @@ class RetestLaunch:
             stand=request.stand or (admitted.stand if admitted else ""),
         )
         return replace(
-            request, retest=subjects, run_id=request.run_id or self._new_run_id(target, environment),
+            request, retest=environment.findings, run_id=request.run_id or self._new_run_id(target, environment),
             **environment.launch_values())
 
     @staticmethod
@@ -71,7 +71,7 @@ class RetestLaunch:
 
     @staticmethod
     def _agreed(request, recorded):
-        if request.retest and list(request.retest) != list(recorded.retest):
+        if request.retest and list(request.retest) != [subject.asked for subject in recorded.retest]:
             raise RetestRefused("the findings to re-test cannot change after run creation")
         return tuple(recorded.retest)
 

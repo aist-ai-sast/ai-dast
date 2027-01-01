@@ -461,7 +461,7 @@ def _change_facts(payload, *, terms=()):
         terms=terms,
         sections=(
             ("security_relevant", ("area",)),
-            ("prioritized_checks", ("target", "skill", "scope")),
+            ("prioritized_checks", ("asset", "skill", "scope")),
             ("changed_endpoints", ("path", "skill", "scope")),
         ),
     )

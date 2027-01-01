@@ -34,7 +34,11 @@ from dastlib.findings import (
 from dastlib.registry import targets as targets_mod
 from dastlib.reporting import evidence as evidence_mod, hub_projection as hub_projection_mod
 from dastlib.reporting.command_display import describe_step
-from dastlib.run import activity_writer as activity_writer_mod, artifact_facts as artifact_facts_mod
+from dastlib.run import (
+    activity_writer as activity_writer_mod,
+    artifact_facts as artifact_facts_mod,
+    production as production_mod,
+)
 from dastlib.store import history_runtime as history_runtime_mod
 
 
@@ -569,7 +573,7 @@ def build_run_data(db_connection, run_id, *, settings, load_spec):
         # everywhere above it.
         prod_validation=production_gate_mod.prod_validation(
             check_publication.projected_recorded_results(runs_dir, run_id),
-            production=targets_mod.production_surface_for_run(runs_dir, run_id),
+            production=production_mod.production_surface_for_run(runs_dir, run_id),
         ).model_dump(mode="json"),
         agents=agent_attribution_mod.agent_summary([activity.model_dump(mode="json") for activity in activities]),
         changed=changed,

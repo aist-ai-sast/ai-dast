@@ -30,7 +30,7 @@ from dastlib.domain import (
     verify_artifact_models,
     workflow_models,
 )
-from dastlib.domain.answer_facts import CitedSeqs, answer_facts
+from dastlib.domain.answer_facts import CheckAsset, CitedSeqs, answer_facts, require_asset_at
 from dastlib.domain.authorship import stated_by
 from dastlib.domain.domain_base import Bullets
 from dastlib.domain.operation_models import DelegatedOperationRequest, OperationPolicy, OwnedOperation, SessionWait
@@ -283,12 +283,18 @@ class AgentNewJob(_ClosedModel):
     objective: str
     skill: str = Field(description=artifact_models.CHECK_SKILL)
     scope: list[Said] = Field(min_length=1, max_length=1, description=artifact_models.CHECK_SCOPE)
+    asset: CheckAsset = ""
     inputs: list[Said] = Field(
         min_length=1, description="Source references for this investigation, not result identities.",
     )
     repository: str = Field(
         default="", description="The one of `target.source_repositories` a source-reading check reads.",
     )
+
+    @model_validator(mode="after")
+    def _is_about_what_it_works_on(self, info: ValidationInfo):
+        require_asset_at(answer_facts(info), self.asset, self.scope[0])
+        return self
 
 
 class AgentScopeRelation(_ClosedModel):

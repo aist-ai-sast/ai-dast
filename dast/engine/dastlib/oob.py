@@ -10,6 +10,7 @@ import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -131,40 +132,6 @@ def interactions_file(address):
     return os.path.join(channel_dir(address), "interactions.jsonl")
 
 
-def reached_file(address):
-    """That a session went to this job's channel, and for what."""
-    return os.path.join(channel_dir(address), "reached.json")
-
-
-def record_reach(address, action, *, refused=False):
-    """Record a channel request and whether it was refused; ignore unknown runs."""
-    if not os.path.isdir(run_folder.run_dir(address.runs_dir, address.run_id)):
-        return
-    try:
-        with kernel_mod.locked_json(reached_file(address)) as stored:
-            stored.setdefault("reaches", []).append(
-                {"action": str(action), "at": kernel_mod.now_iso(), "refused": bool(refused)})
-    except (ValueError, AttributeError) as error:
-        raise OobError(f"this job's visits to its channel cannot be recorded: {error}") from error
-
-
-def _reaches(address):
-    try:
-        return kernel_mod.json_if_present(reached_file(address), {}).get("reaches", [])
-    except (ValueError, AttributeError) as error:
-        raise OobError(f"this job's visits to its channel cannot be read: {error}") from error
-
-
-def reached(address):
-    """Whether this job's session went to its channel at all."""
-    return bool(_reaches(address))
-
-
-def refused(address):
-    """Whether the channel turned this job down — the answer that means nothing was tested."""
-    return any(row.get("refused") for row in _reaches(address))
-
-
 def _client_output_file(address):
     return os.path.join(channel_dir(address), "client.jsonl")
 
@@ -231,7 +198,7 @@ class Relay:
 
     transport: RelayTransport
     send: Callable[[list[str], str], str]
-    #: The callback zone its served files are fetched under; only staging needs one.
+    #: The callback zone: every staged file is served under it, and a shared one is fetched there.
     zone: str = ""
 
     @property
@@ -241,6 +208,13 @@ class Relay:
     def run(self, command, what) -> str:
         # One remote word each: ssh joins its arguments and the login shell splits them again.
         return self.send(["ssh", *ssh_options(self.transport), self.transport.account, shlex.join(command)], what)
+
+    def fetched(self, url_path, what) -> str:
+        """The digest of what the zone serves at `url_path`. Asked of the zone, so no job's channel records it."""
+        with tempfile.TemporaryDirectory() as folder:
+            served = Path(folder) / "served"
+            self.send(["curl", "-sSfk", "-o", str(served), f"https://{self.zone}/{url_path}"], what)
+            return oob_shared_mod.digest(served)
 
     def copy(self, source, destination, what) -> None:
         self.send(["scp", *ssh_options(self.transport), "--", source, f"{self.transport.account}:{destination}"], what)
@@ -350,15 +324,21 @@ def _destination(relay, address, name, *, shared) -> _Destination:
 
 
 def stage(relay: Relay, address: ChannelAddress, file_path, *, name="", shared=False):
-    """Stage one file where `_destination` puts it, record it for cleanup, and return its URL."""
-    if not relay.zone:
+    """Stage one file where `_destination` puts it, record it for cleanup, and return its URL once it is served.
+
+    The URL is on the job's own callback host, so its channel shows who fetched the file. A shared file belongs to no
+    one job and is served by the zone itself.
+    """
+    served_by = relay.zone if shared else host(address)
+    if not (relay.zone and served_by):
         raise OobError("no callback zone: the staged file would have no URL to be fetched at")
     source = os.path.abspath(os.path.expanduser(str(file_path or "")))
     if not os.path.isfile(source):
         raise OobError(f"nothing to stage: {file_path!r} is not a file on this host")
     served_as = _safe_segment(name or os.path.basename(source), "staged name")
     destination = _destination(relay, address, served_as, shared=shared)
-    url = f"https://{relay.zone}/{quote(destination.url_path, safe='/')}"
+    url_path = quote(destination.url_path, safe="/")
+    url = f"https://{served_by}/{url_path}"
     # Read before anything is served: a ledger that cannot be read could not record the file.
     _staged_files(staged_file(address))
     upload = destination.new_upload()
@@ -368,9 +348,12 @@ def stage(relay: Relay, address: ChannelAddress, file_path, *, name="", shared=F
     if destination.owner:
         relay.run(_shared_command(SharedAction.STAGE.value, relay, destination.owner, destination.path, upload),
                   "publishing the shared file")
+    sha256 = oob_shared_mod.digest(Path(source))
     _record_staged(staged_file(address), StagedFile(
-        name=served_as, url=url, sha256=oob_shared_mod.digest(Path(source)), shared_owner=destination.owner,
-        at=kernel_mod.now_iso()))
+        name=served_as, url=url, sha256=sha256, shared_owner=destination.owner, at=kernel_mod.now_iso()))
+    # The relay answers a path it does not have with a page of its own, so only the content tells.
+    if relay.fetched(url_path, f"fetching {served_as} back from the relay") != sha256:
+        raise OobError(f"the relay does not serve {served_as} at {url}: it answers with other content")
     return url
 
 

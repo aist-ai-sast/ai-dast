@@ -24,7 +24,13 @@ from dastlib.workflow.agent_input_projection import project_close, project_retes
 from dastlib.workflow.retest_answers import RetestAnswers
 from dastlib.workflow.retested_finding import RetestedFinding
 
-from tests.conftest import completed_check_job, write_armed_spec, write_check_plan, write_sealed_launch
+from tests.conftest import (
+    completed_check_job,
+    write_armed_spec,
+    write_check_plan,
+    write_resolved_target,
+    write_sealed_launch,
+)
 
 SITE = "https://site.example.test"
 ADMIN = "https://admin.example.test"
@@ -64,14 +70,14 @@ def found(isolated_dast):
     isolated_dast.run("init")
     runs = isolated_dast.history_dir / "runs"
     run = runs / FOUND_IN
-    write_check_plan(run, [{"id": "AUTH", "origin": "required", "skill": "idor", "target": SITE}])
-    completed_check_job(runs, FOUND_IN, check_id="agent-1", asset=ADMIN, item="Open export", skill="cors",
-                        origin="agent")
-    verdicts = [("AUTH", "Order read across tenants", SITE), ("agent-1", "Open export", ADMIN)]
+    write_check_plan(run, [{"id": "AUTH", "origin": "required", "skill": "idor", "target": SITE, "asset": "site"}])
+    completed_check_job(runs, FOUND_IN, check_id="agent-1", address=ADMIN, asset="admin",
+                        item="Open export", skill="cors", origin="agent")
+    verdicts = [("AUTH", "Order read across tenants", SITE, "site"), ("agent-1", "Open export", ADMIN, "admin")]
     (run / "check_results.json").write_text(json.dumps([
-        {"check_id": check_id, "item": item, "target": target, "status": "vuln",
-         "finding_key": _key(str(runs), FOUND_IN, check_id, target)}
-        for check_id, item, target in verdicts
+        {"check_id": check_id, "item": item, "target": target, "asset": asset, "status": "vuln",
+         "finding_key": _key(str(runs), FOUND_IN, check_id)}
+        for check_id, item, target, asset in verdicts
     ]), encoding="utf-8")
     _write_baseline(run, run_type="deep", run_date="2026-08-01")
     isolated_dast.run("reindex")
@@ -84,32 +90,23 @@ def _planner(found, spec=SPEC):
     return RetestPlanner.of(spec, target_name="shop", runs_dir=runs_dir, history_db=history, run_id=RETEST_RUN)
 
 
-def _key(runs_dir, run_id, check_id, target):
-    return result_identity.finding_key(result_identity.registered_check_source(runs_dir, run_id, check_id), target)
+def _key(runs_dir, run_id, check_id):
+    source = result_identity.registered_check_source(runs_dir, run_id, check_id)
+    return result_identity.finding_key(source, source.asset, check_id, target_name="shop")
 
 
 def test_a_re_test_at_the_same_address_answers_for_the_finding_it_was_asked_about(found):
     """The answer has to land on the finding's own key, or history reads a fixed finding as still open and
     the re-test as an unrelated verdict."""
     runs_dir, _history = found
-    asked = _key(runs_dir, FOUND_IN, "AUTH", SITE)
+    asked = _key(runs_dir, FOUND_IN, "AUTH")
 
     (row,) = _planner(found).rows([RetestSubject(finding_id=asked)])
     write_check_plan(Path(runs_dir) / RETEST_RUN, retest=[row.model_dump()])
 
-    assert (row.status, row.origin, row.target, row.skill) == (
-        PlanRowStatus.PENDING, PlanRowOrigin.RETEST, SITE, "idor")
-    assert _key(runs_dir, RETEST_RUN, row.id, SITE) == asked
-    assert _key(runs_dir, RETEST_RUN, row.id, ADMIN) != asked
-
-
-def test_a_finding_exported_before_keys_existed_is_still_found_by_the_id_it_was_exported_under(found):
-    # As an integrator holds it: published by an earlier engine, so written out rather than computed here.
-    exported = "dast-open-export-e0663f67c2d6eec0"
-
-    (row,) = _planner(found).rows([RetestSubject(finding_id=exported)])
-
-    assert (row.status, row.item, row.skill) == (PlanRowStatus.PENDING, "Open export", "cors")
+    assert (row.status, row.origin, row.target, row.asset, row.skill) == (
+        PlanRowStatus.PENDING, PlanRowOrigin.RETEST, SITE, "site", "idor")
+    assert _key(runs_dir, RETEST_RUN, row.id) == asked
 
 
 def test_the_addresses_a_requester_names_change_neither_the_row_nor_the_finding_it_answers_for(found):
@@ -154,7 +151,7 @@ def test_one_request_row_names_one_address(found):
 
 def test_an_excluded_address_is_refused_whoever_names_it(found):
     runs_dir, _history = found
-    asked = _key(runs_dir, FOUND_IN, "AUTH", SITE)
+    asked = _key(runs_dir, FOUND_IN, "AUTH")
 
     (row,) = _planner(found).rows([RetestSubject(finding_id=asked, addresses=["https://billing.example.test/pay"])])
 
@@ -185,13 +182,11 @@ def test_the_plan_of_a_re_test_run_holds_its_findings_and_nothing_else(found, is
     isolated_dast.add_target("shop", json.dumps(SPEC.to_dict()))
     run = Path(runs_dir) / RETEST_RUN
     write_armed_spec(Path(runs_dir), RETEST_RUN, SPEC.to_dict())
-    (run / "snapshot" / "resolved-target.json").write_text(json.dumps({
-        "target_name": "shop", "tier": "stage", "target_host": SITE, "env_rules": "full",
-        "addresses": {"site": SITE, "admin": ADMIN},
-    }), encoding="utf-8")
+    write_resolved_target(runs_dir, RETEST_RUN, target_name="shop", tier="stage", target_host=SITE, env_rules="full",
+                          addresses={"site": SITE, "admin": ADMIN})
     _write_baseline(run, run_type="retest", run_date="2026-09-01")
     write_sealed_launch(runs_dir, RETEST_RUN, prepared={"run_type": "retest"}, invocation={
-        "retest": [{"finding_id": _key(runs_dir, FOUND_IN, "AUTH", SITE)}]})
+        "retest": [{"finding_id": _key(runs_dir, FOUND_IN, "AUTH")}]})
 
     built = isolated_dast.load_command("plan-build")(
         SimpleNamespace(run_id=RETEST_RUN, target="shop", top=8, assets_file=""))
@@ -205,7 +200,7 @@ def test_the_plan_of_a_re_test_run_holds_its_findings_and_nothing_else(found, is
 def test_a_re_test_works_where_it_was_asked_to_and_else_where_the_finding_was_recorded(found):
     """The same addresses decide what the target's availability is judged by."""
     runs_dir, _history = found
-    subjects = [_asked(found, NEW_STAND), _asked(found, check_id="agent-1", target=ADMIN)]
+    subjects = [_asked(found, NEW_STAND), _asked(found, check_id="agent-1")]
     rows = _planner(found).rows(subjects)
     write_check_plan(Path(runs_dir) / RETEST_RUN, retest=[row.model_dump() for row in rows])
     write_sealed_launch(runs_dir, RETEST_RUN, prepared={"run_type": "retest"}, invocation={
@@ -217,9 +212,9 @@ def test_a_re_test_works_where_it_was_asked_to_and_else_where_the_finding_was_re
     assert worked == [(NEW_STAND,), (ADMIN,)]
 
 
-def _asked(found, *addresses, check_id="AUTH", target=SITE):
+def _asked(found, *addresses, check_id="AUTH"):
     """A request about a finding of the earlier run, at these addresses when the requester names any."""
-    return RetestSubject(finding_id=_key(found[0], FOUND_IN, check_id, target), addresses=list(addresses))
+    return RetestSubject(finding_id=_key(found[0], FOUND_IN, check_id), addresses=list(addresses))
 
 
 def _report(isolated_dast, *addresses):
@@ -292,6 +287,16 @@ def test_a_stand_under_the_production_domain_is_tested_as_the_stand_it_is(found)
     assert (unheard_of.tier, unheard_of.hosts, unheard_of.env_rules) == ("stage", (new,), "controlled-write")
 
 
+def test_a_finding_on_a_host_the_target_never_declared_keeps_to_production_rules_unnamed_too(found):
+    """Whether the requester types the address or leaves it to the finding."""
+    beside = "https://metrics.example.test:3000"
+    row = PlanRow(id="RETEST-1", item="Open metrics", target=beside, asset="metrics.example.test", source_run=FOUND_IN)
+
+    left = RetestAdmission(_planner(found), None)._environment([(_asked(found), row)], tier="", stand="")
+
+    assert left.env_rules == _admit(found, beside).env_rules == "controlled-write"
+
+
 def test_a_target_of_discovered_hosts_is_never_tested_beyond_production_rules(found):
     spec = TargetSpec.from_mapping({
         "name": "estate", "scenario_type": "network", "component_type": "network-perimeter",
@@ -354,7 +359,7 @@ def test_a_tier_whose_stands_are_not_listed_is_prepared_only_on_a_stand_the_requ
 
 
 def test_a_request_past_the_runs_check_budget_is_refused_rather_than_cut(found):
-    findings = (_asked(found), _asked(found, check_id="agent-1", target=ADMIN))
+    findings = (_asked(found), _asked(found, check_id="agent-1"))
 
     assert RetestAdmission(_planner(found), 2).environment(findings).tier == "stage"
     with pytest.raises(RetestRefused, match="exceed the 1 checks"):
@@ -364,6 +369,179 @@ def test_a_request_past_the_runs_check_budget_is_refused_rather_than_cut(found):
 def test_a_finding_named_twice_is_refused(found):
     with pytest.raises(RetestRefused, match="named twice"):
         RetestAdmission(_planner(found), None).environment([_asked(found, SITE), _asked(found, ADMIN)])
+
+
+def _found_on(found, **resolved):
+    """What the run that recorded the findings tested."""
+    write_resolved_target(found[0], FOUND_IN, target_name="shop", **resolved)
+
+
+def _elsewhere(environment):
+    return [subject.elsewhere for subject in environment.findings]
+
+
+def test_a_finding_is_re_tested_where_its_asset_is_served_now(found):
+    """The stand was made anew since: only the name of the asset is still the same."""
+    moved = "https://site-7f3a.example.test"
+    environment = _admit(found, spec=_spec_with(stage={"site": moved, "admin": ADMIN}))
+
+    assert (environment.tier, environment.hosts, environment.env_rules) == ("stage", (), "")
+    assert _elsewhere(environment) == [""], "the run's own environment serves it"
+
+
+def test_the_plan_of_a_re_test_addresses_its_asset_on_the_environment_the_run_prepared(found, isolated_dast):
+    runs_dir, _history = found
+    moved = "https://site-7f3a.example.test"
+    spec = _spec_with(stage={"site": moved, "admin": ADMIN})
+    isolated_dast.add_target("shop", json.dumps(spec.to_dict()))
+    run = Path(runs_dir) / RETEST_RUN
+    write_armed_spec(Path(runs_dir), RETEST_RUN, spec.to_dict())
+    write_resolved_target(runs_dir, RETEST_RUN, target_name="shop", tier="stage", env_rules="full",
+                          addresses={"site": moved, "admin": ADMIN})
+    _write_baseline(run, run_type="retest", run_date="2026-09-01")
+    write_sealed_launch(runs_dir, RETEST_RUN, prepared={"run_type": "retest"}, invocation={"retest": [
+        _asked(found).model_dump(),
+        {**_asked(found, check_id="agent-1").model_dump(), "elsewhere": "https://admin.uat.example.test"}]})
+
+    isolated_dast.load_command("plan-build")(
+        SimpleNamespace(run_id=RETEST_RUN, target="shop", top=8, assets_file=""))
+
+    rows = isolated_dast.read_json(run / "plan" / "check-plan.json")["retest"]
+    assert [row["target"] for row in rows] == [moved, "https://admin.uat.example.test"]
+
+
+def test_the_environment_of_the_run_that_found_it_is_prepared_and_the_requesters_choice_outranks_it(found):
+    uat = {"site": "https://uat.example.test"}
+    _found_on(found, tier="uat", stand="uat")
+
+    assert _admit(found, spec=_spec_with(uat=uat)).tier == "uat"
+    assert _admit(found, spec=_spec_with(uat=uat), tier="stage").tier == "stage"
+    assert _admit(found).tier == "stage", "an environment the target no longer has gives way to its default"
+
+
+def test_a_finding_on_another_environment_than_the_prepared_one_keeps_its_own(found):
+    """One was found on the stand, the other by a run of production: each is answered where it is."""
+    _found_on(found, tier="prod", stand="prod")
+    spec = _spec_with(prod={"site": PROD_SITE, "admin": "https://admin.example.com"})
+
+    environment = RetestAdmission(_planner(found, spec), None).environment([_asked(found), _asked(found, SITE, ADMIN,
+                                                                                                check_id="agent-1")])
+
+    assert (environment.tier, environment.hosts) == ("stage", ())
+    assert _elsewhere(environment) == [PROD_SITE, ""]
+
+
+def test_findings_of_two_environments_behind_one_address_leave_the_prepared_ones_rules_as_they_are(found):
+    """Both are served by the environment that is prepared, whichever of them is asked about last."""
+    shared = {"site": SITE, "admin": ADMIN}
+    _found_on(found, tier="uat", stand="uat")
+
+    environment = RetestAdmission(_planner(found, _spec_with(uat=shared)), None).environment(
+        [_asked(found, SITE, ADMIN), _asked(found, check_id="agent-1")])
+
+    assert (environment.hosts, environment.env_rules) == ((), "")
+
+
+def test_a_finding_of_an_asset_the_target_no_longer_serves_is_refused_by_the_assets_name(found):
+    with pytest.raises(RetestRefused, match="no address of 'site'"):
+        _admit(found, spec=_spec_with(stage={"admin": ADMIN}))
+
+
+def _found_in(isolated_dast, found, asset, address):
+    """The first finding, recorded in a service beside the target's own parts."""
+    results = Path(found[0]) / FOUND_IN / "check_results.json"
+    first, *rest = json.loads(results.read_text(encoding="utf-8"))
+    results.write_text(json.dumps([{**first, "asset": asset, "target": address}, *rest]), encoding="utf-8")
+    isolated_dast.run("reindex")
+
+
+def test_a_finding_in_a_dependency_is_re_tested_on_the_environment_that_prepares_it(found, isolated_dast):
+    """Its address is learned by the preparation, so none is asked for and the recorded one is not used."""
+    _found_in(isolated_dast, found, "identity", "https://identity-old.example.test")
+    spec = TargetSpec.from_mapping({**SPEC.to_dict(), "depends_on": [{"target": "identity", "why": "signs users in"}]})
+
+    environment = _admit(found, spec=spec)
+
+    assert (environment.tier, environment.hosts, _elsewhere(environment)) == ("stage", (), [""])
+    with pytest.raises(RetestRefused, match="no address of 'identity'"):
+        _admit(found)
+
+
+@pytest.mark.parametrize(("asset", "served_at"), [
+    ("site", SITE), ("identity", "https://identity-now.example.test"), ("mailer", ""),
+    ("metrics.example.test", SITE)])
+def test_the_session_is_told_where_the_defect_is_served_now_and_may_go_there(found, asset, served_at):
+    runs_dir, _history = found
+    run = Path(runs_dir) / RETEST_RUN
+    (row,) = _planner(found).rows([_asked(found)])
+    write_check_plan(run, retest=[row.model_copy(update={"asset": asset}).model_dump()])
+    write_sealed_launch(runs_dir, RETEST_RUN, prepared={"run_type": "retest"}, invocation={
+        "retest": [_asked(found).model_dump()]})
+    write_armed_spec(Path(runs_dir), RETEST_RUN, SPEC.to_dict())
+    write_resolved_target(runs_dir, RETEST_RUN, target_name="shop", tier="stage", addresses={"site": SITE},
+                          depends_on=[{"target": "identity"}, {"target": "mailer"}])
+    runbook = Path(run_folder.runbook_file(runs_dir, RETEST_RUN))
+    runbook.parent.mkdir(parents=True, exist_ok=True)
+    runbook.write_text(json.dumps({"resources": [{
+        "resource": "identity", "kind": "dependency", "status": "ready",
+        "address": "https://identity-now.example.test",
+    }]}), encoding="utf-8")
+    projection = _Projection(
+        runs_dir=runs_dir, run_id=RETEST_RUN, project_root=str(Path(runs_dir).parent), reports_dir="", boundary=(),
+        target_spec=SPEC)
+
+    job = WorkflowJob(job_id="one", agent_contract="retest", plan_rows=[row.id], inputs=[row.id], scope=[SITE])
+
+    told = project_retest(projection, job).context
+
+    assert (told.asset, told.served_at) == (asset, served_at)
+    assert facts_mod.work_addresses(runs_dir, RETEST_RUN, job) == ((served_at,) if served_at else ())
+    assert not served_at or served_at in facts_mod.engagement_boundary(runs_dir, RETEST_RUN, job=job).in_scope
+
+
+def test_a_finding_on_a_host_nobody_declared_is_re_tested_on_that_host_unless_it_is_excluded(
+    found, isolated_dast,
+):
+    _found_in(isolated_dast, found, "metrics.example.test", "https://metrics.example.test:3000/login")
+    assert _admit(found).tier == "stage"
+
+    _found_in(isolated_dast, found, "billing.example.test", "https://billing.example.test/")
+    with pytest.raises(RetestRefused, match="billing.example.test"):
+        _admit(found)
+
+
+def test_a_finding_that_names_no_asset_is_re_tested_only_where_the_requester_says(found):
+    results = Path(found[0]) / FOUND_IN / "check_results.json"
+    rows = json.loads(results.read_text(encoding="utf-8"))
+    results.write_text(json.dumps([{**row, "asset": ""} for row in rows]), encoding="utf-8")
+
+    with pytest.raises(RetestRefused, match="names no asset"):
+        _admit(found)
+    assert _admit(found, SITE).tier == "stage"
+
+
+def test_a_finding_on_an_application_no_host_serves_is_re_tested_without_an_address(isolated_dast):
+    """The mobile client's shape: nothing to confine a run to and no address to name."""
+    isolated_dast.run("init")
+    runs = isolated_dast.history_dir / "runs"
+    write_check_plan(runs / FOUND_IN, [{"id": "SECRETS", "origin": "required", "skill": "mobile-app",
+                                        "target": "shop-android"}])
+    (runs / FOUND_IN / "check_results.json").write_text(json.dumps([{
+        "check_id": "SECRETS", "item": "Key in the package", "target": "shop-android", "status": "vuln",
+        "finding_key": "finding-1"}]), encoding="utf-8")
+    _write_baseline(runs / FOUND_IN, run_type="deep", run_date="2026-08-01")
+    isolated_dast.run("reindex")
+    database = str(isolated_dast.history_dir / "history.db")
+    spec = TargetSpec.from_mapping({
+        "name": "shop", "scenario_type": "source-driven", "component_type": "mobile-client",
+        "environments": {"default_tier": "static", "static": {"rules": "full"}}})
+    planner = RetestPlanner.of(spec, target_name="shop", runs_dir=str(runs), run_id=RETEST_RUN, history_db=(
+        HistoryDatabase(path=database, open_connection=lambda: sqlite3.connect(database))))
+
+    environment = RetestAdmission(planner, None).environment([RetestSubject(finding_id="finding-1")])
+
+    assert (environment.scope, environment.hosts, environment.env_rules) == ("", (), "")
+    assert environment.launch_values() == {"run_type": "retest"}
 
 
 def _launch(isolated_dast, *asked, run_id="", **flags):
@@ -410,15 +588,14 @@ def test_a_second_re_test_starts_from_the_finding_and_not_from_the_attempt_befor
     isolated_dast.run("reindex")
     isolated_dast.add_target("shop", json.dumps(SPEC.to_dict()))
     reports = _report(isolated_dast, SITE, PROD_SITE)
-    asked = _key(runs_dir, FOUND_IN, "AUTH", SITE)
+    asked = _key(runs_dir, FOUND_IN, "AUTH")
 
     run_id, launch = _launched(isolated_dast, runs_dir, {"finding_id": asked, "addresses": [ADMIN], "note": "2.1"})
     subjects = [RetestSubject.model_validate(row) for row in launch["invocation"]["retest"]]
     (row,) = _planner(found).rows(subjects)
     write_check_plan(Path(runs_dir) / run_id, retest=[row.model_dump()])
     write_armed_spec(Path(runs_dir), run_id, SPEC.to_dict())
-    (Path(runs_dir) / run_id / "snapshot" / "resolved-target.json").write_text(
-        json.dumps({"target_name": "shop", "tier": "stage", "env_rules": "full"}), encoding="utf-8")
+    write_resolved_target(runs_dir, run_id, target_name="shop", tier="stage", env_rules="full")
     context = project_retest(_Projection(
         runs_dir=runs_dir, run_id=run_id, project_root=str(Path(runs_dir).parent), reports_dir=reports, boundary=(),
         target_spec=SPEC,
@@ -431,10 +608,67 @@ def test_a_second_re_test_starts_from_the_finding_and_not_from_the_attempt_befor
     assert (context.original.verdict.check_id, context.original.verdict.status) == ("AUTH", "vuln")
 
 
+@pytest.mark.parametrize(("asset", "production", "excluded"), [
+    ("identity", {"sign-in": "https://login.example.test"}, ["billing.example.test", "payments.example.test"]),
+    ("mail.example.test", None, ["billing.example.test"]),
+])
+def test_a_re_test_outside_the_target_s_parts_is_told_only_the_production_of_what_it_is_about(
+        found, isolated_dast, asset, production, excluded):
+    """The target's own production says nothing about a defect in a dependency or in a service beside it, and a fixed
+    one would stay open for a place it never was on."""
+    runs_dir, _history = found
+    isolated_dast.add_target("shop", json.dumps(SPEC.to_dict()))
+    run_id, launch = _launched(isolated_dast, runs_dir, _asked(found).model_dump())
+    launch["prepared"]["dependency_production"] = {"identity": {
+        "target": {"target_name": "identity", "tier": "prod", "addresses": {"sign-in": "https://login.example.test"}},
+        "exclude": ["payments.example.test"]}}
+    (Path(runs_dir) / run_id / "work" / "launch.json").write_text(json.dumps(launch), encoding="utf-8")
+    (row,) = _planner(found).rows([RetestSubject.model_validate(one) for one in launch["invocation"]["retest"]])
+    write_check_plan(Path(runs_dir) / run_id, retest=[{**row.model_dump(), "asset": asset}])
+    write_armed_spec(Path(runs_dir), run_id, SPEC.to_dict())
+    write_resolved_target(runs_dir, run_id, target_name="shop", tier="stage", env_rules="full")
+    job = WorkflowJob(job_id=row.id, agent_contract="retest", plan_rows=[row.id], inputs=[row.id])
+
+    context = project_retest(_Projection(
+        runs_dir=runs_dir, run_id=run_id, project_root=str(Path(runs_dir).parent), reports_dir=str(Path(runs_dir)),
+        boundary=(), target_spec=SPEC), job).context
+
+    assert (context.production.addresses if context.production else None) == production
+    assert facts_mod.engagement_boundary(runs_dir, run_id, job=job).excluded == excluded
+
+
+@pytest.mark.parametrize(("named", "production"), [
+    ("https://fixed-here.example.test", {"site": PROD_SITE}), (PROD_SITE, None), ("", None)])
+def test_a_target_that_is_only_production_is_still_checked_there_beside_a_named_stand(
+        found, isolated_dast, named, production):
+    """The run keeps the production tier when the requester names a stand nobody declared, and the fix seen on that
+    stand says nothing about production."""
+    runs_dir, _history = found
+    only_production = TargetSpec.from_mapping({**SPEC.to_dict(), "environments": {
+        "default_tier": "prod", "prod": {"rules": "controlled-write", "addresses": {"site": PROD_SITE}}},
+        "assets": [{"id": "site", "required_checks": [{"id": "AUTH", "skill": "idor"}]}]})
+    isolated_dast.add_target("shop", json.dumps(only_production.to_dict()))
+    run_id, launch = _launched(
+        isolated_dast, runs_dir, _asked(found, *([named] if named else [])).model_dump())
+    (row,) = _planner(found, only_production).rows(
+        [RetestSubject.model_validate(one) for one in launch["invocation"]["retest"]])
+    write_check_plan(Path(runs_dir) / run_id, retest=[{**row.model_dump(), "target": named or PROD_SITE}])
+    write_armed_spec(Path(runs_dir), run_id, only_production.to_dict())
+    write_resolved_target(runs_dir, run_id, target_name="shop", tier="prod", env_rules="controlled-write",
+                          addresses={"site": named or PROD_SITE})
+
+    context = project_retest(_Projection(
+        runs_dir=runs_dir, run_id=run_id, project_root=str(Path(runs_dir).parent), reports_dir=str(Path(runs_dir)),
+        boundary=(), target_spec=only_production,
+    ), WorkflowJob(job_id=row.id, agent_contract="retest", plan_rows=[row.id], inputs=[row.id])).context
+
+    assert (context.production.addresses if context.production else None) == production
+
+
 def test_the_command_line_launches_a_re_test_and_a_resume_keeps_what_it_recorded(found, isolated_dast):
     runs_dir, _history = found
     isolated_dast.add_target("shop", json.dumps(SPEC.to_dict()))
-    asked = [{"finding_id": _key(runs_dir, FOUND_IN, "AUTH", SITE), "addresses": [NEW_STAND], "note": "fixed in 2.1"}]
+    asked = [{"finding_id": _key(runs_dir, FOUND_IN, "AUTH"), "addresses": [NEW_STAND], "note": "fixed in 2.1"}]
     request = isolated_dast.root / "retest.json"
     request.write_text(json.dumps(asked), encoding="utf-8")
 
@@ -444,7 +678,7 @@ def test_the_command_line_launches_a_re_test_and_a_resume_keeps_what_it_recorded
     assert launched.stdout, launched.stderr
     run_id = json.loads(launched.stdout)["run_id"]
     launch = isolated_dast.read_json(Path(runs_dir) / run_id / "work" / "launch.json")
-    request.write_text(json.dumps([{"finding_id": _key(runs_dir, FOUND_IN, "agent-1", ADMIN)}]), encoding="utf-8")
+    request.write_text(json.dumps([{"finding_id": _key(runs_dir, FOUND_IN, "agent-1")}]), encoding="utf-8")
     changed = isolated_dast.run(
         "workflow-bootstrap", run_id, "--mode", "attended", "--retest", str(request), "--json", check=False)
 
@@ -460,7 +694,7 @@ def test_the_command_line_launches_a_re_test_and_a_resume_keeps_what_it_recorded
 def test_the_runner_prepares_the_environment_the_gateway_admitted_the_re_test_on(found, isolated_dast):
     runs_dir, _history = found
     isolated_dast.add_target("shop", json.dumps(SPEC.to_dict()))
-    asked = {"finding_id": _key(runs_dir, FOUND_IN, "AUTH", SITE), "addresses": [PROD_SITE]}
+    asked = {"finding_id": _key(runs_dir, FOUND_IN, "AUTH"), "addresses": [PROD_SITE]}
     run = Path(runs_dir) / RETEST_RUN
     run.mkdir()
     (run / "integration-context.json").write_text(json.dumps({
@@ -507,7 +741,7 @@ def _retested(found, *, status, fixed_part="", run_type="retest"):
     (run / "work" / "target-spec.json").write_text(json.dumps(SPEC.to_dict()), encoding="utf-8")
     (run / "check_results.json").write_text(json.dumps([{
         "check_id": row.id, "item": row.item, "target": SITE, "status": status, "fixed_part": fixed_part,
-        "finding_key": _key(runs_dir, RETEST_RUN, row.id, SITE),
+        "finding_key": _key(runs_dir, RETEST_RUN, row.id),
         "retested_addresses": [{"address": SITE, "status": status}],
     }]), encoding="utf-8")
     _write_baseline(run, run_type="retest", run_date="2026-09-01")
@@ -543,7 +777,7 @@ def test_history_shows_the_original_finding_as_the_re_test_left_it(found, isolat
     with sqlite3.connect(str(isolated_dast.history_dir / "history.db")) as database:
         rows = database.execute(
             "SELECT status FROM finding_status WHERE run_id=? AND finding_id=?",
-            (RETEST_RUN, _key(runs_dir, FOUND_IN, "AUTH", SITE))).fetchall()
+            (RETEST_RUN, _key(runs_dir, FOUND_IN, "AUTH"))).fetchall()
     assert rows == [(shown,)]
 
 
@@ -552,7 +786,7 @@ def test_a_defect_that_returns_after_its_fix_is_shown_as_regressed(found, isolat
     later = Path(runs_dir) / "2026-10-01_deep"
     write_check_plan(later, [{"id": "AUTH", "origin": "required", "skill": "idor", "target": SITE}])
     _write_baseline(later, run_type="deep", run_date="2026-10-01")
-    asked = _key(runs_dir, FOUND_IN, "AUTH", SITE)
+    asked = _key(runs_dir, FOUND_IN, "AUTH")
     (later / "check_results.json").write_text(json.dumps([{
         "check_id": "AUTH", "item": "Order read across tenants", "target": SITE, "status": "vuln",
         "finding_key": asked}]), encoding="utf-8")
@@ -583,7 +817,7 @@ def test_the_report_answers_for_each_finding_under_the_callers_own_id(found):
 
     envelope, errors = aist_export.assemble_curated_envelope(RETEST_RUN, runs_dir=runs_dir, reports_dir="")
 
-    asked = _key(runs_dir, FOUND_IN, "AUTH", SITE)
+    asked = _key(runs_dir, FOUND_IN, "AUTH")
     assert (envelope["findings"], errors) == ([], [])
     (answer,) = envelope["retests"]
     assert answer["finding_id"] == asked
@@ -597,7 +831,8 @@ def test_a_re_test_its_agent_never_finished_is_told_from_one_the_run_never_reach
     answers = RetestAnswers(RecordedCheckResults(rows=[]), ledger)
 
     tried, unreached = answers.to_wire([
-        RetestedFinding(RetestSubject(finding_id=name), PlanRow(id=name, target=SITE)) for name in ("R-1", "R-2")])
+        RetestedFinding(RetestSubject(finding_id=name), PlanRow(id=name, target=SITE), SITE)
+        for name in ("R-1", "R-2")])
 
     assert (tried["status"], unreached["status"]) == ("not-tested", "not-tested")
     assert tried["reasoning"] != unreached["reasoning"]

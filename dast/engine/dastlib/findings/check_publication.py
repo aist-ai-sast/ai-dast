@@ -7,13 +7,13 @@ from dataclasses import dataclass, replace
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import analysis_models as analysis_models_mod, check_result_models as check_result_models_mod
-from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     activity_evidence as activity_evidence_mod,
     lifecycle as lifecycle_mod,
     plan_state as plan_state_mod,
+    production as production_mod,
 )
-from dastlib.workflow import result_identity as result_identity_mod
+from dastlib.workflow import facts as facts_mod, result_identity as result_identity_mod
 
 
 def decision_trace_key(target, item):
@@ -61,11 +61,12 @@ class CheckPublication:
     superseded: tuple[check_result_models_mod.RecordedCheckResult, ...]
     same_item_elsewhere: tuple[check_result_models_mod.RecordedCheckResult, ...]
     finding_key: str
+    asset: str
 
 
 def _re_tested_production_assets(runs_dir, run_id, check_record, recorded_results):
     """The production assets a PRODVAL verdict may name; ValueError when it answers for no recorded verdict."""
-    production = targets_mod.production_surface_for_run(runs_dir, run_id)
+    production = production_mod.production_surface_for_run(runs_dir, run_id)
     if not production:
         raise ValueError("PRODVAL requires a controlled-write production asset")
     # Judged by the verdicts it re-tests, because every reader finds a re-test from one of them.
@@ -75,7 +76,7 @@ def _re_tested_production_assets(runs_dir, run_id, check_record, recorded_result
         raise ValueError(
             f"PRODVAL names no recorded verdict: its item must be the verdict's own; recorded for it: {recorded}"
         )
-    elsewhere = tuple(row.target for row in re_tested if not production.holds(row.target))
+    elsewhere = tuple(row for row in re_tested if not production.holds(row))
     if not elsewhere:
         raise ValueError("PRODVAL source verdict is already on the production asset")
     counterparts = tuple(filter(None, map(production.counterpart, elsewhere)))
@@ -135,8 +136,10 @@ def _validate_check_publication(runs_dir, run_id, check_record, *, redactor, loa
         row for row in recorded_results.rows if row.item == check_record.item and row.target != check_record.target
     )
     superseded = tuple(recorded_results.replace(check_record))
-    return CheckPublication(check_record, recorded_results, superseded, same_item_elsewhere,
-                            result_identity_mod.finding_key(source, check_record.target))
+    asset = source.asset or facts_mod.discovered_asset(runs_dir, run_id, check_record.target)
+    key = result_identity_mod.finding_key(
+        source, asset, check_id, target_name=facts_mod.job_target(runs_dir, run_id).target_name)
+    return CheckPublication(check_record, recorded_results, superseded, same_item_elsewhere, key, asset)
 
 
 def validate_check(runs_dir, run_id, check_record, *, redactor):
@@ -219,6 +222,7 @@ def record_checks(
                 author=author,
                 attempt=attempt,
                 finding_key=publication.finding_key,
+                asset=publication.asset,
             )
             current_revision = previous.revision if previous is not None else 0
             if (
@@ -258,7 +262,7 @@ def _stored_trace(trace, redactor):
     )
 
 
-def _revision(record, previous, decision, *, previous_decision=None, author="", attempt=0, finding_key=""):
+def _revision(record, previous, decision, *, previous_decision=None, author="", attempt=0, finding_key="", asset=""):
     """Build one revision without trusting host-owned metadata in the proposed verdict."""
     models = check_result_models_mod
     verdict = models.RecordedCheckResult.model_validate(
@@ -289,6 +293,7 @@ def _revision(record, previous, decision, *, previous_decision=None, author="", 
             prior.identity if prior is not None else models.assigned_verdict_id(verdict.target, verdict.check_id)
         ),
         finding_key=(prior.finding_key or finding_key) if prior is not None else finding_key,
+        asset=asset or (prior.asset if prior is not None else ""),
         publication=models.CheckResultPublication(
             revision=revision,
             decision=decision,

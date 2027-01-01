@@ -186,6 +186,11 @@ class _Locator:
     path: str
 
 
+def scope_host(entry) -> str | None:
+    """The host a scope entry is on, in the spelling hosts are compared and recorded in."""
+    return canonical_host(scope_head(entry))
+
+
 def _locator(value):
     """The host, port and path a URL, host or `host:port` names; the port is unknown when neither a port
     nor a scheme states it."""

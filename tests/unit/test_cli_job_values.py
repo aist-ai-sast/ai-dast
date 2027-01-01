@@ -292,7 +292,7 @@ def test_ntlm_read_includes_late_capture_without_exporting_hashes(monkeypatch, t
     job = WorkflowJob(job_id="job-1", status=status, claimed_at="2026-09-01T10:00:00Z",
                       updated_at="2026-09-01T11:00:00Z")
     monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime: _store([job]))
-    monkeypatch.setattr(kernel, "now_iso", lambda: "2026-09-02T12:00:00Z")
+    monkeypatch.setattr(kernel, "now_utc_z", lambda: "2026-09-02T12:00:00Z")
     monkeypatch.setattr(org_config, "load_org_config", lambda root: {})
     transport = RelayTransport(host="relay.invalid", user="svc", key="/dev/null", root=str(tmp_path),
                                ntlm_logs=str(tmp_path / "logs"))
@@ -334,7 +334,6 @@ def test_a_connection_the_raw_listener_recorded_reaches_the_job(monkeypatch, tmp
                       updated_at="2026-09-01T11:00:00Z")
     monkeypatch.setattr(cli_registry_mod, "_workflow_store", lambda runtime: _store([job]))
     monkeypatch.setattr(org_config, "load_org_config", lambda root: {})
-    monkeypatch.setattr(kernel, "now_iso", lambda: "2026-09-02T12:00:00Z")
     transport = RelayTransport(host="relay.invalid", user="svc", key="/dev/null", root=str(tmp_path),
                                listener_unit="raw listener.service")
     monkeypatch.setattr(org_config, "stage_transport", lambda *args: transport)

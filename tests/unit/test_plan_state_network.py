@@ -4,12 +4,9 @@ from types import SimpleNamespace
 from dastlib.domain import plan_models as plan_models_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import plan_queries, plan_state as plan_state_mod
-from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 
 from tests.conftest import (
     instance_layout,
-    network_services_spec as _network_spec,
-    write_asset_pool as _write_pool,
 )
 
 
@@ -93,7 +90,6 @@ def test_a_change_driven_row_naming_no_check_is_settled_in_the_plans_own_vocabul
             "summary": "test",
             "security_relevant": [],
             "prioritized_checks": [{
-                "target": "https://acme.example.test",
                 "skill": "totally-not-a-real-skill-xyz",
                 "scope": "login",
                 "rationale": "hallucinated",
@@ -129,7 +125,7 @@ def test_plan_build_sets_change_analysis_done_from_file_existence_not_content(is
             "security_relevant": [
                 {"area": "auth", "change": "X-Forwarded-User honoured", "risk": "high", "why": "spoofable"}
             ],
-            "prioritized_checks": [{"target": "https://acme.example.test", "skill": "auth", "scope": "login"}],
+            "prioritized_checks": [{"skill": "auth", "scope": "login"}],
         },
         # Run B: the documented "genuinely ran but found nothing" result — must still count as done.
         "2026-08-19_prod_deep_acme": {
@@ -228,37 +224,6 @@ def test_an_asset_list_on_a_target_whose_scenario_has_no_asset_floor_is_refused(
         raise AssertionError("an asset list on a non-network target built a floor instead of refusing")
 
     assert "--assets-file" in capsys.readouterr().out
-
-
-def test_a_finding_is_placed_on_the_asset_its_verdict_named(tmp_path):
-    """The two fields an agent fills in deliberately, and nothing else: the asset `dast check --target` was
-    given, and the asset this scenario's own `NET-<asset>-<skill>` id names. A finding that filled in neither
-    is one no run can place, so it comes back unplaced.
-    """
-    _write_pool(tmp_path, ["Picked.Example.com", "other.example.com"])
-
-    placed = scenarios_registry.resolve("network").finding_assets(
-        _network_spec(),
-        workspace_dir=str(tmp_path),
-        findings=[
-            scenarios_base.RecordedFinding(recorded_target="picked.example.com"),
-            scenarios_base.RecordedFinding(check_id="NET-other-example-com-network-services"),
-            scenarios_base.RecordedFinding(recorded_target="perimeter", check_id="XPL-race-condition"),
-        ],
-    )
-
-    assert placed == ("picked.example.com", "other.example.com", "")
-
-
-def test_a_target_whose_discovery_has_not_run_places_nothing(tmp_path):
-    """Before discovery writes its pool, no finding can be said to be on an asset of it."""
-    placed = scenarios_registry.resolve("network").finding_assets(
-        _network_spec(),
-        workspace_dir=str(tmp_path),
-        findings=[scenarios_base.RecordedFinding(recorded_target="picked.example.com")],
-    )
-
-    assert placed == ("",)
 
 
 def test_a_plan_row_is_addressed_by_its_current_plan_id(tmp_path):

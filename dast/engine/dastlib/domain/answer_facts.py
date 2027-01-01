@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 
 from pydantic import AfterValidator, Field, ValidationInfo
 
+from dastlib.domain.domain_base import Text
+from dastlib.domain.resolved_target_models import CHECK_ASSET
+
 if TYPE_CHECKING:
     from dastlib.domain.agent_execution_models import ClosePayload
     from dastlib.domain.check_result_models import RecordedCheckResults
@@ -31,14 +34,14 @@ class AnswerFacts(Protocol):
     #: The text this job was given to revise, or None once its answer was taken.
     opened_draft: str | None
 
+    def asset_fault(self, named: str, address: str = "") -> str:
+        """Why `named` is not the asset a check of this run, working on `address`, can be about, or ""."""
+
     def draft_fault(self) -> str:
         """Why the text the job wrote cannot be read, or ""."""
 
     def evidence_fault(self, cited: Iterable[int]) -> str:
         """Why the cited activity sequences prove nothing, or "" when the run holds evidence for each."""
-
-    def callback_fault(self) -> str:
-        """Why a callback that did not arrive says nothing of the target, or "" when it does or none was awaited."""
 
     def holds_file(self, reference: str) -> bool:
         """Whether a run-relative path names a file inside the run."""
@@ -82,3 +85,22 @@ CitedSeqs = Annotated[
     Field(min_length=1, description="Sequences of the activity log whose recorded calls and answers prove this."),
     AfterValidator(_is_held_by_the_run),
 ]
+
+
+def _is_an_asset_of_the_run(named: str, info: ValidationInfo) -> str:
+    facts = answer_facts(info)
+    if facts is not None and (fault := facts.asset_fault(named)):
+        raise ValueError(fault)
+    return named
+
+
+#: The asset a proposed check is about, by the name that stays when its address moves. Blank is judged too.
+CheckAsset = Annotated[
+    Text, Field(description=CHECK_ASSET, validate_default=True), AfterValidator(_is_an_asset_of_the_run),
+]
+
+
+def require_asset_at(facts: AnswerFacts | None, named: str, address: str) -> None:
+    """Refuse a proposed check whose `named` asset is a host other than the one it works on."""
+    if facts is not None and (fault := facts.asset_fault(named, address)):
+        raise ValueError(fault)

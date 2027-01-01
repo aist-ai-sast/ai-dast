@@ -259,7 +259,7 @@ class RecordedFindingEvidence(DecisionEvidence):
 
 
 class ProductionContext(AgentContextModel):
-    """Where production is and how to sign in there, for a run that itself prepared another tier."""
+    """Where production is and how to sign in there, for a re-test that prepared another place."""
 
     #: Production's address of each asset.
     addresses: dict[str, str]
@@ -273,7 +273,12 @@ class RetestContext(SourceResearchContext):
     finding: dict[str, JsonValue]
     #: Where the requester says to check it; empty leaves it to the finding.
     addresses: tuple[str, ...]
-    #: Absent when the target declares no production, or the run is on it.
+    #: Where the defect is: a part of the target, a dependency, or a host beside them. Empty when no run named it.
+    asset: str
+    #: Where that is served now. Empty when the requester named `addresses`, and for a dependency no address reaches or
+    #: that was not brought up: `prepared_resources` has it under the name `asset` gives.
+    served_at: str
+    #: Absent when what the finding is about has no production, or the run re-tests it there.
     production: ProductionContext | None
     note: str
     callback: dict[str, JsonValue]
@@ -404,6 +409,8 @@ class ReviewQuestion(AgentContextModel):
     question: str
     proposed_by: str
     skill: str
+    #: Where the defect would be; `scope` says at which address it is reached.
+    asset: str
     scope: tuple[str, ...]
     objective: str
     inputs: tuple[str, ...]

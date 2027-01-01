@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, ConfigDict, Field
 
+from dastlib.domain.answer_facts import CheckAsset
 from dastlib.domain.domain_base import (
     ArtifactModel,
     OmitWhenBlank,
@@ -71,10 +72,14 @@ _STATUS_WORDS = {"", "vuln", "safe", "inconclusive", "unverified", "not-tested"}
 
 
 class DecisionFlowStep(ArtifactModel):
+    # Offered to the author only, as `inadequacy_reasons` asks it of an explained verdict: stated in the schema, a
+    # missing explanation is corrected at once and spends no refusal.
+    model_config = ConfigDict(json_schema_extra={"required": ["why"]})
+
     seq: Annotated[Seq, Field(
         description="The activity sequence whose command and answer show this step; empty for a source reading, which "
         "`why` names by file and line.")] = ""
-    why: Text = ""
+    why: Text = Field(default="", description="What this step proves for the verdict, and by which part of the answer.")
     #: `exclude_unset` alone would not omit it: `cmd_set_decision` builds every step naming every field, so an
     #: empty observation would start appearing in every step of every trace this engine records.
     observed: OmitWhenBlank[Text] = ""
@@ -84,6 +89,8 @@ class DecisionFlowStep(ArtifactModel):
 
 class DecisionTrace(ArtifactModel):
     """What was tried, what it showed and why that settles the verdict."""
+
+    model_config = ConfigDict(json_schema_extra={"required": ["flow", "conclusion"]})  # as `DecisionFlowStep`
 
     verdict: Text = Field(default="", description="The status the trace explains.")
     summary: Text = Field(default="", description="In a sentence or two, what was asked and how it was answered.")
@@ -176,10 +183,15 @@ class SecurityRelevantChange(ArtifactModel):
     why: Text = ""
 
 
+#: What of the asset a check driven by a change covers.
+_CHANGED_SCOPE = (
+    "What the change touched and the check covers: the route, such as `POST /orders/{id}/refund`, or the function.")
+
+
 class PrioritizedCheck(ArtifactModel):
-    target: Text = ""
+    asset: CheckAsset = ""
     skill: Text = ""
-    scope: Text = ""
+    scope: Text = Field(default="", description=_CHANGED_SCOPE)
     rationale: Text = ""
 
 
@@ -197,7 +209,8 @@ class ChangedEndpoint(ArtifactModel):
     methods: Annotated[Texts, BeforeValidator(lambda v: [v] if isinstance(v, str) else v)] = []
     change_type: Text = ""  # "added" | "gate-changed"
     skill: Text = ""
-    scope: Text = ""
+    asset: CheckAsset = ""
+    scope: Text = Field(default="", description=_CHANGED_SCOPE)
     source_ref: Text = ""
 
 

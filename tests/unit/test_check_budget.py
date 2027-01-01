@@ -1,13 +1,10 @@
-"""Per-run check budget and the carry-forward backlog.
+"""Per-run check budget.
 
 These exercise the real engine functions — budget resolution, the total-cap trim that outranks the
-floor, the audit's accountable-floor computation, and the durable backlog's drain/reconcile — each
-against real inputs, not stand-ins for them.
+floor and the audit's accountable-floor computation — each against real inputs, not stand-ins for them.
 """
 
-import dataclasses
 import json
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,12 +12,10 @@ from dastlib.domain import plan_models as plan_models_mod
 from dastlib.findings import run_insights as run_insights_mod
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
-    check_backlog as check_backlog_mod,
     check_budget,
     plan_state as plan_state_mod,
     plan_values as plan_values_mod,
 )
-from dastlib.store import db_schema as db_schema_mod, history_store as history_store_mod
 from dastlib.workflow import (
     agent_result_evidence as agent_result_evidence_mod,
     run_operations,
@@ -33,27 +28,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _row(row_id, *, status="pending", last_tested="", origin="floor"):
     return plan_models_mod.PlanRow(id=row_id, status=status, last_tested=last_tested, origin=origin)
-
-
-def _full_schema_db(tmp_path):
-    path = tmp_path / "history.db"
-    connection = sqlite3.connect(path)
-    db_schema_mod.apply_schema(connection, project_root=str(REPO_ROOT))
-    connection.close()
-    return history_store_mod.HistoryDatabase(str(path), lambda: sqlite3.connect(str(path)))
-
-
-def _carried_by_an_earlier_engine(history, rows):
-    """Rows as the engine wrote them before it carried a proposed check's whole work order."""
-    connection = history.connect()
-    for row in rows:
-        values = dataclasses.asdict(row)
-        connection.execute(
-            f"INSERT INTO check_backlog({', '.join(values)}) VALUES ({', '.join('?' for _ in values)})",
-            tuple(values.values()),
-        )
-    connection.commit()
-    connection.close()
 
 
 # ---- budget resolution ------------------------------------------------------
@@ -146,82 +120,6 @@ def test_floor_check_ids_excludes_budget_deferred_floor(tmp_path):
     accountable = run_insights_mod.floor_check_ids(str(runs_dir), run_id)
     # The run is held to what it ran or will run, never to the rows the budget settled away.
     assert accountable == ("F-1", "F-2")
-
-
-# ---- the durable backlog ----------------------------------------------------
-
-
-def test_backlog_drain_carries_unsettled_leads_and_reconciles_settled_ones(tmp_path):
-    history = _full_schema_db(tmp_path)
-    target = "probe-estate"
-    carried = check_backlog_mod.BacklogRow(
-        target=target,
-        check_id="BKL-open",
-        item="unsettled lead",
-        skill="ssrf",
-        scope="api.example.com",
-        source_run="r1",
-        created_at="2026-09-01T00:00:00Z",
-    )
-    settled = check_backlog_mod.BacklogRow(
-        target=target,
-        check_id="BKL-done",
-        item="settled lead",
-        skill="idor",
-        scope="api.example.com",
-        source_run="r1",
-        created_at="2026-09-02T00:00:00Z",
-    )
-    _carried_by_an_earlier_engine(history, [carried, settled])
-
-    # The settled lead reached a real verdict under its own id in a later run.
-    connection = history.connect()
-    connection.execute(
-        "INSERT INTO check_results(run_id, target, item, status, check_id, verdict_id) VALUES (?,?,?,?,?,?)",
-        ("r2", target, "settled lead", "safe", "BKL-done", "settled-backlog-verdict"),
-    )
-    connection.commit()
-    connection.close()
-
-    remaining = check_backlog_mod.drain(history, target)
-    assert [row.check_id for row in remaining] == ["BKL-open"]
-
-    # And it is gone from the table, not merely filtered out of the return.
-    connection = history.connect()
-    rows = connection.execute("SELECT check_id FROM check_backlog WHERE target=?", (target,)).fetchall()
-    connection.close()
-    assert [row[0] for row in rows] == ["BKL-open"]
-
-
-def test_backlog_carries_a_lead_that_came_back_not_tested(tmp_path):
-    # `not-tested` means the lead was not actually tested, so it must stay in the backlog for a later
-    # run — only a real tested verdict reconciles it out.
-    history = _full_schema_db(tmp_path)
-    lead = check_backlog_mod.BacklogRow(
-        target="t", check_id="BKL-untested", item="lead", created_at="2026-09-01T00:00:00Z"
-    )
-    _carried_by_an_earlier_engine(history, [lead])
-    connection = history.connect()
-    connection.execute(
-        "INSERT INTO check_results(run_id, target, item, status, check_id, verdict_id) VALUES (?,?,?,?,?,?)",
-        ("r1", "t", "lead", "not-tested", "BKL-untested", "untested-backlog-verdict"),
-    )
-    connection.commit()
-    connection.close()
-
-    remaining = check_backlog_mod.drain(history, "t")
-    assert [row.check_id for row in remaining] == ["BKL-untested"]
-
-
-def test_drain_on_a_store_without_the_table_is_an_empty_backlog(tmp_path):
-    # A database that predates the table simply has no backlog — absence reads as empty, not an error.
-    path = tmp_path / "legacy.db"
-    connection = sqlite3.connect(path)
-    connection.execute("CREATE TABLE check_results (run_id TEXT, target TEXT, item TEXT, status TEXT, check_id TEXT)")
-    connection.commit()
-    connection.close()
-    history = history_store_mod.HistoryDatabase(str(path), lambda: sqlite3.connect(str(path)))
-    assert check_backlog_mod.drain(history, "t") == []
 
 
 # ---- Gate 2: discovery leads counted against the same budget -----------------

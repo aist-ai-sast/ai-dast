@@ -188,7 +188,7 @@ function Changed() {
         ${an.security_relevant.map((r,i)=>html`<tr key=${i}><td><code>${r.area}</code></td><td>${r.change}</td>
           <td style=${{fontWeight:700,color:riskcol[r.risk]||"#333"}}>${r.risk}</td><td>${r.why}</td></tr>`)}</table>`}
       ${(an.prioritized_checks||[]).length>0 && html`<div style=${{marginTop:".4rem"}}><b>Prioritized checks driven by this diff (run on top of the floor):</b>
-        <ul>${an.prioritized_checks.map((p,i)=>html`<li key=${i}><code>${p.skill}</code> on <b>${p.target}</b> — ${p.scope} <span className=sub>(${p.rationale})</span></li>`)}</ul></div>`}
+        <ul>${an.prioritized_checks.map((p,i)=>html`<li key=${i}><code>${p.skill}</code>${p.asset && html` on <b>${p.asset}</b>`} — ${p.scope} <span className=sub>(${p.rationale})</span></li>`)}</ul></div>`}
     </div>` : (hasChange ? html`<p className=sub>Source/endpoints changed — run the change-analyst (Phase 4) to classify the risk and prioritize checks.</p>` : "")}
     ${!hasChange && html`<div className=note><b>No changes detected since the previous run — here's exactly why:</b>
       <ul style=${{margin:".3rem 0 0"}}>${(c.notes||[]).map((n,i)=>html`<li key=${i}>${n}</li>`)}</ul></div>`}

@@ -33,7 +33,11 @@ from dastlib.domain import (
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod, plan_persistence as plan_persistence_mod
+from dastlib.run import (
+    lifecycle as lifecycle_mod,
+    plan_persistence as plan_persistence_mod,
+    production as production_mod,
+)
 from dastlib.triage import board as triage_mod
 
 
@@ -81,7 +85,7 @@ def projected_source_verdict(results, *, source_verdict_id, source_item, asset, 
     """`source_verdict` for a scan, where a label two checks share is skipped rather than refused.
 
     The tolerant half of one rule, declared beside the refusing one as
-    `targets.projected_production_surface` is beside `production_surface_for_run`. A scan over candidates
+    `production_mod.projected_production_surface` is beside `production_surface_for_run`. A scan over candidates
     answers about every one of them, so an ambiguous label costs that candidate its answer; a
     publication writes under the name it resolves, so there the same label must refuse.
     """
@@ -113,7 +117,7 @@ def _published_prod_status(runs_dir, run_id, results, source, stated):
     is behind the report. A run that names no production address measures nothing, so a report keeps the
     status it already states.
     """
-    production = targets_mod.production_surface_for_run(runs_dir, run_id)
+    production = production_mod.production_surface_for_run(runs_dir, run_id)
     if not production:
         return stated
     if source is None:
@@ -163,7 +167,7 @@ def bind_finding_identity(runs_dir, run_id, finding):
     settled = {"prod_status": answered}
     if source is not None:
         settled.update(addressed.graded(check_result_models_mod.reported_severity(
-            results, source, targets_mod.production_surface_for_run(runs_dir, run_id))))
+            results, source, production_mod.production_surface_for_run(runs_dir, run_id))))
         settled.update(addressed.taken_from(source))
     # A field the report leaves out stays out unless the run says something else about it.
     return addressed.model_copy(update={

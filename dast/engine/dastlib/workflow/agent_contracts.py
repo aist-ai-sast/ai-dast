@@ -138,7 +138,7 @@ class AgentContract:
 
 
 def _stated_report(packet):
-    """What the verdict already settled about its report: which kind it is, its grade and its item."""
+    """What the verdict already settled about its report: which kind it is, its grade, its item and its address."""
     kind, severity = (input_models.ReportContext.handed(packet, name) for name in ("report_kind", "severity"))
     if kind is None or severity is None:
         raise ValueError("the report's prepared context states no kind or no severity")
@@ -146,7 +146,7 @@ def _stated_report(packet):
     graded = model.model_construct(**model.graded(severity))
     verdict = input_models.ReportContext.handed(packet, "verdict")
     return {"kind": kind.value, "finding": {
-        **graded.model_dump(mode="json", exclude_unset=True), "source_item": verdict.item}}
+        **graded.model_dump(mode="json", exclude_unset=True), "source_item": verdict.item, "asset": verdict.target}}
 
 
 AGENT_CONTRACTS = {
@@ -191,7 +191,6 @@ AGENT_CONTRACTS = {
             "target_host",
             "env_rules",
             "component_type",
-            "depends_on",
             "account_refs",
             "capabilities",
         ),
@@ -233,7 +232,6 @@ AGENT_CONTRACTS = {
             "account_refs",
             "sources",
             "source_pin",
-            "depends_on",
             "capabilities",
         ),
         methodology_invoked=True,
@@ -262,7 +260,6 @@ AGENT_CONTRACTS = {
             "account_refs",
             "sources",
             "source_pin",
-            "depends_on",
             "capabilities",
         ),
         allow_scope_relations=True,
@@ -305,7 +302,7 @@ AGENT_CONTRACTS = {
         optional=("original", "callback", "production"),
         resolved_fields=(
             "stand", "target_host", "env_rules", "component_type", "auth_methods", "account_refs", "sources",
-            "source_pin", "depends_on", "capabilities",
+            "source_pin", "capabilities",
         ),
         needs_callback_channel=True,
     ),
@@ -420,7 +417,6 @@ AGENT_CONTRACTS = {
             "account_refs",
             "sources",
             "source_pin",
-            "depends_on",
             "capabilities",
         ),
         allow_new_jobs=True,

@@ -19,8 +19,7 @@ from dastlib.domain import (
     workflow_models as workflow_models_mod,
 )
 from dastlib.findings import check_publication
-from dastlib.registry import targets as targets_mod
-from dastlib.run import lifecycle as lifecycle_mod
+from dastlib.run import lifecycle as lifecycle_mod, production as production_mod
 from dastlib.workflow import result_identity as result_identity_mod
 
 
@@ -48,8 +47,8 @@ def cmd_verdict(args, *, runs_dir):
     record = wanted[0].verdict().model_dump(by_alias=True, exclude_unset=True)
     record.update(verdict_id=wanted[0].identity, result_revision=wanted[0].revision)
     try:
-        production = targets_mod.production_surface_for_run(runs_dir, args.run_id)
-    except targets_mod.ArmedSpecUnreadable as error:
+        production = production_mod.production_surface_for_run(runs_dir, args.run_id)
+    except production_mod.ArmedSpecUnreadable as error:
         # A query answers with what it has. The reader was sent here by its contract to read a cited
         # result before reusing it; withholding the record, its evidence and its trace over one DERIVED
         # field sends it to investigate a settled question. The field is omitted and the reason named,

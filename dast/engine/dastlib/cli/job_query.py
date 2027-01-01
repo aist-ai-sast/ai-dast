@@ -111,7 +111,7 @@ def _print_value(what, layout, run_id, job, target):
     job_id = job.job_id
     source = skill_arguments_mod.ARGUMENT_SOURCES[what]
     try:
-        resolved = facts_mod.job_target(layout.runs_dir, run_id, job.validation_asset)
+        resolved = facts_mod.job_target(layout.runs_dir, run_id, job.validation_asset, job.asset)
         values = skill_arguments_mod.run_values(
             target=target,
             callback={},

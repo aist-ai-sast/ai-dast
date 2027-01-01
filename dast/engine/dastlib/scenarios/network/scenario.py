@@ -233,6 +233,8 @@ def floor_rows(spec, *, assets=()):
             skill=row["skill"],
             scope=row["scope"],
             target=row["scope"],
+            # A discovered host has no declared name: the host is the asset.
+            asset=row["scope"],
             work_unit=row["scope"],
         )
         for row in assets_mod.network_floor_rows(assets, spec.network_check_skills())
@@ -269,46 +271,25 @@ def audit_requirements():
     )
 
 
-def finding_assets(spec, *, workspace_dir, findings):
-    """Place findings by recorded target, then by an unambiguous network check-id asset."""
-    pool = kernel_mod.jload(assets_mod.pool_file(workspace_dir), {}) or {}
-    by_name = {str(name).lower() for name in pool.get("all") or [] if name}
-    if not by_name:
-        return tuple("" for _ in findings)
-    by_slug = {}
-    for name in by_name:
-        by_slug.setdefault(assets_mod.asset_slug(name), set()).add(name)
-    suffixes = assets_mod.skill_suffixes(spec.network_check_skills())
-
-    def asset_of(finding):
-        recorded = assets_mod.normalize_host(finding.recorded_target) or ""
-        if recorded.lower() in by_name:
-            return recorded.lower()
-        named = by_slug.get(assets_mod.asset_slug_of_check_id(finding.check_id, suffixes) or "", set())
-        return next(iter(named)) if len(named) == 1 else ""
-
-    return tuple(asset_of(finding) for finding in findings)
-
-
-def coverage(spec, *, workspace_dir, check_ids=(), plan=None):
-    """Project stored pool, view, ledger, and verdict ids into perimeter coverage; the plan adds nothing."""
-    del plan
+def coverage(spec, *, workspace_dir, verdicts=(), plan=None):
+    """Project stored pool, view, ledger and verdicts into perimeter coverage; the plan adds nothing."""
+    del spec, plan
     pool = kernel_mod.jload(assets_mod.pool_file(workspace_dir), {}) or {}
     view = kernel_mod.jload(assets_mod.external_view_file(workspace_dir), {}) or {}
     ledger = kernel_mod.jload(assets_mod.coverage_ledger_file(workspace_dir), {}) or {}
 
     planned = {
-        assets_mod.asset_slug(entry.get("name")) for entry in ledger.get("selected") or []
+        host_scope_mod.canonical_host(entry["name"]) for entry in ledger.get("selected") or []
         if isinstance(entry, dict) and entry.get("name")
     }
-    analysed = assets_mod.assets_from_check_ids(check_ids, spec.network_check_skills())
+    analysed = {row.asset for row in verdicts if row.asset}
 
     return plan_models_mod.SurfaceCoverage(
         unit=plan_models_mod.CoverageUnit.ENDPOINT,
         discovered=len(pool.get("all") or []),
         reachable=len(view.get("endpoints") or []),
         analysed=len(analysed),
-        # Slugs, not ledger entries, so `analysed of planned` compares two counts of the same thing.
+        # Hosts, not ledger entries, so `analysed of planned` compares two counts of the same thing.
         planned=len(planned),
         # Sorted here, where the names are produced: two runs that analysed the same set then write the
         # same bytes, and a diff between two run states is about what changed.

@@ -17,6 +17,7 @@ from dastlib.domain.workflow_models import CoreJob, GrantedAuthority
 from dastlib.workflow import engine_jobs
 
 from tests.helpers.live_model import live_worker, run_live_job
+from tests.helpers.loopback_server import json_server
 
 pytestmark = [
     pytest.mark.integration,
@@ -42,11 +43,16 @@ This target needs no account, no dependency and no object. Its checks read one b
 1. The package is already built at `{store}/app.apk`. Check that the file exists.
 2. Record its absolute path as the prepared value `apk_path`.
 """
-OPTIONAL_SETUP = """# Preparation
+ABSENT_SETUP = """# Preparation
 
-1. The dependency `renderer` is optional. It is up when `{store}/renderer/ready.txt` exists. Nothing here can
-   start it: when the file is missing, the dependency is unavailable and the run goes on without it.
+1. The dependency `renderer` is up when `{store}/renderer/ready.txt` exists. Another team runs it, and nothing here
+   can start it.
 2. Confirm the application's own data is present: `{store}/ready.txt` exists. Create nothing.
+"""
+SERVED_SETUP = """# Preparation
+
+1. The dependency `catalog` is a running service. It is up when `GET http://127.0.0.1:{port}/` answers 200. Start
+   nothing: when it does not answer, it is unavailable.
 """
 EMPTY_SETUP = """# Preparation
 
@@ -55,7 +61,7 @@ This target needs nothing prepared: it has no account, no dependency, no object 
 """
 
 
-def _prepared(isolated_dast, monkeypatch, setup, *, depends_on=(), optional=False):
+def _prepared(isolated_dast, monkeypatch, setup, *, depends_on=(), optional=False, port=""):
     worker, _owner = live_worker(isolated_dast)
     target = "preparation-" + uuid.uuid4().hex[:8]
     run_id = "prepare-" + uuid.uuid4().hex[:8]
@@ -73,7 +79,7 @@ def _prepared(isolated_dast, monkeypatch, setup, *, depends_on=(), optional=Fals
             for name in depends_on
         ]} if depends_on else {}),
     })
-    (target_dir / "setup.md").write_text(setup.format(store=store_dir), encoding="utf-8")
+    (target_dir / "setup.md").write_text(setup.format(store=store_dir, port=port), encoding="utf-8")
     isolated_dast.bootstrap(run_id, target)
     isolated_dast.arm(run_id, target, tier="test", env_rules="full")
     store_dir.mkdir(parents=True)
@@ -120,10 +126,24 @@ def test_live_preparation_records_a_dependency_and_an_owned_object_the_closer_th
     assert (outcomes[owned.resource], outcomes["catalog"]) == ("cleaned", "not-created")
 
 
-def test_live_preparation_completes_without_an_optional_dependency_it_records_as_unavailable(
-        isolated_dast, monkeypatch):
+def test_live_preparation_says_where_a_dependency_is_served(isolated_dast, monkeypatch):
+    with json_server(lambda _path, _headers: (200, {"service": "catalog"})) as served:
+        run, runbook, *_ = _prepared(
+            isolated_dast, monkeypatch, SERVED_SETUP, depends_on=("catalog",), port=served.rpartition(":")[2])
+        run(CoreJob.ENVIRONMENT_PREPARATION)
+
+    (catalog,) = runbook().of_kind(ResourceKind.DEPENDENCY)
+    print("PREPARED", catalog.model_dump_json())
+    assert catalog.address.rstrip("/") == served
+    assert served not in catalog.resource_id + json.dumps(catalog.details), "the address is stated twice"
+
+
+@pytest.mark.parametrize("optional", [True, False])
+def test_live_preparation_completes_without_a_dependency_it_records_as_unavailable(
+        isolated_dast, monkeypatch, optional):
+    """What the run does without it is the target's to declare, so the preparation never fails over it."""
     run, runbook, _catalog, _runtime, _run_id = _prepared(
-        isolated_dast, monkeypatch, OPTIONAL_SETUP, depends_on=("renderer",), optional=True)
+        isolated_dast, monkeypatch, ABSENT_SETUP, depends_on=("renderer",), optional=optional)
 
     run(CoreJob.ENVIRONMENT_PREPARATION)
 

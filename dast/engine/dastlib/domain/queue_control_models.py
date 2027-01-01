@@ -119,6 +119,7 @@ class QueueEdit(BaseModel):
 
     objective: str | None = Field(default=None, min_length=1, max_length=16000)
     skill: str | None = Field(default=None, min_length=1, max_length=128)
+    asset: str | None = Field(default=None, min_length=1)
     repository: str | None = Field(default=None, min_length=1, max_length=256)
     scope: list[str] | None = Field(default=None, min_length=1, max_length=100)
     inputs: list[str] | None = Field(default=None, min_length=1, max_length=100)

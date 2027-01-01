@@ -67,7 +67,7 @@ def _fourth_scenario():
     # And which of its own spec fields authorise a run, even when the answer is none: three gates ask
     # this, so a package that omits it stops a run at Phase 1 rather than failing its own review.
     scenario.authorization_spec_paths = lambda: ()
-    scenario.coverage = lambda spec, workspace_dir="", check_ids=(): None
+    scenario.coverage = lambda spec, workspace_dir="", verdicts=(): None
     return scenario
 
 

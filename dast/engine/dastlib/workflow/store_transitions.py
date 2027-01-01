@@ -257,6 +257,7 @@ class WorkflowTransitionsMixin:
         if self._authority_validator is not None:
             self._authority_validator(run_id)
         self._grant_run_authority(run_id, candidate)
+        self._names_its_asset(run_id, candidate)
         self._within_engagement(run_id, candidate)
         if not candidate.phase:
             # A job with no phase is handed out at no phase and counted open for ever, so the run answers
@@ -285,7 +286,7 @@ class WorkflowTransitionsMixin:
     def _grant_run_authority(self, run_id, candidate):
         """Stamp this run's granted authority onto the job, by `grant_authority`'s rule."""
         grant_authority(candidate, facts_mod.authority(
-            self.runs_dir, run_id, validation_asset=candidate.validation_asset,
+            self.runs_dir, run_id, validation_asset=candidate.validation_asset, asset=candidate.asset,
         ))
 
     def _already_declared(self, ledger, candidate):
@@ -313,6 +314,7 @@ class WorkflowTransitionsMixin:
         if self._authority_validator is not None:
             self._authority_validator(run_id)
         self._grant_run_authority(run_id, candidate)
+        self._names_its_asset(run_id, candidate)
         self._within_engagement(run_id, candidate, additional_scope=additional_scope)
         if not candidate.phase:
             candidate.phase = self._phase_for(run_id, candidate.parent_job_id)
@@ -377,7 +379,7 @@ class WorkflowTransitionsMixin:
         """
         if claimed.validation_asset:
             claimed.env_rules = facts_mod.authority(
-                self.runs_dir, run_id, validation_asset=claimed.validation_asset,
+                self.runs_dir, run_id, validation_asset=claimed.validation_asset, asset=claimed.asset,
             ).env_rules
 
     def _refuse_unclaimable(self, ledger, claimed):

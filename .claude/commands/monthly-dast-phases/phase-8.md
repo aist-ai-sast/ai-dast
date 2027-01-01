@@ -40,7 +40,7 @@ report owes.
 
 ## What a finding report owes
 
-- **Take the prepared verdict's `item`, target and asset verbatim.** Python selects exactly one settled row and
+- **Take the prepared target name verbatim.** The host fills the verdict's item and address. Python selects exactly one settled row and
   supplies its verdict, applicable verification, decision, evidence and report kind in `AGENT_INPUT`; the writer neither queries the
   whole run nor chooses a second row. `ref` is provenance, never finding identity.
 - **One finding is one report job.** A writer turns one settled row into prose and independently proves its

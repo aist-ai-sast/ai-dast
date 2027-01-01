@@ -77,6 +77,14 @@ class ResolvedTargetSourcePin(ArtifactModel):
         return deepcopy(self.resolve_from)
 
 
+#: What the answers that propose a check are told of its asset, and what a refusal repeats.
+CHECK_ASSET = (
+    "The service whose own code or configuration would have the defect. A part of the target: its key in "
+    "`target.resolved.addresses`. A dependency: its `target` in `target.resolved.depends_on`. Any other service: "
+    "its host name, such as `storage.example.com`; where `scope` is an address, the host of that address. Blank when "
+    "the defect would be in the target itself and `target.resolved` lists one part and no dependency, or no addresses.")
+
+
 class ResolvedTarget(ArtifactModel):
     """The immutable target identity and capabilities written into a run snapshot."""
 
@@ -117,6 +125,57 @@ class ResolvedTarget(ArtifactModel):
     capabilities: TargetCapabilities = Field(default_factory=TargetCapabilities)
     notes: Text = ""
 
+    @property
+    def asset_names(self) -> tuple[str, ...]:
+        """The parts of the target, by the names that outlive any address. Empty for a target whose assets are the
+        hosts it discovers, and for one no host serves."""
+        return tuple(self.addresses)
+
+    @property
+    def dependency_names(self) -> tuple[str, ...]:
+        """The targets a run of this one needs beside it. One step: what this target itself declares."""
+        return tuple(row.target for row in self.named_dependencies)
+
+    @property
+    def named_dependencies(self) -> tuple[DependencyReference, ...]:
+        """The `depends_on` rows that name a target."""
+        return tuple(row for row in self.depends_on if row.target.strip())
+
+    @property
+    def declared_names(self) -> tuple[str, ...]:
+        """Every declared name a defect can be recorded under."""
+        return (*self.asset_names, *self.dependency_names)
+
+    @property
+    def sole_asset(self) -> str:
+        """The part all planned work of this run is about, or "" when each has to be named."""
+        return self.asset_names[0] if len(self.asset_names) == 1 else ""
+
+    def asset_for(self, named) -> str:
+        """Where the defect is, as its author named it: a declared name, else a host; unnamed, the only part."""
+        if not named or named in self.declared_names:
+            return named or self.sole_asset
+        return host_scope_mod.canonical_host(named) or ""
+
+    def asset_at(self, named, address) -> str:
+        """`asset_for` of a check that works on `address`: a host that serves one part there is that part."""
+        settled = self.asset_for(named)
+        if not settled or settled in self.declared_names:
+            return settled
+        served = [part for part, place in self.addresses.items() if host_scope_mod.same_origin(address, place)]
+        return served[0] if len(served) == 1 else settled
+
+    def asset_fault(self, named, address="") -> str:
+        """Why `named` does not say where a defect found by this run is, or "". `address` is where the check that
+        looks for it works, when that is known."""
+        settled = self.asset_for(named)
+        if not settled if named else self.asset_names and len(self.declared_names) != 1:
+            return f"asset {named!r} is no host and none of: {', '.join(self.declared_names)}. {CHECK_ASSET}"
+        if settled and address and settled not in self.declared_names and (
+                settled != host_scope_mod.scope_host(address)):
+            return f"asset {named!r} is not the host its scope {address!r} is on. {CHECK_ASSET}"
+        return ""
+
     @field_serializer("source_pin")
     def _serialize_source_pin(self, source_pin: ResolvedTargetSourcePin):
         """Only what the spec declared, so an undeclared field is absent rather than an explicit null."""
@@ -127,4 +186,4 @@ class ResolvedTarget(ArtifactModel):
 #: which stand, under which rules. Declared here because these are this model's fields — a packet
 #: builder that kept its own copy would drift from the model the first time one was renamed. An agent
 #: that had to ask for these would be one declaration away from not knowing what it is testing.
-IDENTITY_FIELDS = ("stand", "run_type", "target_host", "env_rules", "component_type")
+IDENTITY_FIELDS = ("stand", "run_type", "target_host", "addresses", "depends_on", "env_rules", "component_type")

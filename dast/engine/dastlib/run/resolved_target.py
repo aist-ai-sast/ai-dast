@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
-from dastlib import kernel as kernel_mod
+import os
+
+from dastlib import kernel as kernel_mod, run_folder
+from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.registry import targets as targets_mod
+from dastlib.run import artifact_facts as artifact_facts_mod
 from dastlib.scenarios import registry as scenarios_registry
+
+
+def of_run(runs_dir, run_id) -> ResolvedTarget:
+    """The target as this run resolved it: its snapshot, and until Phase 2 writes that, what its launch settled.
+
+    Empty for a run that was not prepared.
+    """
+    snapshot = run_folder.resolved_target_file(runs_dir, run_id)
+    if os.path.exists(snapshot):
+        return ResolvedTarget.model_validate(kernel_mod.jload(snapshot, {}))
+    prepared = artifact_facts_mod.launch(runs_dir, run_id).prepared
+    try:
+        spec = targets_mod.launch_spec(runs_dir, run_id)
+    except targets_mod.LaunchSpecUnavailable:
+        return ResolvedTarget()
+    if not prepared.tier:
+        return ResolvedTarget()
+    target = targets_mod.resolved_target_from_spec(
+        spec, run_id=run_id, stand=prepared.stand, generated_at="", scenario_type=prepared.scenario_type,
+        run_type=prepared.run_type, tier=prepared.tier, env_rules=prepared.env_rules)
+    return target.model_copy(update={"addresses": prepared.addresses, "target_host": prepared.target_host})
 
 
 def resolved_target_payload(

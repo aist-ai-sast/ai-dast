@@ -206,8 +206,8 @@ CORE_JOBS = (
             "procedure against the live environment, including authenticated identity and ownership. "
             "Cite the observations in detail. An unread procedure, denied probe, unavailable account or "
             "unprepared required fixture means this requirement failed; merely recording the target URL "
-            "or deferring preparation to checks does not pass it. A dependency your contract lets be recorded "
-            "`unavailable`, and a fixture only it makes possible, do not fail it once their reason is recorded.",
+            "or deferring preparation to checks does not pass it. A dependency you recorded `unavailable` with the "
+            "reason, and a fixture only it makes possible, pass: the target declares what the run does without it.",
         )],
         applies="needs_environment_preparation",
     ),
@@ -291,11 +291,11 @@ def check_job(*, job_id, agent_contract=AgentContractName.CHECK, **business_fiel
     return WorkflowJob(job_id=job_id, **payload)
 
 
-def agent_check_job(*, parent_job_id, objective, skill, scope, inputs, repository=""):
+def agent_check_job(*, parent_job_id, objective, skill, scope, inputs, asset="", repository=""):
     """Check work an agent proposed beyond its run's plan: one shape, whichever result proposed it.
 
     Its id is the store's to derive from this content (`agent_job_id`), so it is left blank here, and a
-    blank repository is left unset so it does not enter that content.
+    blank asset or repository is left unset so it does not enter that content.
     """
     return check_job(
         job_id="",
@@ -303,6 +303,7 @@ def agent_check_job(*, parent_job_id, objective, skill, scope, inputs, repositor
         skill=skill,
         scope=list(scope),
         inputs=list(inputs),
+        **({"asset": asset} if asset else {}),
         **({"repository": repository} if repository else {}),
         parent_job_id=parent_job_id,
         origin=JobOrigin.AGENT,

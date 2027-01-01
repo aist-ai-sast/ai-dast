@@ -94,6 +94,9 @@ class _PlanInputs:
     previous_status_by_row: dict = dataclasses.field(default_factory=dict)
     target_name: str = ""
     default_asset: str = ""
+    #: The target as this run resolved it.
+    resolved: resolved_target_models_mod.ResolvedTarget = dataclasses.field(
+        default_factory=resolved_target_models_mod.ResolvedTarget)
     #: The run history rotation reads; `None` where the caller reads none.
     history_db: history_store_mod.HistoryDatabase | None = None
 
@@ -140,6 +143,7 @@ def _floor_rows(inputs, assets=None):
                 status=inputs.status_of(PlanSection.FLOOR, required_check.id),
                 origin=plan_models_mod.PlanRowOrigin.REQUIRED,
                 target=planned.address or default_asset,
+                asset=inputs.resolved.asset_for(planned.asset),
                 repository=required_check.repository or "",
                 last_tested=tested.get(required_check.id, ""),
             )
@@ -162,6 +166,7 @@ def _floor_rows(inputs, assets=None):
                 status=inputs.status_of(PlanSection.FLOOR, row.id),
                 origin=plan_models_mod.PlanRowOrigin.SCENARIO,
                 target=row.target or default_asset,
+                asset=inputs.resolved.asset_for(row.asset),
                 work_unit=row.work_unit,
             )
         )
@@ -184,6 +189,7 @@ def _explore_rows(inputs, run_type, top_n):
                 last_tested=last_tested_by_id.get(planned.id, ""),
                 origin=plan_models_mod.PlanRowOrigin.EXPLORATION,
                 target=planned.address or inputs.default_asset,
+                asset=inputs.resolved.asset_for(planned.asset),
             )
         )
     return exploration_rows
@@ -234,10 +240,12 @@ def _change_driven_rows(inputs, runs_dir, run_id):
     )
     for index, prioritized_check in enumerate(change_analysis.prioritized_checks, 1):
         change_id = f"CHG-{index:02d}"
+        asset = inputs.resolved.asset_for(prioritized_check.asset)
         change_rows.append(
             plan_models_mod.PlanRow(
                 id=change_id,
-                target=inputs.default_asset,
+                target=inputs.resolved.addresses.get(asset) or inputs.default_asset,
+                asset=asset,
                 skill=prioritized_check.skill,
                 scope=prioritized_check.scope,
                 rationale=prioritized_check.rationale,
@@ -258,6 +266,7 @@ def _change_driven_rows(inputs, runs_dir, run_id):
         endpoint_index += 1
         change_id = f"CHG-EP-{endpoint_index:02d}"
         methods = "/".join(endpoint.methods) if endpoint.methods else ""
+        asset = inputs.resolved.asset_for(endpoint.asset)
         scope = endpoint.scope or (f"{methods} {path}".strip() or path)
         rationale = f"changed endpoint ({endpoint.change_type or 'changed'}) {path} — exhaustive delta coverage" + (
             f" [{endpoint.source_ref}]" if endpoint.source_ref else ""
@@ -265,7 +274,8 @@ def _change_driven_rows(inputs, runs_dir, run_id):
         change_rows.append(
             plan_models_mod.PlanRow(
                 id=change_id,
-                target=inputs.default_asset,
+                target=inputs.resolved.addresses.get(asset) or inputs.default_asset,
+                asset=asset,
                 skill=endpoint.skill,
                 scope=scope,
                 rationale=rationale,
@@ -381,8 +391,10 @@ class _RetestWorklist:
             self.inputs.target_spec, target_name=self.inputs.target_name, runs_dir=self.runs_dir,
             history_db=self.inputs.history_db, run_id=self.run_id,
         )
-        rows = planner.rows(artifact_facts_mod.launch(self.runs_dir, self.run_id).invocation.retest)
-        for row in rows:
+        subjects = artifact_facts_mod.launch(self.runs_dir, self.run_id).invocation.retest
+        rows = planner.rows(subjects)
+        for subject, row in zip(subjects, rows, strict=True):
+            row.target = subject.elsewhere or self.inputs.environment.address(row.asset) or row.target
             if row.status == PlanRowStatus.PENDING:
                 row.status = self.inputs.status_of(PlanSection.RETEST, row.id)
         return Worklist(artifact_models_mod.TrackerSyncStatus.DISABLED, retest=rows)
@@ -414,7 +426,7 @@ def cmd_plan_build(a, *, layout, load_spec, history_db, check_skill_path):
     try:
         inputs = _PlanInputs.of(
             target_spec, environment, previous_status_by_row=previous_status_by_row, target_name=target_name,
-            default_asset=default_asset, history_db=history_db,
+            default_asset=default_asset, resolved=resolved_target, history_db=history_db,
         )
     except scenarios_registry.UnknownScenario as refusal:
         # `refusal.args[0]` rather than the exception: `UnknownScenario` subclasses `KeyError`, whose `str()`

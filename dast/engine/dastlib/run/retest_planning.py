@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import hashlib
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -16,7 +15,9 @@ from dastlib.domain import (
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.plan_models import PlanRow, PlanRowOrigin, PlanRowStatus
 from dastlib.domain.retest_models import RetestSubject
+from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry.target_spec import ExcludedHostNamed, TargetSpec
+from dastlib.run import artifact_facts as artifact_facts_mod
 from dastlib.store.history_store import HistoryDatabase
 from dastlib.workflow import result_identity as result_identity_mod
 
@@ -29,8 +30,6 @@ class RecordedFindings:
     target_name: str
     #: The run asking, whose own verdicts are its answers rather than findings to ask about.
     run_id: str
-    #: The export's rule for the id of a finding published before findings carried a key of their own.
-    exported_id: Callable[[str, str, str], str]
 
     #: The plan-row fields that name a recorded finding, in the order the query returns them.
     _SOURCE: ClassVar[tuple[str, ...]] = (
@@ -49,15 +48,8 @@ class RecordedFindings:
         by_id = {}
         for *source, finding_key in self._recorded():
             row = PlanRow(**dict(zip(self._SOURCE, source, strict=True)))
-            for identifier in self._ids(row, finding_key):
-                by_id.setdefault(identifier, []).append(row)
+            by_id.setdefault(finding_key, []).append(row)
         return by_id
-
-    def _ids(self, row, finding_key):
-        ids = {finding_key or ""}
-        if row.check_id and row.item.strip() and row.target.strip():
-            ids.add(self.exported_id(row.check_id, row.item, row.target))
-        return ids - {""}
 
     def _recorded(self):
         if not self.history_db.exists():
@@ -92,11 +84,7 @@ class RetestPlanner:
 
     @classmethod
     def of(cls, spec, *, target_name, runs_dir, history_db, run_id=""):
-        # Imported here: the exporter reads finished runs through this layer.
-        from dastlib import aist_export
-
-        findings = RecordedFindings(history_db, target_name, run_id, aist_export.unique_id_from_tool)
-        return cls(spec, findings, runs_dir)
+        return cls(spec, RecordedFindings(history_db, target_name, run_id), runs_dir)
 
     def rows(self, subjects) -> list[PlanRow]:
         """One row per subject, in the order asked; one that cannot be re-tested is `cannot-perform`."""
@@ -104,25 +92,40 @@ class RetestPlanner:
 
     def _row(self, subject):
         source = self.findings.find(subject) or PlanRow()
+        source = source.model_copy(update=self._original_work(source))
         refusal = self._refusal(subject, source)
         return source.model_copy(update={
             "id": row_id(subject),
             "origin": PlanRowOrigin.RETEST,
             "status": PlanRowStatus.CANNOT_PERFORM if refusal else PlanRowStatus.PENDING,
             "rationale": refusal,
-            **self._original_work(source),
         })
 
     def _original_work(self, source):
-        """The check and the checkout the finding came from, so its re-test can read the same ones."""
+        """The asset the finding is about, and the check and checkout it came from, so its re-test has the same."""
+        if not source.source_run:
+            return {}
+        recorded = check_publication_mod.recorded_results(self.runs_dir, source.source_run).select(
+            verdict_id=source.source_verdict_id)
         work = result_identity_mod.registered_check_source(self.runs_dir, source.source_run, source.check_id)
-        return {"skill": work.skill, "repository": work.repository} if work else {}
+        return {
+            "asset": recorded.asset if recorded else "",
+            **({"skill": work.skill, "repository": work.repository} if work else {}),
+        }
 
     def _refusal(self, subject, source):
         if not source.source_run:
             return f"no recorded finding {subject.finding_id!r} on this host"
-        return next((refusal for address in (source.target, *subject.addresses)
-                     if (refusal := self._address_refusal(address))), "")
+        if not subject.addresses and not source.asset and self._is_on_a_host(source):
+            return "the finding names no asset of the target, so where it is served now is unknown: name the address"
+        # A part or a dependency is re-tested where it is served now; a host the target does not declare, where it was.
+        named = subject.addresses or ([source.target] if host_scope_mod.canonical_host(source.asset) else [])
+        return next((refusal for address in named if (refusal := self._address_refusal(address))), "")
+
+    def _is_on_a_host(self, source):
+        """Whether the finding was made on some host, and not on an artifact or the target as a whole."""
+        return bool(host_scope_mod.canonical_host(source.target)
+                    or artifact_facts_mod.launch(self.runs_dir, source.source_run).engagement_assets)
 
     def _address_refusal(self, address):
         if not host_scope_mod.canonical_host(address):

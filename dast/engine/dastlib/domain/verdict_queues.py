@@ -36,7 +36,7 @@ def _owes_production_validation(_results, row, production):
     A verdict on a production address already is the production verdict, and one whose component
     production does not carry has nothing there to validate (`ProductionSurface.owes_validation`).
     """
-    return row.is_confirmed_finding and not (production and not production.owes_validation(row.target))
+    return row.is_confirmed_finding and not (production and not production.owes_validation(row))
 
 
 _QUEUE_RULES = {

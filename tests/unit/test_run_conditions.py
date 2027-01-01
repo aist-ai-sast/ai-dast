@@ -509,3 +509,23 @@ def test_a_stopped_run_does_not_wait_for_the_command(ask, tmp_path):
     Path(run_folder.stop_sentinel_file(str(tmp_path), "run")).write_text("stop", encoding="utf-8")
 
     assert ask("sleep 60; exit 3", longest=600) is None
+
+
+def test_a_preparation_that_failed_while_the_target_was_silent_is_asked_again_once_a_person_lets_the_run_go_on(
+    tmp_path, stand,
+):
+    store, run_id = _run(tmp_path, stand, {"on_target_unavailable": "pause"})
+    store.add_job(run_id, WorkflowJob(
+        job_id=CoreJob.ENVIRONMENT_PREPARATION, purpose="troubleshoot", agent_contract="environment-preparation",
+        agent_execution_version=1, phase=RUN_PHASE, objective="Prepare the stand"))
+    claim = store.claim(run_id, "runner", job_id=CoreJob.ENVIRONMENT_PREPARATION)
+    store.fail(run_id, claim.job_id, claim.claim_token, {"detail": "the camera does not answer"})
+    stand.down()
+    run_conditions.settle(store, run_id)
+    stand.up()
+
+    _resume(store, run_id)
+    run_conditions.settle(store, run_id)
+
+    again = store.ledger(run_id).job(CoreJob.ENVIRONMENT_PREPARATION)
+    assert again.status == JobStatus.PENDING and "answers now" in again.asked_again.reason

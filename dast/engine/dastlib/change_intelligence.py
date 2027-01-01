@@ -10,7 +10,7 @@ from dastlib.domain import (
     resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
 )
-from dastlib.run import artifact_facts as artifact_facts_mod
+from dastlib.run import artifact_facts as artifact_facts_mod, resolved_target as resolved_target_mod
 
 CHANGE_TYPE_ORDER = ("M", "A", "R", "D", "C", "T", "U", "X")
 
@@ -117,9 +117,7 @@ def _target_name(runs_dir, run_id):
     meta = run_folder.meta(runs_dir, run_id)
     if meta.get("target"):
         return meta.get("target", "")
-    resolved = resolved_target_models_mod.ResolvedTarget.model_validate(
-        kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
-    )
+    resolved = resolved_target_mod.of_run(runs_dir, run_id)
     if resolved.target_name:
         return resolved.target_name
     target_context = target_context_models_mod.TargetRuntimeContext.model_validate(
@@ -159,9 +157,7 @@ def _previous_same_target_run(runs_dir, run_id, target_name):
 
 
 def _source_scope_entries(runs_dir, run_id, target_name, load_spec):
-    resolved = resolved_target_models_mod.ResolvedTarget.model_validate(
-        kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
-    )
+    resolved = resolved_target_mod.of_run(runs_dir, run_id)
     sources = resolved.sources
     if sources:
         return sources
@@ -174,9 +170,7 @@ def _source_scope_entries(runs_dir, run_id, target_name, load_spec):
 
 
 def _source_pin_spec(runs_dir, run_id, target_name, load_spec):
-    resolved = resolved_target_models_mod.ResolvedTarget.model_validate(
-        kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
-    )
+    resolved = resolved_target_mod.of_run(runs_dir, run_id)
     if resolved.source_pin.model_dump(by_alias=True, exclude_unset=True):
         return resolved.source_pin
     spec = load_spec(target_name) if load_spec else None
@@ -191,9 +185,7 @@ def _source_pin_commit(runs_dir, run_id):
     )
     if target_context.source_pin.commit:
         return target_context.source_pin.commit
-    resolved = resolved_target_models_mod.ResolvedTarget.model_validate(
-        kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
-    )
+    resolved = resolved_target_mod.of_run(runs_dir, run_id)
     if resolved.source_pin.commit:
         return resolved.source_pin.commit
     return ""

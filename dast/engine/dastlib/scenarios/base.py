@@ -153,7 +153,6 @@ class LaunchRequirements:
         return LaunchRequirement.DECLARED_STANDS in self.required
 
 
-
 class ScenarioTakesNoAssets(ValueError):
     """The scenario cannot build floor rows from discovered assets."""
 
@@ -200,15 +199,8 @@ class FloorRow:
     skill: str
     scope: str = ""
     target: str = ""
+    asset: str = ""
     work_unit: str = ""
-
-
-@dataclass(frozen=True)
-class RecordedFinding:
-    """Recorded target and check id used to place a verdict on a scenario asset."""
-
-    recorded_target: str = ""
-    check_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -447,11 +439,9 @@ class Scenario(Protocol):
     #: Decide whether a discovered asset is inside this scenario's armed engagement.
     def accepts_related_asset(self, spec, *, asset, discovered=()) -> tuple[bool, str]: ...
 
-    #: Coverage of this run's verdicts over the scenario surface, or ``None`` when not enumerable.
-    def coverage(self, spec, *, workspace_dir, check_ids=(), plan=None) -> SurfaceCoverage | None: ...
-
-    #: The asset each recorded verdict is on, blank where the scenario places none.
-    def finding_assets(self, spec, *, workspace_dir, findings) -> tuple[str, ...]: ...
+    #: How much of the scenario's surface this run's `verdicts` (`RecordedCheckResults.analysed`) cover,
+    #: or ``None`` when it is not enumerable.
+    def coverage(self, spec, *, workspace_dir, verdicts=(), plan=None) -> SurfaceCoverage | None: ...
 
     #: Absolute paths hidden from this scenario's sessions by the launcher.
     def read_boundary(self, layout) -> tuple[str, ...]: ...

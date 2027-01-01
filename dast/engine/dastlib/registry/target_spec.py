@@ -236,6 +236,10 @@ class TargetSpec:
         """Every declared environment tier, in declaration order."""
         return tuple(declared_tiers(self.environments))
 
+    def declares_addresses(self) -> bool:
+        """Whether any tier says where an asset is served, on a listed stand or on one named at launch."""
+        return any(self.tier_addresses(tier) for tier in self.tier_names())
+
     def declared_addresses(self):
         """Every concrete `(asset id, address)` on any tier and declared stand, in declaration order."""
         return tuple(dict.fromkeys(
@@ -273,14 +277,6 @@ class TargetSpec:
 
     def _places_where(self, matches):
         return tuple(place for place in self.places() if any(map(matches, self.tier_addresses(*place).values())))
-
-    def asset_of(self, target):
-        """The asset whose address, on any tier, owns `target` (`host_scope.owning_key`); `""` for none.
-
-        The one answer to "which component is this", independent of the tier it was reached on, so a
-        finding recorded on a stand is the same asset as its production counterpart.
-        """
-        return host_scope_mod.owning_key(target, self.declared_addresses())
 
     def asset_rows(self) -> tuple[spec_models.Asset, ...]:
         """Every declared asset, typed, refused by name as `auth_accounts` is."""
@@ -378,6 +374,10 @@ class TargetSpec:
             key for account in self.accounts_for_tier(tier)
             if account.required and (key := self.account_key(account, stand=stand, tier=tier))
         }
+
+    def dependency_names(self) -> tuple[str, ...]:
+        """The targets this one declares it needs beside it."""
+        return tuple(row.target for row in self.dependency_rows())
 
     def sanitized_dependencies(self):
         rows = []

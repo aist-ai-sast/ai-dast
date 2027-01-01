@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from dastlib import finding_sidecar as finding_sidecar_mod
+from dastlib import finding_sidecar as finding_sidecar_mod, prepared_runbook
 from dastlib.domain.check_result_models import PublishedCheckResult
 from dastlib.domain.plan_models import PlanRow
 from dastlib.domain.retest_models import RetestSubject
@@ -13,6 +13,7 @@ from dastlib.findings import check_publication as check_publication_mod
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
     plan_persistence as plan_persistence_mod,
+    resolved_target as resolved_target_mod,
     retest_planning as retest_planning_mod,
 )
 
@@ -24,11 +25,13 @@ class RetestedFinding:
     subject: RetestSubject
     #: `None` when the run ended before it planned the re-test.
     row: PlanRow | None
+    #: Where what it is about is served in this run; empty for a dependency the run has not brought up.
+    served_at: str
 
     @property
     def addresses(self) -> tuple[str, ...]:
-        """Where it is re-tested: at the addresses the requester named, else where it was recorded."""
-        return tuple(self.subject.addresses) or ((self.row.target,) if self.row and self.row.target else ())
+        """Where it is re-tested: at the addresses the requester named, else where its asset is served."""
+        return tuple(self.subject.addresses) or ((self.served_at,) if self.served_at else ())
 
     def verdict(self, runs_dir) -> PublishedCheckResult | None:
         """The verdict it was recorded by, when this host's run history holds it."""
@@ -60,8 +63,19 @@ class RetestedFindings:
         subjects = artifact_facts_mod.launch(runs_dir, run_id).invocation.retest
         rows = plan_persistence_mod.load_plan(runs_dir, run_id).retest if subjects else ()
         planned = {row.id: row for row in rows}
-        self._by_row = {row_id: RetestedFinding(subject, planned.get(row_id))
-                        for subject in subjects for row_id in (retest_planning_mod.row_id(subject),)}
+        served = self._dependencies(runs_dir, run_id) if rows else {}
+        self._by_row = {}
+        for subject in subjects:
+            row_id = retest_planning_mod.row_id(subject)
+            row = planned.get(row_id)
+            self._by_row[row_id] = RetestedFinding(subject, row, served.get(row.asset, row.target) if row else "")
+
+    @staticmethod
+    def _dependencies(runs_dir, run_id):
+        """Where each dependency of the target is, which only its preparation knows; "" for one not brought up."""
+        target = resolved_target_mod.of_run(runs_dir, run_id)
+        prepared = {row.resource: row.address for row in prepared_runbook.read(runs_dir, run_id).in_use()}
+        return {name: prepared.get(name, "") for name in target.dependency_names}
 
     def __iter__(self):
         return iter(self._by_row.values())

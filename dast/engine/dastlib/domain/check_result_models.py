@@ -81,13 +81,13 @@ def production_status_rows(rows, source, production):
     """
     if not production:
         return ()
-    counterpart = production.counterpart(source.target)
+    counterpart = production.counterpart(source)
     if counterpart:
         address = production_answer_address(source.check_id, source.item, counterpart)
         validations = tuple(row for row in rows if (row.check_id, row.item, row.target) == address)
         if validations:
             return validations
-    return (source,) if production.holds(source.target) else ()
+    return (source,) if production.holds(source) else ()
 
 
 NOT_RE_TESTED = "the finding was not re-tested on production"
@@ -157,7 +157,7 @@ def production_answer(rows, source, production) -> ProductionAnswer:
         return ProductionAnswer()
     speaking = production_status_rows(rows, source, production)
     if not speaking:
-        nothing_there = production.unvalidated_reason(source.target)
+        nothing_there = production.unvalidated_reason(source)
         return ProductionAnswer(
             status=PROD_NOT_VALIDATED if nothing_there else "", reason=nothing_there or NOT_RE_TESTED
         )
@@ -292,20 +292,13 @@ class RetestedAddress(ArtifactModel):
     """What a re-test saw at one address of the finding."""
 
     address: Text = Field(
-        default="", description="Scheme, host and port, without a route, as in `https://shop.example`; each once.")
+        default="", description="Scheme, host and port, without a route, as in `https://shop.example`; each once. "
+        "For an application or a file: the name in `asset`, or the one in `served_at` when `asset` is blank.")
     #: Members rather than the enum, so the result schema states the values inline.
     status: Literal[*VERDICT_STATUSES] = Field(
         description="`safe` when no route there has the defect any more, `vuln` when at least one does, "
         "`inconclusive` when that could not be told.",
     )
-
-    @staticmethod
-    def together(rows) -> VerdictStatus | None:
-        """What the addresses say about the finding as a whole, or None when none was checked: it is open while one
-        has it, and gone only when every one was seen without it."""
-        seen = {row.status for row in rows}
-        return next((status for status in (VerdictStatus.VULN, VerdictStatus.INCONCLUSIVE, VerdictStatus.SAFE)
-                     if status in seen), None)
 
 
 class RecordedCheckResult(ArtifactModel):
@@ -480,8 +473,6 @@ class AuthoredCheckResult(RecordedCheckResult):
         faults = []
         if fault := facts.evidence_fault(cited_evidence_seqs(self.evidence_seqs)):
             faults.append(f"{fault}, in `evidence_seqs`")
-        if self.status == VerdictStatus.SAFE and (fault := facts.callback_fault()):
-            faults.append(f"rests on a callback that did not arrive, while {fault}")
         return faults + facts.recorded_results.cede_faults(self)
 
 
@@ -510,9 +501,9 @@ class RetestCheckResult(AuthoredCheckResult):
         "still works. "
         + _LEFT_OPEN + "Absent on `safe`.")
     retested_addresses: stated_by(Rows[RetestedAddress], AgentContractName.RETEST) = Field(
-        description="The addresses the defect was tried at, each once, with what was seen there. The "
-        "verdict is `vuln` while one address has the defect, `inconclusive` while one could not be told, and `safe` "
-        "only when every one is. Empty only on `inconclusive`.")
+        description="Each address the finding concerns now, once: every one you tried, with what you saw there, and "
+        "every one left unchecked, such as production the requester wants left alone, as `inconclusive`. It backs the "
+        "verdict, which you decide for the finding as a whole. Empty only on `inconclusive`.")
 
     def _own_faults(self) -> list[str]:
         faults = super()._own_faults()
@@ -521,12 +512,10 @@ class RetestCheckResult(AuthoredCheckResult):
         named = [row.address.strip() for row in self.retested_addresses]
         if not all(named) or len(set(named)) != len(named):
             faults.append("does not name each of its `retested_addresses`, each once")
-        together = RetestedAddress.together(self.retested_addresses)
-        if together is None and self.status != VerdictStatus.INCONCLUSIVE:
+        if not named and self.status != VerdictStatus.INCONCLUSIVE:
             faults.append("names no address it checked in `retested_addresses`")
-        if together is not None and together != self.status:
-            faults.append(f"contradicts its `retested_addresses`, which say `{together}`")
         return faults
+
 
 
 class CheckResultRevision(BaseModel):
@@ -554,12 +543,14 @@ class CheckResultPublication(BaseModel):
 
 
 #: What the host records beside a verdict; no author states it.
-HOST_OWNED_VERDICT_FIELDS = frozenset(("publication", "verdict_id", "finding_key"))
+HOST_OWNED_VERDICT_FIELDS = frozenset(("publication", "verdict_id", "finding_key", "asset"))
 
 
 class PublishedCheckResult(RecordedCheckResult):
     verdict_id: str = ""
     finding_key: str = ""
+    #: The declared asset of the work this answers; `target` is where that asset was reached.
+    asset: str = ""
     publication: CheckResultPublication | None = None
 
     @property
@@ -640,14 +631,18 @@ class RecordedCheckResults:
         counts = ", ".join(f"{count} {status}" for status, count in sorted(self.counts_by_status().items()))
         return f"verdicts {counts}" if counts else ""
 
-    def analysed_check_ids(self) -> tuple[str, ...]:
-        """The distinct check ids these verdicts count as analysed, sorted.
+    def analysed(self) -> tuple[RecordedCheckResult, ...]:
+        """The verdicts that count as analysed.
 
         Only a row that reached a verdict counts. `not-tested` makes no claim — the audit counts and prints
         it apart from verdicts for that reason — so counting it would report an endpoint the run explicitly
         did not test as checked.
         """
-        return tuple(sorted({row.check_id for row in self.rows if row.check_id and row.status in VERDICT_STATUSES}))
+        return tuple(row for row in self.rows if row.check_id and row.status in VERDICT_STATUSES)
+
+    def analysed_check_ids(self) -> tuple[str, ...]:
+        """The distinct check ids of the `analysed` verdicts, sorted."""
+        return tuple(sorted({row.check_id for row in self.analysed()}))
 
     def select(self, *, verdict_id="", target="", item=""):
         """Resolve an exact identity, or an unambiguous legacy label; never choose by file order."""

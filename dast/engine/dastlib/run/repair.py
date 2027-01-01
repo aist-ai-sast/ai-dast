@@ -25,7 +25,6 @@ from dastlib import (
 from dastlib.domain import (
     analysis_models as analysis_models_mod,
     finding_models as finding_models_mod,
-    resolved_target_models as resolved_target_models_mod,
     workflow_models as workflow_models_mod,
 )
 from dastlib.domain.domain_base import refused_fields
@@ -35,10 +34,11 @@ from dastlib.findings import (
     authored_artifact_store as artifact_store_mod,
     check_publication as check_publication_mod,
 )
-from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     lifecycle as lifecycle_mod,
+    production as production_mod,
     repair_staging as repair_staging_mod,
+    resolved_target as resolved_target_mod,
     session_sandbox as session_sandbox_mod,
 )
 
@@ -461,8 +461,7 @@ def _completed_repair_commit(store, run_id, job_id, state):
 def _prepare_primary_publications(repair: _PrimaryRepair) -> tuple[PreparedRepairPublication, ...]:
     store, run_id, redactor = repair.store, repair.run_id, repair.redactor
     jobs = store.ledger(run_id).jobs
-    expected_target = resolved_target_models_mod.ResolvedTarget.model_validate(
-        kernel_mod.jload(run_folder.resolved_target_file(store.runs_dir, run_id), {})).target_name
+    expected_target = resolved_target_mod.of_run(store.runs_dir, run_id).target_name
     prepared = []
     for row in repair.manifest:
         candidate = _inside_regular_file(repair.stage, row.staged_path)
@@ -479,7 +478,7 @@ def _prepare_primary_publications(repair: _PrimaryRepair) -> tuple[PreparedRepai
         # candidate instead makes this ledger's hash and diff describe a file nobody wrote.
         try:
             finding = artifact_store_mod.bind_finding_identity(store.runs_dir, run_id, finding)
-        except targets_mod.ArmedSpecUnreadable as unreadable:
+        except production_mod.ArmedSpecUnreadable as unreadable:
             raise RepairPublicationError(
                 f"this run's production standing cannot be read: {unreadable}") from unreadable
         except ValueError as error:

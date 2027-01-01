@@ -140,6 +140,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
         "evidence_files": "",
         "severity": None,
         "check_id": "AUTHN",
+        "asset": "",
     }
     assert extra_row.pop("publication")["revision"] == 2
     assert extra_row.pop("finding_key").startswith("dast-finding-")
@@ -154,6 +155,7 @@ def test_cmd_check_replaces_floor_and_extra_records_and_uses_current_run(isolate
         "evidence_files": "",
         "severity": None,
         "check_id": "AGENT-novel",
+        "asset": "",
     }
 
 
@@ -171,7 +173,7 @@ def test_cmd_set_decision_and_analysis_write_expected_json(isolated_dast):
                     {"area": "auth.py", "change": "new bypass branch", "risk": "high", "why": "touches guard"}
                 ],
                 "prioritized_checks": [
-                    {"target": "prodstand", "skill": "authn", "scope": "login gate", "rationale": "validate bypass"}
+                    {"asset": "prodstand", "skill": "authn", "scope": "login gate", "rationale": "validate bypass"}
                 ],
                 # Written explicitly and empty — the one shape `exclude_unset` cannot reach, and the only one
                 # where the field's omit-when-blank declaration decides the artifact's shape.

@@ -486,8 +486,8 @@ def write_check_plan(run_dir, rows=(), *, explore=(), retest=(), change_driven=(
     plan_persistence.store_plan(str(run_dir.parent), run_dir.name, plan)
 
 
-def completed_check_job(runs_dir, run_id, *, check_id, asset, item="", skill="", origin="", repository="",
-                        status="completed"):
+def completed_check_job(runs_dir, run_id, *, check_id, address, asset="", item="", skill="", origin="",
+                        repository="", status="completed"):
     """Add one agent check job to the run's ledger, by default as work the run finished.
 
     An agent-authored check is addressed by the exact `item` its verdict records; without one the job is
@@ -500,8 +500,8 @@ def completed_check_job(runs_dir, run_id, *, check_id, asset, item="", skill="",
     held = JobLedger.model_validate_json(path.read_text(encoding="utf-8")).jobs if path.exists() else []
     job = WorkflowJob(
         job_id=check_id, agent_contract="check", agent_execution_version=1, phase="6", purpose="check",
-        scope=[asset], inputs=[item or check_id], objective=item, status=status, skill=skill, origin=origin,
-        repository=repository,
+        scope=[address], inputs=[item or check_id], objective=item, status=status, skill=skill, origin=origin,
+        repository=repository, asset=asset,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(JobLedger(run_id=run_id, jobs=[*held, job]).model_dump_json(), encoding="utf-8")
@@ -783,6 +783,22 @@ def registry_runtime(tmp_path):
         settings=argparse.Namespace(org={}),
         load_spec=lambda _name: None,
     )
+
+
+def write_resolved_target(runs_dir, run_id, **fields):
+    """The target one run resolved, as its snapshot holds it."""
+    path = Path(run_folder.resolved_target_file(runs_dir, run_id))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(fields), encoding="utf-8")
+
+
+def write_callback_channel(runs_dir, run_id, job_id, **fields):
+    """The channel record a job's registration leaves, written without touching the network; returns its address."""
+    address = oob_mod.ChannelAddress(str(runs_dir), run_id, job_id)
+    path = Path(oob_mod.channel_file(address))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(fields), encoding="utf-8")
+    return address
 
 
 def write_run_state(runs_dir, run_id, **fields):

@@ -47,22 +47,28 @@ def _write(path, payload):
 @pytest.fixture
 def run(tmp_path, monkeypatch):
     """A run of the test stand holding one confirmed finding, and one of two production credentials."""
+    return _run(tmp_path, monkeypatch, SPEC)
+
+
+def _run(tmp_path, monkeypatch, payload, *, asset="", dependency_production=None):
+    """A run of the target `payload` describes, with one finding in `asset`."""
     from dastlib.registry import targets
 
     runs_dir = str(tmp_path / "runs")
-    spec = TargetSpec.from_mapping(SPEC)
+    spec = TargetSpec.from_mapping(payload)
     resolved = targets.resolved_target_from_spec(
         spec, run_id=RUN_ID, stand="qa", generated_at="2026-12-23T00:00:00", scenario_type="source-driven",
         run_type="deep", tier="test",
     )
     _write(run_folder.resolved_target_file(runs_dir, RUN_ID), resolved.model_dump(mode="json", by_alias=True))
-    _write(run_folder.armed_target_spec_file(runs_dir, RUN_ID), SPEC)
+    _write(run_folder.armed_target_spec_file(runs_dir, RUN_ID), payload)
     _write(run_folder.workflow_launch_file(runs_dir, RUN_ID), {
         "run_id": RUN_ID, "target": spec.name, "mode": "attended", "phase_0_prepared": True,
-        "prepared": {"stand": "qa", "tier": "test", "target_host": TESTED, "env_rules": "full"},
+        "prepared": {"stand": "qa", "tier": "test", "target_host": TESTED, "env_rules": "full",
+                     "dependency_production": dependency_production or {}},
     })
     _write(run_folder.check_results_file(runs_dir, RUN_ID), [
-        {"target": TESTED, "item": "AUTHZ", "check_id": "AUTHZ", "status": "vuln"},
+        {"target": TESTED, "item": "AUTHZ", "check_id": "AUTHZ", "status": "vuln", "asset": asset},
     ])
     _write(run_folder.check_plan_file(runs_dir, RUN_ID), {"floor": [
         {"id": "AUTHZ", "item": "AUTHZ", "target": TESTED, "skill": "idor", "origin": "spec"},
@@ -120,6 +126,38 @@ def test_a_production_job_is_told_production_s_environment_and_never_the_tested_
     assert resolved["account_refs"] == ["customer@prod", "manager@prod"]
     assert "stand" not in resolved
     assert "qa-tenant-7" not in json.dumps(packet), "a fixture of the tested stand does not exist on production"
+
+
+def test_a_finding_in_a_dependency_is_re_tested_under_what_its_own_target_says_of_production(tmp_path, monkeypatch):
+    """Its address, accounts and exclusions, as they were when the run was launched."""
+    from dastlib.workflow import facts
+
+    identity = TargetSpec.from_mapping({
+        "name": "identity", "exclude": ["payments.example.test"], "sources": [{"repo": "i", "path": "."}],
+        "environments": {"default_tier": "test", "test": {"addresses": {"sign-in": TESTED}, "rules": "full"},
+                         "prod": {"addresses": {"sign-in": "https://login.example.test"}, "rules": "controlled-write"}},
+        "assets": [{"id": "sign-in", "required_checks": [{"id": "LOGIN", "skill": "authn"}]}],
+        "auth": {"accounts": [{"ref": "visitor", "tier": "prod", "privilege": "low", "primary": True}]}})
+    shop = {**SPEC, "depends_on": [{"target": "identity", "why": "signs customers in"}]}
+    specs = {"identity": identity, "form-login-product": TargetSpec.from_mapping(shop)}
+    prepared = run_prep.prepare(
+        "form-login-product", tier="test", stand="qa", settings=SimpleNamespace(org={"creds_path": ""}),
+        history_db=tmp_path / "history.db", load_valid_spec=specs.get)
+    run = _run(tmp_path, monkeypatch, shop, asset="identity", dependency_production={
+        name: production.model_dump(mode="json", by_alias=True)
+        for name, production in prepared.dependency_production.items()})
+
+    packet = _packet(run)
+
+    assert packet["prepared_context"]["validation_asset"] == "https://login.example.test"
+    resolved = packet["target"]["resolved"]
+    assert (resolved["target_host"], resolved["env_rules"]) == ("https://login.example.test", "controlled-write")
+    assert resolved["account_refs"] == ["visitor@prod"]
+    (gap,) = packet["target"]["account_gaps"]
+    assert gap.startswith("account visitor@prod:"), "only the accounts of the production this job works on"
+    boundary = facts.engagement_boundary(run.runs_dir, RUN_ID, job=run.claim)
+    assert boundary.excluded == ["payments.example.test"] and "https://login.example.test" in boundary.in_scope
+    assert facts.engagement_boundary(run.runs_dir, RUN_ID).excluded == [], "the target's own work is not narrowed"
 
 
 def test_only_the_account_with_no_credential_is_named_as_unavailable(run):

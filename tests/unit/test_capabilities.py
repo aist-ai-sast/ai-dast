@@ -1,4 +1,5 @@
 import pytest
+from dastlib.domain.check_result_models import PublishedCheckResult
 from dastlib.domain.resolved_target_models import ResolvedTarget, TargetCapabilities
 from dastlib.registry.targets import (
     TargetCapabilityError,
@@ -105,7 +106,7 @@ def test_target_capabilities_follow_the_resolved_scenario_and_selected_tier():
     # the finding was recorded on.
     surface = production_surface(controlled_write)
     assert surface.addresses == {"app": "https://live.x"}
-    assert surface.counterpart("https://qa.x/api") == "https://live.x"
+    assert surface.counterpart(PublishedCheckResult(target="https://qa.x/api", asset="app")) == "https://live.x"
 
 
 def test_a_spec_whose_blocks_its_own_model_refuses_is_described_rather_than_raised():

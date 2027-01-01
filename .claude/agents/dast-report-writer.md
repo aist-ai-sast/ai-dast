@@ -165,7 +165,7 @@ For an inconclusive finding, derive fields deterministically from the prepared v
   file's actual language. The list is empty when the prepared source has none.
 - Copy explicit related finding/ticket/check ids into `related_finding_ids` exactly; CVEs stay in
   `vulnerability_ids`. Copy the source pin exactly, leaving it absent for source-less targets.
-- Copy the prepared target name and `asset` exactly; `title` follows the rule above. Fill `param`,
+- Copy the prepared target name exactly; `title` follows the rule above. Fill `param`,
   `payload`, `service` and the component fields only from the source.
 
 For both report kinds:
@@ -173,7 +173,7 @@ For both report kinds:
 - Cite source sequences in each step's `from_seqs`, never in prose, and replace secrets with placeholders.
 - The host publishes the finding with `prepared_context.severity`. Do not grade the finding, and write the impact so
   that it agrees with that grade.
-- Preserve the exact asset. Include only affected locations and structured facts proved by evidence.
+- Include only affected locations and structured facts proved by evidence.
 - Shorten a value that does not fit its field to the value itself; the explanation around it stays in the verdict.
 - State in `summary` what the run says about production, in one or two plain sentences. The host publishes the report
   with `prepared_context.published_production`, which speaks for the verdict's place and for each

@@ -1,0 +1,1 @@
+ALTER TABLE check_results ADD COLUMN asset TEXT NOT NULL DEFAULT '';

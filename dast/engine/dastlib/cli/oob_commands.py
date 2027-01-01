@@ -113,7 +113,6 @@ def run_oob(
     try:
         oob_mod.validate_job(args.job)
         address = oob_mod.ChannelAddress(runs_dir, args.run_id, args.job)
-        oob_mod.record_reach(address, args.action)
     except oob_mod.OobError as error:
         print(str(error), file=sys.stderr)
         return 4
@@ -123,7 +122,6 @@ def run_oob(
     try:
         return _perform_channel_action(args, runtime, address, redactor=redactor, print_found=print_found)
     except (oob_mod.OobError, org_config_mod.StageTransportInvalid, CredentialsUnavailable) as error:
-        oob_mod.record_reach(address, args.action, refused=True)
         print(str(error), file=sys.stderr)
         return 4
 
@@ -131,10 +129,7 @@ def run_oob(
 def _unstage(args, runtime, workflow_store):
     runs_dir = runtime.layout.runs_dir
     try:
-        jobs = workflow_store(runtime).ledger(args.run_id).jobs
-        for job in jobs:
-            if os.path.isfile(oob_mod.staged_file(oob_mod.ChannelAddress(runs_dir, args.run_id, job.job_id))):
-                oob_mod.record_reach(oob_mod.ChannelAddress(runs_dir, args.run_id, job.job_id), args.action)
+        workflow_store(runtime).ledger(args.run_id)  # an unknown run is refused before the relay is asked
         org = org_config_mod.load_org_config(runtime.layout.project_root)
         relay = oob_mod.relay_for(org_config_mod.stage_transport(org))
         remaining = oob_mod.unstage_run(relay, runs_dir, args.run_id).strip()
@@ -184,7 +179,6 @@ def _perform_channel_action(args, runtime, address, *, redactor, print_found):
 
 def run_oob_capture(args, runtime, *, workflow_store):
     """Read connection metadata for the claimed job's observation window."""
-    address = oob_mod.ChannelAddress(runtime.layout.runs_dir, args.run_id, args.job)
     try:
         job = next(
             (row for row in workflow_store(runtime).ledger(args.run_id).jobs if row.job_id == args.job),
@@ -192,7 +186,7 @@ def run_oob_capture(args, runtime, *, workflow_store):
         )
         if job is None or not job.claimed_at:
             raise oob_mod.OobError(f"run {args.run_id!r} has no claimed job {args.job!r}")
-        end = kernel_mod.now_iso()
+        end = kernel_mod.now_utc_z()
         org = org_config_mod.load_org_config(runtime.layout.project_root)
         relay = oob_mod.relay_for(org_config_mod.stage_transport(org))
         found = _captured_rows(args.action, relay, since=job.claimed_at, until=end)
@@ -211,7 +205,6 @@ def run_oob_capture(args, runtime, *, workflow_store):
         org_config_mod.StageTransportInvalid,
         workflow_store_mod.WorkflowRunNotFound,
     ) as error:
-        oob_mod.record_reach(address, args.action, refused=True)
         print(str(error), file=sys.stderr)
         return 4
 

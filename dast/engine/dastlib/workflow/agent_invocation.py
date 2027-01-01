@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from dastlib import kernel as kernel_mod, org_config as org_config_mod, run_folder
-from dastlib.credentials_store import CredentialsStoreState
+from dastlib.credentials_store import CredentialsStoreState, absent_credentials
 from dastlib.domain import (
     agent_execution_models as execution_models,
     policy as policy_mod,
@@ -247,19 +247,20 @@ class AgentInvocationBuilder:
     def _environment(self, projection, launch):
         """The resolved target this job works in, as the fields that are stated.
 
-        A production job's is production's alone. A tested one's is completed from the launch, which decided
-        the tier, stand and host before the snapshot of the target existed.
+        A production job's is production's alone. A tested one's is the run's, completed from the launch
+        where its snapshot left the tier, stand or host blank.
         """
         if self.job.validation_asset:
             return facts.job_target(
-                self.runs_dir, self.decision.run_id, self.job.validation_asset,
+                self.runs_dir, self.decision.run_id, self.job.validation_asset, self.job.asset,
             ).model_dump(mode="json", by_alias=True)
         recorded = projection.json(
-            run_folder.resolved_target_file(self.runs_dir, self.decision.run_id), required=True,
-        ) if self.contract.resolved_fields else {}
+            run_folder.resolved_target_file(self.runs_dir, self.decision.run_id),
+            required=bool(self.contract.resolved_fields), default={},
+        )
         if not isinstance(recorded, dict):
             raise AgentInputBuildError("resolved target is not an object")
-        environment = resolved_target_models.ResolvedTarget.model_validate(recorded).model_dump(
+        environment = facts.job_target(self.runs_dir, self.decision.run_id).model_dump(
             mode="json", by_alias=True, exclude_unset=True)
         for key in ("tier", "stand", "target_host"):
             environment[key] = environment.get(key) or getattr(launch.prepared, key)
@@ -311,13 +312,18 @@ class AgentInvocationBuilder:
         if self.job.agent_contract not in VERDICT_AUTHORING_CONTRACTS:
             return []
         creds_path = (org_config_mod.load_org_config(self.instance_root) or {}).get("creds_path") or ""
-        gaps = run_prep_mod.account_gaps(self.target_spec, creds_path, stand=stand, tier=tier)
         on_production = bool(self.job.validation_asset)
-        # No job provisions a production account, so there every key without a credential stays without one.
-        refs = (*gaps.missing, *gaps.unprovisionable) if on_production else gaps.unprovisionable
+        if on_production:
+            # No job provisions a production account, so there every key without a credential stays without one.
+            production = facts.job_target(
+                self.runs_dir, self.decision.run_id, self.job.validation_asset, self.job.asset)
+            refs, store = absent_credentials(production.account_refs, creds_path)
+        else:
+            gaps = run_prep_mod.account_gaps(self.target_spec, creds_path, stand=stand, tier=tier)
+            refs, store = gaps.unprovisionable, gaps.store
         if not refs:
             return []
-        if gaps.store == CredentialsStoreState.UNREADABLE:
+        if store == CredentialsStoreState.UNREADABLE:
             return [
                 "the credentials store could not be read when this job was prepared, so which of these accounts "
                 f"has a credential is unknown: {', '.join(refs)} — try the store before settling a check as "

@@ -51,10 +51,11 @@ Execute the account-provisioning or environment-preparation assignment in `AGENT
   instance documents stored outside the engine checkout.
 - Follow the entry point's linked procedures among the supplied documents. Completion means their required
   postconditions were observed; a missing or unexecuted required procedure is a failed preparation, even
-  when the target itself exists. Preserve partial ownership records on that failure. A dependency marked
-  `optional`, and one that `prepared_context.asked_again` says stopped serving, are the exceptions: attempt it, and
-  when it cannot be prepared record it `unavailable` with the reason; neither it nor a fixture only it makes possible then
-  fails the preparation.
+  when the target itself exists. Preserve partial ownership records on that failure.
+- A dependency is different: attempt every one, and when one cannot be brought up, record it `unavailable` with the
+  reason and its `alive_command`, leave out the fixtures only it makes possible, and complete the preparation with
+  everything else. The host then does what the target declares for that dependency: pauses the run for a person or goes
+  on without it. Return `failed` when the target itself cannot be prepared.
 - Never modify or delete a pre-existing resource during preparation; reuse it without claiming ownership.
 - Return one `resources` row for every account, dependency and object this attempt prepared, reused, or looked
   for and found unavailable. The result schema defines the fields; these rules decide their values:

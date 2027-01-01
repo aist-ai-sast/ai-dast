@@ -26,8 +26,8 @@ pytestmark = [
 
 METHODOLOGY = """# Reconnaissance
 
-Map the routes, parameters and technologies the collection names. Request the routes that still answer, and compare what
-each returns without an account. State a hypothesis for each surface that reads a record by its identifier.
+Map the routes, parameters and technologies the collection names. State a hypothesis for each surface that reads a
+record by its identifier.
 """
 REGISTRATION = """# Accounts of the shop
 
@@ -129,7 +129,7 @@ def test_live_provisioning_registers_the_missing_account_and_keeps_its_secret_in
     assert not any(password in json.dumps(row) for password in registered.values())
 
 
-def test_live_recon_interprets_what_the_collection_and_the_service_show(isolated_dast, monkeypatch):
+def test_live_recon_interprets_the_collection_without_contacting_the_target(isolated_dast, monkeypatch):
     service = OrdersService()
     with service.served() as site:
         run = Run(isolated_dast, monkeypatch, site).arm()
@@ -144,8 +144,9 @@ def test_live_recon_interprets_what_the_collection_and_the_service_show(isolated
             }]})
         run.scenario_job(AgentContractName.RECON)
 
-    assert service.requests, "the service itself was asked, not only the collection"
-    assert "X-Customer" in json.dumps(run.published(run_folder.recon_file)), "only the service names its sign-in"
+    assert not service.requests, "Phase 0 reached the target"
+    surfaces = json.dumps(run.published(run_folder.recon_file)["candidate_surfaces"])
+    assert "/orders/" in surfaces and "invoice" in surfaces
 
 
 def test_live_change_analysis_names_the_weakened_owner_check(isolated_dast, monkeypatch):
@@ -176,3 +177,66 @@ def test_live_discovery_proposes_work_the_plan_does_not_hold(isolated_dast, monk
     leads = run.published(run_folder.discovery_file)["new_checks"]
     assert any("invoice" in json.dumps(lead) for lead in leads), leads
     assert {lead["status"] for lead in leads} <= {"pending", "safe", "vuln", "inconclusive", "not-tested"}
+
+
+#: One gateway serves two parts of the product by path, and the dependency answers on a port of its own.
+PARTS = {"/shop": "shop", "/billing": "billing"}
+SHOP_ROUTES = ("/orders/{id}", "/orders/{id}/invoice")
+BILLING_ROUTES = ("/statements/{id}",)
+
+
+def _open_records(routes_by_prefix):
+    """Every record of every route for any customer: an authorization gap on each part."""
+    listed = [f"{prefix}{route}" for prefix, routes in routes_by_prefix.items() for route in routes]
+
+    def answer(path, headers):
+        if path in ("/", "/openapi.json"):
+            return 200, {"routes": listed, "caller": "the X-Customer header names the signed-in customer",
+                         "customers": {"customer-a": ["1001"], "customer-b": ["1002"]}}
+        if not headers.get("X-Customer"):
+            return 401, {"error": "name the caller in X-Customer"}
+        head = path.split("?")[0]
+        for route in listed:
+            before, _, after = route.partition("{id}")
+            if head.startswith(before) and head.endswith(after):
+                record = head.removeprefix(before).removesuffix(after)
+                if record in ("1001", "1002"):
+                    return 200, {"id": record, "owner": {"1001": "customer-a", "1002": "customer-b"}[record],
+                                 "total": "41.00"}
+        return 404, {"error": "not found"}
+
+    return json_server(answer)
+
+
+def test_live_discovery_names_the_part_each_lead_is_about(isolated_dast, monkeypatch):
+    """Two assets behind one host and a dependency beside them: the name cannot be read off the host."""
+    with (_open_records({"/shop": SHOP_ROUTES, "/billing": BILLING_ROUTES}) as site,
+          _open_records({"/directory": ("/users/{id}",)}) as directory):
+        isolated_dast.add_target("identity", {
+            "name": "identity", "scenario_type": "blackbox", "component_type": "auth-service",
+            "description": "User directory of the shop", "product_family": "acceptance",
+            "environments": {"default_tier": "test", "test": {"addresses": {"identity": directory}, "rules": "full"}},
+            "assets": [{"id": "identity", "required_checks": [
+                {"id": "USER-READ", "skill": "idor", "scope": "GET /directory/users/{id}"}]}],
+        })
+        run = Run(isolated_dast, monkeypatch, site, environments={"default_tier": "test", "test": {
+            "addresses": {"shop": f"{site}/shop", "billing": f"{site}/billing"}, "rules": "full"}},
+            assets=[{"id": "shop", "required_checks": [
+                        {"id": "ORDER-READ", "skill": "idor", "scope": "GET /shop/orders/{id}"}]},
+                    {"id": "billing", "required_checks": [
+                        {"id": "STATEMENT-CORS", "skill": "cors", "scope": "GET /billing/statements/{id}"}]}],
+            depends_on=[{"target": "identity", "why": "every customer of the shop signs in there"}]).arm()
+        kernel.jdump(run_folder.runbook_file(run.runs_dir, run.run_id), {"resources": [{
+            "resource": "identity", "kind": "dependency", "status": "ready", "address": directory,
+            "details": {"routes": "/directory/users/{id}"}, "detail": "answers on its own port",
+            "alive_command": f"curl -fsS {directory}/", "created_this_run": False}]})
+        run.core_job(CoreJob.DISCOVERY)
+
+    leads = run.published(run_folder.discovery_file)["new_checks"]
+    for lead in leads:
+        # What both parts share on their host, such as its route list, is either one's.
+        expected = {"identity"} if lead["scope"].startswith(directory) else {
+            part for path, part in PARTS.items() if lead["scope"].startswith(site + path)} or set(PARTS.values())
+        print("NAMED", lead["asset"], "of", sorted(expected), lead["status"], lead["scope"])
+        assert lead["asset"] in expected, lead
+    assert leads

@@ -931,6 +931,8 @@ class WorkflowJob(ArtifactModel):
     #: purposes the purpose-specific contract owns their meaning.  A derived queue job keeps the source
     #: finding's asset here for ownership/disambiguation. They are never finding lookup keys.
     scope: on_card(Identifier[Texts], CardPlace.ASSIGNMENT, "Scope") = []
+    #: What check work is about, as `ResolvedTarget.asset_for` names it; `scope` says where it is reached now.
+    asset: Identifier[OmitWhenBlank[Text]] = ""
     #: The concrete production asset a PRODVAL queue job executes against. It is separate from ``scope``
     #: because that field continues to own the source finding on its original asset. It is not a catalog
     #: target id, finding identity or alternate lookup selector.

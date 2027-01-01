@@ -107,7 +107,7 @@ def test_a_verdict_that_vanished_from_the_record_is_named_rather_than_read_as_co
     """
     runs_dir, run_id = _run(tmp_path)
     _publish(runs_dir, run_id, _verdict(status="vuln"), expected_revision=0)
-    completed_check_job(runs_dir, run_id, check_id="AUTH-7", asset="qa.example")
+    completed_check_job(runs_dir, run_id, check_id="AUTH-7", address="qa.example")
     assert missing_published_results(runs_dir, run_id) == ()
 
     (tmp_path / "runs" / run_id / "check_results.json").write_text("[]", encoding="utf-8")
@@ -123,7 +123,7 @@ def test_the_check_behind_a_verdict_resolves_for_both_kinds_of_registered_work(t
     """
     runs_dir, run_id = _run(tmp_path, check_id="NET-app-cors", skill="cors", target="app.example")
     completed_check_job(
-        runs_dir, run_id, check_id="agent-5e2b3be9", asset="app.example", skill="idor", origin="agent",
+        runs_dir, run_id, check_id="agent-5e2b3be9", address="app.example", skill="idor", origin="agent",
     )
 
     resolved = [
@@ -136,25 +136,22 @@ def test_the_check_behind_a_verdict_resolves_for_both_kinds_of_registered_work(t
     ]
 
 
-def test_the_same_question_about_two_repositories_is_two_findings_and_one_naming_none_keeps_its_key(tmp_path):
+def test_the_same_question_about_two_repositories_is_two_findings(tmp_path):
     """The key is what carries a finding's triage across runs. Two repositories asked the same question are
-    two findings, or the answer about one is filed against the other; and agent work that names no
-    repository, which is every finding recorded before repositories were named, keeps the key it was
-    filed under, or every prior triage decision is orphaned at once.
+    two findings, or the answer about one is filed against the other.
     """
     runs = tmp_path / "runs"
     keys = {}
     for repository in ("core", "portal", ""):
         run_id = f"run-{repository or 'unnamed'}"
         completed_check_job(
-            runs, run_id, check_id="agent-5e2b3be9", asset="app.example", item="Object reference",
+            runs, run_id, check_id="agent-5e2b3be9", address="app.example", item="Object reference",
             skill="idor", origin="agent", repository=repository,
         )
         source = registered_check_source(str(runs), run_id, "agent-5e2b3be9")
-        keys[repository] = finding_key(source, "app.example")
+        keys[repository] = finding_key(source, "app", source.id, target_name="t")
 
-    assert keys["core"] != keys["portal"]
-    assert keys[""] == "dast-finding-81889c6c8815962ba736dff54d766dc16624ed67f5233a9e670851fd83272823"
+    assert len(set(keys.values())) == 3
 
 
 def test_work_an_agent_raised_beyond_the_plan_is_counted_as_such(tmp_path):
@@ -165,7 +162,7 @@ def test_work_an_agent_raised_beyond_the_plan_is_counted_as_such(tmp_path):
     """
     runs_dir, run_id = _run(tmp_path, check_id="NET-app-cors", skill="cors", target="app.example")
     completed_check_job(
-        runs_dir, run_id, check_id="agent-5e2b3be9", asset="app.example", skill="idor", origin="agent",
+        runs_dir, run_id, check_id="agent-5e2b3be9", address="app.example", skill="idor", origin="agent",
     )
     Path(runs_dir, run_id, "check_results.json").write_text(json.dumps([
         _verdict(check_id="NET-app-cors", target="app.example"),
@@ -473,8 +470,9 @@ def test_a_report_on_two_places_calls_production_safe_only_when_both_are(own, re
     from dastlib.domain.check_result_models import RecordedCheckResults, reported_production_answer
     from dastlib.domain.production_surface import ProductionSurface
 
-    keeper = _verdict(check_id="ORIGIN", item="console", target="https://a.qa.example", status="vuln")
-    left = _verdict(check_id="ALIAS", item="console", target="https://b.qa.example", status="vuln",
+    keeper = _verdict(check_id="ORIGIN", item="console", target="https://a.qa.example", status="vuln",
+                      asset="a")
+    left = _verdict(check_id="ALIAS", item="console", target="https://b.qa.example", status="vuln", asset="b",
                     **{**_wholly_ceded(result_identity(keeper)), "left_to_report": remains})
     re_tests = [
         _verdict(check_id=f"PRODVAL-{check}", item="console", target=f"https://{name}.example", status=status)

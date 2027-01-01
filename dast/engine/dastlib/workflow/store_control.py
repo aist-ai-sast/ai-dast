@@ -409,6 +409,7 @@ class WorkflowControlMixin:
         candidate = WorkflowJob.model_validate(
             job.model_dump(mode="json") | self._accepted_changes(job, command.changes)
         )
+        self._names_its_asset(run_id, candidate)
         self._within_engagement(run_id, candidate, force=True)
         self._validate_job(candidate, ledger)
         candidate.updated_at = self.now()

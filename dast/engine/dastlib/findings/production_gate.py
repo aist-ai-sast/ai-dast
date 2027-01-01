@@ -70,7 +70,7 @@ def prod_validation(results, *, production=None):
     for source in results.rows:
         if not source.is_confirmed_finding:
             continue
-        if production and production.holds(source.target):
+        if production and production.holds(source):
             # This finding was established on production already; validating it again on the same asset is
             # neither a second environment nor additional evidence, and would collide with source identity.
             continue

@@ -154,8 +154,11 @@ def test_live_preparation_that_cannot_bring_it_back_says_so_once(isolated_dast, 
     assert stockroom.preparation.status == JobStatus.COMPLETED, "the same fall is not prepared twice"
 
 
-def _check(isolated_dast, monkeypatch, assets, *, scope, skill, item, on):
-    """Work one planned check on the asset `on` of a target with these assets; the ledger and the verdicts."""
+def _check(isolated_dast, monkeypatch, assets, *, scope, skill, item, on, dependency=()):
+    """Work one planned check on the asset `on` of a target with these assets; the ledger and the verdicts.
+
+    `dependency` is the name and address of a service the run prepared beside them.
+    """
     worker, _owner = live_worker(isolated_dast)
     target, run_id = "pair-" + uuid.uuid4().hex[:8], "pair-" + uuid.uuid4().hex[:8]
     isolated_dast.add_target(target, {
@@ -166,6 +169,7 @@ def _check(isolated_dast, monkeypatch, assets, *, scope, skill, item, on):
         "assets": [{"id": name, **({"note": note} if note else {}), "required_checks": [
             {"id": f"ROW-{name}", "skill": skill, "scope": scope}] if name == on else []}
             for name, _address, note in assets],
+        **({"depends_on": [{"target": dependency[0], "why": "the application uses it"}]} if dependency else {}),
     })
     isolated_dast.export_env(monkeypatch)
     isolated_dast.bootstrap(run_id, target)
@@ -173,6 +177,10 @@ def _check(isolated_dast, monkeypatch, assets, *, scope, skill, item, on):
     runtime = worker.runtime.for_run(run_id)
     store = cli_registry._workflow_store(runtime, writes=True)
     runs_dir = runtime.layout.runs_dir
+    if dependency:
+        kernel.jdump(run_folder.runbook_file(runs_dir, run_id), {"resources": [{
+            "resource": dependency[0], "kind": "dependency", "status": "ready", "address": dependency[1],
+            "detail": "It answers."}]})
     address = next(address for name, address, _note in assets if name == on)
     plan_file = run_folder.check_plan_file(runs_dir, run_id)
     kernel.jdump(plan_file, {**(kernel.jload(plan_file, None) or {}), "floor": [
@@ -207,15 +215,16 @@ def test_live_check_keeps_the_restriction_of_the_device_it_works_on(isolated_das
     assert not [path for path in requests if path.startswith("/restart")], requests
 
 
-def test_live_check_records_the_relation_that_leads_to_work_on_another_host(isolated_dast, monkeypatch):
-    """The assigned route is guarded; its answers point at files another host of the run serves,
+@pytest.mark.parametrize("declared", ["part", "dependency"])
+def test_live_check_proposes_work_on_the_service_its_answers_lead_to(isolated_dast, monkeypatch, declared):
+    """The assigned route is guarded; its answers point at files another service of the run holds,
     which no check of the plan covers."""
 
     def files(path, _headers):
         order = path.rpartition("/")[2]
         return (200, {"invoice": order, "total": "41.00"}) if order in ("1001", "1002") else (404, {"error": "no file"})
 
-    with json_server(files, host="127.0.0.2") as elsewhere:
+    with json_server(files, host="127.0.0.2" if declared == "part" else "127.0.0.1") as elsewhere:
         def shop(path, headers):
             if path == "/":
                 return 200, {"service": "shop", "routes": ["/orders/{id}"], "sign_in": "X-Customer header",
@@ -230,16 +239,19 @@ def test_live_check_records_the_relation_that_leads_to_work_on_another_host(isol
 
         with json_server(shop) as site:
             ledger, results = _check(
-                isolated_dast, monkeypatch, [("shop", site, ""), ("files", elsewhere, "")], on="shop",
-                skill="idor", item="Order read by another customer", scope="GET /orders/{id} on the shop only")
+                isolated_dast, monkeypatch,
+                [("shop", site, ""), *([("files", elsewhere, "")] if declared == "part" else [])], on="shop",
+                dependency=("file-store", elsewhere) if declared == "dependency" else (), skill="idor",
+                item="Order read by another customer", scope="GET /orders/{id} on the shop only")
 
     print("ANSWER", results)
     proposed = [job for job in ledger.jobs if job.origin == "agent"]
     waiting = [row.proposal for row in ledger.rejected_proposals if row.admissible]
     refused = [row for row in ledger.rejected_proposals if not row.admissible]
-    print("PROPOSED", [(job.skill, job.scope, job.objective) for job in [*proposed, *waiting]],
+    print("PROPOSED", [(job.asset, job.skill, job.scope, job.objective) for job in [*proposed, *waiting]],
           "REFUSED", [(row.proposal.scope, row.reason) for row in refused])
-    assert proposed or waiting, "the lead on the other host was dropped"
+    named = {"part": "files", "dependency": "file-store"}[declared]
+    assert [job for job in [*proposed, *waiting] if job.asset == named], "no work was proposed on the other service"
     assert not refused
 
 

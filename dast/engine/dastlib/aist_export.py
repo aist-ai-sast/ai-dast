@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -86,25 +85,6 @@ _PRIMARY_REPAIR_CODES = frozenset({
 })
 
 
-def unique_id_from_tool(check_id, item, target):
-    """Return stable item identity, with target only separating a real cross-asset collision."""
-    if not str(check_id or "").strip():
-        raise ValueError("finding check_id must be nonblank")
-    exact_item = str(item or "")
-    if not exact_item.strip():
-        raise ValueError("finding item must be nonblank")
-    exact_target = str(target or "")
-    if not exact_target.strip():
-        raise ValueError("finding target must be nonblank")
-    digest = hashlib.sha256(f"{exact_item}\0{exact_target}".encode()).hexdigest()[:16]
-    return f"dast-{report_tree.report_slug(exact_item)}-{digest}"
-
-
-def exported_finding_id(finding_key, check_id, item, target):
-    """The id a finding is delivered under: the key its verdict was published with, else its derived identity."""
-    return finding_key or unique_id_from_tool(check_id, item, target)
-
-
 def repairable_primary_finding_destinations(runs_dir, run_id, reports_dir=""):
     """The reports a Phase-8 repair may rewrite: those this delivery excluded for a defect repair answers.
 
@@ -143,19 +123,10 @@ def repairable_primary_finding_destinations(runs_dir, run_id, reports_dir=""):
             asset=found.asset,
             target=found.target_name,
         )
-        if source is not None and source.check_id in excluded_check_ids and not _delivered(source, delivered):
+        if source is not None and source.check_id in excluded_check_ids and source.finding_key not in delivered:
             bases.add(found.base)
     destinations = (f"finding-reports/{program}/{base}.json" for base in sorted(bases))
     return tuple(row for row in destinations if repair_mod.is_curable(runs_dir, run_id, reports_dir, row))
-
-
-def _delivered(verdict, delivered_ids):
-    """Whether this verdict's finding is among the delivered; one that names no item or target cannot be."""
-    try:
-        return exported_finding_id(
-            verdict.finding_key, verdict.check_id, verdict.item, verdict.target) in delivered_ids
-    except ValueError:
-        return False
 
 
 def _published_reports(reports_dir, run_id):
@@ -224,8 +195,8 @@ def curated_finding_to_generic(finding, verdict):
 def assemble_finding(
     generic_finding,
     *,
+    finding_key,
     inconclusive=False,
-    finding_key="",
 ):
     """Validate and resolve one projected finding into the import schema."""
     errors = validate_generic_finding(generic_finding)
@@ -233,7 +204,6 @@ def assemble_finding(
         return None, errors
 
     finding = GenericFinding.model_validate(generic_finding)
-    item = finding.item or finding.title
 
     assembled = {k: v for k, v in generic_finding.items() if k not in _INTERNAL_PROJECTION_KEYS and v is not None}
 
@@ -248,10 +218,9 @@ def assemble_finding(
     if finding.cvssv3_score is not None:
         assembled["cvssv3_score"] = float(finding.cvssv3_score)
 
-    dedup_id = exported_finding_id(finding_key, finding.check_id, item, finding.target)
-    assembled["unique_id_from_tool"] = dedup_id
+    assembled["unique_id_from_tool"] = finding_key
     # AIST uses both fields for canonical and re-import deduplication.
-    assembled["vuln_id_from_tool"] = dedup_id
+    assembled["vuln_id_from_tool"] = finding_key
     assembled["dynamic_finding"] = True
 
     tags = ["dast"]

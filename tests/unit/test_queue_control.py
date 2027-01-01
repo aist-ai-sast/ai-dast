@@ -94,7 +94,7 @@ def arm(store, run_id, *, max_per_run):
         "assets": [{"id": "asset"}],
         "environments": {"default_tier": "test", "test": {"rules": "full", "addresses": {"asset": ASSET}}},
     }))
-    (snapshot / "resolved-target.json").write_text(json.dumps({"target_host": ASSET}))
+    (snapshot / "resolved-target.json").write_text(json.dumps({"target_host": ASSET, "addresses": {"asset": ASSET}}))
 
 
 def test_batch_child_admission_cannot_bypass_budget_or_lose_overflow(queue):
@@ -786,7 +786,6 @@ def test_delay_reserves_once_and_recovers_between_reservation_and_admission(
     check_backlog.offer_carried(database, store, run_id)
     check_backlog.offer_carried(database, store, run_id)
     assert len(check_backlog.handoffs_for_source(database, run_id)) == 1
-    assert check_backlog.drain(database, "perimeter") == []  # not read as a lead without a work order
     _next_run(store, "already-running", phase=phase)
     _freeze_handoff_authority(store, "already-running", database, started_at="2020-01-01T00:00:00Z",
                               scenario_type=scenario_type)
@@ -982,31 +981,6 @@ def test_a_run_that_ends_before_its_plan_leaves_the_questions_it_could_not_judge
     assert [row.proposal.objective for row in runs.waiting("next")] == ([] if planned else ["an odd answer"])
 
 
-def test_a_lead_an_earlier_engine_carried_by_name_waits_in_the_next_run_once(carrying):
-    """It keeps its row until a run can perform it, and is not asked again by one whose plan already holds it."""
-    runs, _run_id = carrying
-    connection = runs.database.connect()
-    connection.executemany(
-        "INSERT INTO check_backlog(target, check_id, item, skill, scope, rationale, origin, source_run, created_at, "
-        "repository) VALUES ('probe-estate', ?, 'an odd answer', 'idor', ?, 'follow it up', 'discovery', 'old', "
-        "'2026-01-01T00:00:00Z', '')",
-        [("BKL-able", "qa.example"), ("BKL-unreachable", "other.example"), ("BKL-planned", "qa.example")],
-    )
-    connection.commit()
-    connection.close()
-    runs.begin("next")
-    plan = Path(run_folder.check_plan_file(runs.store.runs_dir, "next"))
-    plan.parent.mkdir(parents=True, exist_ok=True)
-    plan.write_text(json.dumps({"explore": [{"id": "BKL-planned", "status": "pending", "asset": "qa.example"}]}))
-
-    runs.accept("next")
-    runs.accept("next")
-
-    assert [row.proposal.job_id for row in runs.waiting("next")] == ["BKL-able"]
-    left = [row.check_id for row in check_backlog.drain(runs.database, "probe-estate")]
-    assert sorted(left) == ["BKL-planned", "BKL-unreachable"]
-
-
 @pytest.fixture
 def affordances(queue, tmp_path):
     """One run holding every kind of row an operator can be offered something to do with.
@@ -1086,7 +1060,7 @@ def test_each_row_advertises_exactly_what_the_command_path_accepts_for_it(afford
         "row-floor-FLOOR-1": ["operator_note"],
         "verify-1": ["operator_note"],
         "prodval-1": ["operator_note"],
-        "lead-0": ["objective", "skill", "repository", "scope", "operator_note"],
+        "lead-0": ["objective", "skill", "repository", "scope", "asset", "operator_note"],
         "research": ["objective", "scope", "operator_note"],
     }
     for item_id, writable in expected.items():
@@ -1100,7 +1074,7 @@ def test_each_row_advertises_exactly_what_the_command_path_accepts_for_it(afford
     # of 500 rows each carrying every check name does not fit the gateway's response limit.
     enum_fields = {field["name"]: field["values_from"]
                    for field in _action(rows["lead-0"], "edit")["fields"] if field["type"] == "enum"}
-    assert enum_fields == {"skill": "skill", "repository": "repository", "scope": "scope"}
+    assert enum_fields == {"skill": "skill", "repository": "repository", "scope": "scope", "asset": "asset"}
     assert store.enum_values(run_id)["skill"] == ("403bypass", "idor")
     assert ASSET in store.enum_values(run_id)["scope"]
 
@@ -1113,7 +1087,8 @@ def test_each_row_advertises_exactly_what_the_command_path_accepts_for_it(afford
 
     for item_id, writable in expected.items():
         changes = {name: {"operator_note": "Context an operator added", "skill": "idor",
-                          "repository": "backend", "scope": [ASSET]}.get(name, "Re-state the question")
+                          "repository": "backend", "scope": [ASSET],
+                          "asset": "asset"}.get(name, "Re-state the question")
                    for name in writable}
         store.control_queue(
             run_id, command(store, run_id, "edit", item_id=item_id, changes=changes), actor="operator",

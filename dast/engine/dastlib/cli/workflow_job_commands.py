@@ -271,7 +271,7 @@ def run_workflow_add_job(args, runtime, *, services):
         order = AgentNewJob.model_validate(payload)
         candidate = agent_check_admission_mod.proposed_check(
             store, parent_job_id=args.parent, objective=order.objective, skill=order.skill,
-            scope=order.scope, inputs=order.inputs, repository=order.repository,
+            scope=order.scope, inputs=order.inputs, asset=order.asset, repository=order.repository,
         )
         job = store.add_job(args.run_id, candidate)
     except services.refusal_types as error:

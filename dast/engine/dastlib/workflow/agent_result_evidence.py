@@ -68,6 +68,7 @@ def prepare_discovery(store, layout, run_id, job, discovery, redactor, *, additi
             skill=lead.skill,
             scope=[lead.scope],
             inputs=[lead.item],
+            asset=lead.asset,
             repository=lead.repository,
         )
         admitted_child = store.prepare_proposal(run_id, child, additional_scope=additional_scope)

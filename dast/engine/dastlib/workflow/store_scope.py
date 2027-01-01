@@ -13,6 +13,7 @@ from dastlib.domain.workflow_models import (
     ScopePublication,
     ScopeRelation,
     ScopeRelations,
+    is_agent_proposed_check,
 )
 from dastlib.layout import document_reference
 from dastlib.registry import targets as targets_mod
@@ -74,6 +75,24 @@ class WorkflowScopeMixin:
     #: whatever the run was armed with and the plan already resolved, so re-judging it here would refuse a
     #: run for the target it was armed against.
     _ENGINE_ORIGINS = frozenset((JobOrigin.ENGINE, JobOrigin.FLOOR, JobOrigin.SCENARIO))
+
+    def _names_its_asset(self, run_id, job):
+        """Settle where the defect a proposed check looks for would be, by the name its author gave.
+
+        Asked where the work is created, while its author knows: an address read back later names whatever is
+        served there by then.
+        """
+        if not is_agent_proposed_check(job):
+            return
+        target = facts_mod.job_target(self.runs_dir, run_id)
+        address = next(iter(job.scope), "")
+        if not target.asset_names and job.asset not in target.dependency_names:
+            # The asset of such a target is the host itself, so it follows a scope an operator moves.
+            job.asset = facts_mod.discovered_asset(self.runs_dir, run_id, address)
+            return
+        if fault := target.asset_fault(job.asset, address):
+            raise JobFieldInvalid(f"job {job.job_id!r}: {fault}", field="asset", allowed=target.declared_names)
+        job.asset = target.asset_at(job.asset, address)
 
     def _within_engagement(self, run_id, job, *, force=False, additional_scope=()):
         """Refuse an AGENT-added job whose scope names an asset this run is not permitted to reach.

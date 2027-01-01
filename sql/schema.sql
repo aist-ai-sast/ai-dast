@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS check_results (
   finding_key TEXT NOT NULL DEFAULT '',
   fixed_part TEXT NOT NULL DEFAULT '',
   audit_status TEXT NOT NULL DEFAULT '',
+  asset TEXT NOT NULL DEFAULT '',              -- where the defect is, by name; perimeter coverage is counted by it
   PRIMARY KEY (run_id, verdict_id));
 
 -- ---- triage layer (AppSec finding tracking; NOT wiped by reindex) ----

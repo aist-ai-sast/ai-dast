@@ -284,25 +284,6 @@ class CoverageDepth(StrEnum):
     DEEP = "deep"
 
 
-def asset_slug_of_check_id(check_id, suffixes):
-    """Return the asset in ``NET-<asset>-<declared-skill>``, if present."""
-    if not check_id or not str(check_id).startswith("NET-"):
-        return None
-    body = str(check_id)[4:]
-    return next((body[: -(len(sfx) + 1)] for sfx in suffixes if body.endswith("-" + sfx)), None)
-
-
-def skill_suffixes(skills):
-    """The declared skills, longest first, so a skill that is a suffix of another cannot shadow it."""
-    return sorted((str(skill) for skill in (skills or []) if skill), key=len, reverse=True)
-
-
-def assets_from_check_ids(check_ids, skills):
-    """Return the distinct assets named by network check ids."""
-    suffixes = skill_suffixes(skills)
-    return {slug for slug in (asset_slug_of_check_id(check_id, suffixes) for check_id in check_ids or ()) if slug}
-
-
 @dataclass(frozen=True, slots=True)
 class AssetCoverage:
     """What earlier runs covered on one asset: when last, with how many distinct checks, and how deep."""
@@ -312,22 +293,22 @@ class AssetCoverage:
     depth: CoverageDepth
 
 
-def coverage_from_check_ids(rows, skills) -> dict[str, AssetCoverage]:
-    """Fold network verdict ids into per-asset coverage."""
-    suffixes = skill_suffixes(skills)
+def coverage_by_asset(rows, floor_checks) -> dict[str, AssetCoverage]:
+    """Fold `(asset, check id, run date, whether its floor asked it)` of recorded verdicts into each asset's coverage.
+
+    Only its own floor covers an asset: a question an agent raised about one the run never took up leaves it uncovered.
+    An asset with more distinct checks than the `floor_checks` every asset owes was covered deep.
+    """
     check_ids, last_covered = {}, {}
-    for check_id, run_date in rows or []:
-        slug = asset_slug_of_check_id(check_id, suffixes)
-        if not slug:
-            continue
-        check_ids.setdefault(slug, set()).add(str(check_id))
-        last_covered[slug] = max(last_covered.get(slug, ""), str(run_date or ""))
-    floor_width = max(len(suffixes), 1)
+    for asset, check_id, run_date, of_floor in rows:
+        check_ids.setdefault(asset, set()).add(check_id)
+        if of_floor:
+            last_covered[asset] = max(last_covered.get(asset, ""), str(run_date or ""))
     return {
-        slug: AssetCoverage(
-            last_covered[slug], len(ids), CoverageDepth.DEEP if len(ids) > floor_width else CoverageDepth.FLOOR,
+        asset: AssetCoverage(
+            last_covered[asset], len(ids), CoverageDepth.DEEP if len(ids) > floor_checks else CoverageDepth.FLOOR,
         )
-        for slug, ids in check_ids.items()
+        for asset, ids in check_ids.items() if asset in last_covered
     }
 
 
@@ -352,7 +333,7 @@ def rank_by_coverage(candidates, coverage, today, recheck_after_days=90, deep_re
     ranked = []
     for candidate in candidates or []:
         name = candidate.get("name") or ""
-        record = coverage.get(asset_slug(name))
+        record = coverage.get(host_scope_mod.canonical_host(name))
         last = record.last_covered if record else ""
         changed_at = candidate.get("fingerprint_changed_at") or ""
         age = _days_between(last, today) if last else None

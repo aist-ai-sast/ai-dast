@@ -13,7 +13,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 
-from dastlib.domain import queue_edit_fields
+from dastlib.domain import host_scope, queue_edit_fields
 from dastlib.domain.queue_control_models import (
     QueueAction,
     QueueCounts,
@@ -313,12 +313,19 @@ class WorkflowQueueProjectionMixin:
             queue_edit_fields.SCOPE.name: lambda: self.permitted_assets(run_id)[
                 :check_namespace.MAX_ADVERTISED_CHECKS
             ],
+            queue_edit_fields.ASSET.name: lambda: self._asset_names(run_id),
             queue_edit_fields.REPOSITORY.name: lambda: self._declared_repositories(run_id),
         }
         missing = [field.name for field in queue_edit_fields.ENUM_FIELDS if field.name not in resolve]
         if missing:
             raise JobInvalid(f"no admissible values are resolved for {', '.join(missing)}")
         return {field.name: resolve[field.name]() for field in queue_edit_fields.ENUM_FIELDS}
+
+    def _asset_names(self, run_id):
+        """Where a check of this run can look for its defect: a declared name, or a host the run may reach."""
+        hosts = (host_scope.scope_host(asset) for asset in self.permitted_assets(run_id))
+        return list(dict.fromkeys((
+            *facts.job_target(self.runs_dir, run_id).declared_names, *(host for host in hosts if host))))
 
     def _declared_repositories(self, run_id):
         """The repositories a check of this run may read, as the spec it was launched with declares them."""

@@ -132,8 +132,8 @@ it is still ahead of you. Act only on what the driver returns:
 - `WAIT_WORK`: operator authority is required, and which command supplies it depends on the reason:
   - `wait_reason` is `operator-hold` → the queue is paused, by an operator or because the target or a dependency stopped
     answering; `reasons` says which and names it. Only an operator releases it. First bring back what is named:
-    while a target is silent the pause returns, and work on its address can be cancelled instead. After a
-    dependency's pause the preparation is asked once more. Present the hold and, after explicit approval, run
+    while a target is silent the pause returns, and work on its address can be cancelled instead. After the
+    pause is lifted the preparation is asked once more for what was silent. Present the hold and, after explicit approval, run
     `dast queue resume <run_id> --hold-id <hold_id> --request-id <fresh id> --expected-revision <revision>
     --reason <text>`. `dast queue list <run_id> --status active` supplies both the `hold_id` and the `revision`; the
     unfiltered listing pages at 100 rows and a busy run pushes its holds past the first page.

@@ -7,6 +7,7 @@ import os
 
 from dastlib import kernel as kernel_mod, ledger_view as ledger_view_mod, run_folder
 from dastlib.domain import (
+    host_scope as host_scope_mod,
     plan_models as plan_models_mod,
     policy as policy_mod,
     verdict_queues as verdict_queues_mod,
@@ -28,6 +29,8 @@ from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     artifact_facts as artifact_facts_mod,
     plan_persistence as plan_persistence_mod,
+    production as production_mod,
+    resolved_target as resolved_target_mod,
     run_state_store as run_state_store_mod,
     runner_host as runner_host_mod,
 )
@@ -164,7 +167,7 @@ def missing_account_refs(runs_dir, run_id):
 
 def declared_dependencies(runs_dir, run_id):
     """The `depends_on` rows of the run's resolved target, each identified by its `target`."""
-    return tuple(row for row in job_target(runs_dir, run_id).depends_on if row.target.strip())
+    return job_target(runs_dir, run_id).named_dependencies
 
 
 def required_dependencies(runs_dir, run_id):
@@ -234,7 +237,7 @@ def owed_steps(runs_dir, run_id, scenario, *, spec):
     return tuple(step for step in scenario.steps() if step_applies(scenario, step, spec=spec))
 
 
-def authority(runs_dir, run_id, *, validation_asset=""):
+def authority(runs_dir, run_id, *, validation_asset="", asset=""):
     """Return the tier rules and launch mode stamped onto a job the run adds.
 
     The rules are those of the environment `job_target` answers for the job, so the two cannot differ.
@@ -243,9 +246,9 @@ def authority(runs_dir, run_id, *, validation_asset=""):
     because the related assets a run accepts widen it while the run works.
     """
     granted = _tested_authority(runs_dir, run_id)
-    if not validation_asset or not targets_mod.wider_than_production(granted.env_rules):
+    if not validation_asset or not production_mod.wider_than_production(granted.env_rules):
         return granted
-    return dataclasses.replace(granted, env_rules=job_target(runs_dir, run_id, validation_asset).env_rules)
+    return dataclasses.replace(granted, env_rules=job_target(runs_dir, run_id, validation_asset, asset).env_rules)
 
 
 def _tested_authority(runs_dir, run_id):
@@ -273,17 +276,25 @@ def _tested_authority(runs_dir, run_id):
     )
 
 
-def job_target(runs_dir, run_id, validation_asset="") -> ResolvedTarget:
+def job_target(runs_dir, run_id, validation_asset="", asset="") -> ResolvedTarget:
     """The environment one job works in: the tier the run tests, or production for a job that validates a
-    production asset.
+    production asset: that of the dependency `asset` names, else the target's own.
 
     The one answer to which addresses, rules, login methods and accounts are the job's, so none of them can
     be the tested stand's while the asset is production's.
     """
     if validation_asset:
-        return targets_mod.production_target_for_run(runs_dir, run_id)
-    payload = kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
-    return ResolvedTarget.model_validate(payload)
+        return production_mod.production_target_for_run(runs_dir, run_id, asset)
+    return resolved_target_mod.of_run(runs_dir, run_id)
+
+
+def discovered_asset(runs_dir, run_id, address) -> str:
+    """The host of the run's discovered pool that `address` is on, for a target whose assets are the hosts it
+    discovers; "" for one that declares its assets by name, and for a host outside the pool."""
+    if job_target(runs_dir, run_id).asset_names:
+        return ""
+    host = host_scope_mod.scope_host(address)
+    return host if host and host in map(host_scope_mod.canonical_host, engagement_assets(runs_dir, run_id)) else ""
 
 
 def launch_mode(runs_dir, run_id) -> LaunchMode | None:
@@ -346,9 +357,9 @@ def work_addresses(runs_dir, run_id, job) -> tuple[str, ...]:
         return (job.validation_asset,)
     if job.agent_contract == AgentContractName.RETEST:
         retested = RetestedFindings(runs_dir, run_id)
-        asked = tuple(address for row_id in job.plan_rows if (finding := retested.of(row_id))
-                      for address in finding.addresses)
-        return asked or tuple(job.scope)
+        findings = [finding for row_id in job.plan_rows if (finding := retested.of(row_id))]
+        if findings:
+            return tuple(address for finding in findings for address in finding.addresses)
     return tuple(job.scope)
 
 
@@ -361,9 +372,9 @@ def engagement_boundary(runs_dir, run_id, *, job=None):
     validation, and every one for a re-test. `production` is every production address the run's findings are
     re-tested at (`ProductionSurface.counterparts`). `excluded` is what the
     spec authorising the engagement excludes (`targets.engagement_exclusions`), which raises when that spec
-    exists and cannot be read.
+    exists and cannot be read, and for work on a dependency's production also what its own target excludes.
     """
-    production = tuple(targets_mod.projected_production_surface(runs_dir, run_id).counterparts())
+    production = tuple(production_mod.projected_production_surface(runs_dir, run_id).counterparts())
     in_scope = [
         *engagement_assets(runs_dir, run_id), *accepted_relations(runs_dir, run_id),
         *(address for finding in RetestedFindings(runs_dir, run_id) for address in finding.addresses)]
@@ -371,11 +382,27 @@ def engagement_boundary(runs_dir, run_id, *, job=None):
         in_scope += work_addresses(runs_dir, run_id, job)
     if job is not None and job.agent_contract == AgentContractName.RETEST:
         in_scope += production
+    excluded = list(targets_mod.engagement_exclusions(runs_dir, run_id))
+    if about := _asset_taken_to_production(runs_dir, run_id, job):
+        dependency = production_mod.dependency_production(runs_dir, run_id).get(about)
+        excluded += dependency.exclude if dependency else ()
     return AgentEngagementBoundary(
         in_scope=list(kernel_mod.dedup_keep_order(in_scope)),
         production=list(production),
-        excluded=list(targets_mod.engagement_exclusions(runs_dir, run_id)),
+        excluded=list(kernel_mod.dedup_keep_order(excluded)),
     )
+
+
+def _asset_taken_to_production(runs_dir, run_id, job) -> str:
+    """What a job that may work on production is about; "" for any other job."""
+    if job is None:
+        return ""
+    if job.agent_contract == AgentContractName.PRODVAL:
+        return job.asset
+    if job.agent_contract == AgentContractName.RETEST:
+        findings = RetestedFindings(runs_dir, run_id)
+        return next((found.row.asset for row in job.plan_rows if (found := findings.of(row)) and found.row), "")
+    return ""
 
 
 def engagement_assets(runs_dir, run_id):
@@ -396,5 +423,5 @@ def queue_candidates_for_run(runs_dir, run_id, queue_name, rows):
     """
     production = None
     if queue_name == DerivedQueueName.PRODVAL:
-        production = targets_mod.projected_production_surface(runs_dir, run_id)
+        production = production_mod.projected_production_surface(runs_dir, run_id)
     return verdict_queues_mod.queue_candidates(queue_name, rows, production=production)

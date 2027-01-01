@@ -424,7 +424,7 @@ ARGUMENT_SOURCES: dict[str, ArgumentSource] = {
     ),
     "resources": ArgumentSource(
         "what this run holds on the target or beside it: accounts, tenants, buckets, objects, files — one JSON "
-        "object per line with `resource`, `kind`, `status`, `resource_id`, `detail`, `details` and "
+        "object per line with `resource`, `kind`, `status`, `resource_id`, `address`, `detail`, `details` and "
         "`created_this_run`. Only one with `created_this_run: true`, or whose `details` or `detail` state that "
         "this engagement owns it, is ours to change. Empty means the run holds none",
         "the run's record of what it prepared",

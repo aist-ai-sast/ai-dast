@@ -539,7 +539,7 @@ def test_a_finding_the_audit_downgraded_can_still_be_re_tested(isolated_dast):
     ((status, audited, target),) = isolated_dast.db_rows(
         "SELECT c.status, c.audit_status, r.target FROM check_results c JOIN runs r ON c.run_id=r.run_id")
 
-    recorded = RecordedFindings(isolated_dast.load_runtime().history_db(), target, "asking", lambda *_row: "")
+    recorded = RecordedFindings(isolated_dast.load_runtime().history_db(), target, "asking")
 
     assert (status, audited) == ("vuln", "UNVERIFIED")
     assert recorded.find(RetestSubject(finding_id="finding-1")).source_run == run_id
@@ -2236,24 +2236,24 @@ def test_only_a_verdict_naming_the_target_itself_fails_the_run(isolated_dast):
         _json.dump({"all": ["real.example.com"], "domains": ["real.example.com"], "ips": []}, fh)
 
     outcomes = {}
-    for run_id, target_name, recorded_target, status in (
-        ("asset-named", "estate", "https://real.example.com/admin", "safe"),
-        ("asset-missing", "estate", "estate", "safe"),
-        ("asset-unpooled", "estate", "found-mid-run.example.com", "safe"),
+    for run_id, target_name, recorded_target, asset, status in (
+        ("asset-named", "estate", "https://real.example.com/admin", "real.example.com", "safe"),
+        ("asset-missing", "estate", "estate", "", "safe"),
+        ("asset-unpooled", "estate", "found-mid-run.example.com", "", "safe"),
         # A row that makes no claim is outside the gate, so a run cannot be failed for not naming an asset
         # it never tested — the pressure that would otherwise produce a wrong asset.
-        ("not-tested-row", "estate", "estate", "not-tested"),
-        ("single-host", "twostand", "twostand", "safe"),
+        ("not-tested-row", "estate", "estate", "", "not-tested"),
+        ("single-host", "twostand", "twostand", "", "safe"),
     ):
         _write_run_fixture(
             isolated_dast,
             run_id,
             target_name=target_name,
             cve_sweep_evidenced=True,
-            check_results=[_check_row(
+            check_results=[{"asset": asset, **_check_row(
                 "anonymous upload", status=status, target=recorded_target,
                 evidence_files="evidence/auto/0001.txt",
-            )],
+            )}],
             activity_rows=[],
         )
         isolated_dast.run("reindex")

@@ -364,6 +364,18 @@ the owner's table and leaves its callers unchanged. `domain/run_work.py` for run
 *If it breaks:* a new setting means finding every branch, and the branch that was missed runs the old behaviour.
 *Checked by:* the architecture reviewer, on every comparison with such a setting outside its owner.
 
+**R29 — What a check is about is recorded by name when the work is created, and never derived from an address.**
+`required`
+A stand is rebuilt, a relay gets a new id, a port moves: the address says where the work was done, and only a name says
+on what. The name has one meaning, where the defect is, never what led there: a part of the target, a dependency the
+target itself declares, or the host of a service that is neither. `ResolvedTarget.asset_for` owns it. The plan row or
+the job holds it, its verdict takes it from there, and the address of today is looked up by it: a part's in the
+environment the run prepared, a dependency's among the prepared resources. The engine names the only candidate there
+is; with several, the author of the work names one.
+*If it breaks:* a recorded address is matched against today's declaration, and a re-test asks its question of whatever
+is served there now, or refuses a finding it could have answered.
+*Checked by:* the architecture reviewer, on every lookup that starts from a recorded address or scope.
+
 ---
 
 ## What is not here yet

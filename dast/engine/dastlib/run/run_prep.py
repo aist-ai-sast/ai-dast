@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from dastlib import secret_scrub as secret_scrub_mod
+from dastlib import kernel as kernel_mod, secret_scrub as secret_scrub_mod
 from dastlib.credentials_store import CredentialsStoreState, absent_credentials
-from dastlib.domain.launch_models import RunPreparation
+from dastlib.domain.launch_models import DependencyProduction, RunPreparation
 from dastlib.registry import targets as targets_mod
 from dastlib.run import snapshot_runtime as snapshot_runtime_mod
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry_mod
@@ -40,14 +40,34 @@ def account_gaps(spec, creds_path, *, stand, tier) -> AccountGaps:
     )
 
 
-def _absent_production_accounts(spec, creds_path, *, scenario, tested_tier):
-    """Production account keys the store was read for and holds nothing under, when the run owes production
-    verdicts from another tier."""
+def _absent_production_accounts(spec, creds_path, *, scenario, tested_tier, dependencies):
+    """Production account keys the store was read for and holds nothing under, of the target and its
+    `dependencies`, when the run owes production verdicts from another tier."""
     tier, environment = targets_mod.production_environment(spec)
     if environment is None or tier == tested_tier or not scenario.audit_requirements().prod_validation:
         return []
-    gaps = account_gaps(spec, creds_path, stand="", tier=tier)
-    return [*gaps.missing, *gaps.unprovisionable] if gaps.store == CredentialsStoreState.READ else []
+    keys = [*spec.account_keys(stand="", tier=tier),
+            *(key for production in dependencies.values() for key in production.target.account_refs)]
+    absent, store = absent_credentials(list(dict.fromkeys(keys)), creds_path)
+    return list(absent) if store == CredentialsStoreState.READ else []
+
+
+def _dependency_production(spec, load_valid_spec) -> dict[str, DependencyProduction]:
+    """The production of each dependency whose own target declares one; a target that does not validate says nothing."""
+    declared = {}
+    for name in spec.dependency_names():
+        try:
+            dependency = load_valid_spec(name)
+        except targets_mod.TargetSpecInvalid:
+            continue
+        tier, environment = targets_mod.production_environment(dependency) if dependency else ("", None)
+        if environment is not None:
+            declared[name] = DependencyProduction(
+                target=targets_mod.resolved_target_from_spec(
+                    dependency, run_id="", stand="", generated_at=kernel_mod.now_iso(), tier=tier,
+                    scenario_type=scenarios_registry_mod.scenario_type_for(dependency.to_dict())),
+                exclude=list(dependency.exclude))
+    return declared
 
 
 def _operator_gates(scenario_type):
@@ -120,6 +140,8 @@ def prepare(
     floor_ids = [planned.id for planned in scenario.declared_floor(spec, environment=resolved)]
     explore_ids = [planned.id for planned in scenario.declared_menu(spec, environment=resolved)]
 
+    dependencies = _dependency_production(spec, load_valid_spec)
+
     return RunPreparation.model_validate(
         {
             "target": target_name,
@@ -129,6 +151,7 @@ def prepare(
             "env_rules": resolved.rules,
             "target_host": resolved.host,
             "addresses": dict(resolved.addresses),
+            "dependency_production": dependencies,
             "extra_hosts": list(resolved.extra_hosts),
             "aws_profile": str(resolved.block.get("aws_profile") or ""),
             # A menu the operator picks from, or the one stand the tier is: a tier whose addresses carry no
@@ -154,7 +177,7 @@ def prepare(
                 # need it settle inconclusive.
                 "unprovisionable_account_refs": list(gaps.unprovisionable),
                 "absent_production_account_refs": _absent_production_accounts(
-                    spec, creds_path, scenario=scenario, tested_tier=resolved.tier,
+                    spec, creds_path, scenario=scenario, tested_tier=resolved.tier, dependencies=dependencies,
                 ),
             },
             "operator_gates": _operator_gates(scenario_type),

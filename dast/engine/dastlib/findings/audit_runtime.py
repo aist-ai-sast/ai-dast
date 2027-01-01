@@ -35,6 +35,7 @@ from dastlib.findings import (
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
     activity_writer as activity_writer_mod,
+    production as production_mod,
     run_state_store as run_state_store_mod,
 )
 from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
@@ -253,22 +254,19 @@ class UnplacedVerdicts(NamedTuple):
     unplaceable: tuple[str, ...]
 
 
-def _unplaced_verdicts(db_connection, run_id, target_name, target_spec, requirements, *, workspace_dir):
-    """Return verdicts the active scenario cannot place on a required concrete asset."""
-    if not (requirements.assets_named and target_spec):
+def _unplaced_verdicts(db_connection, run_id, target_name, requirements, *, runs_dir):
+    """Return verdicts recorded about none of the target's assets, where the scenario requires one of each."""
+    if not requirements.assets_named:
         return None
-    rows = [
+    placed = {row.identity for row in check_publication_mod.recorded_results(runs_dir, run_id).rows if row.asset}
+    unplaced = [
         row
         for row in db_connection.execute(
-            f"SELECT check_id, item, target, {check_result_models_mod.AUDITED_STATUS_SQL} FROM check_results "
-            "WHERE run_id=?", (run_id,)
+            f"SELECT check_id, item, target, {check_result_models_mod.AUDITED_STATUS_SQL}, verdict_id "
+            "FROM check_results WHERE run_id=?", (run_id,)
         )
-        if _normalised_status(row[3]) in VERDICT_STATUSES
+        if _normalised_status(row[3]) in VERDICT_STATUSES and row[4] not in placed
     ]
-    assets = agent_attribution_mod.verdict_assets(
-        [(row[2], row[0]) for row in rows], target_spec=target_spec, workspace_dir=workspace_dir
-    )
-    unplaced = [row for row in rows if ((row[2] or ""), (row[0] or "")) not in assets]
     return UnplacedVerdicts(
         named_the_program=tuple(str(row[0] or row[1] or "") for row in unplaced if (row[2] or "") == target_name),
         unplaceable=tuple(str(row[0] or row[1] or "") for row in unplaced if (row[2] or "") != target_name),
@@ -531,9 +529,8 @@ def _audit_target(db_connection, run_id, target_name, target_spec, requirements,
         db_connection,
         run_id,
         target_name,
-        target_spec,
         requirements,
-        workspace_dir=layout.operator_workspace_dir,
+        runs_dir=layout.runs_dir,
     )
     exploration_metrics = run_insights_mod.exploration_metrics(db_connection, run_id, runs_dir=layout.runs_dir)
     work = workflow_facts_mod.run_work(layout.runs_dir, run_id)
@@ -558,7 +555,7 @@ def _audit_remaining_gates(db_connection, run_id, *, layout, load_spec, known_fa
         (run_id, VerdictStatus.VULN)).fetchone()
     prod_validation = production_gate_mod.prod_validation(
         check_publication_mod.recorded_results(layout.runs_dir, run_id),
-        production=targets_mod.production_surface_for_run(layout.runs_dir, run_id),
+        production=production_mod.production_surface_for_run(layout.runs_dir, run_id),
     )
     missing_decision_items = [
         row.item for row in check_publication_mod.findings_missing_decision(layout.runs_dir, run_id)
@@ -634,7 +631,7 @@ def _evaluate_audit(args, *, layout, history_db, load_spec, known_families):
             load_spec=load_spec,
             known_families=known_families,
         )
-    except targets_mod.ArmedSpecUnreadable as error:
+    except production_mod.ArmedSpecUnreadable as error:
         # The audit attests; it does not guess. Production standing it cannot read is not production
         # standing it may call settled, and passing here green-lights findings `set-finding` then refuses.
         db_connection.close()

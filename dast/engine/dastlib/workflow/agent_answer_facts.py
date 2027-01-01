@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 from functools import cached_property
 
-from dastlib import authored_files, oob as oob_mod, prepared_runbook, run_folder
+from dastlib import authored_files, prepared_runbook, run_folder
 from dastlib.domain import agent_execution_models, check_result_models, runbook_artifact_models
 from dastlib.domain.workflow_models import RepairResultInvalid, refuse_unauthorized_publications
 from dastlib.findings import aist_validation as aist_validation_mod, check_publication as check_publication_mod
 from dastlib.run import activity_evidence as activity_evidence_mod, liveness, teardown as teardown_mod
 from dastlib.run.check_growth import GrowthStore, Turn
+from dastlib.workflow import facts as facts_mod
 
 
 class RunAnswerFacts:
@@ -43,18 +44,6 @@ class RunAnswerFacts:
     def recorded_results(self) -> check_result_models.RecordedCheckResults:
         return check_publication_mod.recorded_results(self._layout.runs_dir, self._decision.run_id)
 
-    def callback_fault(self) -> str:
-        address = oob_mod.ChannelAddress(self._layout.runs_dir, self._decision.run_id, self._decision.job_id)
-        try:
-            if not oob_mod.reached(address):
-                return ""
-            if oob_mod.refused(address):
-                return "this job's channel refused its poll"
-        except oob_mod.OobError as error:
-            return str(error)
-        channel = oob_mod.read_channel(address)
-        return "" if channel.usable else f"this job's channel is {channel.status} ({channel.detail})"
-
     @cached_property
     def runbook(self) -> runbook_artifact_models.RunbookArtifact:
         return prepared_runbook.read(self._layout.runs_dir, self._decision.run_id)
@@ -63,6 +52,9 @@ class RunAnswerFacts:
     def opened_draft(self) -> str | None:
         growth = GrowthStore(self._layout.runs_dir, self._decision.run_id).growing(self._decision.work_order.skill)
         return growth.text if growth.turn() == Turn.AUTHOR else None
+
+    def asset_fault(self, named, address="") -> str:
+        return facts_mod.job_target(self._layout.runs_dir, self._decision.run_id).asset_fault(named, address)
 
     def drafted(self) -> str:
         """The text the job wrote; ValueError when it cannot be read."""

@@ -89,8 +89,8 @@ finding carries no `mitigation` and no `cvssv3`.
 
 The declaration does not say these, because they are the engine's own:
 
-- `unique_id_from_tool` and `vuln_id_from_tool` are the stable occurrence identity minted from the exact
-  verdict item and asset.
+- `unique_id_from_tool` and `vuln_id_from_tool` are the finding's stable identity: the target, the part of it the
+  defect is in, and the question that found it.
 - `dynamic_finding` is always `true`.
 - `tags` are `dast`, plus `inconclusive` for an inconclusive finding, plus `prod_status` when it is not
   blank. The engine sets it from the run's recorded production verdict. The tag is the only structured form that

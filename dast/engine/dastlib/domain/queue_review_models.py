@@ -51,7 +51,8 @@ class QuestionReview(ArtifactModel):
     #: Members rather than the enum here and in `grounds`, so the result schema states the values inline.
     decision: Literal[*QuestionDecision] = Field(
         description="`new`: nothing recorded answers it and no other question asks it. `duplicate`: the question "
-        "in `refs` asks the same thing and is the one kept. `answered`: the `vuln` or `safe` verdict in `refs` "
+        "in `refs` asks the same thing of the same `asset` and is the one kept: each part of the target has its own "
+        "code, so one question about two of them is two questions. `answered`: the `vuln` or `safe` verdict in `refs` "
         "settles it.",
     )
     refs: Texts = Field(

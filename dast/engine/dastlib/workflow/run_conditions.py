@@ -39,7 +39,10 @@ class RunCondition(Protocol):
 
 
 class TargetAnswers:
-    """The addresses the pending work would test answer over HTTP."""
+    """The addresses the pending work would test answer over HTTP.
+
+    A preparation that failed while they were silent is asked once more when a person lifts the pause.
+    """
 
     def settle(self, store, run_id, awaited):
         spec = TargetSpec.from_mapping(run_folder.armed_target_spec(store.runs_dir, run_id) or {})
@@ -48,9 +51,20 @@ class TargetAnswers:
         silent = snapshot_http.unanswered_addresses(
             {address for job in awaited for address in facts.work_addresses(store.runs_dir, run_id, job)})
         if not silent:
+            self._prepare_what_was_silent(store, run_id)
             return None
         return store.hold_for_condition(
             run_id, HoldKind.TARGET_UNAVAILABLE, f"the target does not answer: {', '.join(silent)}")
+
+    def _prepare_what_was_silent(self, store, run_id):
+        ledger = store.ledger(run_id)
+        preparation = ledger.job(CoreJob.ENVIRONMENT_PREPARATION)
+        if preparation is None or preparation.status != JobStatus.FAILED:
+            return
+        if _pause_lifted(ledger, _events_since(ledger, preparation), HoldKind.TARGET_UNAVAILABLE):
+            store.reopen(run_id, preparation.job_id, asked_again=AskedAgain(
+                reason="The target did not answer after the last attempt. It answers now, and a person let the run go "
+                       "on: prepare it."))
 
 
 class DependenciesServe:
@@ -73,7 +87,7 @@ class DependenciesServe:
         down = [_Down(row, resource) for row in facts.required_dependencies(store.runs_dir, run_id)
                 for resource, serves in [self._asked(store, run_id, row)] if not serves]
         since = _events_since(ledger, preparation)
-        worked, lifted = _work_began(ledger, since), _pause_lifted(ledger, since)
+        worked, lifted = _work_began(ledger, since), _pause_lifted(ledger, since, HoldKind.DEPENDENCY_UNAVAILABLE)
         repairable = [row for row in down if row.declared.setup and (lifted or (worked and row.fell))]
         if repairable:
             store.reopen(run_id, preparation.job_id, asked_again=self._why(store, run_id, repairable))
@@ -178,10 +192,10 @@ def _work_began(ledger, events):
     return any(event.operation == WorkflowOperation.CLAIMED and event.job_id in research for event in events)
 
 
-def _pause_lifted(ledger, events):
-    """Whether a person let the run go on in `events` after it paused for a dependency."""
+def _pause_lifted(ledger, events, kind):
+    """Whether a person let the run go on in `events` after a pause of this `kind`."""
     lifted = {hold.hold_id for hold in ledger.holds
-              if hold.kind is HoldKind.DEPENDENCY_UNAVAILABLE and hold.released_at}
+              if hold.kind is kind and hold.released_at}
     return any(event.job_id in lifted for event in events)
 
 

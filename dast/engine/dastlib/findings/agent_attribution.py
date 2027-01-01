@@ -13,7 +13,6 @@ from dastlib import kernel as kernel_mod, run_folder
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.reporting.command_display import EngineSubcommand, engine_invocations
 from dastlib.run import activity_writer as activity_writer_mod
-from dastlib.scenarios import base as scenarios_base, registry as scenarios_registry
 
 
 def _engine_check_argument_lists(command):
@@ -91,31 +90,6 @@ def agent_index(runs_dir, run_id) -> AgentIndex:
         checkcalls=agent_check_commands,
         has_agent=has_agent_ids,
     )
-
-
-def verdict_assets(rows, *, target_spec, workspace_dir):
-    """Which asset each `(recorded_target, check_id)` row names, keyed by that pair.
-
-    The target's own scenario answers, reached through the registry — this module decides nothing. A scenario
-    that answers `""` for every row is stating that its verdicts name a component rather than a host, which is
-    what keeps the asset path inert for it: deciding here instead would hand such a run the host out of its own
-    recorded URL and credit every verdict with any probe of the single host it tests.
-
-    `{}` for a run with no resolvable spec, so every row falls to the agent path rather than to a guess.
-    """
-    if target_spec is None:
-        return {}
-    pairs = [((recorded_target or ""), (check_id or "")) for recorded_target, check_id in rows]
-    scenario = scenarios_registry.scenario_for(target_spec)
-    assets = scenario.finding_assets(
-        target_spec,
-        workspace_dir=workspace_dir,
-        findings=[
-            scenarios_base.RecordedFinding(recorded_target=recorded_target, check_id=check_id)
-            for recorded_target, check_id in pairs
-        ],
-    )
-    return {pair: asset for pair, asset in zip(pairs, assets, strict=True) if asset}
 
 
 def _verdict_authors(runs_dir, run_id):

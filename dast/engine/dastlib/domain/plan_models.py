@@ -289,6 +289,9 @@ class PlanRow(ArtifactModel):
     #: The logical product is ``CheckPlan.target_name`` and must not be copied here.  A blank is meaningful
     #: only when this run genuinely has no attributable single asset, not as an alias for the product name.
     target: Text = ""
+    #: The declared asset the row is about, by the name that stays when `target` moves; its verdict takes it from here.
+    #: Blank for a check of the whole of a target that has several.
+    asset: Text = ""
     #: Rows sharing a non-empty value are one investigative context and are handed to one agent job.
     #: Empty preserves the ordinary one-row unit. The scenario declares this when it materialises its floor;
     #: core never infers a scenario from an id prefix or an origin string.

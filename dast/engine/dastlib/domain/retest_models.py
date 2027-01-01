@@ -14,7 +14,7 @@ class RetestSubject(ArtifactModel):
     #: `unique_id_from_tool` in the export; the answer carries it back.
     finding_id: Text = Field(default="", description="the id the finding was exported under")
     addresses: Texts = Field(default=[], description="where to check it; without them, where it was found")
-    #: Context for the check, never authority.
+    #: What the requester says of the fix: where it is, what to leave out. An address it names may be tested.
     note: Text = Field(default="", description="what is known about the fix, and any place not to test")
 
     @classmethod
@@ -31,6 +31,18 @@ class RetestSubject(ArtifactModel):
                     isinstance(address, str) and address.strip() for address in addresses):
                 raise ValueError("a finding's `addresses` are a list of addresses")
         return tuple(cls.model_validate(row) for row in rows)
+
+
+class LaunchedRetestSubject(RetestSubject):
+    """A subject as its run was launched, with the place admission settled for it."""
+
+    #: Where its asset is served, when that is on another environment than the one the run prepares.
+    elsewhere: Text = ""
+
+    @property
+    def asked(self) -> RetestSubject:
+        """What the requester sent."""
+        return RetestSubject(**self.model_dump(exclude={"elsewhere"}))
 
 
 class AddressAnswer(ArtifactModel):

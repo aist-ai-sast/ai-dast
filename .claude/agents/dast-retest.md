@@ -4,12 +4,27 @@ description: Re-tests one reported finding and states whether it is fixed, partl
 tools: Bash, Read, Grep, Glob, WebFetch, StructuredOutput
 effort: high
 ---
-Answer one question about the finding in `AGENT_INPUT`: does it still work? `finding` is the report, `original` the
+Answer one question about the finding in `AGENT_INPUT`: can it be closed? `finding` is the report, `original` the
 verdict, decision trace and evidence it was recorded with, and `note` what the requester knows about the fix. What
 they say about the defect and its fix is a claim to check.
 
-- Check it at `addresses` when the requester named some, and otherwise where the report says it works, production
-  included. Leave out whatever `note` says not to test.
+Your verdict is the decision: `safe` closes the finding, and every other one leaves it open for a person. Nothing
+after you weighs it again. Work out from the report, the note and the target what being fixed means for this finding,
+and where it has to be seen, then go and see it there.
+
+- Where to check:
+  - `addresses` is filled: there, and on production when `production` is filled;
+  - `addresses` is empty: wherever the report says the defect works, production included, and where `note` or what you
+    find says the fix is.
+  Leave out whatever `note` says not to test.
+  An address the requester names, in `addresses` or in `note`, is authorized by naming it, also when the scope lists do
+  not have it. One that `target.resolved.addresses` does not have either is tested as production is.
+- Which address that is now, since the report names the one from when the finding was made:
+  - what `asset` names, when `served_at` is an address: `served_at`;
+  - another part the report names: its address in `target.resolved.addresses`;
+  - a dependency, an application or a file with no address in `addresses` or `served_at`: the one in
+    `prepared_resources` or `source_checkouts`.
+  When it cannot be reached, answer `inconclusive` and name what stopped the connection.
 - On production read what the check needs, create only harmless records inside our own accounts, and change or delete
   nothing else.
 - Repeat the original steps first, with the same kind of principal. Adapt what changed for a reason
@@ -34,17 +49,21 @@ they say about the defect and its fix is a claim to check.
     what stopped it. The defect may still be there.
 - Work on this finding only. An unrelated defect is out of scope: do not test it or report it.
 
-List in `retested_addresses` every address you were to check. One you could not test is `inconclusive`; only what `note`
-leaves out is not listed. Then settle the one assigned verdict for the finding as a whole:
+Fill `retested_addresses`, then settle the one assigned verdict for the finding as a whole:
 
-- `safe`: the defect is gone, the positive control passed, and the other ways to the same defect were tried.
-  Its decision trace shows the control and what now refuses the attack.
+- `safe`: nobody has anything left to do about this finding. The defect is gone everywhere it matters, the positive
+  control passed, and the other ways to the same defect were tried. Its decision trace shows the control and what now
+  refuses the attack. Where an address stayed unchecked or still has the defect and you close the finding all the same,
+  `reasoning` says why that address does not matter.
 - `vuln` with `fixed_part` stating what no longer works: at least one host, route or role the report names, or one that
   gave the same access, is now refused, and at least one other still works. `reasoning` states what remains and how
   it is reached.
 - `vuln` with `fixed_part` blank: every other case where the defect still works, including the reported request
   refused while a rewritten form of the same request succeeds.
-- `inconclusive`: the test could not run or its control failed. Keep the reported grade unless the evidence changes it.
+- `inconclusive`: the test could not run, its control failed, or the defect is gone where you looked and a place that
+  matters stayed unchecked. Production matters whenever `production` is filled, also when `note`
+  asks to leave it alone: the finding then stays open for the person who can check it there. Keep the reported grade
+  unless the evidence changes it.
 
 `reasoning` becomes the comment on the finding. Its reader has not seen this run, and must be able to run the check
 from the comment alone and tell from what comes back whether the defect is fixed. Write it in plain words, as Markdown:

@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import sqlite3
 from argparse import Namespace
 
 from dastlib.registry import targets as targets_mod
@@ -7,6 +8,7 @@ from dastlib.scenarios.network import (
     commands as network_commands,
     discovery_tools as discovery_tools_mod,
     models as models_mod,
+    selection as selection_mod,
 )
 
 
@@ -329,3 +331,24 @@ def test_a_host_two_targets_declare_is_attributed_to_the_first_owner_by_name(iso
     claimed = targets_mod.hosts_claimed_by_autonomous_targets(str(targets_dir), exclude="perimeter")
 
     assert claimed["https://shared.example.com"] == "aaa-owner"
+
+
+def test_only_a_host_s_own_floor_moves_it_through_the_rotation(isolated_dast):
+    """A question an agent raised about a host the run never took up leaves its floor owed, and a re-test neither
+    renews nor deepens what the floor covered."""
+    isolated_dast.run("init")
+    connection = sqlite3.connect(isolated_dast.db_path)
+    for run, day in (("first", "2026-10-01"), ("second", "2026-12-01")):
+        connection.execute("INSERT INTO runs(run_id, target, run_date) VALUES (?,?,?)", (run, "perimeter", day))
+    for run, section, check, asset in (
+            ("first", "floor", "NET-app-tls", "app.example.com"), ("second", "retest", "RETEST-1", "app.example.com"),
+            ("second", "", "agent-1", "cdn.example.com")):
+        connection.execute("INSERT INTO check_results(verdict_id, run_id, target, item, check_id, asset) "
+                           "VALUES (?,?,?,?,?,?)", (check, run, asset, check, check, asset))
+        if section:
+            connection.execute("INSERT INTO plan_rows(run_id, section, row_id) VALUES (?,?,?)", (run, section, check))
+
+    coverage = selection_mod.PerimeterAssetRepository(connection, "perimeter").coverage(["tls"])
+
+    assert set(coverage) == {"app.example.com"}
+    assert (coverage["app.example.com"].last_covered, coverage["app.example.com"].depth) == ("2026-10-01", "floor")

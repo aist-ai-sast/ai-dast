@@ -55,7 +55,10 @@ class RegisteredCheckSource:
     id: str
     purpose: str
     item: str
-    assets: tuple[str, ...]
+    #: Where the work was done; blank for work bound to no one place.
+    addresses: tuple[str, ...]
+    #: The declared asset the work was about, which its verdict carries.
+    asset: str
     skill: str
     #: Which of the target's source repositories the work was about. Travels beside `skill` because the
     #: two are one answer to "what did this check read": on a target naming several repositories a check
@@ -90,7 +93,8 @@ def registered_check_source(runs_dir, run_id, check_id, *, load_json=None):
                     id=row.id,
                     purpose=workflow_models_mod.JobPurpose.CHECK,
                     item=row.item,
-                    assets=(row.target,) if row.target else (),
+                    addresses=(row.target,) if row.target else (),
+                    asset=row.asset,
                     skill=row.skill,
                     repository=row.repository,
                     definition=asked.definition if asked is not None else ["plan", row.id, row.skill],
@@ -106,7 +110,8 @@ def registered_check_source(runs_dir, run_id, check_id, *, load_json=None):
                     id=job.job_id,
                     purpose=job.purpose,
                     item=job.objective,
-                    assets=tuple(job.scope),
+                    addresses=tuple(job.scope),
+                    asset=job.asset,
                     skill=job.skill,
                     repository=job.repository,
                     # The repository is part of the question once named — the same question about another
@@ -140,13 +145,17 @@ def memoizing_json_reader():
     return read
 
 
-def finding_key(source, target):
-    """Exact registered question across runs, distinct from the run-local result slot.
+def finding_key(source, asset, check_id, *, target_name):
+    """One registered question about one asset of one target, across runs and wherever the asset was reached.
+
+    A production re-test keeps a key of its own: it is a second verdict of the same run on that question, and what it
+    says of the finding is read from it by `check_result_models.production_answer`.
 
     No semantic equivalence is inferred. Changes to the question remain new findings until an
     operator explicitly reconciles them; sharing a source account never merges two questions.
     """
-    encoded = json.dumps([target, source.definition], ensure_ascii=False, separators=(",", ":"))
+    where = [target_name, asset, *(["production"] if check_result_models.is_production_validation(check_id) else [])]
+    encoded = json.dumps([where, source.definition], ensure_ascii=False, separators=(",", ":"))
     return "dast-finding-" + hashlib.sha256(encoded.encode()).hexdigest()
 
 
@@ -183,7 +192,7 @@ def owned_result_slots(runs_dir, run_id, job, *, results=None, load_json=None):
         source = registered_check_source(runs_dir, run_id, check_id, load_json=load_json)
         if source is None:
             continue
-        assets = [job.validation_asset] if validates_production(job) else list(source.assets)
+        assets = [job.validation_asset] if validates_production(job) else list(source.addresses)
         pairs.extend((check_id, asset) for asset in assets)
     return pairs
 
@@ -208,7 +217,7 @@ def registered_check_mismatch(source, *, asset, expected_assets=None):
     """Name how a verdict differs from its registered work, or return ``""``."""
     if source is None or source.purpose != workflow_models_mod.JobPurpose.CHECK:
         return RegisteredCheckMismatch.PURPOSE
-    owned_assets = source.assets if expected_assets is None else expected_assets
+    owned_assets = source.addresses if expected_assets is None else expected_assets
     assets = tuple(str(value) for value in (owned_assets or ()) if str(value))
     if assets and asset not in assets:
         return RegisteredCheckMismatch.TARGET

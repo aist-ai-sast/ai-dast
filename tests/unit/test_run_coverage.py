@@ -14,6 +14,7 @@ from pathlib import Path
 
 from dastlib import aist_export as aist_export_mod, host_run_spool as spool, observability, run_folder
 from dastlib.domain import plan_models as plan_models_mod
+from dastlib.domain.check_result_models import RecordedCheckResults
 from dastlib.gateway import stream_log as stream_log_mod
 from dastlib.observability import logs as logs_mod, metrics as metrics_mod
 from dastlib.registry import targets as targets_mod
@@ -29,15 +30,19 @@ _POOL = [f"h{index}.example.com" for index in range(17)]
 _REACHABLE = [{"name": "a.example.com"}, {"name": "b.example.com"}, {"name": "c.example.com"}]
 _PLANNED = [{"name": "a.example.com"}, {"name": "b.example.com"}]
 #: `b` was planned and analysed, `a` planned and not reached, `c` the agent picked up on its own.
-_CHECK_IDS = ["NET-b-example-com-network-services", "NET-c-example-com-network-services", "AUTH-1"]
+_VERDICTS = RecordedCheckResults.from_list([
+    {"check_id": "NET-b-example-com-network-services", "status": "safe", "asset": "b.example.com"},
+    {"check_id": "agent-41", "status": "vuln", "asset": "c.example.com"},
+    {"check_id": "AUTH-1", "status": "safe", "asset": ""},
+]).rows
 _RECORD = {
     "unit": "endpoint",
     "discovered": 17,
     "reachable": 3,
     "analysed": 2,
     "planned": 2,
-    "analysed_names": ["b-example-com", "c-example-com"],
-    "beyond_plan_names": ["c-example-com"],
+    "analysed_names": ["b.example.com", "c.example.com"],
+    "beyond_plan_names": ["c.example.com"],
 }
 
 
@@ -62,9 +67,9 @@ def _write_perimeter(workspace_dir, pool=True, view=True, ledger=True):
         )
 
 
-def _coverage_record(workspace_dir, check_ids=_CHECK_IDS):
+def _coverage_record(workspace_dir, verdicts=_VERDICTS):
     return scenarios_registry.resolve("network").coverage(
-        _network_spec(), workspace_dir=str(workspace_dir), check_ids=check_ids
+        _network_spec(), workspace_dir=str(workspace_dir), verdicts=verdicts
     )
 
 
@@ -80,16 +85,16 @@ def _write_run_state(runs_dir, run_id, coverage=None):
 
 def test_the_scenario_counts_the_perimeter_and_names_what_the_agent_added(tmp_path):
     """`analysed` is this run's verdicts, not the coverage ledger's history, and the surplus over the plan is
-    named separately — that is the "including any it decided to check" half of the question. A non-`NET-` id
-    belongs to no endpoint and must not inflate the count."""
+    named separately — that is the "including any it decided to check" half of the question. A verdict
+    about no endpoint must not inflate the count."""
     _write_perimeter(tmp_path)
 
     record = _coverage_record(tmp_path)
 
     assert (record.unit, record.discovered, record.reachable) == ("endpoint", 17, 3)
     assert (record.analysed, record.planned) == (2, 2)
-    assert record.analysed_names == ["b-example-com", "c-example-com"]
-    assert record.beyond_plan_names == ["c-example-com"]
+    assert record.analysed_names == ["b.example.com", "c.example.com"]
+    assert record.beyond_plan_names == ["c.example.com"]
 
 
 def test_a_run_that_died_before_recon_finished_still_reports_the_pool_it_found(tmp_path):
@@ -98,7 +103,7 @@ def test_a_run_that_died_before_recon_finished_still_reports_the_pool_it_found(t
     _write_perimeter(tmp_path, view=False, ledger=False)
 
     # No verdicts either: a run that never reached the waves recorded none.
-    record = _coverage_record(tmp_path, check_ids=())
+    record = _coverage_record(tmp_path, verdicts=())
 
     assert (record.discovered, record.reachable, record.analysed, record.planned) == (17, 0, 0, 0)
 
@@ -115,12 +120,12 @@ def test_the_export_envelope_and_its_copy_on_disk_carry_the_coverage(isolated_da
 
     # The envelope is what leaves the host, so the assertion is on the envelope's own key.
     assert errors == []
-    assert envelope["dast_run_metadata"]["coverage"]["analysed_names"] == ["b-example-com", "c-example-com"]
+    assert envelope["dast_run_metadata"]["coverage"]["analysed_names"] == ["b.example.com", "c.example.com"]
     assert metadata.coverage["unit"] == "endpoint"
     assert metadata.coverage["discovered"] == 17
     assert metadata.coverage["analysed"] == 2
-    assert metadata.coverage["analysed_names"] == ["b-example-com", "c-example-com"]
-    assert metadata.coverage["beyond_plan_names"] == ["c-example-com"]
+    assert metadata.coverage["analysed_names"] == ["b.example.com", "c.example.com"]
+    assert metadata.coverage["beyond_plan_names"] == ["c.example.com"]
 
 
 def test_the_metrics_endpoint_publishes_the_counts_and_never_a_name(isolated_dast, monkeypatch):
@@ -186,8 +191,8 @@ def test_the_integrator_log_line_reports_the_coverage_once_the_command_has_writt
 
     assert at_issue == ()
     assert "endpoint coverage: 17 discovered, 3 reachable, 2 analysed of 2 planned" in line
-    assert "b-example-com, c-example-com" in line
-    assert "beyond the plan: c-example-com" in line
+    assert "b.example.com, c.example.com" in line
+    assert "beyond the plan: c.example.com" in line
 
 
 def test_the_gateway_publishes_no_name_it_cannot_vouch_for():
@@ -266,9 +271,9 @@ def test_record_coverage_answers_the_operators_question_end_to_end(isolated_dast
         json.dump({"run_id": run_id, "target": "perimeter-demo"}, handle)
     with open(run_folder.check_results_file(runs_dir, run_id), "w") as handle:
         json.dump(
-            [{"check_id": f"NET-e{index}-example-com-network-services", "status": "safe"} for index in range(12)]
+            [{"check_id": f"NET-e{index}", "status": "safe", "asset": f"e{index}.example.com"} for index in range(12)]
             # An endpoint the run explicitly did not test is not a checked one.
-            + [{"check_id": "NET-e99-example-com-network-services", "status": "not-tested"}],
+            + [{"check_id": "NET-e99", "status": "not-tested", "asset": "e99.example.com"}],
             handle,
         )
 
@@ -290,8 +295,8 @@ def test_record_coverage_answers_the_operators_question_end_to_end(isolated_dast
     assert status == 0
     written = capsys.readouterr()
     assert "1700 discovered, 180 reachable, 12 analysed of 10 planned" in written.out
-    assert "e11-example-com" in written.out
-    assert "beyond the plan: e10-example-com, e11-example-com" in written.out
+    assert "e11.example.com" in written.out
+    assert "beyond the plan: e10.example.com, e11.example.com" in written.out
     # journald is where the requirement puts the names, so the record's own fields are asserted rather
     # than the fact that a record was emitted. `analysed_names=sorted(beyond_plan_names)` would pass
     # everything else in this file.
@@ -305,12 +310,12 @@ def test_record_coverage_answers_the_operators_question_end_to_end(isolated_dast
         180,
         12,
     )
-    assert len(record["analysed_names"]) == 12 and record["analysed_names"][0] == "e0-example-com"
-    assert record["beyond_plan_names"] == ["e10-example-com", "e11-example-com"]
+    assert len(record["analysed_names"]) == 12 and record["analysed_names"][0] == "e0.example.com"
+    assert record["beyond_plan_names"] == ["e10.example.com", "e11.example.com"]
     recorded = json.loads(Path(run_folder.run_state_file(runs_dir, run_id)).read_text())["coverage"]
     assert (recorded["discovered"], recorded["reachable"], recorded["analysed"]) == (1700, 180, 12)
     assert len(recorded["analysed_names"]) == 12
-    assert recorded["beyond_plan_names"] == ["e10-example-com", "e11-example-com"]
+    assert recorded["beyond_plan_names"] == ["e10.example.com", "e11.example.com"]
 
     # The metrics endpoint reads the state a command wrote, which is the join nothing else asserts: a
     # renamed key or stage publishes no samples on every real run and every other test stays green.
@@ -408,7 +413,7 @@ def test_a_scenario_that_counts_no_surface_reaches_none_of_the_consumers(isolate
     that there is no enumerable surface to be a fraction of. Every consumer then omits the section."""
     for scenario_type in ("blackbox", "source-driven"):
         scenario = scenarios_registry.resolve(scenario_type)
-        assert scenario.coverage(_network_spec(), workspace_dir=str(tmp_path), check_ids=_CHECK_IDS) is None
+        assert scenario.coverage(_network_spec(), workspace_dir=str(tmp_path), verdicts=_VERDICTS) is None
 
     runs_dir = isolated_dast.load_runtime().layout.runs_dir
     _write_run_state(runs_dir, "run-none")

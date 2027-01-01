@@ -7,6 +7,7 @@ import hashlib
 
 from dastlib import kernel as kernel_mod, run_folder
 from dastlib.domain import workflow_models as workflow_models_mod
+from dastlib.domain.check_result_models import PublishedCheckResult
 from dastlib.domain.run_phases import RunPhase
 from dastlib.domain.verdict_queues import may_owe, owes_work, related_subjects
 from dastlib.domain.workflow_models import (
@@ -24,6 +25,7 @@ from dastlib.domain.workflow_models import (
 )
 from dastlib.findings import check_publication as check_publication_mod
 from dastlib.registry import targets as targets_mod
+from dastlib.run import production as production_mod
 from dastlib.scenarios.base import AuditRequirement
 from dastlib.workflow import facts as facts_mod, result_identity
 from dastlib.workflow.errors import JobConflict, JobInvalid
@@ -135,7 +137,8 @@ def owed_queues(runs_dir, run_id, scenario, spec):
         # Minting work the run may not owe is recoverable — it settles as not applicable — while
         # dropping work it does owe is silent, so the unknown resolves toward owing it.
         return tuple(name for name in QUEUE_NAMES if name in of_this_run)
-    production = targets_mod.production_surface(spec, targets_mod.tested_addresses(runs_dir, run_id))
+    production = targets_mod.production_surface(
+        spec, production_mod.tested_addresses(runs_dir, run_id), production_mod.dependency_production(runs_dir, run_id))
     return tuple(
         name for name, queue in _QUEUE_JOBS.items()
         if name in of_this_run and may_owe(name, production=production)
@@ -376,10 +379,13 @@ class QueueUpdater:
         required_outputs = [*queue.required_outputs]
         if request.report_tracker_required and agent_contract == AgentContractName.REPORT:
             required_outputs.append(RequiredOutput.TRACKER_RECORD_INPUTS)
-        validation_asset = self._validation_asset(run_id, queue_name, target)
+        verdict = results.select(verdict_id=source_verdict_id) if source_verdict_id else None
+        validation_asset = self._validation_asset(
+            # An operator may queue work by its name alone, which a target of one asset can still address.
+            run_id, queue_name, verdict or PublishedCheckResult(target=target))
         if validation_asset is None:
             return None
-        verdict = results.select(verdict_id=source_verdict_id) if source_verdict_id else None
+        asset = verdict.asset if verdict else ""
         return WorkflowJob(
             job_id=job_id,
             agent_contract=agent_contract,
@@ -396,15 +402,16 @@ class QueueUpdater:
             source_verdict_id=source_verdict_id,
             raised_for=related_subjects(queue_name, results, verdict) if verdict is not None else {},
             scope=[target] if target else [],
+            asset=asset,
             validation_asset=validation_asset,
             concurrency_key=value,
             updated_at=self.now(),
             **facts_mod.authority(
-                self.runs_dir, run_id, validation_asset=validation_asset,
+                self.runs_dir, run_id, validation_asset=validation_asset, asset=asset,
             ).job_fields(),
         )
 
-    def _validation_asset(self, run_id, queue_name, target):
+    def _validation_asset(self, run_id, queue_name, finding):
         """The production asset this prodval job validates against, refused rather than guessed.
 
         Minting stamps the asset into durable job state, so this reads the armed spec through the
@@ -414,17 +421,17 @@ class QueueUpdater:
         if queue_name != DerivedQueueName.PRODVAL:
             return ""
         try:
-            production = targets_mod.production_surface_for_run(self.runs_dir, run_id)
-        except targets_mod.ArmedSpecUnreadable as error:
+            production = production_mod.production_surface_for_run(self.runs_dir, run_id)
+        except production_mod.ArmedSpecUnreadable as error:
             raise JobInvalid(f"PRODVAL work cannot be addressed: {error}") from error
         if not production:
             raise JobInvalid("PRODVAL work needs a controlled-write production asset in the run's armed target spec")
-        if target and production.holds(target):
+        if production.holds(finding):
             return None
-        validation_asset = production.counterpart(target)
+        validation_asset = production.counterpart(finding)
         if not validation_asset:
             raise JobInvalid(
-                f"PRODVAL work for {target!r} has no production counterpart: its asset has no address on the "
+                f"PRODVAL work for {finding.target!r} has no production counterpart: its asset has no address on the "
                 "controlled-write tier"
             )
         return validation_asset

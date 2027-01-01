@@ -84,7 +84,7 @@ def prepare_scope_and_jobs(store, layout, run_id, job, result):
     for declared in result.new_jobs:
         candidate = agent_check_admission_mod.proposed_check(
             store, parent_job_id=job.job_id, objective=declared.objective, skill=declared.skill,
-            scope=declared.scope, inputs=declared.inputs, repository=declared.repository,
+            scope=declared.scope, inputs=declared.inputs, asset=declared.asset, repository=declared.repository,
         )
         # Only what this result proved. The store adds the armed surface and the accepted relations for
         # itself; handing it the whole engagement pool would let a child job scope a pool host for which
@@ -120,7 +120,7 @@ def _retained_rejections(store, job, result):
     """The child proposals the result's own validation already refused, retained for the operator."""
     for raw, reason in result.rejected_new_jobs:
         authored = raw if isinstance(raw, dict) else {}
-        texts = {key: value for key in ("objective", "skill", "repository")
+        texts = {key: value for key in ("objective", "skill", "asset", "repository")
                  if isinstance(value := authored.get(key), str)}
         lists = {key: value for key in ("scope", "inputs")
                  if isinstance(value := authored.get(key), list) and all(isinstance(item, str) for item in value)}
@@ -128,7 +128,7 @@ def _retained_rejections(store, job, result):
             parent_job_id=job.job_id,
             objective=texts.get("objective", "Invalid child proposal requires operator correction"),
             skill=texts.get("skill", ""), scope=lists.get("scope", ()), inputs=lists.get("inputs", ()),
-            repository=texts.get("repository", ""),
+            asset=texts.get("asset", ""), repository=texts.get("repository", ""),
         )
         candidate.job_id = store.agent_job_id({"parent_job_id": job.job_id, "raw_proposal": raw})
         yield RejectedProposal(

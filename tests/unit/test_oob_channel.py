@@ -10,7 +10,6 @@ formats; the argv assertion protects the resume and payload-store contract.
 """
 
 import json
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -357,22 +356,3 @@ def test_a_job_id_that_could_leave_its_directory_is_refused(run):
     with pytest.raises(oob_mod.OobError):
         oob_mod.channel_dir(_address(run, "row-floor-A/B"))
 
-
-def test_a_refusal_is_kept_when_other_commands_of_the_job_reach_the_channel_at_once(run):
-    """A lost refusal lets a `safe` stand on a poll that never answered."""
-    address = _address(run)
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        list(pool.map(lambda number: oob_mod.record_reach(address, "poll", refused=number == 0), range(64)))
-
-    assert oob_mod.refused(address)
-    assert len(json.loads(Path(oob_mod.reached_file(address)).read_text())["reaches"]) == 64
-
-
-def test_a_damaged_record_of_visits_is_not_read_as_a_job_that_never_needed_its_channel(run):
-    address = _address(run)
-    oob_mod.record_reach(address, "poll", refused=True)
-    record = Path(oob_mod.reached_file(address))
-    record.write_text(record.read_text()[:-20])
-
-    with pytest.raises(oob_mod.OobError, match="cannot be read"):
-        oob_mod.reached(address)

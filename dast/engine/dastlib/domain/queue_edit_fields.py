@@ -73,6 +73,11 @@ REPOSITORY = EditField(
     max_length=_max_length(QueueEdit, "repository"),
     help="The source repository this check reads, one of those this target declares.",
 )
+ASSET = EditField(
+    "asset",
+    type="enum",
+    help="The part of the target this check is about. Its finding keeps the name when the address changes.",
+)
 #: Shown, never submitted: these are the sources the work was addressed to, and nothing revalidates
 #: a replacement, so repointing them from the queue would change what a session is handed unchecked.
 INPUTS = EditField(
@@ -98,10 +103,10 @@ COMMENT = EditField(
 
 #: The fields whose admissible values the run resolves. A field added here without a source in
 #: `queue_projection.enum_values` is refused there rather than published with an empty option list.
-ENUM_FIELDS = (SKILL, SCOPE, REPOSITORY)
+ENUM_FIELDS = (SKILL, SCOPE, ASSET, REPOSITORY)
 
 _BOUND_FIELDS = (OPERATOR_NOTE,)
-_CHECK_FIELDS = (OBJECTIVE, SKILL, REPOSITORY, SCOPE, INPUTS, OPERATOR_NOTE)
+_CHECK_FIELDS = (OBJECTIVE, SKILL, REPOSITORY, SCOPE, ASSET, INPUTS, OPERATOR_NOTE)
 _UNBOUND_FIELDS = (OBJECTIVE, SCOPE, INPUTS, OPERATOR_NOTE)
 
 
@@ -110,7 +115,7 @@ def editable_fields(job) -> tuple[EditField, ...]:
 
     Work the run is bound to — a plan row it must be able to claim coverage of, or the verdict a
     verification derives from — takes context only: changing its assignment would let the run report
-    a row it did not execute. `skill` and `repository` belong to a check, the one purpose that resolves
+    a row it did not execute. `skill`, `asset` and `repository` belong to a check, the one purpose that resolves
     a methodology and binds a source checkout.
     """
     if job.plan_rows or job.source_verdict_id:

@@ -136,16 +136,17 @@ def record_coverage(run_id, *, runs_dir, load_spec, operator_workspace_dir):
         return None
     scenario = scenarios_registry.scenario_for(target_spec)
     # Refusing: what is measured here is written into the run state as this run's coverage.
-    check_ids = check_publication.recorded_results(runs_dir, run_id).analysed_check_ids()
+    results = check_publication.recorded_results(runs_dir, run_id)
     plan = plan_models_mod.CheckPlan.model_validate(
         lifecycle_mod.load_json(run_folder.check_plan_file(runs_dir, run_id), {})
     )
-    record = scenario.coverage(target_spec, workspace_dir=operator_workspace_dir, check_ids=check_ids, plan=plan)
+    record = scenario.coverage(
+        target_spec, workspace_dir=operator_workspace_dir, verdicts=results.analysed(), plan=plan)
 
     def change(run_state):
         if record is not None:
             run_state.coverage = record
-        run_state.coverage_counted = list(check_ids)
+        run_state.coverage_counted = list(results.analysed_check_ids())
 
     run_state_store_mod.change_run_state(runs_dir, run_id, change)
     return COUNTS_NO_SURFACE if record is None else record

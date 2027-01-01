@@ -67,22 +67,6 @@ def test_projection_validation_accepts_the_publishable_shape_and_names_each_inva
             assert any(fragment in error for error in errors), (fragment, errors)
 
 
-def test_unique_id_from_tool_excludes_run_id_for_cross_run_dedup(isolated_dast):
-    aist_export = aist_export_mod
-    # Re-recording the exact item through different registered work must not duplicate the AIST finding.
-    a = aist_export.unique_id_from_tool(
-        "AUTHZ-bookmark", "Read of another sample user's bookmark label", "api.example.test")
-    b = aist_export.unique_id_from_tool(
-        "AGENT-follow-up", "Read of another sample user's bookmark label", "api.example.test")
-    assert a == b
-    assert a != aist_export.unique_id_from_tool(
-        "AUTHZ-bookmark", "A different finding", "api.example.test")
-    assert a != aist_export.unique_id_from_tool(
-        "AUTHZ-bookmark", "Read of another sample user's bookmark label", "admin.example.test")
-    with pytest.raises(ValueError, match="check_id must be nonblank"):
-        aist_export.unique_id_from_tool("", "Some finding", "api.example.test")
-
-
 def _write_curated_report(
     isolated_dast, program, run_id, item, inconclusive=False, *, asset="", payload=None,
 ):
@@ -135,7 +119,7 @@ def test_assemble_finding_renders_text_fields_and_tags(isolated_dast):
         ],
     }
     finding, errors = aist_export.assemble_finding(
-        projection["findings"][0],
+        projection["findings"][0], finding_key="dast-finding-bookmark",
     )
     assert errors == []
     # The references are the author's own: a link to the engine's internal report host is not added.
@@ -155,8 +139,7 @@ def test_assemble_finding_renders_text_fields_and_tags(isolated_dast):
     assert finding["dynamic_finding"] is True
     # tags: always "dast" plus the production verdict, never the program name or a free-text marker.
     assert finding["tags"] == ["dast", "prod-vulnerable"]
-    assert finding["unique_id_from_tool"] == aist_export.unique_id_from_tool(
-        "another-registered-check", "Cross-tenant BOLA", "api.example.test")
+    assert finding["unique_id_from_tool"] == "dast-finding-bookmark"
     # AIST's canonical dedupe reads vuln_id_from_tool (a DIFFERENT field) as its cross-run
     # matching key — same value as unique_id_from_tool, since DAST has no separate rule id.
     assert finding["vuln_id_from_tool"] == finding["unique_id_from_tool"]
@@ -286,6 +269,7 @@ def test_same_item_on_two_assets_keeps_two_reports_and_two_aist_findings(isolate
             "item": item,
             "target": asset,
             "check_id": f"BOLA-{index}",
+            "finding_key": f"dast-finding-{index}",
         }
         for index, asset in enumerate(assets, start=1)
     ]), encoding="utf-8")
@@ -727,6 +711,7 @@ def test_a_value_the_platform_cannot_store_excludes_only_its_own_finding_and_aut
             "check_id": "CHECK",
             "item": item,
             "target": asset,
+            "finding_key": f"dast-finding-{asset}",
         }
         for item, asset in (("Storable finding", "api.example.test"), ("Unstorable finding", "sso.example.test"))
     ]), encoding="utf-8")
@@ -1005,7 +990,7 @@ def two_repository_run(isolated_dast):
     # A follow-up an agent proposed, registered as ledger work rather than a plan row, naming its repository.
     follow_up = ("agent-follow-up", "portal", "Toy preview trusts a client-supplied owner")
     completed_check_job(
-        run_dir.parent, "run-two-repos", check_id=follow_up[0], asset="test1.example.test", item=follow_up[2],
+        run_dir.parent, "run-two-repos", check_id=follow_up[0], address="test1.example.test", item=follow_up[2],
         skill="source-review", origin="agent", repository=follow_up[1],
     )
     verdicts = {**rows, follow_up[0]: follow_up[1:]}

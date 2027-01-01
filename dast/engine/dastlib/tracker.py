@@ -20,7 +20,7 @@ from dastlib.domain import host_scope as host_scope_mod
 from dastlib.domain.artifact_models import TrackerSyncStatus as _SYNC
 from dastlib.domain.resolved_target_models import ResolvedTarget
 from dastlib.registry.spec_models import TrackerAssets, TrackerQuery
-from dastlib.run import scoped_assets as scoped_assets_mod
+from dastlib.run import resolved_target as resolved_target_mod, scoped_assets as scoped_assets_mod
 
 #: Issue-tracker paging, used when the organisation states none. Named rather than written at the use
 #: site so an organisation file and a test read the engine's number instead of restating it.
@@ -347,8 +347,7 @@ def cmd_tracker_sync(
 
     run_dir = run_folder.run_dir(runs_dir, args.run_id)
     armed = run_folder.armed_target_spec(runs_dir, args.run_id) or {}
-    resolved = ResolvedTarget.model_validate(
-        kernel_mod.jload(run_folder.resolved_target_file(runs_dir, args.run_id), {}))
+    resolved = resolved_target_mod.of_run(runs_dir, args.run_id)
     tracker = armed.get("tracker")
     if not os.path.isdir(run_dir) or not isinstance(tracker, dict) or not tracker.get("enabled"):
         print(f"tracker-sync: run {args.run_id!r} has no enabled armed target tracker", file=sys.stderr)

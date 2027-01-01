@@ -266,7 +266,6 @@ def _degrade_or_raise(context, gate, detail):
     raise GateRequest(gate.name, detail=detail)
 
 
-
 def phases():
     """This scenario's additions to the shared phases, each naming the phase it adds to and where it is stated."""
     return (
@@ -382,12 +381,9 @@ def audit_requirements():
     )
 
 
-finding_assets = fixed_host_mod.finding_assets
-
-
-def coverage(spec, *, workspace_dir, check_ids=(), plan=None):
+def coverage(spec, *, workspace_dir, verdicts=(), plan=None):
     """Coverage of the assets this run's plan addressed."""
-    return fixed_host_mod.coverage(spec, workspace_dir=workspace_dir, check_ids=check_ids, plan=plan)
+    return fixed_host_mod.coverage(spec, workspace_dir=workspace_dir, verdicts=verdicts, plan=plan)
 
 
 def read_boundary(_layout):

@@ -9,8 +9,6 @@ from dastlib.findings import (
     run_insights as run_insights_mod,
 )
 
-from tests.conftest import network_services_spec, write_asset_pool
-
 
 def _write_check_results_fixture(isolated_dast, run_id, check_results):
     run_dir = isolated_dast.history_dir / "runs" / run_id
@@ -295,24 +293,6 @@ def test_option_equals_item_matches_the_recording_agent():
     )
 
     assert agent_attribution_mod.verdict_agent_seqs("Broken auth chain", payload) == [3, 4]
-
-
-def test_only_the_scenario_decides_which_asset_a_verdict_names(tmp_path):
-    """The asset comes from the target's own scenario, so a scenario that places none gets none.
-
-    A scenario answering `""` for every row is saying its verdicts name a component rather than a host.
-    """
-    write_asset_pool(tmp_path, ["alias.example.invalid"])
-    rows = [("https://alias.example.invalid:8443/admin", ""), ("some-component", "")]
-
-    placed = agent_attribution_mod.verdict_assets(
-        rows, target_spec=network_services_spec(name="net-probe"), workspace_dir=str(tmp_path)
-    )
-    unplaced = agent_attribution_mod.verdict_assets(rows, target_spec=None, workspace_dir=str(tmp_path))
-
-    # The URL reduces to its pooled host through the pool's own normaliser; the component names no asset.
-    assert placed == {("https://alias.example.invalid:8443/admin", ""): "alias.example.invalid"}
-    assert unplaced == {}
 
 
 def test_a_verdicts_evidence_is_the_probes_of_the_latest_job_that_recorded_it_and_probed():

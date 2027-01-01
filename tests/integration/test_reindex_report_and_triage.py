@@ -169,7 +169,7 @@ def test_analysis_and_decision_artifacts_flow_through_reindex_plan_and_report(is
         ],
         prioritized_checks=[
             analysis_models.PrioritizedCheck(
-                target=TARGET, skill="xss", scope="toy label preview", rationale="new HTML output"),
+                asset="app", skill="xss", scope="toy label preview", rationale="new HTML output"),
         ],
     )
     analysis_file = isolated_dast.root / "analysis.json"
@@ -199,7 +199,7 @@ def test_analysis_and_decision_artifacts_flow_through_reindex_plan_and_report(is
     assert "run report ->" in report.stdout
     assert code_changes == [
         ("medium", "demo_bookmarks.py"), ("medium", "demo_labels.py:preview"), ("low", "demo_palette.py")]
-    assert prioritized == [("toy label preview", f"test:{TARGET}", "new HTML output", "xss")]
+    assert prioritized == [("toy label preview", "test:app", "new HTML output", "xss")]
     assert len(plan["change_driven"]) == 1
     assert plan["change_driven"][0]["from"] == "change-analysis"
     assert decision_rows == [(BOOKMARK_ITEM, "vuln", 3)]
@@ -211,7 +211,7 @@ def test_analysis_and_decision_artifacts_flow_through_reindex_plan_and_report(is
     assert "run report ->" in analysed_report.stdout
     reported = analysed_run_json["changed"]["analysis"]
     assert "toy catalog" in reported["summary"]
-    assert [row["target"] for row in reported["prioritized_checks"]] == [TARGET]
+    assert [row["asset"] for row in reported["prioritized_checks"]] == ["app"]
     # And a run with no analysis at all carries an empty block rather than one padded with the keys an analysis
     # would have had — a padded block reads as an analysis that found nothing, which is a different statement.
     assert run_json["changed"]["analysis"] == {}

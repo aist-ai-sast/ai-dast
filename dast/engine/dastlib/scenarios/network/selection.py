@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from dastlib.domain.plan_models import PlanSection
 from dastlib.scenarios.network import assets as assets_mod, models as models_mod
 
 
@@ -46,11 +47,13 @@ class PerimeterAssetRepository:
 
     def coverage(self, skills) -> dict[str, assets_mod.AssetCoverage]:
         rows = self.connection.execute(
-            "SELECT cr.check_id, MAX(r.run_date) FROM check_results cr JOIN runs r ON cr.run_id=r.run_id "
-            "WHERE r.target=? AND cr.check_id LIKE 'NET-%' GROUP BY cr.check_id",
-            (self.target,),
+            "SELECT cr.asset, cr.check_id, MAX(r.run_date), MAX(COALESCE(p.section, '')=?) "
+            "FROM check_results cr JOIN runs r ON cr.run_id=r.run_id "
+            "LEFT JOIN plan_rows p ON p.run_id=cr.run_id AND p.row_id=cr.check_id "
+            "WHERE r.target=? AND cr.asset != '' AND COALESCE(p.section, '') != ? GROUP BY cr.asset, cr.check_id",
+            (PlanSection.FLOOR, self.target, PlanSection.RETEST),
         ).fetchall()
-        return assets_mod.coverage_from_check_ids(rows, skills)
+        return assets_mod.coverage_by_asset(rows, max(len(skills), 1))
 
     def reconcile(self, endpoints, run_date: str) -> tuple[list[SelectionCandidate], PoolDelta]:
         known = {

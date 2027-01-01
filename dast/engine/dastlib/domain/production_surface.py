@@ -16,79 +16,77 @@ def _host(value) -> str:
 class ProductionSurface:
     """The controlled-write tier's address of each asset, and the addresses the run itself tested.
 
-    A finding's production counterpart is the production address of the asset its target belongs to:
-    the asset whose tested address is that host or a host below it. A run that tested one asset owns every
-    target it reached, so its one production address answers for all of them.
+    A finding's production counterpart is the production address of the asset it is about, by name: a part of the
+    target, or a dependency, whose own target declares where its production is. A finding that names no asset is
+    about the only part the run tested.
     """
 
     addresses: Mapping[str, str] = field(default_factory=dict)
     tested: Mapping[str, str] = field(default_factory=dict)
+    #: The production address of each dependency that has one.
+    dependencies: Mapping[str, str] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return bool(self.addresses)
 
-    def holds(self, target) -> bool:
-        """Whether `target` is itself on production, so its verdict already is a production verdict.
+    def holds(self, finding) -> bool:
+        """Whether `finding` was made on production itself, so its verdict already is a production verdict.
 
-        A target is on production when it is on a production address's origin (host and port); on the host
+        It was when every asset the run tested was at its production address, whatever else the finding is about;
+        when its target is on a production address's origin (host and port); on the host
         of an asset this run tested at its production address, on any port or scheme, since the run tested
-        production there; or when it belongs to such an asset. A host merely below a production domain is
+        production there; or when it is about such an asset. A host merely below a production domain is
         not: a stand is routinely addressed under the production apex, or on another port of an apex the run
         did not test.
         """
+        target = finding.target
         host = _host(target)
         if not host:
             return False
-        if any(host_scope_mod.same_origin(target, address) for address in self.addresses.values()):
+        declared = (*self.addresses.values(), *self.dependencies.values())
+        if any(host_scope_mod.same_origin(target, address) for address in declared):
             return True
         on_production = self._tested_on_production()
+        if on_production and len(on_production) == len(self.tested):
+            return True
         return any(host == _host(self.tested[asset]) for asset in on_production) or (
-            self.asset_of(target) in on_production)
+            self._asset_of(finding) in on_production)
 
     def _tested_on_production(self) -> tuple[str, ...]:
         """The assets this run tested at their production address."""
         return tuple(asset for asset, tested in self.tested.items()
                      if asset in self.addresses and host_scope_mod.same_origin(tested, self.addresses[asset]))
 
-    def asset_of(self, target) -> str:
-        """The asset a tested `target` belongs to (`host_scope.owning_key`), or `""` when none owns it.
+    def _asset_of(self, finding) -> str:
+        """The asset `finding` is about: the one its work named, else the only one this run tested."""
+        return finding.asset or (next(iter(self.tested)) if len(self.tested) == 1 else "")
 
-        A run that tested one asset owns every target it reached, related hosts included.
-        """
-        owner = host_scope_mod.owning_key(target, self.tested)
-        if not owner and len(self.tested) == 1:
-            return next(iter(self.tested))
-        return owner
-
-    def unvalidated_reason(self, target) -> str:
-        """Why a finding on `target` is prod-not-validated without a cross-validation, or `""` when it owes
+    def unvalidated_reason(self, finding) -> str:
+        """Why `finding` is prod-not-validated without a cross-validation, or `""` when it owes
         one, already stands on production, or the run declares no production tier.
 
-        Production runs only some components, so a finding on one it lacks has nothing there to re-test; and
-        a host no asset this run tested owns has no production counterpart at all.
+        A finding on an asset with no declared production address has nowhere to be re-tested; and one about no
+        single asset has no production counterpart at all.
         """
-        if not self or self.holds(target) or self.owes_validation(target):
+        if not self or self.holds(finding) or self.owes_validation(finding):
             return ""
-        asset = self.asset_of(target)
-        if asset:
-            return f"production runs no {asset!r}, so there is nothing there to re-test this finding on"
-        return "no asset this run tested owns this host, so production has no counterpart to re-test it on"
+        if asset := self._asset_of(finding):
+            return f"no production address is declared for {asset!r}, so there is nowhere to re-test this finding"
+        return "the check is about no single asset of the target, so production has no counterpart to re-test it on"
 
-    def owes_validation(self, target) -> bool:
-        """Whether a finding on `target` owes a production cross-validation: production is not where it
+    def owes_validation(self, finding) -> bool:
+        """Whether `finding` owes a production cross-validation: production is not where it
         was found, and production carries its component. A component production does not carry has nothing
         there to validate, so its finding is prod-not-validated rather than owed."""
-        return bool(self) and not self.holds(target) and bool(self.counterpart(target))
+        return bool(self) and not self.holds(finding) and bool(self.counterpart(finding))
 
     def may_owe_validation(self) -> bool:
         """Whether any finding of this run could owe one: false once every asset it tested has been tested on
-        production, or has no production address.
-
-        Decided by asset: a tested address two assets share names neither, while a finding below it may name one.
+        production, or when neither those left nor a dependency has a production address.
         """
-        on_production = self._tested_on_production()
-        return bool(self) and (not self.tested or any(
-            self.addresses.get(asset) and asset not in on_production for asset in self.tested))
+        elsewhere = [asset for asset in self.tested if asset not in self._tested_on_production()]
+        return bool(self) and (not self.tested or bool(elsewhere) and bool(
+            self.dependencies or any(self.addresses.get(asset) for asset in elsewhere)))
 
     def _untested_sole_address(self) -> str:
         """The one production address of a run that recorded no tested asset, which answers for everything."""
@@ -96,10 +94,13 @@ class ProductionSurface:
 
     def counterparts(self) -> tuple[str, ...]:
         """Every production address a finding of this run can be cross-validated at, in declaration order."""
-        if sole := self._untested_sole_address():
-            return (sole,)
-        return tuple(str(self.addresses[asset]) for asset in self.tested if self.addresses.get(asset))
+        own = (sole,) if (sole := self._untested_sole_address()) else tuple(
+            str(self.addresses[asset]) for asset in self.tested if self.addresses.get(asset))
+        return tuple(dict.fromkeys((*own, *self.dependencies.values())))
 
-    def counterpart(self, target) -> str:
-        """The production address a finding on `target` is cross-validated at, or `""` when it has none."""
-        return self._untested_sole_address() or str(self.addresses.get(self.asset_of(target)) or "")
+    def counterpart(self, finding) -> str:
+        """The production address `finding` is cross-validated at, or `""` when it has none."""
+        asset = self._asset_of(finding)
+        if not asset:
+            return self._untested_sole_address()
+        return str(self.addresses.get(asset) or self.dependencies.get(asset) or "")

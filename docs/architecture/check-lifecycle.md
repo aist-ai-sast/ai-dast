@@ -68,7 +68,7 @@ When a check proves a separate question worth asking, the session hands it back 
 it itself:
 
 ```json
-{"objective": "Does MFA survive a password change?", "skill": "auth",
+{"objective": "Does MFA survive a password change?", "skill": "auth", "asset": "web",
  "scope": ["https://qa.example"], "inputs": ["AUTH-7", "account:admin@qa"]}
 ```
 

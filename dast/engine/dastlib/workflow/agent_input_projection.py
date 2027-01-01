@@ -15,6 +15,7 @@ from dastlib import (
 from dastlib.domain import (
     check_result_models,
     finding_models as finding_models_mod,
+    host_scope as host_scope_mod,
     plan_models,
     queue_review_models,
     resolved_target_models,
@@ -25,6 +26,7 @@ from dastlib.domain.workflow_models import JobLedger
 from dastlib.findings import check_publication
 from dastlib.registry import targets as targets_mod
 from dastlib.run import (
+    production as production_mod,
     repair as repair_mod,
     teardown as teardown_mod,
 )
@@ -240,7 +242,7 @@ def project_check(p, job):
                 "an agent-authored check needs source references, one scope asset and a skill; "
                 f"got inputs={list(job.inputs)!r} scope={list(job.scope)!r} skill={job.skill!r}"
             )
-        assignment = {"child_item": {"item": job.objective, "skill": job.skill, "asset": job.scope[0]}}
+        assignment = {"child_item": {"item": job.objective, "skill": job.skill, "asset": job.asset}}
         skills = (job.skill,)
         targets = job.check_targets([])
         repository = job.repository
@@ -320,7 +322,9 @@ def project_retest(p, job):
             prepared_resources=_prepared_for_checks(_runbook(p)),
             finding=report or {"title": row.item},
             addresses=tuple(retested.subject.addresses),
-            production=_production_context(p),
+            asset=row.asset,
+            served_at="" if retested.subject.addresses else retested.served_at,
+            production=_production_context(p, retested),
             note=retested.subject.note,
             callback=p.callback,
             original=_original_evidence(p.of_run(row.source_run), verdict) if verdict else None,
@@ -328,12 +332,20 @@ def project_retest(p, job):
     )
 
 
-def _production_context(p):
-    """Production's own addresses and accounts, from their one owner."""
-    tier = targets_mod.production_environment(p.target_spec)[0]
-    if tier in ("", facts_mod.job_target(p.runs_dir, p.run_id).tier):
+def _production_context(p, retested):
+    """Production's own addresses and accounts for a re-tested finding, from their one owner; None when what it is
+    about has no production, or the run's own environment is production and the finding is re-tested there."""
+    tier, asset = targets_mod.production_environment(p.target_spec)[0], retested.row.asset
+    surface = production_mod.production_surface_for_run(p.runs_dir, p.run_id)
+    counterpart = surface.counterpart(retested.row)
+    if not tier or (asset and not counterpart):
         return None
-    production = targets_mod.production_target_for_run(p.runs_dir, p.run_id)
+    on_production = any(
+        host_scope_mod.same_origin(address, place)
+        for address in ((counterpart,) if counterpart else surface.addresses.values()) for place in retested.addresses)
+    if on_production and tier == facts_mod.job_target(p.runs_dir, p.run_id).tier:
+        return None
+    production = production_mod.production_target_for_run(p.runs_dir, p.run_id, asset)
     return ProductionContext(
         addresses=dict(production.addresses),
         auth_methods=tuple(method.model_dump(mode="json") for method in production.auth_methods),
@@ -523,8 +535,8 @@ def project_report(p, job):
 
 def _production_surface(p):
     try:
-        return targets_mod.production_surface_for_run(p.runs_dir, p.run_id)
-    except targets_mod.ArmedSpecUnreadable as error:
+        return production_mod.production_surface_for_run(p.runs_dir, p.run_id)
+    except production_mod.ArmedSpecUnreadable as error:
         raise AgentInputBuildError(str(error)) from error
 
 
@@ -610,6 +622,7 @@ def project_queue_review(p, job):
         questions=tuple(
             ReviewQuestion(
                 question=row.proposal.job_id, proposed_by=row.proposal.parent_job_id, skill=row.proposal.skill,
+                asset=row.proposal.asset,
                 scope=tuple(row.proposal.scope), objective=row.proposal.objective, inputs=tuple(row.proposal.inputs),
                 earlier_review=EarlierReview(
                     grounds=row.review.grounds, obstacle=row.review.obstacle, reason=row.review.reason,

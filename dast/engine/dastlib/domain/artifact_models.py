@@ -5,8 +5,19 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, AliasChoices, BeforeValidator, Field, StrictInt, WithJsonSchema, model_validator
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationInfo,
+    WithJsonSchema,
+    model_validator,
+)
 
+from dastlib.domain.answer_facts import CheckAsset, answer_facts, require_asset_at
 from dastlib.domain.authorship import stated_by
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.domain_base import (
@@ -132,7 +143,9 @@ RecordedLeadStatus = Annotated[
 
 
 #: What a proposed check's scope is, for every answer that proposes one.
-CHECK_SCOPE = "The one host or URL the check works on: an asset's address, not its id, and a route with its host."
+CHECK_SCOPE = (
+    "The one host or URL the check works on: an asset's address, not its id, and a route with its host and without "
+    "a method before it.")
 
 
 #: Which check it names, for the same answers.
@@ -145,10 +158,16 @@ class DiscoveryCheck(Evidenced):
     check_id: stated_by(Text) = ""
     skill: Text = Field(default="", description=CHECK_SKILL)
     scope: Text = Field(default="", description=CHECK_SCOPE)
+    asset: CheckAsset = ""
     repository: Text = Field(
         default="", description="The one of `target.source_repositories` a source-reading lead reads.",
     )
     reason: Text = ""
+
+    @model_validator(mode="after")
+    def _is_about_what_it_works_on(self, info: ValidationInfo):
+        require_asset_at(answer_facts(info), self.asset, self.scope)
+        return self
 
 
 class DiscoveryCandidate(ArtifactModel):
@@ -229,16 +248,20 @@ def _fingerprint_rows(value: Any) -> Any:
 
 
 class DiscoveryVersionFingerprint(Evidenced):
-    #: One version this run established. `asset` names which endpoint it was read from, and is blank for a
-    #: run with a single host; `how` is the measurement that established it.
+    #: One version this run established; `how` is the measurement that established it.
     component: Text = _named_by("component", "product", fallback="component")
     version: Text = ""
-    asset: Text = ""
+    asset: Text = Field(
+        default="", description="Where the version was read: the part's key in `target.resolved.addresses`, the "
+        "dependency's name, or the host. Blank when the target has one address.")
     revision: Text = ""
     how: Text = _named_by("how", "evidence", fallback="")
 
 
 class DiscoveryArtifact(ArtifactModel):
+    # Offered to the author only: an answer that leaves its questions out cannot be told from one that has none.
+    model_config = ConfigDict(json_schema_extra={"required": ["new_checks"]})
+
     #: The versions this run established, one row each. A pool scenario establishes one per asset, so this is a
     #: sequence rather than a component-keyed mapping — which silently held nothing for a run that wrote rows.
     version_fingerprints: Annotated[Rows[DiscoveryVersionFingerprint], BeforeValidator(_fingerprint_rows)] = []
@@ -317,6 +340,10 @@ RecordedDisposition = Annotated[
 
 class CleanupRow(ArtifactModel):
     """The outcome of closing one resource. What the resource is stays in the run's runbook."""
+
+    # Offered to the author only, as `CloseResult` asks it of a completed close: stated in the schema, a missing
+    # outcome is corrected at once and spends no refusal.
+    model_config = ConfigDict(json_schema_extra={"required": ["resource", "outcome"]})
 
     resource: Text = Field(default="", description="The key the packet's `resources` row names it by.")
     ownership_verified: Flag = Field(

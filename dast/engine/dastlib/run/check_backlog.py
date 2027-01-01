@@ -11,13 +11,12 @@ text that reaches the durable backup like any other stored finding text.
 
 import hashlib
 import json
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
 from dastlib import kernel, run_folder
 from dastlib.domain import run_phases
-from dastlib.domain.check_result_models import AUDITED_STATUS_SQL, VERDICT_STATUSES
 from dastlib.domain.integration_context import IntegrationContext
 from dastlib.domain.queue_control_models import HandoffState, QueueHandoff
 from dastlib.domain.queue_review_models import QuestionHistory
@@ -40,79 +39,6 @@ class LeadOrigin(StrEnum):
     OPERATOR_DELAY = "operator-delay"
     #: A proposed check the run had no room for: a later run reviews it among its own questions.
     QUESTION = "question"
-
-
-#: The verdicts that mean a drained lead was actually TESTED, so its backlog row is reconciled out
-#: rather than carried again: the statuses that are a verdict. A lead that came back `not-tested` was not
-#: tested, so the backlog keeps it for a later run — which is the carry-forward this table exists for.
-_SETTLED_VERDICTS = VERDICT_STATUSES
-
-
-@dataclass(frozen=True)
-class BacklogRow:
-    """One lead an earlier engine carried without its work order. This engine only
-    reads the shape: `_leads_without_work_order` makes each an offer like any other."""
-
-    target: str
-    check_id: str
-    item: str = ""
-    skill: str = ""
-    scope: str = ""
-    rationale: str = ""
-    origin: str = ""
-    source_run: str = ""
-    created_at: str = ""
-    #: The declared source repository a lead that reads source is about.
-    repository: str = ""
-
-
-#: The backlog columns a `BacklogRow` is read from — its own field names, so a field added to the row is
-#: selected by name rather than shifting every later column by position.
-_BACKLOG_ROW_COLUMNS = tuple(field.name for field in fields(BacklogRow))
-
-
-def _has_backlog_table(conn):
-    """Whether this connection's database carries the backlog table yet.
-
-    A store opened through the engine's own opener always does, because it applies the schema on open;
-    a database that predates the table simply has no backlog, which reads the same as an empty one. So
-    absence is answered here rather than raised, exactly as a missing database file is by `exists()`.
-    """
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='check_backlog'"
-    ).fetchone() is not None
-
-
-def drain(history_db, target):
-    """Reconcile this target's leads without a work order against settled verdicts, then return those still
-    owed and taken up by no run, oldest first.
-
-    A backlog row is removed only when a check with its exact id reached a real verdict for this
-    target: a lead that was merely deferred again keeps its row, because deferral does not test it.
-    """
-    if not history_db.exists():
-        return []
-    conn = history_db.connect()
-    try:
-        if not _has_backlog_table(conn):
-            return []
-        placeholders = ",".join("?" for _ in _SETTLED_VERDICTS)
-        conn.execute(
-            "DELETE FROM check_backlog WHERE target=? AND work_order_json='' AND check_id IN "  # noqa: S608 - placeholders only
-            "(SELECT check_id FROM check_results WHERE target=? AND check_id!='' "
-            f"AND {AUDITED_STATUS_SQL} IN ({placeholders}))",
-            (target, target, *_SETTLED_VERDICTS),
-        )
-        conn.commit()
-        rows = conn.execute(
-            f"SELECT {', '.join(_BACKLOG_ROW_COLUMNS)} "  # noqa: S608 - column names are this module's constant
-            "FROM check_backlog WHERE target=? AND work_order_json='' AND accepted_job='' "
-            "ORDER BY created_at, check_id",
-            (target,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [BacklogRow(**dict(zip(_BACKLOG_ROW_COLUMNS, row, strict=True))) for row in rows]
 
 
 def handoff_id(run_id, job_id):
@@ -243,8 +169,6 @@ def accept_carried(history_db, store, run_id):
         for offer in _offers_for(conn, target=target, compatibility=compatibility, run_id=run_id):
             if _offer_is_ready(offer, started=started, store=store, run_id=run_id):
                 _take_up(conn, store, run_id, offer, target=target)
-        for offer in _leads_without_work_order(history_db, store, run_id, target):
-            _take_up(conn, store, run_id, offer, target=target)
     finally:
         conn.close()
 
@@ -306,27 +230,6 @@ def _can_place(store, run_id, phase):
         return False
     closing = current == run_phases.RunPhase.TEARDOWN or run_folder.stop_requested(store.runs_dir, run_id)
     return not closing or phase == run_phases.RunPhase.TEARDOWN
-
-
-def _leads_without_work_order(history_db, store, run_id, target):
-    """The leads an earlier engine carried by name, as the offers this one makes.
-
-    One the run's plan already holds, as the earlier engine planned it, is left out: its verdict settles the row.
-    """
-    from dastlib.workflow import engine_jobs
-
-    if not _can_place(store, run_id, engine_jobs.AGENT_CHECK_PHASE):
-        return
-    planned = {row.id for row in plan_persistence_mod.load_plan(store.runs_dir, run_id).explore}
-    for lead in drain(history_db, target):
-        if lead.check_id in planned:
-            continue
-        work_order = engine_jobs.agent_check_job(
-            parent_job_id="", objective=lead.rationale or lead.item, skill=lead.skill,
-            scope=[lead.scope] if lead.scope else [], inputs=[lead.item], repository=lead.repository,
-        )
-        yield _Offer(lead.check_id, lead.source_run, work_order, "", lead.created_at,
-                     QuestionHistory(recorded_at=lead.created_at, carried=1))
 
 
 def _take_up(conn, store, run_id, offer, *, target):

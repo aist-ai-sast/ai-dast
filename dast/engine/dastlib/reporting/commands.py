@@ -9,8 +9,8 @@ import shutil
 from markupsafe import Markup
 
 from dastlib import kernel as kernel_mod, report_tree, run_folder, templating as templating_mod
-from dastlib.registry import targets as targets_mod
 from dastlib.reporting import run_data as run_data_mod
+from dastlib.run import production as production_mod
 
 #: The vendored libraries every single-page app inlines, in load order.
 _VENDOR_SCRIPTS = ("react.js", "react-dom.js", "htm.js")
@@ -112,7 +112,7 @@ def cmd_report(args, *, settings, history_db, load_spec, build_archive, refresh_
         refresh_triage(db_connection)
         try:
             run_data = run_data_mod.build_run_data(db_connection, run_id, settings=settings, load_spec=load_spec)
-        except targets_mod.ArmedSpecUnreadable as error:
+        except production_mod.ArmedSpecUnreadable as error:
             # Rendering without it would publish every confirmed finding as a production gap — a claim
             # about the run, made from a file nobody could read. The hub below still rebuilds.
             print(f"run report: SKIPPED ({error})")

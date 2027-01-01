@@ -73,6 +73,7 @@ from tests.conftest import (
     result_identity,
     workflow_store as _store,
     write_armed_spec as _armed,
+    write_callback_channel,
     write_closer_evidence,
     write_plan as _write_plan,
     write_run_state,
@@ -4047,13 +4048,7 @@ def test_prepared_check_packet_is_typed_fixture_complete_and_secret_free(tmp_pat
 
 
 def _channel_for(tmp_path, job_id, payload):
-    """Write the channel record registration would have left for this job, without touching the network."""
-    from dastlib import oob as oob_mod
-
-    runs_dir = str(tmp_path / "project" / "runs")
-    path = pathlib.Path(oob_mod.channel_file(oob_mod.ChannelAddress(runs_dir, "run-prepared-check", job_id)))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    write_callback_channel(tmp_path / "project" / "runs", "run-prepared-check", job_id, **payload)
 
 
 _PREPARED_CHECK_JOB = "row-floor-AUTH-1"
@@ -4291,10 +4286,7 @@ def test_a_mixed_check_may_mark_its_channel_optional_and_a_blind_one_still_settl
 
     Marking `oob_host`/`serve_host` optional is the check's assertion that it has a proof needing no
     callback — the same thing `optional_arguments` says for a listener. So on a run with no channel the
-    row is performable: the floor runs and the callback branch degrades to an `inconclusive` lead. The
-    false-`safe` this once guarded against is refused at verdict time instead (a `safe` resting on a
-    callback that could not have arrived, oob-callback.md's recording rule), conditioned on the job having
-    reached its channel — so the plan-time settle no longer has to withhold the whole row to prevent it.
+    row is performable: the floor runs and the callback branch degrades to an `inconclusive` lead.
     A check that declares the channel REQUIRED has no floor, so no channel still settles it cannot-perform.
     """
     from dastlib.workflow import skill_arguments as skill_arguments_mod
@@ -7757,36 +7749,6 @@ def test_proposals_each_naming_several_inputs_do_not_reject_the_parent_result(tm
     assert all(job.status == "pending" for job in children)
 
 
-def _job_reached_for_the_channel(layout, run_id, job_id, *, reached):
-    """Put the run in the state a job that went to its channel leaves behind — or did not.
-
-    Going to the channel means running the `oob` command, and that command records the visit itself; a
-    job doing ordinary work never runs it. So a case about that separation states it through the same
-    writer, rather than describing a command whose spelling would then decide the answer.
-    """
-    if reached:
-        from dastlib import oob as oob_mod
-
-        oob_mod.record_reach(oob_mod.ChannelAddress(layout.runs_dir, run_id, job_id), "poll")
-
-
-def test_a_blind_check_may_not_settle_safe_when_its_channel_was_never_usable(tmp_path):
-    """The absence of a callback is evidence about the target only if a callback could have arrived.
-
-    Without this the run records `safe` for a vector it never exercised — the failure the whole callback
-    channel exists to remove, and one that skill prose alone had no way to prevent.
-    """
-    agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
-    _job_reached_for_the_channel(layout, decision.run_id, claim.job_id, reached=True)
-    result = _grouped_result(claim)
-    result["run_id"] = decision.run_id
-
-    with pytest.raises(agent_result_mod.AgentResultInvalid, match="rests on a callback that did not arrive"):
-        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
-
-    assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
-
-
 def test_a_vuln_settles_only_with_the_trace_its_readers_will_accept(tmp_path):
     """The bar a decision trace is held to belongs at the settle, not a wave later.
 
@@ -7850,101 +7812,6 @@ def test_a_vuln_settles_only_with_the_trace_its_readers_will_accept(tmp_path):
     # what settle accepts, the Phase-6 wave barrier now finds nothing to repair in. Without this the test
     # would only prove that one refusal message appears, not that the two ends agree.
     assert list(engine_mod._finding_missing_decisions(store, decision.run_id)) == []
-
-
-def test_the_same_verdict_stands_once_the_job_had_a_working_channel(tmp_path):
-    """The rule is about an untestable claim, not about blind checks in general: a job whose channel was
-    up may record `safe` on a callback that did not arrive, which is exactly what that means."""
-    from dastlib import oob as oob_mod
-
-    agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
-    _job_reached_for_the_channel(layout, decision.run_id, claim.job_id, reached=True)
-    channel = pathlib.Path(oob_mod.channel_file(oob_mod.ChannelAddress(layout.runs_dir, decision.run_id, claim.job_id)))
-    channel.parent.mkdir(parents=True, exist_ok=True)
-    channel.write_text(
-        json.dumps(
-            {
-                "domain": "abc123def456ghi789jkl.oast.example",
-                "correlation_id": "abc123def456ghi789jk",
-                "bound_at": "2026-09-10T09:00:00",
-                "status": "bound",
-                "detail": "registered",
-            }
-        ),
-        encoding="utf-8",
-    )
-    result = _grouped_result(claim)
-    result["run_id"] = decision.run_id
-
-    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
-
-
-def test_a_safe_is_refused_when_the_poll_told_the_job_nothing_was_tested(tmp_path):
-    """A channel that bound at packet build and then could not be polled still reads `bound`.
-
-    So reading the channel record alone would accept the very `safe` the poll had just refused to
-    support — the check-runner contract says exit 4 means nothing was tested, and this is what gives
-    that sentence teeth.
-    """
-    from dastlib import oob as oob_mod
-
-    agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
-    channel = pathlib.Path(oob_mod.channel_file(oob_mod.ChannelAddress(layout.runs_dir, decision.run_id, claim.job_id)))
-    channel.parent.mkdir(parents=True, exist_ok=True)
-    channel.write_text(
-        json.dumps(
-            {
-                "domain": "abc123def456ghi789jkl.oast.example",
-                "correlation_id": "abc123def456ghi789jk",
-                "bound_at": "2026-09-10T09:00:00",
-                "status": "bound",
-                "detail": "registered",
-            }
-        ),
-        encoding="utf-8",
-    )
-    oob_mod.record_reach(oob_mod.ChannelAddress(layout.runs_dir, decision.run_id, claim.job_id), "poll", refused=True)
-    result = _grouped_result(claim)
-    result["run_id"] = decision.run_id
-
-    with pytest.raises(agent_result_mod.AgentResultInvalid, match="refused its poll"):
-        agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result)
-
-    assert not pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).exists()
-
-
-def test_the_verdict_the_rule_steers_a_blind_check_toward_is_the_one_it_accepts(tmp_path):
-    """The rule exists to turn an untestable `safe` into an `inconclusive`, so it must take that answer.
-
-    Same job, same unusable channel, same visit to it — only the verdict differs. If the rule read the
-    channel before it read the status, a blind check would have no verdict left to record.
-    """
-    agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
-    _job_reached_for_the_channel(layout, decision.run_id, claim.job_id, reached=True)
-    result = _grouped_result(claim)
-    result["run_id"] = decision.run_id
-    for entry in result["payload"]["results"]:
-        entry["verdict"].update(
-            status="inconclusive", blocking_precondition=["A callback host the target reaches."],
-            severity={"label": "Medium"})
-
-    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
-
-    rows = json.loads(
-        pathlib.Path(run_folder.check_results_file(layout.runs_dir, decision.run_id)).read_text(encoding="utf-8")
-    )
-    assert {row["status"] for row in rows} == {"inconclusive"}
-
-
-def test_a_check_that_never_reached_for_a_callback_is_unaffected_by_having_no_channel(tmp_path):
-    """Most checks read the response in front of them. Refusing their `safe` because the run had no
-    channel would reject work that never needed one."""
-    agent_result_mod, layout, store, claim, decision = _claimed_grouped_result_job(tmp_path)
-    _job_reached_for_the_channel(layout, decision.run_id, claim.job_id, reached=False)
-    result = _grouped_result(claim)
-    result["run_id"] = decision.run_id
-
-    assert agent_result_mod.apply_agent_result(layout=layout, decision=decision, raw_result=result) == "completed"
 
 
 def test_an_applied_verdict_reaches_the_operator_log_through_the_durable_journal(tmp_path):
@@ -8616,11 +8483,6 @@ def _retest_answer(tmp_path, *, decision=None, **verdict):
     ({"status": "safe", "retested_addresses": _seen(qa="safe"), "blocking_precondition": ["VPN access."],
       "decision": _FIX_SHOWN}, "states a `blocking_precondition`"),
     ({"status": "safe", "decision": _FIX_SHOWN}, "names no address it checked"),
-    ({"status": "safe", "retested_addresses": _seen(qa="safe", prod="vuln"), "decision": _FIX_SHOWN}, "say `vuln`"),
-    ({"status": "safe", "retested_addresses": _seen(qa="safe", prod="inconclusive"), "decision": _FIX_SHOWN},
-     "say `inconclusive`"),
-    ({"status": "vuln", "retested_addresses": _seen(qa="safe"), "severity": {"label": "High"},
-      "decision": _FIX_SHOWN}, "say `safe`"),
     ({"status": "safe", "retested_addresses": [*_seen(qa="safe"), *_seen(qa="safe")], "decision": _FIX_SHOWN},
      "each once"),
 ])
@@ -8636,6 +8498,10 @@ def test_a_re_test_answer_that_proves_less_than_it_states_goes_back_to_its_sessi
 
 @pytest.mark.parametrize("answer", [
     {"status": "safe", "retested_addresses": _seen(qa="safe", prod="safe"), "decision": _FIX_SHOWN},
+    # What the addresses add up to is the session's decision, so the engine records it as it stands.
+    {"status": "safe", "retested_addresses": _seen(qa="safe", retired="vuln"), "decision": _FIX_SHOWN},
+    {"status": "inconclusive", "retested_addresses": _seen(qa="safe"), "blocking_precondition": ["Production."],
+     "severity": {"label": "High"}},
     {"status": "vuln", "retested_addresses": _seen(qa="safe", prod="vuln"), "fixed_part": "The list route.",
      "severity": {"label": "High", "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"},
      "decision": _FIX_SHOWN},

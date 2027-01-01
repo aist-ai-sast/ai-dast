@@ -12,12 +12,11 @@ from dastlib.domain import (
     analysis_models as analysis_models_mod,
     check_result_models as check_result_models_mod,
     plan_models as plan_models_mod,
-    resolved_target_models as resolved_target_models_mod,
     target_context_models as target_context_models_mod,
 )
 from dastlib.domain.check_result_models import VerdictStatus
 from dastlib.domain.report_models import FindingDisplayStatus
-from dastlib.run import artifact_facts as artifact_facts_mod
+from dastlib.run import artifact_facts as artifact_facts_mod, resolved_target as resolved_target_mod
 from dastlib.store.index_projections import (
     artifact_records_for_run,
     decision_rows_for_run,
@@ -134,9 +133,7 @@ def _insert_mitigation_rows(c, snapshot_dir, run_id):
 
 
 def _resolved_run_context_row(runs_dir, run_id, baseline_meta):
-    resolved_target = resolved_target_models_mod.ResolvedTarget.model_validate(
-        kernel_mod.jload(run_folder.resolved_target_file(runs_dir, run_id), {})
-    )
+    resolved_target = resolved_target_mod.of_run(runs_dir, run_id)
     if not resolved_target.model_dump(by_alias=True, exclude_unset=True):
         return None
     return (
@@ -296,8 +293,8 @@ def _insert_check_result_rows(runs_dir, c, run_id):
         c.execute(
             "INSERT INTO check_results "
             "(run_id,target,item,status,hypothesis,reasoning,evidence_seqs,evidence_files,check_id,audited,"
-            "verdict_id,finding_key,fixed_part,audit_status) "
-            "VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?)",
+            "verdict_id,finding_key,fixed_part,asset,audit_status) "
+            "VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)",
             (
                 run_id,
                 row.target,
@@ -311,6 +308,7 @@ def _insert_check_result_rows(runs_dir, c, run_id):
                 row.identity,
                 row.finding_key,
                 row.fixed_part,
+                row.asset,
                 check_result_models_mod.UNVERIFIED_STATUS if row.identity in unverified else "",
             ),
         )
@@ -349,7 +347,7 @@ def _insert_change_analysis_rows(runs_dir, c, run_id):
             (
                 run_id,
                 prioritized_check.scope,
-                f"test:{prioritized_check.target}",
+                f"test:{prioritized_check.asset}",
                 prioritized_check.rationale,
                 prioritized_check.skill,
             ),

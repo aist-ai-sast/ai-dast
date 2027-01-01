@@ -560,8 +560,8 @@ def _recorded_finding(isolated_dast, address):
     (run / "snapshot" / "baseline.json").write_text(json.dumps(
         {"run_id": run.name, "target": "acme-backend", "run_type": "deep", "run_date": "2026-08-01"}), encoding="utf-8")
     (run / "check_results.json").write_text(json.dumps([{
-        "check_id": "AUTH", "item": "Order read across tenants", "target": address, "status": "vuln",
-        "finding_key": "dast-finding-1"}]), encoding="utf-8")
+        "check_id": "AUTH", "item": "Order read across tenants", "target": address, "asset": "api",
+        "status": "vuln", "finding_key": "dast-finding-1"}]), encoding="utf-8")
     isolated_dast.run("reindex")
     return "dast-finding-1"
 

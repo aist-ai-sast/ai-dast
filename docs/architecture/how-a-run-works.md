@@ -115,8 +115,8 @@ starts only on request, with the list of findings to check, from the command lin
 
 - The request names each finding by the id DAST exported it under. The finding itself comes from this host's
   own record; one it does not hold is refused.
-- Addresses and a note from the request go to the agent as context. Without them it checks the finding as it was
-  reported, production included.
+- Addresses and a note from the request go to the agent as context. Without addresses it checks the finding as it was
+  reported. Production is checked either way, unless the note leaves it out.
 - The environment is prepared once for the whole list, as for any run of the target: the one that serves most of
   the addresses to check, unless the request names another. Then each finding is checked on its own.
 - There is no floor, no exploration, no discovery and no coverage figure, no new report is written, and the
