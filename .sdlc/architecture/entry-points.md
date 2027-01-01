@@ -80,7 +80,7 @@ to the metrics listener does not inherit it.
 | `dast/bin/dast` | C1 | wrapper |
 | `dast/bin/dast-aws-creds` | C9 | a profile's `credential_process`, run by the AWS CLI; reads the private key and prints STS credentials on stdout |
 | `deployment/gateway/dast_runner.py drive <run_id>` | C8 | own `ArgumentParser` + `__main__`; the host driver `.claude/commands/monthly-dast.md` instructs an attended run to attach, and the loop the gateway's own `serve` runs |
-| `deployment/gateway/dast_runner.py check-in-flight` | C8 | same parser; the gate `deployment/deploy` runs so a release refuses rather than syncing the tree under a live scan. Its third subcommand, `serve`, is the `dast-runner.service` row above |
+| `deployment/gateway/dast_runner.py check-in-flight` | C8 | same parser; the gate `deployment/deploy` runs so a release refuses rather than syncing the tree under a live scan, and the question the role asks before it measures the line. Its third subcommand, `serve`, is the `dast-runner.service` row above |
 | `deployment/gateway/deployment_admin.py` | C8 | own `ArgumentParser` + `__main__` |
 | `deployment/deployment_config.py` | C8 | own `ArgumentParser` + `__main__` |
 | `scripts/generate-integration-openapi.py` | C7 | `__main__`; regenerates `contracts/dast-integration.openapi.json` |
@@ -102,6 +102,7 @@ Subcommand inventory — **derived from `cli.registry.build_parser()`, not maint
 |---|---|---|
 | `dast-runner.service` (systemd, template) | C8 | host-side scan runner, operator's own user, outside the gateway container |
 | `dast.slice` (systemd, template) | C8 | control group of both host services, their processes, and the containers and builds the engine asks Docker for; reserves cores and memory for the host. Exceptions: `deployment/gateway/README.md` |
+| `dast-network.service` (systemd, template) | C8 | keeps part of the line's measured speed free by limiting the host's traffic; absent where the network reserve is 0 or the deployment could not set the limit |
 | `dast-onboarding.service` (systemd, template) | C8 | host-side onboarding worker, enabled with onboarding capability; shares model connection, confined execution and preparation owners |
 | `aws-sso-keepalive@.service` + `.timer` (systemd, templates) | C9 | credential session upkeep |
 | gunicorn `integration_gateway:app` on `:8771` | C7 | `Dockerfile.gateway` CMD |

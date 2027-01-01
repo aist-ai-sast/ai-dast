@@ -1,0 +1,25 @@
+{% set interface = ansible_facts['default_ipv4'].interface %}
+[Unit]
+Description=Share of the line DAST leaves to the host
+After=network-online.target
+Wants=network-online.target
+
+# Linux queues only what it sends, so arriving traffic goes through `dast-in` and is queued on its way out of it.
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/tc qdisc del dev {{ interface }} ingress
+ExecStartPre=-/usr/sbin/ip link del dast-in
+ExecStart=/usr/sbin/ip link add dast-in type ifb
+ExecStart=/usr/sbin/ip link set dast-in up
+ExecStart=/usr/sbin/tc qdisc replace dev dast-in root cake bandwidth {{ dast_gateway_network_limit.download }}mbit besteffort ingress
+ExecStart=/usr/sbin/tc qdisc replace dev {{ interface }} root cake bandwidth {{ dast_gateway_network_limit.upload }}mbit besteffort
+ExecStart=/usr/sbin/tc qdisc add dev {{ interface }} handle ffff: ingress
+ExecStart=/usr/sbin/tc filter add dev {{ interface }} parent ffff: matchall action mirred egress redirect dev dast-in
+# Runs after a failed start too, so the interface is left either fully limited or as it was.
+ExecStopPost=-/usr/sbin/tc qdisc del dev {{ interface }} ingress
+ExecStopPost=-/usr/sbin/tc qdisc del dev {{ interface }} root
+ExecStopPost=-/usr/sbin/ip link del dast-in
+
+[Install]
+WantedBy=multi-user.target

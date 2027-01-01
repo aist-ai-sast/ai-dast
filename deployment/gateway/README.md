@@ -109,9 +109,10 @@ The accepted keys are defined by `deployment/roles/dast_gateway/meta/argument_sp
   reviews — which run beside it and beside each other.
   The engine persists the same value in the run execution policy and still serializes jobs with a matching
   opaque concurrency key. Raise it only after sizing the scanning host; it is not a model time/turn limit.
-- `dast_host_reserved_cpus`, `dast_host_reserved_memory_percent`, `dast_workload_cpu_weight` — optional; what
-  the host keeps for itself while DAST works, and DAST's CPU weight against the host's other work, which weighs
-  100. By default the cores follow the host's size, memory is 15% and the weight 20; see
+- `dast_host_reserved_cpus`, `dast_host_reserved_memory_percent`, `dast_host_reserved_network_percent`,
+  `dast_workload_cpu_weight` — optional; what the host keeps for itself while DAST works, and DAST's CPU weight
+  against the host's other work, which weighs 100. By default the cores follow the host's size, memory and
+  network are 15% and the weight 20; see
   [Host-side scan runner](#host-side-scan-runner).
 - `dast_runner_user`, `dast_runner_home` — the operator's own, already-existing login account
   that runs scans on the host and its home directory. Must be distinct from
@@ -210,7 +211,15 @@ also creates its preparation containers and builds there. The slice leaves the h
 eight, none below four) and 15% of its memory, and yields CPU to the host's other work. It sets no CPU quota
 and no ceiling per session or command.
 
-Outside the slice, and so without a reserve for the host:
+`dast-network.service` keeps 15% of the line free, each way: the traffic of the interface that holds the host's
+default route stays under the rest, and every connection gets its turn, so a login stays responsive while a
+scanner fills the line. It covers containers too, in the slice or outside it. A deployment of the gateway measures
+the line with `librespeed-cli`, which contacts a public LibreSpeed server; the limit then stays, across reboots
+too, until the next one. While the runner drives a scan the line is not measured and the limit stays as it was;
+end a scan started by hand before deploying. When the limit cannot be set, the deployment names the reason and
+goes on without one. The limit is on speed: it does not bound how many connections a scan opens.
+
+Outside the slice, and so without a reserve of cores and memory for the host:
 
 - a container a session starts with `docker run` itself, and a package installation;
 - a build on a BuildKit builder that is a container of its own, unless the operator created it with

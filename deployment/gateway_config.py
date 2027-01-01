@@ -62,6 +62,7 @@ _OPTIONAL_FIELDS = {
     "dast_runner_session_capacity",
     "dast_host_reserved_cpus",
     "dast_host_reserved_memory_percent",
+    "dast_host_reserved_network_percent",
     "dast_workload_cpu_weight",
     # The relay zone must equal `oob.interactsh_server`; the engine refuses other zones.
     "oob_relay_host",
@@ -382,6 +383,7 @@ class _GatewayConfigParser:
         """Check the ranges that hold on every host; whether the cores exist is the role's to check on this one."""
         for name, lowest, highest in (("dast_host_reserved_cpus", 0, None),
                                       ("dast_host_reserved_memory_percent", 0, 99),
+                                      ("dast_host_reserved_network_percent", 0, 99),
                                       ("dast_workload_cpu_weight", 1, 10000)):
             if name in self.payload:
                 self._bounded_integer(name, self.payload[name], lowest, highest)

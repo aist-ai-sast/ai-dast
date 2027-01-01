@@ -34,17 +34,19 @@
     quiet: true
   when: tools_home is defined
 
-- name: Check that the host reserve leaves the workload cores and memory
+- name: Check that the host reserve leaves the workload cores, memory and network
   ansible.builtin.assert:
     that:
       - dast_host_reserved_cpus | int in range(0, ansible_facts['processor_vcpus'] | int)
       - dast_host_reserved_memory_percent | int in range(0, 100)
+      - dast_host_reserved_network_percent | int in range(0, 100)
       - dast_workload_cpu_weight | int in range(1, 10001)
     fail_msg: >-
       dast_host_reserved_cpus={{ dast_host_reserved_cpus }} of {{ ansible_facts['processor_vcpus'] }} cores,
-      dast_host_reserved_memory_percent={{ dast_host_reserved_memory_percent }} and
+      dast_host_reserved_memory_percent={{ dast_host_reserved_memory_percent }},
+      dast_host_reserved_network_percent={{ dast_host_reserved_network_percent }} and
       dast_workload_cpu_weight={{ dast_workload_cpu_weight }}: the reserve must leave DAST at least one core and
-      some memory, and the weight is 1 to 10000.
+      some memory and network, and the weight is 1 to 10000.
     quiet: true
 
 # systemd leaves a restarted service in the group it had while any process of its previous start is alive,
@@ -1318,6 +1320,9 @@
     owner: root
     group: root
     mode: "0644"
+
+- name: Keep a share of the line for the host
+  ansible.builtin.include_tasks: host_network.yml
 
 - name: Render the shared scan and onboarding instance environment
   ansible.builtin.template:

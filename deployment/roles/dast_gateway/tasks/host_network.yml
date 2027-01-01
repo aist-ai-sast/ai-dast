@@ -1,0 +1,124 @@
+---
+# The line's speed is a fact about the site that the host cannot read: a virtual card reports its own, whatever
+# the router and the provider behind it carry. So the deployment measures the line, unless the runner is driving a
+# scan, and the kernel keeps the host's traffic under that speed until the next deployment. The queue then builds
+# up here, where CAKE gives every connection its turn, instead of in the router, where a login waits behind a
+# scanner. The limit covers the whole interface: packets a scanner builds itself and containers a session starts
+# pass through it as well, which a limit on the slice would miss.
+- name: Ask whether a scan is using the line
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - "{{ dast_gateway_app_root }}/deployment/gateway/dast_runner.py"
+      - check-in-flight
+      - --runs-root
+      - "{{ dast_gateway_runs_root }}"
+      - --project-root
+      - "{{ dast_runner_project_root }}"
+  register: dast_gateway_line_idle
+  changed_when: false
+  failed_when: false
+  when: dast_host_reserved_network_percent | int > 0
+
+- name: Say that the network limit stays as it was
+  ansible.builtin.debug:
+    msg: >-
+      The line was not measured, because a scan may be using it
+      ({{ (dast_gateway_line_idle.stdout ~ ' ' ~ dast_gateway_line_idle.stderr) | trim }}).
+      The host keeps the network limit it had, or none. Deploy again once the scan has ended.
+  when: dast_host_reserved_network_percent | int > 0 and dast_gateway_line_idle.rc != 0
+
+- name: Look for the network limit of the previous deployment
+  ansible.builtin.stat:
+    path: /etc/systemd/system/dast-network.service
+  register: dast_gateway_network_unit
+
+- name: Decide whether the host goes without a network limit
+  ansible.builtin.set_fact:
+    dast_gateway_network_unlimited: "{{ dast_host_reserved_network_percent | int == 0 }}"
+
+- name: Limit the host's network to its share of the line
+  when: dast_host_reserved_network_percent | int > 0 and dast_gateway_line_idle.rc == 0
+  block:
+    - name: Install the line speed client
+      ansible.builtin.apt:
+        name: librespeed-cli
+        state: present
+
+    - name: Lift the previous network limit before measuring the line
+      ansible.builtin.systemd_service:
+        name: dast-network.service
+        state: stopped
+      when: dast_gateway_network_unit.stat.exists
+
+    - name: Measure the line's speed
+      become: true
+      become_user: "{{ dast_runner_user }}"
+      ansible.builtin.command:
+        argv: [librespeed-cli, --json, --secure, --no-icmp, --telemetry-level, disabled]
+      register: dast_gateway_line
+      changed_when: false
+
+    - name: Work out the limit that leaves the host its reserve
+      ansible.builtin.set_fact:
+        dast_gateway_network_limit:
+          download: "{{ (line.download | float * share) | int }}"
+          upload: "{{ (line.upload | float * share) | int }}"
+      vars:
+        line: "{{ dast_gateway_line.stdout | from_json | first }}"
+        share: "{{ (100 - dast_host_reserved_network_percent | int) / 100 }}"
+
+    # CAKE reads 0 as no limit at all.
+    - name: Require a speed in each direction
+      ansible.builtin.assert:
+        that:
+          - dast_gateway_network_limit.download | int > 0
+          - dast_gateway_network_limit.upload | int > 0
+        fail_msg: "the measurement returned {{ dast_gateway_line.stdout }}"
+        quiet: true
+
+    - name: Render the network limit
+      ansible.builtin.template:
+        src: dast-network.service.j2
+        dest: /etc/systemd/system/dast-network.service
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply the network limit
+      ansible.builtin.systemd_service:
+        name: dast-network.service
+        enabled: true
+        state: started
+        daemon_reload: true
+  rescue:
+    - name: Say that a scan may take the whole line
+      ansible.builtin.debug:
+        msg: >-
+          This host has no network limit, so a scan may take the whole line. What failed:
+          {{ ansible_failed_task.name }}: {{ ansible_failed_result.stderr | default(ansible_failed_result.msg, true) | trim }}.
+          Deploy again once that is put right, or set dast_host_reserved_network_percent to 0 to run without the limit.
+
+    - name: Record that the host goes without a network limit
+      ansible.builtin.set_fact:
+        dast_gateway_network_unlimited: true
+
+- name: Remove the network limit
+  when: dast_gateway_network_unlimited | bool
+  block:
+    - name: Look for a network limit to remove
+      ansible.builtin.stat:
+        path: /etc/systemd/system/dast-network.service
+      register: dast_gateway_network_unit
+
+    - name: Lift the network limit for good
+      ansible.builtin.systemd_service:
+        name: dast-network.service
+        enabled: false
+        state: stopped
+      when: dast_gateway_network_unit.stat.exists
+
+    - name: Remove the network limit's unit
+      ansible.builtin.file:
+        path: /etc/systemd/system/dast-network.service
+        state: absent

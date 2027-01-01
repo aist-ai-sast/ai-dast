@@ -73,6 +73,7 @@ def _complete_answers(target_name):
         "",                            # in-run agent session capacity -> default 5
         "",                            # reserved cores -> blank, the role computes them
         "",                            # reserved memory -> blank, role default
+        "",                            # reserved network -> blank, role default
         "",                            # CPU weight -> blank, role default
         "",                            # callback relay host -> blank, no relay
         "",                            # callback relay ssh user -> default root
@@ -225,6 +226,7 @@ def test_a_complete_session_writes_a_config_the_validator_accepts(tmp_path, repo
             module.GatewayDeploymentConfig.from_mapping({**written, flag: "false"})
     for name, accepted, refused in (("dast_host_reserved_cpus", 0, -1),
                                     ("dast_host_reserved_memory_percent", 25, 100),
+                                    ("dast_host_reserved_network_percent", 0, 100),
                                     ("dast_workload_cpu_weight", 10000, 0)):
         module.GatewayDeploymentConfig.from_mapping({**written, name: accepted})
         for value in (refused, "2", True):

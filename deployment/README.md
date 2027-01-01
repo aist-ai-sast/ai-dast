@@ -65,6 +65,7 @@ Plus host-level units, because a scan cannot run inside the locked-down containe
   authenticated Claude Code CLI and the AWS SSO session.
 - `dast-onboarding.service` — prepares target declarations, where `targets:onboard` is granted.
 - `dast.slice` — holds both services and keeps cores and memory for the rest of the host.
+- `dast-network.service` — keeps part of the line's speed free by limiting the host's traffic.
 - `aws-sso-keepalive@<profile>.timer` — one per profile in `dast_gateway_aws_sso_profiles`, firing
   every 20 minutes, under the one-hour SSO token lifetime.
 

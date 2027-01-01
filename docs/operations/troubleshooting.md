@@ -75,6 +75,13 @@ an output that ends early. If it recurs, find the tool and the limit it met in `
 - `dast.slice` — give the host more memory or lower `dast_runner_session_capacity`;
 - a preparation container — raise `memory` in its execution profile.
 
+## The host is slow to answer over the network during a scan
+
+`systemctl status dast-network.service` shows the limit the last deployment set. Once the scan has ended, deploy
+again if the line has become slower since, or if the service is absent or failed: the deployment measures the line,
+and names what went wrong when it sets no limit. It skips the measurement while the runner drives a scan, and does
+not see one started by hand. To run without the limit until the next boot or deployment, stop the service.
+
 ## A change on the host disappeared
 
 Each release re-syncs a fixed set of subtrees in the deployed code tree and deletes what those

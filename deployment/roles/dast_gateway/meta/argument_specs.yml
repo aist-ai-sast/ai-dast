@@ -148,6 +148,12 @@ argument_specs:
         description: Share of the host's memory the DAST workload never uses.
         type: int
         required: false
+      dast_host_reserved_network_percent:
+        description:
+          - Percent of the line's measured speed, each way, kept free; the host's traffic stays under the rest.
+          - 0 sets no network limit and measures nothing.
+        type: int
+        required: false
       dast_workload_cpu_weight:
         description: CPU weight of the DAST workload, 1 to 10000, against the host's other top-level slices at 100 each.
         type: int

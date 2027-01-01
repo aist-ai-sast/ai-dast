@@ -465,8 +465,8 @@ QUESTIONS: tuple[Question, ...] = (
             "and the two skill reviews, none of which reach a target — overlap."
         ),
     ),
-    # The three below are blank by default rather than showing the role's value: it follows the host's size, and
-    # a value written into the config stays when the host is resized.
+    # The four below are blank by default rather than showing the role's value: the cores follow the host's size, and
+    # a value written into the config stays when the host is resized or the role's default changes.
     Question(
         "dast_host_reserved_cpus",
         "Cores the host keeps for itself while DAST works (blank: the role's own; -: drop the value shown)",
@@ -477,6 +477,12 @@ QUESTIONS: tuple[Question, ...] = (
         "dast_host_reserved_memory_percent",
         "Percent of memory the host keeps for itself while DAST works (blank: the role's own; -: drop the value shown)",
         _or_role(_parse_int),
+    ),
+    Question(
+        "dast_host_reserved_network_percent",
+        "Percent of the line the host keeps free while DAST works (blank: the role's own; -: drop the value shown)",
+        _or_role(_parse_int),
+        note="The deployment measures the line's speed itself. 0 sets no network limit.",
     ),
     Question(
         "dast_workload_cpu_weight",

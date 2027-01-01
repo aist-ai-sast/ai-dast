@@ -27,6 +27,7 @@ down.
 ```bash
 systemctl status dast-runner.service --no-pager
 systemd-cgls --unit dast.slice --no-pager      # the runner, and the onboarding worker when enabled
+systemctl status dast-network.service --no-pager   # absent where the network reserve is 0 or could not be set
 systemctl list-timers 'aws-sso-keepalive@*'
 systemctl status fluent-bit --no-pager        # only where log shipping is configured
 ```

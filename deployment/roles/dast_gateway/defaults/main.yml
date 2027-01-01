@@ -95,6 +95,9 @@ dast_runner_session_capacity: 5  # noqa: var-naming[no-role-prefix]
 dast_host_reserved_cpus: >-  # noqa: var-naming[no-role-prefix]
   {{ [2, ansible_facts['processor_vcpus'] | int // 4] | min }}
 dast_host_reserved_memory_percent: 15  # noqa: var-naming[no-role-prefix]
+# Percent of the line's measured speed, each way, kept free: the host's traffic stays under the rest. 0 sets no
+# network limit. The deployment measures the line itself (`tasks/host_network.yml`).
+dast_host_reserved_network_percent: 15  # noqa: var-naming[no-role-prefix]
 # The slice's CPU weight against the host's other top-level slices, which weigh 100 each by default; the
 # services of `system.slice` share that one weight. It matters only while they compete: an otherwise idle host gives the slice all the cores it may use.
 dast_workload_cpu_weight: 20  # noqa: var-naming[no-role-prefix]
