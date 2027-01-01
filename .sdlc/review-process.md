@@ -6,6 +6,53 @@ For a checkout with repository dependencies, `.sdlc/repository-layout.md` define
 the review roots, shared rules and dependency review order. Each repository keeps
 its own signature and records; a parent review never covers a child's uncommitted changes.
 
+## Before and after the code
+
+**Before code,** agree the design with the project owner: what is there now, what it becomes, and why it is not
+a duplicate, shown on real data. Real data goes to the owner directly and stays out of the public repository.
+
+**Before release** — before the change is deployed to a host that runs engagements — a change to the engine or to an
+agent contract shows that:
+
+- no agent job is issued again without something having changed, beyond the retries `RetryPolicy` allows;
+- its tokens per agent job are compared with the previous run of the same target, or of a similar one when there is
+  none, and an increase is explained to the owner;
+- every phase completes on every target type;
+- a changed agent contract gives an accepted answer on a live model.
+
+**Check CI before and after the work,** and fix whatever is red, whoever broke it.
+
+## When to call the reviewers
+
+Ideally every finished logical patch is reviewed. A full review is expensive, so the recommended moment is the
+end: code, tests and live checks are done. Drafts are not reviewed.
+
+What is reviewed is the local diff, before it is committed and pushed to any branch.
+
+**The final review is mandatory.** Nothing is released until every routed reviewer that did not stand down has
+answered and no release blocker remains.
+
+**No release blocker remains** when, for each of those reviewers, the verdict is `clean` or each of its findings is
+fixed, or is `rejected` with an `upheld` ruling. A `blocked` verdict is always a release blocker.
+
+After fixes, call again the reviewers that had findings and those whose subject the fixes touch, and ask whether a
+release blocker remains.
+
+## How a change reaches main
+
+The project owner pushes to `main` directly. Every other contributor opens a pull request, and the owner approves
+and merges it.
+
+The pull request states:
+
+- what was before, what is after, and why it is not a duplicate;
+- which reviewers ran, and their answer on release blockers;
+- which live checks ran, and their result.
+
+It names no target, host or finding, by `.sdlc/repository-layout.md`'s rule on private data.
+
+CI is green before the owner is asked to review.
+
 ## Artifacts and dispatch
 
 Transient artifacts are git-ignored:
@@ -60,8 +107,8 @@ tracker keep resolved history; the repository keeps no archive of closed defects
 Every verified finding is fixed in this change. There is no known-debt suppression and no deferral. A finding
 that is not fixed has exactly one of two other dispositions, and both go to `.sdlc/reviewers/adjudicator.md`:
 
-- `rejected` — the finding is wrong: the code was misread, the rule does not apply, the defect cannot occur, or
-  its anchor is outside what this section makes reportable;
+- `rejected` — the finding is wrong: the code was misread, the rule does not apply, the defect cannot occur or
+  needs a situation that practically never arises, or its anchor is outside what this section makes reportable;
 - `escalated` — the finding is real and fixing it collides with a named rule, or needs a decision only the
   operator can make. The record becomes `blocked`, names the decision in `waiting_on`, and the change is not
   committed until the operator rules.
@@ -81,6 +128,9 @@ contract rubrics' own — is never merged, and is never folded into one that doe
 
 ## Fix loop
 
+Before fixing, the author collects the findings of every reviewer, confirms that each one is real, and groups them
+by root cause. The author then fixes the causes, each in its owner. A finding that proves wrong is `rejected` as "Findings and scope" says.
+
 Every finding, whatever its severity, goes back verbatim to the original author. The scoped re-review receives the original findings and the fix diff;
 for every finding it returns `addressed` or `not addressed`, and it judges the units the fix diff changes under
 "Findings and scope", as the first reading judged the change.
@@ -90,9 +140,8 @@ Fix ownership depends on the roles involved:
 - when author and dispatcher are different agents, the author fixes and the dispatcher does not;
 - when they are the same agent, that agent fixes, and independence comes from the scoped re-review.
 
-A fix batch is not its own round. The batch answering one change's findings is read together with the next
-group of changes, because reviewing a short diff costs what reviewing a whole change costs. Grouping is the
-operator's call when they are present; an unattended author groups by the unit the change belongs to.
+The fixes for all findings of one review are made together and re-reviewed once, before the commit, by the reviewers
+"When to call the reviewers" names.
 
 The retry limit is deterministic: three fix rounds with the author, followed by at most two higher-capability
 takeover rounds. Five rounds is the cap. Every round records which findings were addressed, which remain, and
@@ -232,7 +281,7 @@ waiting_on: <required for in-review>
 - severity: critical | important | minor
 - anchor: <file:line>
 - disposition: fixed | rejected | escalated
-- ruling: <required unless fixed: why the finding is wrong, or the rule collision or operator decision>
+- ruling: <required unless fixed: why the finding is wrong, the conditions that have to coincide and the evidence that they do not, or the rule collision or operator decision>
 - adjudication: <required for every ruling: upheld | overturned | escalate, with reason>
 
 ## Rounds

@@ -43,6 +43,8 @@ yours to report unless that file's own unrouted-owner clause applies.
 *Why the change:* "clean separation of concerns?" is a prompt; "would the next change of this kind
 have to edit several modules?" is a test.
 
+The base's "Backward compatibility considered?" is not asked here; `CR21` governs.
+
 ## D3 — Judge every unit the diff changes
 
 Your scope is `.sdlc/review-process.md`'s "Findings and scope".

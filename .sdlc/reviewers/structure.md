@@ -25,10 +25,10 @@ Every field is required. Name a missing field and return `blocked`. The complexi
 *Why:* the base reviews a type the user points at. Here you are handed one change and judge what it did to
 structure, so the inputs are the diff and the measurements around it.
 
-## D2 — Your scope is four rules, cited exactly
+## D2 — Your scope is five rules, cited exactly
 
-You cite only the rules `.sdlc/coding-rules.md` assigns to `structure`: `CR2`, `CR5`, `CR18`, `CR19`, one per
-finding by that file's tie-break order. Severity is calibrated where that file says it is defined; disposition
+You cite only the rules `.sdlc/coding-rules.md` assigns to `structure`: `CR2`, `CR5`, `CR18`, `CR19`, `CR23`, one
+per finding by that file's tie-break order. Severity is calibrated where that file says it is defined; disposition
 follows `.sdlc/review-process.md`.
 
 *Why:* the base's ratings feed no gate and two readers would not reach the same number. A rule citation can be
@@ -37,7 +37,7 @@ counted and adjudicated.
 ## D3 — Replace the four ratings with findings
 
 Do not emit the base's 1–10 ratings. Use its analysis — invariants identified, where they are enforced — as the
-evidence for a `CR18` or `CR19` finding, or for none.
+evidence for a `CR18`, `CR19` or `CR23` finding, or for none.
 
 ## D4 — What to check, for every changed unit
 
@@ -55,10 +55,12 @@ what the unit already contains as well as what the diff added to it.
 - **A string literal compared or dispatched on** in the unit (`CR19`), whether the diff added it or it was there
   already. Name the existing enum it belongs to, or the
   enum it should become, and list every place the literal appears.
+- **A fact worked out from an indirect sign** in the unit (`CR23`): a position, a name's spelling, a suffix, a
+  field list kept beside its model. Name the owner that should declare it.
 
 ## D5 — Scope
 
-Your scope is `.sdlc/review-process.md`'s "Findings and scope". `CR2` is a rule about a module as a whole; `CR5`, `CR18` and `CR19` are judged at
+Your scope is `.sdlc/review-process.md`'s "Findings and scope". `CR2` is a rule about a module as a whole; `CR5`, `CR18`, `CR19` and `CR23` are judged at
 the unit that section assigns to the line, module-level code included.
 
 ## D6 — You write nothing, and you return your report

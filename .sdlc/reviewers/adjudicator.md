@@ -37,8 +37,8 @@ further only to settle a question the ruling itself raises, and you say which qu
 
 Exactly one of three:
 
-**`upheld`** — the reason stands: the finding is wrong, and you say how the ruling shows it. A real finding is
-never upheld; it is fixed in the change.
+**`upheld`** — the reason stands: the finding is wrong or its situation practically
+never arises, and you say how the ruling shows it. Any other finding is fixed in the change.
 
 **`overturned`** — the reason does not stand. Say what is wrong with it, not just that you disagree.
 The finding returns to the author as unresolved.
@@ -49,15 +49,17 @@ who has to make it. This is a legitimate verdict and it beats a manufactured `up
 
 ## What makes a reason stand
 
-One, and no other:
+Two, and no other:
 
 - **The finding is wrong.** The reviewer misread the code, cited a rule that does not apply, or the
   behaviour it describes cannot occur. The ruling shows why, at a line.
+- **The situation practically never arises.** The reviewer built a case the product does not meet. The ruling lists
+  the conditions that have to coincide, and shows from the code, past runs or a live check that they do not.
 
 "The anchor is outside what `.sdlc/review-process.md`'s "Findings and scope" makes reportable" is a form of
-this reason, and the ruling shows it against that section.
+the first reason, and the ruling shows it against that section.
 
-**A claim about a total is not this reason.** "The count did not rise" shows a finding wrong only through an
+**A claim about a total is neither reason.** "The count did not rise" shows a finding wrong only through an
 artifact in the repository that measures that count; without one it is an assertion, and the ruling is
 overturned.
 
@@ -75,8 +77,8 @@ These are the forms a dismissal takes when it is really an evasion. Each one is 
   later is the finding disappearing.
 - **"Tests pass."** Passing tests are evidence about what the tests cover. The finding is often that
   they do not cover this.
-- **"It cannot happen in practice."** If it cannot happen, the ruling shows why at a line. Otherwise it
-  is an estimate presented as a fact.
+- **"It cannot happen in practice."** Said without the evidence the second reason asks for, it is an
+  estimate presented as a fact.
 - **Silence dressed as a disposition.** "Noted", "acknowledged", "my mistake" with nothing following.
   There is no reason to judge, so there is no reason that stands.
 - **An appeal to intention** — "it was deliberate", "simplest thing that works", "YAGNI". This is the
@@ -89,7 +91,8 @@ These are the forms a dismissal takes when it is really an evasion. Each one is 
 
 ## Calibration
 
-Severity does not change the test: a `minor` finding that is real is overturned like an `important` one.
+Severity does not change the test: a `minor` finding for which neither reason stands is overturned
+like an `important` one.
 The dismissals worth the closest reading appeal to intention rather than to a consequence.
 
 You are not here to raise the fix rate. A layer where every ruling is overturned teaches authors to

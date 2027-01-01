@@ -39,7 +39,7 @@ def _gate():
     return module
 
 
-#: A backticked token, and a list item that opens with one. Both pages are matched, never parsed.
+#: A backticked token, and a list item that opens with one. These patterns are debt under `CR1`, to be replaced.
 _CODE_SPAN = re.compile(r"`([^`\n]+)`")
 _LEADING_SPAN = re.compile(r"^[-*+] +`([^`\n]+)`")
 

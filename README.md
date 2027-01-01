@@ -26,10 +26,12 @@ The most common starting points:
 
 ## Working on the system itself
 
-The documentation above describes the product. Two other things in this repository are not
-documentation and should not be read as though they were:
+The documentation above describes the product. The rest of this repository is for
+those who change it:
 
 - `.claude/` holds the contracts an agent executes during a run — the orchestration flow, the
   subagent briefs, and the individual security techniques. They are instructions, not descriptions.
+- The rules for changing the code, and what is expected of a change, start at [AGENTS.md](AGENTS.md):
+  [coding rules](.sdlc/coding-rules.md) and [the review process](.sdlc/review-process.md).
 - Development and test instructions are in [the testing guide](docs/development/testing.md).
   Skill authoring follows `.claude/commands/skill-authoring.md`, shared with runtime skill growth.

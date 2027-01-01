@@ -18,8 +18,9 @@ The prompt-authoring rules are also in `.claude/commands/skill-authoring.md`.
 Applies whenever a change is a means to a deliverable — a conversion, a refactor, a fix. It does not apply when
 the tool IS the deliverable: building a check the operator asked for is the work, not overhead on it.
 
-**Review is not the machinery this section constrains.** The reviewers are the primary check on any change and they
-run in full on every one — the routed set, not a subset chosen to save time. What this section constrains is test
+**Review is not the machinery this section constrains.** The reviewers are the primary check on any change, and the
+final review runs the whole routed set; when to call them is `.sdlc/review-process.md`'s "When to call the
+reviewers". What this section constrains is test
 volume and new tooling: a test earns its place by holding a consequence a reader can name, and tests written in
 bulk to demonstrate that work happened are the waste. So: review always, tests selectively.
 

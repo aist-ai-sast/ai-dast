@@ -21,7 +21,7 @@ What each catches, and what it costs when it stops being checked:
    accept. The invocation reviewer works from that page: a contract naming a real subcommand the page
    omits reads as naming one that does not exist.
 
-The markdown is matched, never parsed (`CR1`); `_ARTIFACT` carries the cost that rule names, matching an
+The patterns here are debt under `CR1`, to be replaced rather than extended. `_ARTIFACT` matches an
 address wherever in the path a contract starts spelling it.
 
 Each check asserts it found something to judge, so a rename or a reformat that leaves a pattern matching

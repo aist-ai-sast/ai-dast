@@ -31,9 +31,10 @@ command that measures it.
 Each rule has exactly one owning reviewer, and a reviewer cites only the rules it owns. A defect under a rule
 another reviewer owns is left to that reviewer, so one defect produces one finding.
 
-- `code` (`.sdlc/reviewers/code.md`) — CR1, CR3, CR4, CR7, CR10, CR12, CR13, CR14, CR15, CR16.
+- `code` (`.sdlc/reviewers/code.md`) — CR1, CR3, CR4, CR7, CR10, CR12, CR13, CR14, CR15, CR16,
+  CR20, CR21, CR22.
 - `reuse` (`.sdlc/reviewers/reuse.md`) — CR8, CR11, CR17.
-- `structure` (`.sdlc/reviewers/structure.md`) — CR2, CR5, CR18, CR19.
+- `structure` (`.sdlc/reviewers/structure.md`) — CR2, CR5, CR18, CR19, CR23.
 - `test-value` (`.sdlc/reviewers/test-value.md`) — CR6.
 - `comment` (`.sdlc/reviewers/comment.md`) — CR9.
 
@@ -54,19 +55,22 @@ citation and a score can be counted.
 
 1. The code does not do what it says, or cannot run → **CR15**.
 2. The value crosses a component boundary and is not in a structured field → **CR14**.
-3. The input has a grammar and is read by pattern-matching — a markdown page is not such an input, and
-   `CR1` states why — **or a bulk rename/renumber was applied by substitution, markdown included** →
-   **CR1**.
+3. Meaning is read out of text by a regular expression or string slicing, **or a bulk rename/renumber was
+   applied by substitution** → **CR1**.
 4. Something maintained already does this → **CR11**.
 5. The code runs a second mechanism beside one this codebase already runs → **CR17**.
 6. Something in *this* codebase already does this, or holds this data → **CR8**.
-7. The behaviour is spread across units, or one unit changes for unrelated reasons → **CR2**.
-8. One unit is too large to read in a pass → **CR5**.
-9. A structured value travels as a raw dict → **CR18**.
-10. A closed set of values travels as bare strings → **CR19**.
-11. A literal encodes a policy, threshold, environment, host, account, path or limit → **CR4**.
-12. A comment states something the code beside it does not do → **CR9**.
-13. A handler prints the artifact where the caller asked about one thing → **CR16**.
+7. The code keeps an old format or an old path alive → **CR21**.
+8. The change handles the one case that failed and leaves its cause → **CR20**.
+9. The behaviour is spread across units, or one unit changes for unrelated reasons → **CR2**.
+10. One unit is too large to read in a pass → **CR5**.
+11. A structured value travels as a raw dict → **CR18**.
+12. A fact is derived from a position, a name's spelling or a list kept beside its model → **CR23**.
+13. A closed set of values travels as bare strings → **CR19**.
+14. A new number bounds time, steps, attempts or size → **CR22**.
+15. A literal encodes a policy, threshold, environment, host, account, path or limit → **CR4**.
+16. A comment states something the code beside it does not do → **CR9**.
+17. A handler prints the artifact where the caller asked about one thing → **CR16**.
 
 `CR15` is about code that misbehaves against its own name or contract. Correct code under a comment that
 misdescribes it is `CR9`; the code is not the defect.
@@ -106,7 +110,7 @@ read the findings" is worse than failing.
 dependency on something that does not exist, and it survives review precisely because it looks
 trivial.
 
-## CR1 — Pattern-matching input that has a grammar
+## CR1 — Reading meaning out of text with a pattern
 *review time and write time · normally important*
 
 **Write-time trigger: a bulk rename or renumber.** A cascading substitution leaves nothing in the
@@ -116,23 +120,18 @@ below; the reviewer's half is the meaning-preserving assertion over the result.
 
 **Test.** Does the input have a defined format — YAML, JSON, TOML, front matter, HTML, XML, a URL, a
 path, a version string, the output of a tool that also offers structured output? If a regular
-expression, string slicing or `split` is reading it, that is the finding.
+expression, string slicing or `split` is reading it, that is the finding. Does the change add or extend a regular
+expression over any other text? That is the finding too, unless it is justified as below.
 
-**Markdown is outside this rule when a page is being READ, with no exception.** A markdown page here is
-matched, never parsed, and no markdown parser is to be added for that purpose. Do not cite `CR1` against
-a pattern that reads a markdown page, and do not propose a parser as the remedy for one. The edit clause
-below keeps its full force: markdown is the corpus a bulk renumber cascades through.
+**A regular expression is undesirable anywhere, and is always a source of regressions.** Take the value from
+its owner: a typed field, the format's parser, a library type, an enum, an exact key. This holds for free
+text, commands, hosts, format checks and markdown alike. A new or extended pattern is justified only when
+the change's `intent` names the structured source that was looked for and why none exists.
 
-**Why a parser buys nothing on a read.** What a check wants out of a page is a backticked token or a
-heading — a shape, not a grammar. A parser reads that shape with the same imprecision a pattern does:
-asked for the code spans of a section it returns all of them, the rule ids and prose quotes among the
-paths, so it buys no accuracy for the dependency it costs.
+**Patterns already in the code are debt.** Replace them when you change the unit that holds them, and never
+copy or share one as an example. `git grep -nE '^import re$' -- '*.py'` lists the modules that hold them.
 
-**The cost a pattern over markdown does carry is that it reads only the spelling it was written for.**
-An address anchored at the start of a code span does not match a page that spells the path in full. So
-write the pattern to the whole shape, and say in a comment which shape it was written for.
-
-**Instead.** The format's own parser.
+**Instead.** The value's owner, or the format's own parser.
 
 **Why.** Both failure modes are silent. Over a structured format the pattern breaks on any valid form
 it did not anticipate, and the breakage looks like no matches rather than an error. Over prose it
@@ -469,6 +468,57 @@ narrows what may be asked of a target.
 
 **Not this rule.** Output an operator reads at a terminal, and a report rendered for a human. The subject is
 what an agent's context pays for.
+
+## CR20 — A fix for the one case that failed
+*review time · normally important*
+
+**Test.** Does the change handle the one input, target, phase or backend that failed, while the cause stays?
+
+**Instead.** Name the cause and its owner. Read the history of the mechanism to learn which defect it was added
+for, so the fix does not bring that defect back. Then fix the cause where it is owned.
+
+- *Bad:* `if phase == SKILL_AUDIT_PHASE` inside the loop that drives every phase.
+- *Good:* a policy the phase declares and the loop asks for.
+
+**Overrule.** "It fixes the reported problem." So does the next branch, for the next case.
+
+## CR21 — An old format or an old path kept alive
+*review time · normally important*
+
+**Test.** Does the code read a format nothing writes any more, accept an old name beside the new one, or keep a
+branch for records made before the change?
+
+**Instead.** Migrate the stored data once and delete the old branch. One or two old records are corrected by
+hand, with no conversion code and no test for it. An external API changes together with its consumer.
+
+**Overrule.** "It is only a fallback." Every later change has to keep it working, and nobody knows when it may go.
+
+## CR22 — A new limit that can cut the work short
+*review time · important, because a run that was cut short looks like a run that found nothing*
+
+**Test.** Does the change add a number that bounds time, steps, attempts, items or size, and can reaching it lose
+a result or end an investigation early?
+
+**Instead.** Use the bound the engine already owns (`RetryPolicy`, `kernel.HANG_BACKSTOP_SECONDS`), or stop a loop
+by progress: repeat only after something changed. Reaching a backstop means "unknown", never a verdict.
+
+- *Bad:* `COMMAND_SECONDS = 30`, after which a slow check counts as failed.
+- *Good:* the engine's own backstop, and "unknown" when it is reached.
+
+**Not this rule.** A limit the project owner asked for.
+
+## CR23 — A fact derived from an indirect sign
+*review time · normally important*
+
+**Test.** Is a fact worked out from a position in a list, the spelling of a name, a file suffix, or a list of
+fields kept beside the model that defines them?
+
+**Instead.** The owner of the fact declares it, and everyone else reads the declaration.
+
+- *Bad:* `PHASES.index(phase) >= PHASES.index(RunPhase.DEPTH)` to decide whether a phase admits new work.
+- *Good:* an attribute of the phase that says so.
+
+**Overrule.** "The order never changes." It changes with the next phase, and nothing fails when it does.
 
 ## Engine-specific rules (`dast/engine/dastlib/*.py`)
 
